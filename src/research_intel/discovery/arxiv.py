@@ -1,0 +1,192 @@
+"""arXiv Atom API client (Zero-Key Day-1 preprint discovery, 3s pacing helper, CC0 metadata)."""
+
+from __future__ import annotations
+
+import re
+import time
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+
+from research_intel.discovery.http_client import (
+    AcademicHttpClient,
+    FetchResult,
+    ProviderRecord,
+    clean_doi_for_schema,
+    split_author_name,
+)
+from research_intel.schemas.catalog import CslAuthor, VorStatus
+
+ARXIV_API_URL = "https://export.arxiv.org/api/query"
+ARXIV_DEFAULT_PACE_SECONDS = 3.0
+ARXIV_METADATA_LICENSE = "CC0-1.0 (arXiv metadata; no PDF mirroring)"
+
+_ATOM_NS = "{http://www.w3.org/2005/Atom}"
+_ARXIV_NS = "{http://arxiv.org/schemas/atom}"
+_ARXIV_ID_RE = re.compile(
+    r"(?:arxiv\.org/abs/|arxiv:)?"
+    r"([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z-]+/[0-9]{7}(?:v[0-9]+)?)$",
+    re.IGNORECASE,
+)
+
+
+class ArxivPacer:
+    """Enforces arXiv's polite 1-request-per-3-seconds pacing rule (injectable clock/sleep)."""
+
+    def __init__(
+        self,
+        min_interval_seconds: float = ARXIV_DEFAULT_PACE_SECONDS,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.min_interval_seconds = max(0.0, min_interval_seconds)
+        self._clock = clock
+        self._sleep_fn = sleep_fn
+        self._last_request_at: float | None = None
+
+    def wait_if_needed(self) -> float:
+        """Sleep only if less than ``min_interval_seconds`` elapsed since the last request."""
+        now = self._clock()
+        slept = 0.0
+        if self._last_request_at is not None:
+            elapsed = now - self._last_request_at
+            remaining = self.min_interval_seconds - elapsed
+            if remaining > 0:
+                self._sleep_fn(remaining)
+                slept = remaining
+                now = self._clock()
+        self._last_request_at = now
+        return slept
+
+
+def _collapse_ws(text: str | None) -> str:
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_arxiv_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    m = _ARXIV_ID_RE.search(raw.strip())
+    return m.group(1) if m else None
+
+
+def parse_arxiv_feed(xml_text: str) -> list[ProviderRecord]:
+    """Parse an arXiv Atom XML feed string into normalized ``ProviderRecord`` objects."""
+    if not xml_text or not xml_text.strip():
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    records: list[ProviderRecord] = []
+    for entry in root.findall(f"{_ATOM_NS}entry"):
+        title = _collapse_ws(entry.findtext(f"{_ATOM_NS}title"))
+        entry_id = _collapse_ws(entry.findtext(f"{_ATOM_NS}id"))
+        if not title or title.lower() == "error":
+            continue
+
+        arxiv_id = normalize_arxiv_id(entry_id)
+        summary = _collapse_ws(entry.findtext(f"{_ATOM_NS}summary")) or None
+        published = _collapse_ws(entry.findtext(f"{_ATOM_NS}published"))
+        year = int(published[:4]) if len(published) >= 4 and published[:4].isdigit() else None
+
+        authors: list[CslAuthor] = []
+        for author_el in entry.findall(f"{_ATOM_NS}author"):
+            name = _collapse_ws(author_el.findtext(f"{_ATOM_NS}name"))
+            if name:
+                authors.append(split_author_name(name))
+
+        raw_doi = _collapse_ws(entry.findtext(f"{_ARXIV_NS}doi"))
+        vor_doi = clean_doi_for_schema(raw_doi)
+        journal_ref = _collapse_ws(entry.findtext(f"{_ARXIV_NS}journal_ref")) or None
+
+        pdf_url: str | None = None
+        abs_url: str | None = entry_id or None
+        for link in entry.findall(f"{_ATOM_NS}link"):
+            href = (link.attrib.get("href") or "").strip()
+            rel = (link.attrib.get("rel") or "").strip().lower()
+            title_attr = (link.attrib.get("title") or "").strip().lower()
+            type_attr = (link.attrib.get("type") or "").strip().lower()
+            if not href:
+                continue
+            if title_attr == "pdf" or type_attr == "application/pdf":
+                pdf_url = href
+            elif rel == "alternate" and abs_url is None:
+                abs_url = href
+
+        vor_status: VorStatus = "superseded_by_vor" if vor_doi else "preprint_only"
+
+        records.append(
+            ProviderRecord(
+                provider="arxiv",
+                title=title,
+                year=year,
+                authors=authors,
+                venue=journal_ref or "arXiv",
+                csl_type="article",
+                doi=None,
+                url=abs_url,
+                abstract=summary,
+                arxiv_id=arxiv_id,
+                oa_pdf_url=pdf_url,
+                content_license=ARXIV_METADATA_LICENSE,
+                is_preprint=True,
+                vor_status=vor_status,
+                vor_doi=vor_doi,
+                peer_reviewed=False,
+            )
+        )
+    return records
+
+
+def search_works(
+    http: AcademicHttpClient,
+    query: str,
+    *,
+    limit: int = 10,
+    pacer: ArxivPacer | None = None,
+) -> tuple[list[ProviderRecord], FetchResult]:
+    """Query arXiv Atom API with polite 3-second pacing (skipped on cache hit)."""
+    params = {
+        "search_query": f"all:{query}",
+        "start": 0,
+        "max_results": max(1, min(limit, 50)),
+    }
+    # Check if already cached before invoking pacing delay
+    active_pacer = pacer or ArxivPacer(sleep_fn=http.sleep_fn)
+    full_url = http._compose_url(ARXIV_API_URL, params)
+    cache_file = http._cache_file(full_url) if http.use_cache else None
+    if cache_file is None or not cache_file.is_file():
+        active_pacer.wait_if_needed()
+
+    res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
+    if not res.ok or not isinstance(res.payload, str):
+        return [], res
+    return parse_arxiv_feed(res.payload)[:limit], res
+
+
+def lookup_arxiv_id(
+    http: AcademicHttpClient,
+    arxiv_id: str,
+    *,
+    pacer: ArxivPacer | None = None,
+) -> tuple[ProviderRecord | None, FetchResult]:
+    """Fetch a single arXiv preprint record by arXiv ID."""
+    clean_id = normalize_arxiv_id(arxiv_id) or arxiv_id.strip()
+    if not clean_id:
+        return None, FetchResult(status_code=None, payload=None, not_found=True)
+    params = {"id_list": clean_id}
+    active_pacer = pacer or ArxivPacer(sleep_fn=http.sleep_fn)
+    full_url = http._compose_url(ARXIV_API_URL, params)
+    cache_file = http._cache_file(full_url) if http.use_cache else None
+    if cache_file is None or not cache_file.is_file():
+        active_pacer.wait_if_needed()
+
+    res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
+    if not res.ok or not isinstance(res.payload, str):
+        return None, res
+    records = parse_arxiv_feed(res.payload)
+    return (records[0] if records else None), res

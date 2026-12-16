@@ -1,0 +1,161 @@
+{
+  "schema_version": "2.0.0",
+  "locale": "tr",
+  "source": "Akademik Türkçe yazım ilkeleri, TÜBİTAK panel değerlendirme ölçütleri ve uluslararası hakemlik rehberleri.",
+  "patterns": [
+    {
+      "id": "vague-contribution",
+      "pattern": "katk[ıi]\\s+sa[gğ]la(?:yacak(?:t[ıi]r)?|r)|fayda\\s+sa[gğ]la(?:yacak(?:t[ıi]r)?|r)|b[üu]y[üu]k\\s+[öo]nem\\s+ta[şs][ıi](?:maktad[ıi]r|r)|literat[üu]rde\\s+ilk|hi[çc]\\s+[çc]al[ıi][şs][ıi]lmam[ıi][şs]",
+      "message": "Belirsiz katkı veya önem iddiası — gerekçesiz 'katkı sağlayacaktır', 'büyük önem taşımaktadır', 'literatürde ilk' gibi ifadeler hakemlerce zayıf bulunur.",
+      "suggestion": "İddiayı somut kanıta bağlayın: hangi literatür boşluğunu hangi ölçülebilir çıktıyla kapattığınızı yazın.",
+      "sections": [],
+      "source": "Akademik özgün değer ölçütleri"
+    },
+    {
+      "id": "vague-method",
+      "pattern": "uygun\\s+y[öo]ntemler(?:le|\\s+kullan[ıi]larak)|gerekli\\s+analizler\\s+yap[ıi]lacak",
+      "message": "Belirsiz yöntem ifadesi — 'uygun yöntemlerle' veya 'gerekli analizler yapılacak' ifadesi yöntemi somutlaştırmaz.",
+      "suggestion": "Hangi istatistiksel testi veya algoritmayı, hangi parametrelerle ve hangi veri üzerinde uygulayacağınızı adıyla yazın.",
+      "sections": [
+        "2.",
+        "4.",
+        "Yöntem",
+        "Metodoloji"
+      ],
+      "source": "Yöntem bölümü tekrarlanabilirlik ölçütü"
+    },
+    {
+      "id": "risk-denial",
+      "pattern": "risk\\s+(?:[öo]ng[öo]r[üu]lmemektedir|bulunmamaktad[ıi]r|yoktur)",
+      "message": "Risk inkârı — 'risk öngörülmemektedir' ifadesi B planı eksikliği izlenimi bırakır.",
+      "suggestion": "Gerçekçi bir uygulama riski tanımlayıp aynı hedefe ulaşan ölçülebilir bir B planı ekleyin.",
+      "sections": [],
+      "source": "Proje risk yönetimi ve B planı beklentisi"
+    },
+    {
+      "id": "overoptimistic-promise",
+      "pattern": "zaman[ıi]nda\\s+ve\\s+ba[şs]ar[ıi]yla\\s+tamamlan(?:acak(?:t[ıi]r)?|m[ıi][şs])",
+      "message": "Aşırı iyimser vaat — 'zamanında ve başarıyla tamamlanacaktır' ölçülebilir bir başarı ölçütü değildir.",
+      "suggestion": "Yerine ölçülebilir başarı ölçütü yazın (ör. 'doğruluk ≥%90', 'F1 ≥0,80' veya 'N≥120 gözlem').",
+      "sections": [],
+      "source": "Ölçülebilir başarı ölçütü ilkesi"
+    },
+    {
+      "id": "unqualified-proof",
+      "pattern": "kesin\\s+olarak\\s+kan[ıi]tla(?:yacak(?:t[ıi]r)?|m[ıi][şs]t[ıi]r|r)",
+      "message": "Aşırı kesinlik ifadesi — görgül çalışmalarda 'kesin olarak kanıtlamak' yerine kanıt düzeyiyle orantılı akademik dil kullanılmalıdır.",
+      "suggestion": "Örneklem ve tasarım sınırları içinde 'desteklemektedir', 'ilişkili bulunmuştur' veya 'sınanacaktır' ifadelerini tercih edin.",
+      "sections": [],
+      "source": "Bilimsel temkinlilik ve kapsam sınırları ilkesi"
+    }
+  ],
+  "abstract_sections": [
+    "özet",
+    "abstract"
+  ],
+  "abstract_scope_hints": {
+    "bilimsel nitelik": [
+      "özgün",
+      "literatür",
+      "boşluk",
+      "katkı",
+      "bilimsel",
+      "yenilik",
+      "hipotez",
+      "amaç"
+    ],
+    "yöntem": [
+      "yöntem",
+      "ölçüm",
+      "analiz",
+      "deney",
+      "örneklem",
+      "veri",
+      "protokol",
+      "test"
+    ],
+    "proje yönetimi": [
+      "iş paketi",
+      "takvim",
+      "ay",
+      "ekip",
+      "sorumlu",
+      "başarı ölçütü",
+      "aşama"
+    ],
+    "yaygın etki": [
+      "etki",
+      "çıktı",
+      "yarar",
+      "açık kaynak",
+      "yayın",
+      "topluma",
+      "ekonomi",
+      "kazanım"
+    ]
+  },
+  "work_plan_sections": [
+    "3.1",
+    "5.1",
+    "çalışma takvimi",
+    "iş paketleri"
+  ],
+  "work_plan_metric_columns": [
+    "başarı ölçütü",
+    "katkı",
+    "ölçüt"
+  ],
+  "success_metric_number": {
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\d+[.,]?\\d*\\s*(?:ay|adet|g[öo]zlem|[öo]rneklem|kat[ıi]l[ıi]mc[ıi]|kez|puan|saat|g[üu]n|hafta)|\\b\\d{4}\\b|e[şs]ik|en\\s+az\\s+\\d|en\\s+fazla\\s+\\d|≥|≤|>=|<=|kappa|F1|cronbach|RMSE|MAE|AUC|p\\s*<",
+    "source": "Ölçülebilir iş paketi başarı ölçütü kuralı"
+  },
+  "objectives_sections": [
+    "1.2",
+    "amaç",
+    "hedef"
+  ],
+  "objectives_measurable": {
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\b\\d+\\s*(?:ay|adet|g[öo]zlem|[öo]rneklem|kat[ıi]l[ıi]mc[ıi]|kez|puan|saat|g[üu]n|hafta)\\b|\\be[şs]ik\\b|en\\s+az\\s+\\d|en\\s+fazla\\s+\\d|≥|≤|>=|<=|\\bN\\s*[=≥>]\\s*\\d+|\\b\\d{2,}\\b",
+    "source": "SMART ölçülebilir hedef kuralı"
+  },
+  "citation_sections": [
+    "1.1",
+    "konunun önemi",
+    "literatür",
+    "giriş"
+  ],
+  "citation": {
+    "pattern": "[A-ZÇĞİÖŞÜ][\\wçğıöşü-]+\\s*\\((?:19|20)\\d{2}[a-z]?\\)|\\([A-ZÇĞİÖŞÜ][\\wçğıöşü-]+(?:\\s+(?:vd\\.|et\\s+al\\.))?,?\\s*(?:19|20)\\d{2}[a-z]?\\)|[A-ZÇĞİÖŞÜ][\\wçğıöşü-]+\\s+(?:vd\\.|et\\s+al\\.)|\\[\\d+(?:\\s*[-,–]\\s*\\d+)*\\]",
+    "source": "Literatür destekli giriş bölümü kuralı"
+  },
+  "long_sentence_words": {
+    "max_words": 40,
+    "source": "Akıcı ve anlaşılır akademik yazım eşiği (en fazla 40 kelime/cümle)"
+  },
+  "messages": {
+    "abstract_scope_missing": {
+      "quote": "Özet: '{category}' kapsamı",
+      "message": "Özette '{category}' kapsamına dair içerik ipucu görülmedi.",
+      "suggestion": "Özete '{category}' boyutunu özetleyen somut bir cümle ekleyin."
+    },
+    "unmeasured_objective": {
+      "quote": "Amaç/hedef bölümünde sayısal eşik yok",
+      "message": "Amaç/hedef bölümünde ölçülebilir bir öğe (sayı, ay, eşik, %) görülmedi.",
+      "suggestion": "En az bir hedefe sayısal eşik koyun (ör. 'N≥120 örneklem', '12 ay', 'F1 ≥0,80')."
+    },
+    "missing_citation": {
+      "quote": "Giriş/literatür bölümünde atıf bulunamadı",
+      "message": "Giriş veya literatür bölümünde metin içi atıf (Soyad, 2020 / Soyad vd. / [1]) görülmedi.",
+      "suggestion": "İddiaları doğrulanmış güncel kaynaklarla destekleyin ve metin içi atıf ekleyin."
+    },
+    "long_sentence": {
+      "quote": "{count} cümle {max_words}+ kelime",
+      "message": "Bu bölümde {count} cümle {max_words} kelime sınırını aşıyor; okunabilirliği düşürür.",
+      "suggestion": "Uzun cümleleri bölün; her cümle tek bir ana fikir taşısın."
+    },
+    "unmeasured_success_metric": {
+      "message": "Başarı ölçütü hücresinde katkı yüzdesi dışında ölçülebilir öğe bulunamadı.",
+      "suggestion": "Ölçüte somut bir sayısal eşik ekleyin (ör. 'doğruluk ≥%90', 'F1 ≥0,80', 'kappa ≥0,70')."
+    }
+  }
+}

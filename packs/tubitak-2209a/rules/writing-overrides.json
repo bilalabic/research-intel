@@ -1,0 +1,52 @@
+{
+  "_note": "TÜBİTAK 2209-A alan paketine özgü yazım denetimi ek kuralları (çekirdek rules/writing-tr.json üzerine uygulanır). Kişisel proje kalıntıları ('site', 'N≥450') temizlenmiştir.",
+  "source": "TÜBİTAK 2209-A T03 Başvuru İçeriği Bilgi Notu + TÜBİTAK Proje Yazma Eğitimi (T08/T09)",
+  "patterns": [
+    {
+      "id": "belirsiz-yontem",
+      "pattern": "uygun\\s+y[öo]ntemler(?:le|\\s+kullan[ıi]larak)|gerekli\\s+analizler\\s+yap[ıi]lacak",
+      "message": "Belirsiz yöntem ifadesi — 'uygun yöntemlerle', 'gerekli analizler yapılacak' yöntemi somutlaştırmaz.",
+      "suggestion": "Hangi yöntemi, hangi araç/parametreyle ve hangi örneklemde uygulayacağınızı adıyla yazın (ör. 'bağımsız örneklem t-testi ile grup farkı sınanır').",
+      "sections": ["2.", "4.", "Yöntem"],
+      "source": "TÜBİTAK Proje Yazma-2 (T09, yöntem bölümü ayrıntı beklentisi)"
+    },
+    {
+      "id": "risk-inkari",
+      "pattern": "risk\\s+(?:[öo]ng[öo]r[üu]lmemektedir|bulunmamaktad[ıi]r|yoktur)",
+      "message": "Risk inkarı — 'risk öngörülmemektedir' hakemde B planı eksikliği izlenimi bırakır.",
+      "suggestion": "Gerçekçi bir risk tanımlayıp aynı temel hedefe başka yoldan ulaştıran bir B planı ekleyin.",
+      "sections": ["3.2", "5.3", "Risk"],
+      "source": "T03 §3.2; TÜBİTAK Proje Yazma-2 (T09, B planı beklentisi)"
+    },
+    {
+      "id": "iyimser-vaat",
+      "pattern": "zaman[ıi]nda\\s+ve\\s+ba[şs]ar[ıi]yla\\s+tamamlan(?:acak(?:t[ıi]r)?|m[ıi][şs])",
+      "message": "Aşırı iyimser vaat — 'zamanında ve başarıyla tamamlanacaktır' ölçülebilir bir başarı ölçütü değildir.",
+      "suggestion": "Yerine ölçülebilir bir başarı ölçütü koyun (ör. 'doğruluk ≥%90' veya 'hedeflenen örneklem sayısında eksiksiz veri toplama').",
+      "sections": ["3.1", "5.1"],
+      "source": "T03 §3.1; TÜBİTAK Proje Yazma-2 (T09, ölçülebilir başarı ölçütü)"
+    }
+  ],
+  "abstract_scope_hints": {
+    "_note": "2209-A Özet'inin rules abstract.scope kapsamındaki 4 eksenden her biri için en az bir ipucu sözcüğü içermesi beklenir.",
+    "bilimsel nitelik": ["özgün", "literatür", "boşluk", "katkı", "bilimsel", "yenilik", "hipotez", "amaç"],
+    "yöntem": ["yöntem", "ölçüm", "analiz", "deney", "örneklem", "veri", "protokol", "test"],
+    "proje yönetimi": ["iş paketi", "takvim", "ay", "ekip", "sorumlu", "başarı ölçütü", "aşama"],
+    "yaygın etki": ["etki", "çıktı", "yarar", "açık kaynak", "yayın", "topluma", "ekonomi", "kazanım"]
+  },
+  "success_metric_number": {
+    "_note": "3.1 Çalışma Takvimi başarı ölçütü hücresinde katkı yüzdesi (%N) dışında ölçülebilir öğe arayan desen.",
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\d+[.,]?\\d*\\s*(?:ay|adet|örnek|katılımcı|kez|puan|saat|g[üu]n|hafta)|\\b\\d{4}\\b|e[şs]ik|en\\s+az\\s+\\d|en\\s+fazla\\s+\\d|≥|≤|kappa|F1|cronbach",
+    "source": "T03 §3.1; TÜBİTAK Proje Yazma-2 (T09)"
+  },
+  "objectives_measurable": {
+    "_note": "1.2 Amaç ve Hedefler bölümünde en az bir ölçülebilir öğe (sayı, ay, eşik, %) aranır.",
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\b\\d+\\s*(?:ay|adet|örnek|katılımcı|kez|puan|saat|g[üu]n|hafta)\\b|\\beşik\\b|en\\s+az\\s+\\d|en\\s+fazla\\s+\\d|≥|≤|\\b\\d{2,}\\b",
+    "source": "T03 §1.2; TÜBİTAK Proje Yazma-1 (T08, SMART hedef)"
+  },
+  "citation": {
+    "_note": "1.1 bölümünde literatür atfı kontrolü.",
+    "pattern": "[A-ZÇĞİÖŞÜ][\\wçğıöşü]+\\s*\\((?:19|20)\\d{2}\\)|\\([A-ZÇĞİÖŞÜ][\\wçğıöşü]+(?:\\s+vd\\.)?,?\\s*(?:19|20)\\d{2}\\)|[A-ZÇĞİÖŞÜ][\\wçğıöşü]+\\s+vd\\.",
+    "source": "T03 §1.1; TÜBİTAK Proje Yazma-2 (T09)"
+  }
+}

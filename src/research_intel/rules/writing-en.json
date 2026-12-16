@@ -1,0 +1,168 @@
+{
+  "schema_version": "2.0.0",
+  "locale": "en",
+  "source": "International academic writing guidelines, NSF/Horizon review criteria, and peer-review reporting standards.",
+  "patterns": [
+    {
+      "id": "vague-contribution",
+      "pattern": "will\\s+(?:greatly\\s+|significantly\\s+)?contribute\\s+to\\s+the\\s+literature|of\\s+great\\s+importance|first\\s+in\\s+the\\s+literature|never\\s+been\\s+studied|groundbreaking\\s+contribution|paradigm\\s+shift",
+      "message": "Vague contribution or novelty claim — unsubstantiated phrases like 'will contribute to the literature' or 'first in the literature' weaken reviewer confidence.",
+      "suggestion": "Anchor the claim in verifiable evidence: state the specific literature gap and measurable deliverable.",
+      "sections": [],
+      "source": "NSF intellectual merit and peer-review specificity criteria"
+    },
+    {
+      "id": "vague-method",
+      "pattern": "appropriate\\s+methods?\\s+will\\s+be\\s+used|necessary\\s+analyses?\\s+will\\s+be\\s+(?:performed|conducted)|standard\\s+techniques?\\s+will\\s+be\\s+applied",
+      "message": "Vague methodological phrasing — 'appropriate methods' or 'necessary analyses' does not specify a reproducible procedure.",
+      "suggestion": "Name the exact statistical test, model, parameters, sample size, and evaluation metric.",
+      "sections": [
+        "2.",
+        "3.",
+        "4.",
+        "Method",
+        "Methods",
+        "Methodology"
+      ],
+      "source": "Reproducibility and methodological transparency standard"
+    },
+    {
+      "id": "risk-denial",
+      "pattern": "no\\s+risks?\\s+(?:are\\s+)?(?:anticipated|expected|foreseen)|there\\s+(?:are|is)\\s+no\\s+risk",
+      "message": "Risk denial — claiming 'no risks are anticipated' signals missing contingency planning to reviewers.",
+      "suggestion": "Identify concrete technical or data risks and provide a measurable fallback plan.",
+      "sections": [],
+      "source": "Grant feasibility and risk mitigation rubric"
+    },
+    {
+      "id": "overoptimistic-promise",
+      "pattern": "will\\s+be\\s+completed\\s+on\\s+time\\s+and\\s+successfully|guaranteed\\s+to\\s+succeed|100%\\s+guaranteed",
+      "message": "Overoptimistic promise — 'completed on time and successfully' is not an objective success criterion.",
+      "suggestion": "Replace with a measurable threshold (e.g., 'accuracy >= 90%', 'F1 >= 0.80', or 'N >= 120 observations').",
+      "sections": [],
+      "source": "Objective milestone verification standard"
+    },
+    {
+      "id": "unqualified-proof",
+      "pattern": "conclusively\\s+proves?|proves?\\s+beyond\\s+(?:a\\s+|any\\s+)?doubt",
+      "message": "Overstated certainty — empirical research should calibrate claims to evidence strength and study limitations.",
+      "suggestion": "Use calibrated phrasing such as 'supports', 'indicates', or 'provides evidence consistent with' alongside scope caveats.",
+      "sections": [],
+      "source": "Scientific epistemic calibration standard"
+    }
+  ],
+  "abstract_sections": [
+    "abstract",
+    "summary"
+  ],
+  "abstract_scope_hints": {
+    "scientific_merit": [
+      "novel",
+      "literature",
+      "gap",
+      "contribution",
+      "hypothesis",
+      "objective",
+      "aim",
+      "research question"
+    ],
+    "methodology": [
+      "method",
+      "measurement",
+      "analysis",
+      "experiment",
+      "sample",
+      "data",
+      "protocol",
+      "evaluation"
+    ],
+    "project_management": [
+      "work package",
+      "timeline",
+      "milestone",
+      "month",
+      "phase",
+      "deliverable",
+      "team"
+    ],
+    "broader_impact": [
+      "impact",
+      "open-source",
+      "open source",
+      "publication",
+      "dataset",
+      "dissemination",
+      "reproducible",
+      "benefit"
+    ]
+  },
+  "work_plan_sections": [
+    "work plan",
+    "timeline",
+    "schedule",
+    "milestones"
+  ],
+  "work_plan_metric_columns": [
+    "success metric",
+    "metric",
+    "criterion",
+    "deliverable",
+    "weight"
+  ],
+  "success_metric_number": {
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\d+[.,]?\\d*\\s*(?:months?|items?|samples?|observations?|participants?|trials?|points?|hours?|days?|weeks?)|\\b\\d{4}\\b|threshold|at\\s+least\\s+\\d|at\\s+most\\s+\\d|≥|≤|>=|<=|kappa|F1|cronbach|RMSE|MAE|AUC|R2|p\\s*<",
+    "source": "Measurable milestone criterion rule"
+  },
+  "objectives_sections": [
+    "1.2",
+    "objective",
+    "objectives",
+    "aims",
+    "goals"
+  ],
+  "objectives_measurable": {
+    "pattern": "\\d+[.,]?\\d*\\s*%|%\\s*\\d+|\\b\\d+\\s*(?:months?|items?|samples?|observations?|participants?|trials?|points?|hours?|days?|weeks?)\\b|\\bthreshold\\b|at\\s+least\\s+\\d|at\\s+most\\s+\\d|≥|≤|>=|<=|\\bN\\s*[=≥>]\\s*\\d+|\\b\\d{2,}\\b",
+    "source": "SMART measurable objective standard"
+  },
+  "citation_sections": [
+    "1.1",
+    "introduction",
+    "background",
+    "related work",
+    "literature"
+  ],
+  "citation": {
+    "pattern": "[A-Z][\\w-]+\\s*\\((?:19|20)\\d{2}[a-z]?\\)|\\([A-Z][\\w-]+(?:\\s+(?:et\\s+al\\.|&\\s+[A-Z][\\w-]+|and\\s+[A-Z][\\w-]+))?,?\\s*(?:19|20)\\d{2}[a-z]?\\)|[A-Z][\\w-]+\\s+et\\s+al\\.|\\[\\d+(?:\\s*[-,–]\\s*\\d+)*\\]",
+    "source": "Literature-grounded introduction rule"
+  },
+  "long_sentence_words": {
+    "max_words": 40,
+    "source": "Academic readability threshold (max 40 words per sentence)"
+  },
+  "messages": {
+    "abstract_scope_missing": {
+      "quote": "Abstract: '{category}' dimension",
+      "message": "Abstract does not contain an explicit cue for the '{category}' scope dimension.",
+      "suggestion": "Add a concise sentence covering '{category}' in the abstract."
+    },
+    "unmeasured_objective": {
+      "quote": "No measurable threshold found in objectives section",
+      "message": "Objectives section contains no measurable target (number, duration, threshold, or percentage).",
+      "suggestion": "Attach at least one quantitative threshold to an objective (e.g., 'N >= 120 samples', '12 months', 'F1 >= 0.80')."
+    },
+    "missing_citation": {
+      "quote": "No citation found in background/introduction section",
+      "message": "Introduction or background section has no detectable in-text citation (Author, 2020 / et al. / [1]).",
+      "suggestion": "Ground background claims with verified references and explicit in-text citations."
+    },
+    "long_sentence": {
+      "quote": "{count} sentence(s) exceed {max_words} words",
+      "message": "{count} sentence(s) in this section exceed the {max_words}-word readability limit.",
+      "suggestion": "Split long sentences so each sentence conveys one clear scientific idea."
+    },
+    "unmeasured_success_metric": {
+      "message": "Success criterion cell contains no measurable indicator beyond contribution percentage.",
+      "suggestion": "Add a concrete quantitative threshold (e.g., 'accuracy >= 90%', 'F1 >= 0.80', 'kappa >= 0.70')."
+    }
+  }
+}

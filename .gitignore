@@ -1,0 +1,22 @@
+# Python & packaging
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Research Intelligence disposable layer
+.research/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

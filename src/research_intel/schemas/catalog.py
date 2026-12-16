@@ -1,0 +1,296 @@
+"""Source catalog schema (``sources/catalog.json``, CSL-JSON + verification + tiered evidence)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
+
+from research_intel.schemas.common import (
+    DOI_PATTERN,
+    SCHEMA_VERSION,
+    EvidenceTier,
+    IsoDatetime,
+    Sha256Hex,
+    VerificationStatus,
+    utc_now_iso,
+)
+
+CslType = Literal[
+    "article-journal",
+    "paper-conference",
+    "article",
+    "book",
+    "chapter",
+    "thesis",
+    "report",
+    "dataset",
+    "software",
+    "legislation",
+    "standard",
+    "webpage",
+]
+
+AttestationReason = Literal[
+    "paywalled_paper",
+    "printed_book",
+    "legal_or_technical_standard",
+    "yok_thesis_awaiting_pdf",
+    "institutional_report",
+]
+
+LifecycleStatus = Literal[
+    "candidate",
+    "screened_in",
+    "screened_out",
+    "verified",
+    "full_text_parsed",
+    "synthesized",
+    "cited",
+    "blocked_unverified",
+    "blocked_retracted",
+]
+
+RetractionStatus = Literal[
+    "clean",
+    "retracted",
+    "expression_of_concern",
+    "corrected_notice",
+    "unchecked",
+]
+
+VorStatus = Literal[
+    "vor",
+    "preprint_only",
+    "superseded_by_vor",
+    "not_applicable",
+    "unknown",
+]
+
+AuthoritySource = Literal[
+    "crossref",
+    "openalex",
+    "semantic_scholar",
+    "europe_pmc",
+    "pubmed",
+    "arxiv",
+    "unpaywall",
+    "datacite",
+    "core",
+    "orcid",
+    "retraction_watch_offline",
+    "tr_dizin",
+    "dergipark_oai",
+    "harman_oai",
+    "manual_hitl",
+]
+
+IngestMethod = Literal[
+    "oa_api",
+    "jats_xml",
+    "manual_hitl_upload",
+    "zotero_sync",
+    "abstract_only",
+    "metadata_only",
+]
+
+
+class CslAuthor(BaseModel):
+    """CSL-JSON author name entry."""
+
+    model_config = ConfigDict(extra="allow")
+
+    family: str | None = None
+    given: str | None = None
+    literal: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_nones(self, handler: Any) -> dict[str, Any]:
+        raw = handler(self)
+        return {k: v for k, v in raw.items() if v is not None}
+
+
+class CslIssued(BaseModel):
+    """CSL-JSON issued date structure."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    date_parts: list[list[int]] = Field(default_factory=list, alias="date-parts")
+
+
+class CslItem(BaseModel):
+    """CSL-JSON (``csl-data.json``) bibliographic item embedded in ``SourceRecord``."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    id: str = Field(..., min_length=1)
+    type: CslType
+    title: str = Field(..., min_length=1)
+    author: list[CslAuthor] | None = None
+    issued: CslIssued | None = None
+    container_title: str | None = Field(default=None, alias="container-title")
+    volume: str | int | None = None
+    issue: str | int | None = None
+    page: str | None = None
+    DOI: str | None = None
+    ISBN: str | None = None
+    URL: str | None = None
+    language: str | None = None
+    abstract: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_nones(self, handler: Any) -> dict[str, Any]:
+        raw = handler(self)
+        return {k: v for k, v in raw.items() if v is not None}
+
+
+class SourceIdentifiers(BaseModel):
+    """Normalized external academic identifiers for a source."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doi: str | None = Field(default=None, pattern=DOI_PATTERN)
+    openalex_id: str | None = Field(default=None, pattern=r"^W[0-9]+$")
+    s2_paper_id: str | None = None
+    pmid: str | None = Field(default=None, pattern=r"^[0-9]+$")
+    pmcid: str | None = Field(default=None, pattern=r"^PMC[0-9]+$")
+    arxiv_id: str | None = None
+    isbn: str | None = None
+    trdizin_id: str | None = None
+    dergipark_oai_id: str | None = None
+    yok_thesis_no: str | None = Field(default=None, pattern=r"^[0-9]{4,10}$")
+    zotero_item_key: str | None = None
+
+
+class UserAttestation(BaseModel):
+    """Explicit human attestation required for ``L3_METADATA_CITED`` sources."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attested_by: str = Field(..., min_length=1)
+    attested_at: IsoDatetime = Field(default_factory=utc_now_iso)
+    reason: AttestationReason
+    notes: str | None = Field(default=None, max_length=500)
+
+
+class SourceVerification(BaseModel):
+    """Layer A reconciliation, retraction, and preprint-to-VoR verification state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: VerificationStatus = VerificationStatus.NOT_FOUND
+    reconciliation_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    retraction_status: RetractionStatus = "unchecked"
+    allow_retracted_as_subject: bool = False
+    retraction_reason: str | None = None
+    vor_status: VorStatus = "unknown"
+    superseded_by_doi: str | None = None
+    peer_reviewed: bool | None = None
+    sources_consulted: list[AuthoritySource] = Field(default_factory=list)
+    issues: list[str] = Field(default_factory=list)
+    checked_at: IsoDatetime = Field(default_factory=utc_now_iso)
+
+
+class SourceFiles(BaseModel):
+    """Local ingested files and hashes associated with a source."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    local_pdf_path: str | None = None
+    pdf_sha256: Sha256Hex | None = None
+    jats_xml_path: str | None = None
+    jats_sha256: Sha256Hex | None = None
+    oa_pdf_url: str | None = None
+    content_license: str | None = None
+    ingest_method: IngestMethod = "metadata_only"
+
+
+class SourceRecord(BaseModel):
+    """Single source entry inside ``sources/catalog.json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(..., pattern=r"^src-[a-z0-9_-]{4,64}$")
+    citekey: str = Field(..., pattern=r"^[A-Za-z][A-Za-z0-9_:-]{2,64}$")
+    csl: CslItem
+    identifiers: SourceIdentifiers = Field(default_factory=SourceIdentifiers)
+    evidence_tier: EvidenceTier = EvidenceTier.UNVERIFIED_BLOCKED
+    user_attestation: UserAttestation | None = None
+    lifecycle_status: LifecycleStatus = "candidate"
+    verification: SourceVerification = Field(default_factory=SourceVerification)
+    files: SourceFiles = Field(default_factory=SourceFiles)
+    tags: list[str] = Field(default_factory=list)
+
+    @property
+    def retraction_status(self) -> RetractionStatus:
+        return self.verification.retraction_status
+
+    @retraction_status.setter
+    def retraction_status(self, value: RetractionStatus) -> None:
+        self.verification.retraction_status = value
+
+    @property
+    def vor_doi(self) -> str | None:
+        return self.verification.superseded_by_doi
+
+    @vor_doi.setter
+    def vor_doi(self, value: str | None) -> None:
+        self.verification.superseded_by_doi = value
+
+    @property
+    def local_pdf_path(self) -> str | None:
+        return self.files.local_pdf_path
+
+    @local_pdf_path.setter
+    def local_pdf_path(self, value: str | None) -> None:
+        self.files.local_pdf_path = value
+
+    @property
+    def doc_sha256(self) -> str | None:
+        return self.files.pdf_sha256 or self.files.jats_sha256
+
+    @doc_sha256.setter
+    def doc_sha256(self, value: str | None) -> None:
+        self.files.pdf_sha256 = value
+
+
+class SourceCatalog(BaseModel):
+    """Canonical ``sources/catalog.json`` container matching ``catalog.schema.json`` v2.0.0."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0.0"] = SCHEMA_VERSION
+    updated_at: IsoDatetime = Field(default_factory=utc_now_iso)
+    sources: list[SourceRecord] = Field(default_factory=list)
+
+    def get_by_id(self, source_id: str) -> SourceRecord | None:
+        for src in self.sources:
+            if src.source_id == source_id:
+                return src
+        return None
+
+    def get_by_citekey(self, citekey: str) -> SourceRecord | None:
+        for src in self.sources:
+            if src.citekey == citekey:
+                return src
+        return None
+
+    def get_by_doi(self, doi: str) -> SourceRecord | None:
+        from research_intel.core.text import normalize_doi
+
+        needle = normalize_doi(doi)
+        if not needle:
+            return None
+        for src in self.sources:
+            if normalize_doi(src.identifiers.doi or src.csl.DOI) == needle:
+                return src
+        return None
+
+    def upsert(self, record: SourceRecord) -> None:
+        for idx, existing in enumerate(self.sources):
+            if existing.source_id == record.source_id:
+                self.sources[idx] = record
+                self.updated_at = utc_now_iso()
+                return
+        self.sources.append(record)
+        self.updated_at = utc_now_iso()

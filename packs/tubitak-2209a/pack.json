@@ -1,0 +1,247 @@
+{
+  "schema_version": "2.0.0",
+  "pack_id": "tubitak-2209a",
+  "display_name": "TÜBİTAK 2209-A Üniversite Öğrencileri Araştırma Projeleri",
+  "version": "1.0.0",
+  "engine_compat": ">=1.0.0",
+  "supported_locales": ["tr"],
+  "default_rules": "rules/2209a-2026.json",
+  "rules_catalog": [
+    {
+      "id": "2209a-2026",
+      "path": "rules/2209a-2026.json",
+      "sha256": "f17e395b1500760ee9665f6fb03eb0f3ab20d4ded358ce4da8eec465774b7df2"
+    },
+    {
+      "id": "writing-overrides",
+      "path": "rules/writing-overrides.json",
+      "sha256": "fc9b3d729bac4941db101a23d61c6a9dbb21a27c30f9d1eaa3aba07146cf0ca5"
+    }
+  ],
+  "workflow_stages": {
+    "mode": "linear",
+    "stages": [
+      {
+        "id": "scoping",
+        "title": "Proje Kapsamı ve Uygunluk",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID"
+        ]
+      },
+      {
+        "id": "discovery",
+        "title": "Literatür Taraması ve Doğrulama",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED"
+        ]
+      },
+      {
+        "id": "proposal",
+        "title": "Araştırma Önerisi Taslağı",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "tybs-check",
+        "title": "TYBS Biçim ve Kural Denetimi",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "advisor-review",
+        "title": "Akademik Danışman İncelemesi",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "execution",
+        "title": "Proje Yürütme ve Analiz",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED"
+        ]
+      },
+      {
+        "id": "final-report",
+        "title": "T07 Resmî Sonuç Raporu",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      }
+    ]
+  },
+  "skills": [
+    {
+      "source_path": "skills/tubitak-2209a-prepare-proposal/SKILL.md",
+      "materialized_name": "tubitak-2209a-prepare-proposal",
+      "references": [
+        "references/tybs-rules.md",
+        "references/budget-timeline.md"
+      ]
+    },
+    {
+      "source_path": "skills/tubitak-2209a-prepare-final-report/SKILL.md",
+      "materialized_name": "tubitak-2209a-prepare-final-report",
+      "references": [
+        "references/t07-template.md"
+      ]
+    },
+    {
+      "source_path": "skills/tubitak-2209a-sync-call-rules/SKILL.md",
+      "materialized_name": "tubitak-2209a-sync-call-rules",
+      "references": [
+        "references/call-update-guide.md"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "proposal",
+      "path": "templates/proposal.md",
+      "format": "markdown",
+      "sha256": "318040e12a39ad1074e407b6c7dddfd41a0a573a36b53cea40e42d46b8854382"
+    },
+    {
+      "id": "tybs-application",
+      "path": "templates/tybs-application.md",
+      "format": "markdown",
+      "sha256": "5f4655f8c090a76abebf44e0bd92d5bf25887ace7384419429bee9e3ff73930c"
+    },
+    {
+      "id": "t07-final-report",
+      "path": "templates/official-report-template.docx",
+      "format": "docx",
+      "sha256": "8401f2ae6e0e8d081bf0122ee3a7660d8763d5285a78af8c5e258c73dc3aaf7b"
+    }
+  ],
+  "validators": [
+    {
+      "id": "tybs-application",
+      "entry_point": "research_intel.packs.tubitak_2209a:validate_workspace_tybs",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    },
+    {
+      "id": "t07-final-report",
+      "entry_point": "research_intel.packs.tubitak_2209a:validate_workspace_t07",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "requirements-checklist",
+      "path": "checklists/requirements-checklist.md"
+    },
+    {
+      "id": "tubitak-sources",
+      "path": "checklists/tubitak-sources.md"
+    },
+    {
+      "id": "tybs-screens",
+      "path": "checklists/tybs-screens.md"
+    },
+    {
+      "id": "writing-guide",
+      "path": "checklists/writing-guide.md"
+    }
+  ],
+  "disclosure_policy": {
+    "required": true,
+    "default_format": "tubitak-uyz",
+    "standard_ref": "TÜBİTAK Üretken Yapay Zekâ Rehberi v04 (T05)"
+  },
+  "section_equivalence_map": [
+    {
+      "role": "ozet",
+      "label": "Özet",
+      "document_patterns": {
+        "proposal": ["özet"],
+        "tybs": ["özet"]
+      },
+      "title_keywords": ["özet"]
+    },
+    {
+      "role": "onem_literatur",
+      "label": "1.1/1.2/2. <-> 1.1 (Önem ve Literatür)",
+      "document_patterns": {
+        "proposal": ["1", "1.*", "2", "2.*"],
+        "tybs": ["1.1", "1.1.*"]
+      },
+      "title_keywords": ["önem", "giriş", "literatür", "bilimsel nitelik"]
+    },
+    {
+      "role": "amac",
+      "label": "3. <-> 1.2 (Amaç ve Hedefler)",
+      "document_patterns": {
+        "proposal": ["3", "3.*"],
+        "tybs": ["1.2", "1.2.*"]
+      },
+      "title_keywords": ["amaç", "hedef"]
+    },
+    {
+      "role": "yontem",
+      "label": "4. <-> 2. (Yöntem)",
+      "document_patterns": {
+        "proposal": ["4", "4.*"],
+        "tybs": ["2", "2.*"]
+      },
+      "title_keywords": ["yöntem"]
+    },
+    {
+      "role": "takvim",
+      "label": "5.1 <-> 3.1 (Çalışma Takvimi)",
+      "document_patterns": {
+        "proposal": ["5.1"],
+        "tybs": ["3.1"]
+      },
+      "title_keywords": ["çalışma takvimi", "iş paketi"]
+    },
+    {
+      "role": "risk",
+      "label": "5.3 <-> 3.2 (Risk Yönetimi)",
+      "document_patterns": {
+        "proposal": ["5.3"],
+        "tybs": ["3.2"]
+      },
+      "title_keywords": ["risk", "b planı"]
+    },
+    {
+      "role": "olanaklar",
+      "label": "5.4 <-> 3.3 (Araştırma Olanakları)",
+      "document_patterns": {
+        "proposal": ["5.4"],
+        "tybs": ["3.3"]
+      },
+      "title_keywords": ["araştırma olanakları", "altyapı"]
+    },
+    {
+      "role": "yaygin_etki",
+      "label": "7. <-> 4. (Yaygın Etki)",
+      "document_patterns": {
+        "proposal": ["7", "7.*"],
+        "tybs": ["4", "4.*"]
+      },
+      "title_keywords": ["yaygın etki", "çıktı"]
+    }
+  ]
+}

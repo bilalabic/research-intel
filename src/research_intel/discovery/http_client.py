@@ -1,0 +1,817 @@
+"""Resilient keyless-cached HTTP client, OpenAlex telemetry, and shared provider records.
+
+Implements v2.0 secret hygiene (ADR-010, ADR-012 / BUG-02 fix):
+- ``OPENALEX_API_KEY`` is loaded via ``pydantic.SecretStr`` and transmitted ONLY in the
+  ``Authorization: Bearer <key>`` header — never in URLs, never in ``.research/cache/*.json``,
+  and never in ``stderr`` or logs.
+- Disk cache keys are computed strictly from the canonical keyless URL via
+  ``core.security.sanitize_url()``, guaranteeing cache-key invariance across key rotation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+from pydantic import SecretStr
+
+from research_intel import __version__
+from research_intel.core.io_utils import read_json, write_json
+from research_intel.core.security import redact_secrets, sanitize_url
+from research_intel.core.text import fold_tr, norm_words, normalize_doi
+from research_intel.schemas.catalog import (
+    AuthoritySource,
+    CslAuthor,
+    CslIssued,
+    CslItem,
+    CslType,
+    RetractionStatus,
+    SourceFiles,
+    SourceIdentifiers,
+    SourceRecord,
+    SourceVerification,
+    VorStatus,
+)
+from research_intel.schemas.common import DOI_PATTERN, EvidenceTier, utc_now_iso
+
+DEFAULT_USER_AGENT = f"research-intel/{__version__} (https://research-intel.local)"
+_DOI_RE = re.compile(DOI_PATTERN)
+_OPENALEX_ID_RE = re.compile(r"(W[0-9]+)$")
+_PMID_RE = re.compile(r"([0-9]+)$")
+_PMCID_RE = re.compile(r"(PMC[0-9]+)", re.IGNORECASE)
+
+# OpenAlex 2026 usage-based credit estimates (USD per request; ADR-010)
+OPENALEX_COST_PER_REQUEST: dict[str, float] = {
+    "lookup": 0.0,
+    "list": 0.0001,
+    "search": 0.001,
+    "pdf": 0.01,
+}
+
+
+def get_openalex_api_key() -> SecretStr | None:
+    """Read ``OPENALEX_API_KEY`` from environment wrapped in ``SecretStr``."""
+    raw = (os.environ.get("OPENALEX_API_KEY") or "").strip()
+    return SecretStr(raw) if raw else None
+
+
+def canonical_cache_url(url: str) -> str:
+    """Return a canonical keyless URL with sorted query parameters for cache indexing."""
+    sanitized = sanitize_url(url)
+    parts = urllib.parse.urlsplit(sanitized)
+    if not parts.query:
+        return sanitized
+    pairs = sorted(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    query = urllib.parse.urlencode(pairs, doseq=True)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def cache_key_for_url(url: str) -> str:
+    """Compute a deterministic SHA-256 hex key strictly from the canonical keyless URL."""
+    clean = canonical_cache_url(url)
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP ``Retry-After`` (seconds or HTTP-date) into delay seconds."""
+    if not header_value:
+        return None
+    stripped = header_value.strip()
+    if not stripped:
+        return None
+    try:
+        delay = float(stripped)
+        return max(0.0, delay)
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(stripped)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, delta)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _parse_int_header(headers: httpx.Headers, *names: str) -> int | None:
+    for name in names:
+        val = headers.get(name)
+        if val is not None:
+            try:
+                return int(float(val.strip()))
+            except ValueError:
+                continue
+    return None
+
+
+@dataclass
+class FetchResult:
+    """Explicit structured HTTP response separating 404 from transient network/server errors."""
+
+    status_code: int | None
+    payload: Any
+    not_found: bool = False
+    transient_error: bool = False
+    error_message: str | None = None
+    from_cache: bool = False
+    url: str = ""
+    headers: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return (
+            not self.not_found
+            and not self.transient_error
+            and self.payload is not None
+            and (self.status_code is None or 200 <= self.status_code < 300)
+        )
+
+
+@dataclass
+class OpenAlexTelemetry:
+    """Usage, estimated cost, and rate-limit telemetry for OpenAlex requests."""
+
+    requests_count: int = 0
+    cache_hits: int = 0
+    cost_usd_est: float = 0.0
+    x_ratelimit_remaining: int | None = None
+    key_configured: bool = False
+
+    def record_request(
+        self,
+        *,
+        cost_tier: str = "lookup",
+        from_cache: bool = False,
+        ratelimit_remaining: int | None = None,
+        key_configured: bool = False,
+    ) -> None:
+        self.key_configured = self.key_configured or key_configured
+        if from_cache:
+            self.cache_hits += 1
+            return
+        self.requests_count += 1
+        self.cost_usd_est = round(
+            self.cost_usd_est + OPENALEX_COST_PER_REQUEST.get(cost_tier, 0.0001),
+            6,
+        )
+        if ratelimit_remaining is not None:
+            self.x_ratelimit_remaining = ratelimit_remaining
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requests_count": self.requests_count,
+            "cache_hits": self.cache_hits,
+            "cost_usd_est": self.cost_usd_est,
+            "x_ratelimit_remaining": self.x_ratelimit_remaining,
+            "key_configured": self.key_configured,
+        }
+
+
+class AcademicHttpClient:
+    """Synchronous ``httpx.Client`` wrapper with keyless disk cache, backoff, and secret hygiene."""
+
+    def __init__(
+        self,
+        *,
+        cache_dir: Path | None = None,
+        timeout: float = 20.0,
+        max_retries: int = 3,
+        backoff_base: float = 0.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        user_agent: str = DEFAULT_USER_AGENT,
+        client: httpx.Client | None = None,
+        use_cache: bool = True,
+        emit_stderr_warnings: bool = True,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self.timeout = timeout
+        self.max_retries = max(1, max_retries)
+        self.backoff_base = backoff_base
+        self.sleep_fn = sleep_fn
+        self.user_agent = user_agent
+        self.use_cache = use_cache
+        self.emit_stderr_warnings = emit_stderr_warnings
+        self._owns_client = client is None
+        self._client = client or httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": user_agent},
+        )
+        self.openalex_telemetry = OpenAlexTelemetry(
+            key_configured=get_openalex_api_key() is not None
+        )
+        self.provider_requests: dict[str, int] = {}
+
+    def __enter__(self) -> AcademicHttpClient:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def _warn(self, message: str, *, extra_secrets: tuple[str, ...] = ()) -> None:
+        if not self.emit_stderr_warnings:
+            return
+        safe_msg = redact_secrets(message, extra_secrets=extra_secrets)
+        print(f"[research-intel warning] {safe_msg}", file=sys.stderr)
+
+    def _cache_file(self, url: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        key = cache_key_for_url(url)
+        return self.cache_dir / f"{key}.json"
+
+    def _read_cache(self, url: str, expect_json: bool) -> FetchResult | None:
+        path = self._cache_file(url)
+        if path is None or not path.is_file():
+            return None
+        try:
+            cached = read_json(path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(cached, dict):
+            return None
+        content_type = cached.get("content_type")
+        if expect_json and content_type != "json":
+            return None
+        if not expect_json and content_type != "text":
+            return None
+        return FetchResult(
+            status_code=int(cached.get("status_code", 200)),
+            payload=cached.get("body"),
+            not_found=False,
+            transient_error=False,
+            error_message=None,
+            from_cache=True,
+            url=str(cached.get("url") or canonical_cache_url(url)),
+        )
+
+    def _write_cache(
+        self,
+        url: str,
+        payload: Any,
+        *,
+        status_code: int,
+        expect_json: bool,
+        extra_secrets: tuple[str, ...] = (),
+    ) -> None:
+        path = self._cache_file(url)
+        if path is None:
+            return
+        clean_url = canonical_cache_url(url)
+        record = {
+            "url": redact_secrets(clean_url, extra_secrets=extra_secrets),
+            "fetched_utc": utc_now_iso(),
+            "status_code": status_code,
+            "content_type": "json" if expect_json else "text",
+            "body": payload,
+        }
+        write_json(path, record)
+
+    def _compose_url(self, url: str, params: dict[str, Any] | None) -> str:
+        if not params:
+            return url
+        parts = urllib.parse.urlsplit(url)
+        existing = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        for k, v in params.items():
+            if v is None:
+                continue
+            # Never allow api_key to leak into query parameters (ADR-010 / BUG-02)
+            if k.lower() in {"api_key", "apikey"}:
+                continue
+            existing.append((k, str(v)))
+        query = urllib.parse.urlencode(existing, doseq=True)
+        return urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, query, parts.fragment)
+        )
+
+    def _extract_secret_values(
+        self,
+        headers: dict[str, str] | None,
+        secret_key: SecretStr | None,
+    ) -> tuple[str, ...]:
+        secrets: list[str] = []
+        if secret_key is not None:
+            val = secret_key.get_secret_value().strip()
+            if val:
+                secrets.append(val)
+        if headers:
+            for k, v in headers.items():
+                if k.lower() in {"authorization", "x-api-key", "api-key"} and v:
+                    raw = v.strip()
+                    secrets.append(raw)
+                    if raw.lower().startswith("bearer "):
+                        secrets.append(raw[7:].strip())
+        return tuple(s for s in secrets if len(s) >= 6)
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        expect_json: bool = True,
+        provider: str | None = None,
+        cost_tier: str = "lookup",
+        use_cache: bool | None = None,
+        bearer_secret: SecretStr | None = None,
+    ) -> FetchResult:
+        """Execute GET request with keyless caching, retry/Retry-After, and secret redaction."""
+        full_url = self._compose_url(url, params)
+        # Strip any accidental secret params from the wire URL too when bearer auth is used
+        wire_url = sanitize_url(full_url) if bearer_secret is not None else full_url
+        clean_url = canonical_cache_url(wire_url)
+
+        req_headers: dict[str, str] = {"User-Agent": self.user_agent}
+        if headers:
+            req_headers.update(headers)
+        if bearer_secret is not None:
+            token = bearer_secret.get_secret_value().strip()
+            if token:
+                req_headers["Authorization"] = f"Bearer {token}"
+
+        extra_secrets = self._extract_secret_values(req_headers, bearer_secret)
+        effective_cache = self.use_cache if use_cache is None else use_cache
+
+        if effective_cache:
+            cached = self._read_cache(clean_url, expect_json=expect_json)
+            if cached is not None:
+                if provider == "openalex":
+                    self.openalex_telemetry.record_request(
+                        cost_tier=cost_tier,
+                        from_cache=True,
+                        key_configured=bearer_secret is not None,
+                    )
+                return cached
+
+        if provider:
+            self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
+
+        last_result: FetchResult | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = self._client.get(wire_url, headers=req_headers)
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                safe_err = redact_secrets(
+                    f"{type(exc).__name__}: {exc}",
+                    extra_secrets=extra_secrets,
+                )
+                last_result = FetchResult(
+                    status_code=None,
+                    payload=None,
+                    not_found=False,
+                    transient_error=True,
+                    error_message=safe_err,
+                    url=clean_url,
+                )
+                if attempt < self.max_retries - 1:
+                    self.sleep_fn(self.backoff_base * (2**attempt))
+                    continue
+                self._warn(f"{clean_url} -> {safe_err}", extra_secrets=extra_secrets)
+                return last_result
+
+            status = resp.status_code
+            rl_remaining = _parse_int_header(
+                resp.headers,
+                "x-ratelimit-remaining",
+                "x-openalex-credits-remaining",
+                "ratelimit-remaining",
+            )
+            if provider == "openalex":
+                self.openalex_telemetry.record_request(
+                    cost_tier=cost_tier,
+                    from_cache=False,
+                    ratelimit_remaining=rl_remaining,
+                    key_configured=bearer_secret is not None,
+                )
+
+            if status in (404, 410):
+                return FetchResult(
+                    status_code=status,
+                    payload=None,
+                    not_found=True,
+                    transient_error=False,
+                    error_message=f"HTTP {status} for {clean_url}",
+                    url=clean_url,
+                )
+
+            if status == 429 or 500 <= status < 600:
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                delay = (
+                    retry_after if retry_after is not None else self.backoff_base * (2**attempt)
+                )
+                msg = redact_secrets(
+                    f"HTTP {status} (transient) for {clean_url}",
+                    extra_secrets=extra_secrets,
+                )
+                last_result = FetchResult(
+                    status_code=status,
+                    payload=None,
+                    not_found=False,
+                    transient_error=True,
+                    error_message=msg,
+                    url=clean_url,
+                )
+                if attempt < self.max_retries - 1:
+                    self.sleep_fn(delay)
+                    continue
+                self._warn(msg, extra_secrets=extra_secrets)
+                return last_result
+
+            if status < 200 or status >= 300:
+                body_snippet = redact_secrets(
+                    (resp.text or "")[:200],
+                    extra_secrets=extra_secrets,
+                )
+                msg = redact_secrets(
+                    f"HTTP {status} for {clean_url}: {body_snippet}".strip(": "),
+                    extra_secrets=extra_secrets,
+                )
+                self._warn(msg, extra_secrets=extra_secrets)
+                # Auth/quota errors (401/403) must NOT be misclassified as bibliographic conflict
+                return FetchResult(
+                    status_code=status,
+                    payload=None,
+                    not_found=False,
+                    transient_error=status in (401, 403, 408),
+                    error_message=msg,
+                    url=clean_url,
+                )
+
+            # 2xx success
+            if expect_json:
+                try:
+                    payload = resp.json()
+                except (json.JSONDecodeError, ValueError) as exc:
+                    safe_err = redact_secrets(
+                        f"Invalid JSON from {clean_url}: {exc}",
+                        extra_secrets=extra_secrets,
+                    )
+                    self._warn(safe_err, extra_secrets=extra_secrets)
+                    return FetchResult(
+                        status_code=status,
+                        payload=None,
+                        not_found=False,
+                        transient_error=True,
+                        error_message=safe_err,
+                        url=clean_url,
+                    )
+            else:
+                payload = resp.text
+
+            if effective_cache:
+                self._write_cache(
+                    clean_url,
+                    payload,
+                    status_code=status,
+                    expect_json=expect_json,
+                    extra_secrets=extra_secrets,
+                )
+
+            safe_headers = {
+                k.lower(): v
+                for k, v in resp.headers.items()
+                if k.lower() not in {"authorization", "set-cookie", "x-api-key"}
+            }
+            return FetchResult(
+                status_code=status,
+                payload=payload,
+                not_found=False,
+                transient_error=False,
+                error_message=None,
+                from_cache=False,
+                url=clean_url,
+                headers=safe_headers,
+            )
+
+        return last_result or FetchResult(
+            status_code=None,
+            payload=None,
+            not_found=False,
+            transient_error=True,
+            error_message=f"Exhausted retries for {clean_url}",
+            url=clean_url,
+        )
+
+    def get_json(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        provider: str | None = None,
+        cost_tier: str = "lookup",
+        use_cache: bool | None = None,
+        bearer_secret: SecretStr | None = None,
+    ) -> FetchResult:
+        return self.fetch(
+            url,
+            params=params,
+            headers=headers,
+            expect_json=True,
+            provider=provider,
+            cost_tier=cost_tier,
+            use_cache=use_cache,
+            bearer_secret=bearer_secret,
+        )
+
+    def get_text(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        provider: str | None = None,
+        cost_tier: str = "lookup",
+        use_cache: bool | None = None,
+        bearer_secret: SecretStr | None = None,
+    ) -> FetchResult:
+        return self.fetch(
+            url,
+            params=params,
+            headers=headers,
+            expect_json=False,
+            provider=provider,
+            cost_tier=cost_tier,
+            use_cache=use_cache,
+            bearer_secret=bearer_secret,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Shared Normalized Provider Record & SourceRecord Conversion Helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ProviderRecord:
+    """Normalized bibliographic & integrity metadata extracted from an academic API."""
+
+    provider: AuthoritySource
+    title: str
+    year: int | None = None
+    authors: list[CslAuthor] = field(default_factory=list)
+    venue: str | None = None
+    csl_type: CslType = "article-journal"
+    volume: str | int | None = None
+    issue: str | int | None = None
+    page: str | None = None
+    doi: str | None = None
+    isbn: str | None = None
+    url: str | None = None
+    language: str | None = None
+    abstract: str | None = None
+    openalex_id: str | None = None
+    pmid: str | None = None
+    pmcid: str | None = None
+    arxiv_id: str | None = None
+    oa_pdf_url: str | None = None
+    content_license: str | None = None
+    jats_xml_available: bool = False
+    jats_xml_url: str | None = None
+    is_preprint: bool = False
+    vor_status: VorStatus = "unknown"
+    vor_doi: str | None = None
+    preprint_dois: list[str] = field(default_factory=list)
+    peer_reviewed: bool | None = None
+    retraction_status: RetractionStatus = "unchecked"
+    retraction_reason: str | None = None
+    referenced_dois: list[str] = field(default_factory=list)
+    referenced_openalex_ids: list[str] = field(default_factory=list)
+    cited_by_count: int | None = None
+
+    def author_display_names(self) -> list[str]:
+        names: list[str] = []
+        for a in self.authors:
+            if a.family and a.given:
+                names.append(f"{a.given} {a.family}")
+            elif a.family:
+                names.append(a.family)
+            elif a.literal:
+                names.append(a.literal)
+            elif a.given:
+                names.append(a.given)
+        return names
+
+
+def clean_doi_for_schema(raw: str | None) -> str | None:
+    """Normalize a DOI and return it only if it satisfies the locked ``DOI_PATTERN``."""
+    norm = normalize_doi(raw)
+    if norm and _DOI_RE.match(norm):
+        return norm
+    return None
+
+
+def clean_openalex_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    m = _OPENALEX_ID_RE.search(raw.strip())
+    return m.group(1) if m else None
+
+
+def clean_pmid(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    m = _PMID_RE.search(str(raw).strip().rstrip("/"))
+    return m.group(1) if m else None
+
+
+def clean_pmcid(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    m = _PMCID_RE.search(str(raw).strip())
+    return m.group(1).upper() if m else None
+
+
+def split_author_name(full_name: str) -> CslAuthor:
+    """Split a full author string into a ``CslAuthor`` entry."""
+    cleaned = re.sub(r"\s+", " ", full_name).strip()
+    if not cleaned:
+        return CslAuthor(literal="Unknown")
+    if "," in cleaned:
+        family_part, given_part = [p.strip() for p in cleaned.split(",", 1)]
+        if family_part:
+            return CslAuthor(family=family_part, given=given_part or None)
+    tokens = cleaned.split(" ")
+    if len(tokens) == 1:
+        return CslAuthor(literal=tokens[0])
+    return CslAuthor(family=tokens[-1], given=" ".join(tokens[:-1]))
+
+
+def make_citekey(
+    authors: list[CslAuthor],
+    year: int | None,
+    title: str,
+    existing: set[str] | None = None,
+) -> str:
+    """Build a schema-valid CSL citekey (``^[A-Za-z][A-Za-z0-9_:-]{2,64}$``)."""
+    first = "Anon"
+    if authors:
+        raw_name = authors[0].family or authors[0].literal or authors[0].given or "Anon"
+        folded = fold_tr(raw_name, ascii_fold=True)
+        tokens = re.findall(r"[a-zA-Z]+", folded)
+        if tokens:
+            first = tokens[0].capitalize()
+    year_str = str(year) if year else "nd"
+    title_words = [w for w in norm_words(title).split() if len(w) >= 3 and w[0].isalpha()]
+    keyword = title_words[0].capitalize() if title_words else "Work"
+    base = f"{first}{year_str}{keyword}"[:58]
+    if not base or not base[0].isalpha():
+        base = f"Ref{base}"
+    while len(base) < 3:
+        base += "x"
+
+    if existing is None or base not in existing:
+        if existing is not None:
+            existing.add(base)
+        return base
+
+    for suffix_idx in range(2, 1000):
+        candidate = f"{base[:58]}_{suffix_idx}"
+        if candidate not in existing:
+            existing.add(candidate)
+            return candidate
+    digest = hashlib.sha256(f"{base}:{title}".encode()).hexdigest()[:6]
+    fallback = f"{base[:55]}_{digest}"
+    existing.add(fallback)
+    return fallback
+
+
+def make_source_id(
+    *,
+    doi: str | None = None,
+    arxiv_id: str | None = None,
+    openalex_id: str | None = None,
+    title: str = "",
+    year: int | None = None,
+    first_author: str | None = None,
+    explicit_id: str | None = None,
+) -> str:
+    """Build a deterministic schema-valid ``source_id`` (``^src-[a-z0-9_-]{4,64}$``)."""
+    if explicit_id:
+        folded = fold_tr(explicit_id, ascii_fold=True)
+        slug = re.sub(r"[^a-z0-9_-]+", "-", folded).strip("-_")
+        if slug.startswith("src-"):
+            slug = slug[4:]
+        if len(slug) < 4:
+            slug = f"{slug}-ref" if slug else "record"
+        return f"src-{slug[:64]}"
+
+    seed = (
+        doi
+        or arxiv_id
+        or openalex_id
+        or f"{norm_words(title)}|{year or ''}|{first_author or ''}"
+    )
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+    author_slug = re.sub(r"[^a-z0-9]+", "", fold_tr(first_author or "work", ascii_fold=True))[:16]
+    if not author_slug:
+        author_slug = "work"
+    year_part = f"-{year}" if year else ""
+    body = f"{author_slug}{year_part}-{digest}"[:64]
+    return f"src-{body}"
+
+
+def provider_record_to_source_record(
+    rec: ProviderRecord,
+    *,
+    existing_citekeys: set[str] | None = None,
+    explicit_source_id: str | None = None,
+    evidence_tier: EvidenceTier = EvidenceTier.UNVERIFIED_BLOCKED,
+) -> SourceRecord:
+    """Convert a normalized ``ProviderRecord`` into a schema-validated ``SourceRecord``."""
+    doi = clean_doi_for_schema(rec.doi)
+    first_author = (
+        (rec.authors[0].family or rec.authors[0].literal or rec.authors[0].given)
+        if rec.authors
+        else None
+    )
+    source_id = make_source_id(
+        doi=doi,
+        arxiv_id=rec.arxiv_id,
+        openalex_id=rec.openalex_id,
+        title=rec.title,
+        year=rec.year,
+        first_author=first_author,
+        explicit_id=explicit_source_id,
+    )
+    citekey = make_citekey(rec.authors, rec.year, rec.title, existing=existing_citekeys)
+
+    issued = CslIssued(date_parts=[[rec.year]]) if rec.year else None
+    csl = CslItem(
+        id=citekey,
+        type=rec.csl_type,
+        title=rec.title.strip() or "Untitled",
+        author=rec.authors or None,
+        issued=issued,
+        container_title=rec.venue,
+        volume=rec.volume,
+        issue=rec.issue,
+        page=rec.page,
+        DOI=doi,
+        ISBN=rec.isbn,
+        URL=rec.url,
+        language=rec.language,
+        abstract=rec.abstract,
+    )
+    identifiers = SourceIdentifiers(
+        doi=doi,
+        openalex_id=clean_openalex_id(rec.openalex_id),
+        pmid=clean_pmid(rec.pmid),
+        pmcid=clean_pmcid(rec.pmcid),
+        arxiv_id=rec.arxiv_id,
+        isbn=rec.isbn,
+    )
+    tags: list[str] = []
+    if rec.jats_xml_available:
+        tags.append("jats_xml_available")
+    if rec.is_preprint:
+        tags.append("preprint")
+
+    vor_status = rec.vor_status
+    if vor_status == "unknown":
+        if rec.vor_doi and rec.vor_doi != doi:
+            vor_status = "superseded_by_vor"
+        elif rec.is_preprint:
+            vor_status = "preprint_only"
+
+    verification = SourceVerification(
+        retraction_status=rec.retraction_status,
+        retraction_reason=rec.retraction_reason,
+        vor_status=vor_status,
+        superseded_by_doi=clean_doi_for_schema(rec.vor_doi),
+        peer_reviewed=rec.peer_reviewed,
+        sources_consulted=[rec.provider],
+    )
+    files = SourceFiles(
+        oa_pdf_url=rec.oa_pdf_url,
+        content_license=rec.content_license,
+        ingest_method="abstract_only" if rec.abstract else "metadata_only",
+    )
+    return SourceRecord(
+        source_id=source_id,
+        citekey=citekey,
+        csl=csl,
+        identifiers=identifiers,
+        evidence_tier=evidence_tier,
+        lifecycle_status="candidate",
+        verification=verification,
+        files=files,
+        tags=tags,
+    )

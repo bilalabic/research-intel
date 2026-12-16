@@ -1,0 +1,193 @@
+"""UTF-8 LF file I/O, atomic writes, JSONL helpers, PowerShell-safe structured input, SHA-256."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel
+
+
+def configure_utf8_stdio() -> None:
+    """Configure stdout/stderr to UTF-8 safely (Windows PowerShell 5.1 compatible)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _serialize_obj(obj: Any) -> Any:
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(mode="json", by_alias=True)
+    return obj
+
+
+def read_text_utf8(path: Path | str) -> str:
+    """Read UTF-8 text (consuming optional BOM) and normalize line endings to pure LF."""
+    raw = Path(path).read_text(encoding="utf-8-sig")
+    return raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> Path:
+    """Write pure-LF UTF-8 text (no BOM), using atomic rename by default."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+
+    if not atomic:
+        target.write_text(normalized, encoding="utf-8", newline="\n")
+        return target
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".ri_tmp_", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(normalized)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def read_json(path: Path | str) -> Any:
+    """Read a UTF-8 JSON file (tolerating optional BOM)."""
+    return json.loads(read_text_utf8(path))
+
+
+def write_json(
+    path: Path | str,
+    data: Any,
+    *,
+    indent: int = 2,
+    sort_keys: bool = False,
+    atomic: bool = True,
+) -> Path:
+    """Serialize data (or Pydantic BaseModel) to formatted UTF-8 LF JSON."""
+    payload = _serialize_obj(data)
+    text = json.dumps(payload, ensure_ascii=False, indent=indent, sort_keys=sort_keys) + "\n"
+    return write_text_utf8(path, text, atomic=atomic)
+
+
+def read_jsonl(path: Path | str) -> list[dict[str, Any]]:
+    """Read a JSONL file into a list of dicts; returns [] if the file does not exist."""
+    target = Path(path)
+    if not target.exists():
+        return []
+    records: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(read_text_utf8(target).splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSONL in {target} at line {line_no}: {exc}") from exc
+        if not isinstance(item, dict):
+            raise ValueError(f"JSONL line {line_no} in {target} must be a JSON object")
+        records.append(item)
+    return records
+
+
+def append_jsonl(path: Path | str, record: dict[str, Any] | BaseModel) -> Path:
+    """Append a single compact UTF-8 LF JSON line to a JSONL file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = _serialize_obj(record)
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with target.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
+    return target
+
+
+def write_jsonl(
+    path: Path | str,
+    records: Iterable[dict[str, Any] | BaseModel],
+    *,
+    atomic: bool = True,
+) -> Path:
+    """Write an iterable of records to a UTF-8 LF JSONL file."""
+    lines = [
+        json.dumps(_serialize_obj(rec), ensure_ascii=False, separators=(",", ":"))
+        for rec in records
+    ]
+    content = ("\n".join(lines) + "\n") if lines else ""
+    return write_text_utf8(path, content, atomic=atomic)
+
+
+def load_structured_input(
+    input_path: str | Path | None = None,
+    use_stdin: bool = False,
+    *,
+    allow_yaml: bool = True,
+) -> Any:
+    """Load structured JSON (or YAML) safely via ``--input`` file or ``--stdin``.
+
+    Designed to avoid Windows PowerShell 5.1 inline JSON quoting & cp1254 corruption.
+    """
+    if input_path is not None and str(input_path) == "-":
+        use_stdin = True
+        input_path = None
+
+    if input_path is not None and use_stdin:
+        raise ValueError("Specify either --input <file> or --stdin, not both.")
+    if input_path is None and not use_stdin:
+        raise ValueError("Structured input requires --input <file> or --stdin.")
+
+    is_yaml_file = False
+    if use_stdin:
+        buf = getattr(sys.stdin, "buffer", None)
+        if buf is not None:
+            raw_bytes = buf.read()
+            raw_text = raw_bytes.decode("utf-8-sig")
+        else:
+            raw_text = sys.stdin.read().lstrip("\ufeff")
+    else:
+        p = Path(input_path)  # type: ignore[arg-type]
+        if not p.is_file():
+            raise FileNotFoundError(f"Input file not found: {p}")
+        is_yaml_file = p.suffix.lower() in {".yml", ".yaml"}
+        raw_text = read_text_utf8(p)
+
+    stripped = raw_text.strip()
+    if not stripped:
+        raise ValueError("Structured input is empty.")
+
+    if is_yaml_file and allow_yaml:
+        return yaml.safe_load(stripped)
+
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        if allow_yaml:
+            try:
+                parsed = yaml.safe_load(stripped)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except yaml.YAMLError:
+                pass
+        raise ValueError(f"Invalid structured JSON input: {exc}") from exc
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Compute lowercase 64-char SHA-256 hex digest of bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path | str, *, chunk_size: int = 65536) -> str:
+    """Compute lowercase 64-char SHA-256 hex digest of a file."""
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            hasher.update(chunk)
+    return hasher.hexdigest()
