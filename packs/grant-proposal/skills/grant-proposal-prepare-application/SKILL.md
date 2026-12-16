@@ -1,0 +1,55 @@
+---
+name: grant-proposal-prepare-application
+description: Structure, draft, budget, schedule, risk-proof, and audit a competitive research grant proposal in Turkish or English using `packs/grant-proposal/rules/grant-generic.json`, verifying work-package 100% weight closure, duration limits, budget line-item summation and cap compliance, and verified citations (`ri pack check --strict`). Use when preparing a generic funding proposal outside 2209-A.
+license: MIT
+compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
+metadata:
+  layer: pack
+  pack_id: grant-proposal
+  version: "2.0.0"
+  gates: "CG5_PACK_VALIDATED"
+---
+
+# Prepare and Audit Competitive Grant Proposal
+
+Guide the PI and research team through the linear 6-stage grant workflow (`concept` -> `literature` -> `methodology` -> `budget-timeline` -> `review` -> `submission-ready`) with fail-closed validation of work-package contribution weights, timeline caps, budget arithmetic, and verified literature claims.
+
+## When to Use
+
+- Preparing a competitive research grant application (`tr` or `en`) for national or international funders (e.g., Horizon, NSF, ERC, university BAP, foundation grants).
+- Checking work-package contribution totals (`== 100%`), project duration bounds, and budget table summation against `workspace.json` `pack_config`.
+- Auditing proposal completeness and claim-evidence integrity prior to institutional sign-off and submission.
+
+## Step-by-Step Procedure
+
+1. **Stage 1 — Concept & Funder Constraints (`concept`):**
+   ```powershell
+   uv run ri status --json
+   uv run ri pack validate grant-proposal --require-skills --json
+   ```
+   Record funder-specific limits in `workspace.json` (`pack_config.max_months`, `pack_config.budget.max_amount`, `pack_config.budget.excluded_items`) via `uv run ri config set --input <file.json> --json`.
+2. **Stages 2–3 — State of the Art & Methodology (`literature`, `methodology`):**
+   - Start from `packs/grant-proposal/templates/grant-proposal.md` to author `outputs/drafts/grant-proposal.md`.
+   - Ground every state-of-the-art claim in verified catalog entries (`CG2_SOURCES_VERIFIED`) and anchored evidence (`CG3_EVIDENCE_LINKED`).
+   - Distinguish completed pilot work cleanly from planned deliverables; never present unexecuted hypotheses as findings.
+3. **Stage 4 — Work Packages, Risks & Budget (`budget-timeline`):**
+   - Build at least 2 concrete work packages in `## Work Packages` with deliverable milestones, month ranges within `max_months`, and contribution weights summing strictly to `100%`.
+   - Pair every major technical, recruitment, or data risk in `## Risk Management` with an actionable Plan B that preserves core aims.
+   - Link every line item in `## Budget Justification` to a specific work package; verify line items sum strictly to the `Total` row, match `pack_config.budget.total` (if configured), stay within `max_amount`, and exclude ineligible categories.
+4. **Stages 5–6 — Mock Panel Review & Submission Readiness (`review`, `submission-ready`):**
+   ```powershell
+   uv run ri pack check --strict --json
+   uv run ri audit gates --strict --json
+   uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
+   ```
+   Verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
+
+## Fail-Closed Guardrails
+
+- **Exact Arithmetic Closure:** Any mismatch between budget line items and the `Total` row, any discrepancy between `workspace.json` and the Markdown budget table, or work-package weights not totaling `100%` blocks `CG5_PACK_VALIDATED`.
+- **Zero Fabricated Quotes or Citations:** Mark pending vendor quotes in `logs/open-questions.md` and resolve all `TBD`/`TODO` placeholders before final audit.
+- **No Excluded Categories or Retracted References:** Blocked sources (`exit 4`) and excluded expense lines fail closed.
+
+## Progressive Disclosure
+
+- Funder `pack_config` schema, budget arithmetic rules, and risk-matrix patterns: `references/grant-budget-risks.md`

@@ -1,0 +1,145 @@
+{
+  "schema_version": "2.0.0",
+  "pack_id": "literature-review",
+  "display_name": "Systematic Literature Review (PRISMA 2020)",
+  "version": "1.0.0",
+  "engine_compat": ">=1.0.0",
+  "supported_locales": ["tr", "en"],
+  "default_rules": "rules/prisma-2020.json",
+  "rules_catalog": [
+    {
+      "id": "prisma-2020",
+      "path": "rules/prisma-2020.json",
+      "sha256": "3059798032637efaaab1e8cb286c1d84b5a8471fc2712c4bce8a2b898d9accfa"
+    }
+  ],
+  "workflow_stages": {
+    "mode": "cyclic",
+    "stages": [
+      {
+        "id": "protocol",
+        "title": "Review Protocol & Eligibility Criteria",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID"
+        ]
+      },
+      {
+        "id": "search",
+        "title": "Multi-Database Search & Deduplication",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED"
+        ]
+      },
+      {
+        "id": "screen",
+        "title": "Title/Abstract & Full-Text Screening",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED"
+        ]
+      },
+      {
+        "id": "extract",
+        "title": "Data Extraction & Risk of Bias Appraisal",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "synthesize",
+        "title": "Evidence Synthesis & PRISMA Flow",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED"
+        ]
+      },
+      {
+        "id": "audit",
+        "title": "PRISMA 2020 Compliance Audit",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      }
+    ]
+  },
+  "skills": [
+    {
+      "source_path": "skills/literature-review-run-prisma/SKILL.md",
+      "materialized_name": "literature-review-run-prisma",
+      "references": [
+        "references/prisma-2020.md"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "review-protocol",
+      "path": "templates/review-protocol.md",
+      "format": "markdown",
+      "sha256": "b56b58b3dc8dc247d23f0f0b2e3e8f418054621bf4574d355ed9776334d40ee7"
+    },
+    {
+      "id": "systematic-review",
+      "path": "templates/systematic-review.md",
+      "format": "markdown",
+      "sha256": "1376cf575d209105eab856cea47cd94db01e0e7d120fab38300be7099124aa39"
+    }
+  ],
+  "validators": [
+    {
+      "id": "prisma-2020",
+      "entry_point": "research_intel.packs.generic_validators:validate_prisma_review",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "prisma-checklist",
+      "path": "checklists/prisma-checklist.md"
+    }
+  ],
+  "disclosure_policy": {
+    "required": true,
+    "default_format": "generic",
+    "standard_ref": "PRISMA 2020 Statement (Page et al., 2021)"
+  },
+  "section_equivalence_map": [
+    {
+      "role": "eligibility",
+      "label": "Protocol Eligibility <-> Review Methods Eligibility",
+      "document_patterns": {
+        "protocol": ["2", "2.*"],
+        "review": ["2.2"]
+      },
+      "title_keywords": ["eligibility", "inclusion", "uygunluk", "dahil etme"]
+    },
+    {
+      "role": "search_strategy",
+      "label": "Protocol Search <-> Review Information Sources",
+      "document_patterns": {
+        "protocol": ["3", "3.*"],
+        "review": ["2.3"]
+      },
+      "title_keywords": ["search", "information sources", "arama", "tarama"]
+    },
+    {
+      "role": "screening_selection",
+      "label": "Protocol Screening <-> Review Study Selection",
+      "document_patterns": {
+        "protocol": ["4", "4.*"],
+        "review": ["2.4", "3.1"]
+      },
+      "title_keywords": ["screening", "selection", "prisma", "secim"]
+    }
+  ]
+}

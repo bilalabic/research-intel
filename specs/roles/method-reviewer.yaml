@@ -1,0 +1,16 @@
+schema_version: "2.0.0"
+name: method-reviewer
+description: >-
+  Independent skeptical peer reviewer and methodology, statistical power,
+  validity, ethics, and compliance auditor operating in read-only CLI mode.
+capability_profile: read_only_cli
+instructions_file: prompts/method-reviewer.md
+antigravity_tools:
+  - read_file
+  - run_command
+  - send_message
+claude_tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash

@@ -21,6 +21,7 @@ from research_intel.adapters.ci_gates import (
     check_ci_g8_encoding_eol_license,
     run_all_ci_gates,
 )
+from research_intel.adapters.roles import compile_roles
 from research_intel.adapters.sync import (
     find_engine_root,
     install_skills_global,
@@ -31,9 +32,10 @@ from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import ExitCode
 
 REPO_ROOT = find_engine_root()
-ALL_12_SKILLS = sorted(
-    (*CANONICAL_CORE_SKILLS, *CANONICAL_PACK_SKILLS["tubitak-2209a"])
+ALL_PACK_SKILLS = tuple(
+    skill_name for pack_skills in CANONICAL_PACK_SKILLS.values() for skill_name in pack_skills
 )
+ALL_16_SKILLS = sorted((*CANONICAL_CORE_SKILLS, *ALL_PACK_SKILLS))
 
 EXPECTED_REFERENCES: dict[str, tuple[str, ...]] = {
     "init-research-workspace": ("workspace-layout.md",),
@@ -52,6 +54,10 @@ EXPECTED_REFERENCES: dict[str, tuple[str, ...]] = {
     "tubitak-2209a-prepare-proposal": ("tybs-rules.md", "budget-timeline.md"),
     "tubitak-2209a-prepare-final-report": ("t07-template.md",),
     "tubitak-2209a-sync-call-rules": ("call-update-guide.md",),
+    "literature-review-run-prisma": ("prisma-2020.md",),
+    "journal-article-prepare-manuscript": ("journal-styles.md",),
+    "thesis-prepare-dissertation": ("thesis-standards.md",),
+    "grant-proposal-prepare-application": ("grant-budget-risks.md",),
 }
 
 
@@ -99,18 +105,22 @@ def _make_minimal_valid_repo(root: Path, skill_name: str = "sample-research-skil
 # ---------------------------------------------------------------------------
 
 
-def test_live_repo_has_exact_12_skills_and_references() -> None:
+def test_live_repo_has_exact_16_skills_references_and_12_compiled_roles() -> None:
     agents_dir = REPO_ROOT / ".agents" / "skills"
     claude_dir = REPO_ROOT / ".claude" / "skills"
-    pack_skills_dir = REPO_ROOT / "packs" / "tubitak-2209a" / "skills"
 
     agents_names = sorted(p.name for p in agents_dir.iterdir() if p.is_dir())
     claude_names = sorted(p.name for p in claude_dir.iterdir() if p.is_dir())
-    pack_names = sorted(p.name for p in pack_skills_dir.iterdir() if p.is_dir())
 
-    assert agents_names == ALL_12_SKILLS
-    assert claude_names == ALL_12_SKILLS
-    assert pack_names == sorted(CANONICAL_PACK_SKILLS["tubitak-2209a"])
+    assert len(ALL_16_SKILLS) == 16
+    assert agents_names == ALL_16_SKILLS
+    assert claude_names == ALL_16_SKILLS
+
+    for pack_id, expected_pack_skills in CANONICAL_PACK_SKILLS.items():
+        pack_skills_dir = REPO_ROOT / "packs" / pack_id / "skills"
+        assert pack_skills_dir.is_dir(), f"Missing skills dir for pack {pack_id}"
+        actual_pack_names = sorted(p.name for p in pack_skills_dir.iterdir() if p.is_dir())
+        assert actual_pack_names == sorted(expected_pack_skills)
 
     for skill_name, expected_refs in EXPECTED_REFERENCES.items():
         for base in (agents_dir, claude_dir):
@@ -118,6 +128,12 @@ def test_live_repo_has_exact_12_skills_and_references() -> None:
             assert ref_dir.is_dir(), f"Missing references dir for {skill_name}"
             actual_refs = sorted(p.name for p in ref_dir.iterdir() if p.is_file())
             assert actual_refs == sorted(expected_refs)
+
+    expected_roles = ["evidence-verifier", "lit-scout", "method-reviewer", "paper-reader"]
+    for role in expected_roles:
+        assert (REPO_ROOT / ".claude" / "agents" / f"{role}.md").is_file()
+        assert (REPO_ROOT / ".agents" / "agents" / f"{role}.md").is_file()
+        assert (REPO_ROOT / ".codex" / "agents" / f"{role}.toml").is_file()
 
 
 def test_live_repo_sync_adapters_check_cli_passes_all_gates(
@@ -129,12 +145,15 @@ def test_live_repo_sync_adapters_check_cli_passes_all_gates(
 
     assert code == int(ExitCode.OK)
     assert payload["ok"] is True
-    assert payload["data"]["skills_count"] == 12
+    assert payload["data"]["skills_count"] == 16
     gates = payload["data"]["ci_gates"]["gates"]
     assert sorted(gates.keys()) == [f"CI-G{i}" for i in range(1, 9)]
     for gid, gate in gates.items():
         assert gate["passed"] is True, f"{gid} failed: {gate['violations']}"
-    assert gates["CI-G7"]["status"] == "not_enabled_in_phase_1"
+    assert gates["CI-G7"]["status"] == "passed"
+    assert gates["CI-G7"]["details"]["phase"] == 2
+    assert gates["CI-G7"]["details"]["role_count"] == 4
+    assert gates["CI-G7"]["details"]["targets_count"] == 12
 
 
 def test_github_ci_workflow_matrix_and_commands() -> None:
@@ -155,7 +174,7 @@ def test_github_ci_workflow_matrix_and_commands() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_install_skills_global_cli_installs_12_skills_both_roots_zero_symlinks(
+def test_install_skills_global_cli_installs_16_skills_both_roots_zero_symlinks(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -166,12 +185,12 @@ def test_install_skills_global_cli_installs_12_skills_both_roots_zero_symlinks(
     assert code == int(ExitCode.OK)
     assert payload["ok"] is True
     assert payload["data"]["mode"] == "global"
-    assert payload["data"]["skills_count"] == 12
+    assert payload["data"]["skills_count"] == 16
 
     agents_skills = fake_home / ".agents" / "skills"
     claude_skills = fake_home / ".claude" / "skills"
-    assert sorted(p.name for p in agents_skills.iterdir() if p.is_dir()) == ALL_12_SKILLS
-    assert sorted(p.name for p in claude_skills.iterdir() if p.is_dir()) == ALL_12_SKILLS
+    assert sorted(p.name for p in agents_skills.iterdir() if p.is_dir()) == ALL_16_SKILLS
+    assert sorted(p.name for p in claude_skills.iterdir() if p.is_dir()) == ALL_16_SKILLS
 
     g1 = check_ci_g1_mirror_parity(agents_skills, claude_skills)
     g2 = check_ci_g2_zero_symlinks(fake_home)
@@ -199,7 +218,7 @@ def test_install_skills_global_preserves_unrelated_user_skills(tmp_path: Path) -
 
     report = install_skills_global(home_dir=fake_home)
     assert report.ok is True
-    assert len(report.skills) == 12
+    assert len(report.skills) == 16
     assert unrelated.is_file()
 
 
@@ -452,28 +471,144 @@ def test_ci_g7_phase_1_stub_and_phase_2_validation(tmp_path: Path) -> None:
     assert g7_p1.passed is True
     assert g7_p1.status == "not_enabled_in_phase_1"
 
-    # When Phase 2 role spec exists with bad tool or missing compiled files -> fails
+    # 1. Invalid Antigravity tool name fails closed with INVALID_ANTIGRAVITY_TOOL
+    _write_lf(repo / "specs" / "roles" / "prompts" / "verifier.md", "# Verifier\n\nAudit.\n")
     _write_lf(
         repo / "specs" / "roles" / "verifier.yaml",
-        "name: verifier\nantigravity_tools:\n  - nonexistent_tool\n",
+        (
+            "name: verifier\n"
+            "description: Test verifier role.\n"
+            "capability_profile: read_only_cli\n"
+            "instructions_file: prompts/verifier.md\n"
+            "antigravity_tools:\n"
+            "  - nonexistent_tool\n"
+        ),
     )
-    g7_p2 = check_ci_g7_role_compiler(repo)
-    assert g7_p2.passed is False
-    assert any("nonexistent_tool" in v for v in g7_p2.violations)
-    assert any(".codex/agents/verifier.toml" in v for v in g7_p2.violations)
+    g7_bad_tool = check_ci_g7_role_compiler(repo)
+    assert g7_bad_tool.passed is False
+    assert g7_bad_tool.status == "failed"
+    assert any("nonexistent_tool" in v for v in g7_bad_tool.violations)
+    assert g7_bad_tool.details.get("error_code") == "INVALID_ANTIGRAVITY_TOOL"
+
+    # 2. Valid spec with missing compiled targets fails CI-G7 listing missing targets
+    _write_lf(
+        repo / "specs" / "roles" / "verifier.yaml",
+        (
+            "name: verifier\n"
+            "description: Test verifier role.\n"
+            "capability_profile: read_only_cli\n"
+            "instructions_file: prompts/verifier.md\n"
+            "antigravity_tools:\n"
+            "  - read_file\n"
+            "  - run_command\n"
+            "  - send_message\n"
+        ),
+    )
+    g7_missing = check_ci_g7_role_compiler(repo)
+    assert g7_missing.passed is False
+    assert any(".codex/agents/verifier.toml" in v for v in g7_missing.violations)
+    assert any(".claude/agents/verifier.md" in v for v in g7_missing.violations)
+    assert any(".agents/agents/verifier.md" in v for v in g7_missing.violations)
+
+    # 3. After compiling roles, active CI-G7 passes cleanly
+    compiled = compile_roles(repo, check=False)
+    assert compiled.ok is True
+    g7_fresh = check_ci_g7_role_compiler(repo)
+    assert g7_fresh.passed is True
+    assert g7_fresh.status == "passed"
+    assert g7_fresh.details["phase"] == 2
+    assert g7_fresh.details["role_count"] == 1
+    assert g7_fresh.details["targets_count"] == 3
+    assert run_all_ci_gates(repo).ok is True
+
+    # 4. Byte drift on compiled target fails CI-G7 fail-closed
+    codex_target = repo / ".codex" / "agents" / "verifier.toml"
+    _write_lf(codex_target, codex_target.read_text(encoding="utf-8") + "\n# drift\n")
+    g7_drift = check_ci_g7_role_compiler(repo)
+    assert g7_drift.passed is False
+    assert any(
+        "Byte drift" in v and ".codex/agents/verifier.toml" in v for v in g7_drift.violations
+    )
+    assert run_all_ci_gates(repo).ok is False
 
 
-@pytest.mark.parametrize("bad_dep", ["pymupdf>=1.24", "fitz", "mineru>=1.0", "marker-pdf>=1.0"])
+@pytest.mark.parametrize(
+    "bad_dep",
+    [
+        "pymupdf>=1.24",
+        "fitz",
+        "mineru>=1.0",
+        "marker-pdf>=1.0",
+        "langgraph>=0.2",
+        "crewai>=0.5",
+        "docling>=2.15",
+        "docling[onnxruntime]>=2.15; python_version < '3.14'",
+    ],
+)
 def test_ci_g8_rejects_forbidden_license_dependencies(tmp_path: Path, bad_dep: str) -> None:
     repo = _make_minimal_valid_repo(tmp_path / "repo")
     _write_lf(
         repo / "pyproject.toml",
-        f'[project]\nname = "demo"\nversion = "1.0.0"\nlicense = "MIT"\n'
+        f'[project]\nname = "demo"\nversion = "1.1.0"\nlicense = "MIT"\n'
         f'dependencies = ["pydantic>=2.9", "{bad_dep}"]\n',
     )
     g8 = check_ci_g8_encoding_eol_license(repo)
     assert g8.passed is False
     assert any("forbidden dependency" in v for v in g8.violations)
+
+
+def test_ci_g8_optional_parse_docling_marker_and_banned_extras(tmp_path: Path) -> None:
+    # 1. MIT optional parse extra with docling[onnxruntime] gated < 3.14 passes
+    repo_ok = _make_minimal_valid_repo(tmp_path / "repo_ok")
+    _write_lf(
+        repo_ok / "pyproject.toml",
+        '[project]\nname = "demo"\nversion = "1.1.0"\nlicense = "MIT"\n'
+        'dependencies = ["pydantic>=2.9", "pypdfium2>=4.30"]\n\n'
+        "[project.optional-dependencies]\n"
+        'parse = ["docling[onnxruntime]>=2.15; python_version < \'3.14\'"]\n'
+        'semantic = ["sqlite-vec>=0.1.6"]\n'
+        'eval = ["inspect-ai>=0.3"]\n',
+    )
+    assert check_ci_g8_encoding_eol_license(repo_ok).passed is True
+
+    # 2. Optional parse extra with docling missing python_version < '3.14' marker fails
+    repo_no_marker = _make_minimal_valid_repo(tmp_path / "repo_no_marker")
+    _write_lf(
+        repo_no_marker / "pyproject.toml",
+        '[project]\nname = "demo"\nversion = "1.1.0"\nlicense = "MIT"\n'
+        'dependencies = ["pydantic>=2.9"]\n\n'
+        "[project.optional-dependencies]\n"
+        'parse = ["docling[onnxruntime]>=2.15"]\n',
+    )
+    g8_no_marker = check_ci_g8_encoding_eol_license(repo_no_marker)
+    assert g8_no_marker.passed is False
+    assert any("python_version < '3.14'" in v for v in g8_no_marker.violations)
+
+    # 3. docling in non-parse optional group fails even with < '3.14' marker
+    repo_wrong_group = _make_minimal_valid_repo(tmp_path / "repo_wrong_group")
+    _write_lf(
+        repo_wrong_group / "pyproject.toml",
+        '[project]\nname = "demo"\nversion = "1.1.0"\nlicense = "MIT"\n'
+        'dependencies = ["pydantic>=2.9"]\n\n'
+        "[project.optional-dependencies]\n"
+        'semantic = ["docling[onnxruntime]>=2.15; python_version < \'3.14\'"]\n',
+    )
+    g8_wrong_group = check_ci_g8_encoding_eol_license(repo_wrong_group)
+    assert g8_wrong_group.passed is False
+    assert any("forbidden dependency" in v for v in g8_wrong_group.violations)
+
+    # 4. AGPL/GPL deps remain banned even in optional parse extra with marker
+    repo_agpl = _make_minimal_valid_repo(tmp_path / "repo_agpl")
+    _write_lf(
+        repo_agpl / "pyproject.toml",
+        '[project]\nname = "demo"\nversion = "1.1.0"\nlicense = "MIT"\n'
+        'dependencies = ["pydantic>=2.9"]\n\n'
+        "[project.optional-dependencies]\n"
+        'parse = ["pymupdf>=1.24; python_version < \'3.14\'", "marker-pdf>=1.0"]\n',
+    )
+    g8_agpl = check_ci_g8_encoding_eol_license(repo_agpl)
+    assert g8_agpl.passed is False
+    assert len(g8_agpl.violations) == 2
 
 
 def test_ci_g8_enforces_utf8_no_bom_and_lf_vs_ps1_crlf(tmp_path: Path) -> None:

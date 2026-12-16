@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "research-intel"
-version = "1.0.0"
+version = "1.2.0"
 description = "Deterministic Research Intelligence Kit — evidence-grounded academic research OS"
 readme = "README.md"
 license = "MIT"
@@ -23,6 +23,11 @@ dependencies = [
     "pypdf>=5.0",
     "pyyaml>=6.0",
 ]
+
+[project.optional-dependencies]
+parse = ["docling[onnxruntime]>=2.15; python_version < '3.14'"]
+semantic = ["sqlite-vec>=0.1.6"]
+eval = ["inspect-ai>=0.3"]
 
 [project.scripts]
 ri = "research_intel.cli.app:main"

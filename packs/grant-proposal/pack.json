@@ -1,0 +1,132 @@
+{
+  "schema_version": "2.0.0",
+  "pack_id": "grant-proposal",
+  "display_name": "Generic Competitive Research Grant Proposal",
+  "version": "1.0.0",
+  "engine_compat": ">=1.0.0",
+  "supported_locales": ["tr", "en"],
+  "default_rules": "rules/grant-generic.json",
+  "rules_catalog": [
+    {
+      "id": "grant-generic",
+      "path": "rules/grant-generic.json",
+      "sha256": "ab19a6f99ec01475ecd4937744cb4a9b31cc70a5ea17271acd9043f3619c795a"
+    }
+  ],
+  "workflow_stages": {
+    "mode": "linear",
+    "stages": [
+      {
+        "id": "concept",
+        "title": "Concept Note, Objectives & Funder Fit",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID"
+        ]
+      },
+      {
+        "id": "literature",
+        "title": "State of the Art & Research Gap",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "methodology",
+        "title": "Research Design, Ethics & Validation Plan",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "budget-timeline",
+        "title": "Work Packages, Milestones, Risks & Budget",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "review",
+        "title": "Mock Panel & Claim-Evidence Audit",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "submission-ready",
+        "title": "Final Compliance & Submission Package",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      }
+    ]
+  },
+  "skills": [
+    {
+      "source_path": "skills/grant-proposal-prepare-application/SKILL.md",
+      "materialized_name": "grant-proposal-prepare-application",
+      "references": [
+        "references/grant-budget-risks.md"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "grant-proposal",
+      "path": "templates/grant-proposal.md",
+      "format": "markdown",
+      "sha256": "0b20cbbcc4d032506857b18a0a8b4f566b24124ad001b0db9fa9d115a707410b"
+    }
+  ],
+  "validators": [
+    {
+      "id": "grant-proposal",
+      "entry_point": "research_intel.packs.generic_validators:validate_grant_proposal",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "grant-readiness",
+      "path": "checklists/grant-readiness.md"
+    }
+  ],
+  "disclosure_policy": {
+    "required": true,
+    "default_format": "generic",
+    "standard_ref": "Funder AI & Research Integrity Disclosure Policy"
+  },
+  "section_equivalence_map": [
+    {
+      "role": "work_plan",
+      "label": "Work Packages / Çalışma Takvimi",
+      "document_patterns": {
+        "proposal": ["3", "3.*"]
+      },
+      "title_keywords": ["work package", "work plan", "timeline", "çalışma takvimi"]
+    },
+    {
+      "role": "budget",
+      "label": "Budget / Bütçe",
+      "document_patterns": {
+        "proposal": ["5", "5.*"]
+      },
+      "title_keywords": ["budget", "bütçe"]
+    }
+  ]
+}

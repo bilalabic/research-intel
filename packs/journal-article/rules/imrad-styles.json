@@ -1,0 +1,172 @@
+{
+  "_note": "Declarative IMRaD peer-reviewed journal article rules supporting APA 7, IEEE, and Vancouver style profiles (TR/EN).",
+  "standard": "IMRaD / ICMJE / IEEE / COPE Publication Standards",
+  "version": "1.0.0",
+  "allowed_style_profiles": [
+    "apa7",
+    "ieee",
+    "vancouver"
+  ],
+  "default_style_profile": "ieee",
+  "document_candidates": {
+    "manuscript": [
+      "outputs/drafts/imrad-manuscript.md",
+      "outputs/drafts/manuscript.md",
+      "outputs/manuscript.md"
+    ],
+    "response_to_reviewers": [
+      "outputs/drafts/response-to-reviewers.md",
+      "outputs/response-to-reviewers.md"
+    ]
+  },
+  "style_profiles": {
+    "apa7": {
+      "display_name": "APA 7th Edition",
+      "citation_style": "author-year",
+      "abstract_min_words": 50,
+      "abstract_max_words": 250,
+      "keywords_min": 3,
+      "keywords_max": 6,
+      "doi_required": true,
+      "ai_disclosure_format": "generic"
+    },
+    "ieee": {
+      "display_name": "IEEE Transactions / Conference",
+      "citation_style": "numeric-bracket",
+      "abstract_min_words": 50,
+      "abstract_max_words": 250,
+      "keywords_min": 3,
+      "keywords_max": 6,
+      "doi_required": true,
+      "ai_disclosure_format": "ieee"
+    },
+    "vancouver": {
+      "display_name": "Vancouver / ICMJE Biomedical",
+      "citation_style": "numeric",
+      "abstract_min_words": 50,
+      "abstract_max_words": 300,
+      "keywords_min": 3,
+      "keywords_max": 10,
+      "doi_required": true,
+      "ai_disclosure_format": "generic"
+    }
+  },
+  "required_sections": [
+    {
+      "id": "abstract",
+      "aliases": [
+        "abstract",
+        "ozet"
+      ],
+      "min_words": 50,
+      "max_words": 250
+    },
+    {
+      "id": "introduction",
+      "aliases": [
+        "introduction",
+        "giris"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "methods",
+      "aliases": [
+        "methods",
+        "methodology",
+        "materials and methods",
+        "yontem",
+        "gerec ve yontem"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "results",
+      "aliases": [
+        "results",
+        "findings",
+        "experiments and results",
+        "bulgular",
+        "sonuclar"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "discussion",
+      "aliases": [
+        "discussion",
+        "discussion and conclusion",
+        "conclusions",
+        "tartisma",
+        "tartisma ve sonuc",
+        "sonuc"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "references",
+      "aliases": [
+        "references",
+        "bibliography",
+        "kaynakca",
+        "kaynaklar"
+      ],
+      "min_chars": 20
+    }
+  ],
+  "required_disclosures": [
+    {
+      "id": "ethics",
+      "severity": "error",
+      "aliases": [
+        "ethics",
+        "ethical approval",
+        "ethics statement",
+        "ethics and consent",
+        "etik",
+        "etik kurul",
+        "etik onay",
+        "etik beyan"
+      ]
+    },
+    {
+      "id": "data_availability",
+      "severity": "error",
+      "aliases": [
+        "data availability",
+        "data and code availability",
+        "code and data availability",
+        "availability of data",
+        "veri erisilebilirligi",
+        "veri ve kod erisilebilirligi",
+        "veri paylasimi"
+      ]
+    },
+    {
+      "id": "ai_disclosure",
+      "severity": "warning",
+      "aliases": [
+        "ai disclosure",
+        "use of generative ai",
+        "generative ai disclosure",
+        "yapay zeka beyani",
+        "uyz beyani"
+      ]
+    }
+  ],
+  "citations": {
+    "all_cited": true,
+    "doi_required": true
+  },
+  "placeholders": [
+    "\\bTODO\\b",
+    "\\bXXX\\b",
+    "\\bTBD\\b",
+    "\\?\\?\\?",
+    "\\[KAYNAK",
+    "\\[DOĞRULANMADI",
+    "\\[CITATION",
+    "\\[UNVERIFIED",
+    "Lorem ipsum"
+  ]
+}

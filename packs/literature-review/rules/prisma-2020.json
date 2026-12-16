@@ -1,0 +1,214 @@
+{
+  "_note": "Declarative PRISMA 2020 systematic literature review rules (TR/EN bilingual support).",
+  "standard": "PRISMA 2020 Statement (Page et al., 2021)",
+  "version": "1.0.0",
+  "document_candidates": {
+    "protocol": [
+      "outputs/drafts/review-protocol.md",
+      "outputs/review-protocol.md"
+    ],
+    "review": [
+      "outputs/drafts/systematic-review.md",
+      "outputs/systematic-review.md",
+      "outputs/drafts/review.md"
+    ]
+  },
+  "protocol_required_sections": [
+    {
+      "id": "research_question",
+      "aliases": [
+        "research question",
+        "research questions",
+        "objectives",
+        "pico",
+        "arastirma sorusu",
+        "arastirma sorulari",
+        "amac"
+      ],
+      "min_chars": 80
+    },
+    {
+      "id": "eligibility_criteria",
+      "aliases": [
+        "eligibility criteria",
+        "inclusion and exclusion criteria",
+        "inclusion criteria",
+        "uygunluk olcutleri",
+        "dahil etme ve dislama olcutleri"
+      ],
+      "min_chars": 80
+    },
+    {
+      "id": "search_strategy",
+      "aliases": [
+        "search strategy",
+        "information sources",
+        "database search",
+        "arama stratejisi",
+        "bilgi kaynaklari",
+        "tarama stratejisi"
+      ],
+      "min_chars": 80
+    },
+    {
+      "id": "screening_extraction",
+      "aliases": [
+        "screening",
+        "selection process",
+        "data extraction",
+        "tarama ve secim",
+        "secim sureci",
+        "veri cikarimi"
+      ],
+      "min_chars": 80
+    }
+  ],
+  "review_required_sections": [
+    {
+      "id": "abstract",
+      "aliases": [
+        "abstract",
+        "structured abstract",
+        "ozet",
+        "yapilandirilmis ozet"
+      ],
+      "min_words": 50,
+      "max_words": 350
+    },
+    {
+      "id": "introduction",
+      "aliases": [
+        "introduction",
+        "background",
+        "rationale",
+        "giris",
+        "gerekce"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "methods",
+      "aliases": [
+        "methods",
+        "methodology",
+        "review methods",
+        "yontem",
+        "gerec ve yontem"
+      ],
+      "min_chars": 200
+    },
+    {
+      "id": "results",
+      "aliases": [
+        "results",
+        "study selection",
+        "findings",
+        "bulgular",
+        "calisma secimi"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "discussion",
+      "aliases": [
+        "discussion",
+        "discussion and limitations",
+        "limitations",
+        "tartisma",
+        "tartisma ve sinirliliklar"
+      ],
+      "min_chars": 150
+    },
+    {
+      "id": "references",
+      "aliases": [
+        "references",
+        "bibliography",
+        "kaynakca",
+        "kaynaklar"
+      ],
+      "min_chars": 20
+    }
+  ],
+  "methods_required_elements": [
+    {
+      "id": "eligibility_criteria",
+      "required_in_protocol": true,
+      "keywords": [
+        "inclusion",
+        "exclusion",
+        "eligibility",
+        "dahil etme",
+        "dislama",
+        "uygunluk"
+      ]
+    },
+    {
+      "id": "information_sources",
+      "required_in_protocol": true,
+      "keywords": [
+        "database",
+        "search string",
+        "boolean",
+        "crossref",
+        "openalex",
+        "pubmed",
+        "europe pmc",
+        "scopus",
+        "web of science",
+        "tr dizin",
+        "veri tabani",
+        "veritabani",
+        "tarama"
+      ]
+    },
+    {
+      "id": "risk_of_bias",
+      "required_in_protocol": false,
+      "keywords": [
+        "risk of bias",
+        "quality appraisal",
+        "quality assessment",
+        "rob 2",
+        "robins",
+        "jbi",
+        "amstar",
+        "yanlilik riski",
+        "kalite degerlendirme"
+      ]
+    }
+  ],
+  "prisma_flow": {
+    "required_keys": [
+      "records_identified",
+      "duplicates_removed",
+      "records_screened",
+      "records_excluded_title_abstract",
+      "reports_sought",
+      "reports_assessed",
+      "reports_excluded_fulltext",
+      "studies_included"
+    ],
+    "invariants": [
+      "records_identified - duplicates_removed - other_removed_before_screening == records_screened",
+      "records_screened - records_excluded_title_abstract == reports_sought",
+      "reports_sought - reports_not_retrieved == reports_assessed",
+      "reports_assessed - reports_excluded_fulltext == studies_included"
+    ]
+  },
+  "citations": {
+    "all_cited": true,
+    "doi_required": true
+  },
+  "placeholders": [
+    "\\bTODO\\b",
+    "\\bXXX\\b",
+    "\\bTBD\\b",
+    "\\?\\?\\?",
+    "\\[KAYNAK",
+    "\\[DOĞRULANMADI",
+    "\\[CITATION",
+    "\\[UNVERIFIED",
+    "Lorem ipsum"
+  ]
+}

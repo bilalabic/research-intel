@@ -1,0 +1,169 @@
+{
+  "_note": "Declarative graduate thesis / dissertation rules (MSc & PhD) with mandatory bilingual TR+EN abstract verification and stage-aware chapters.",
+  "standard": "Graduate School Thesis Standards & YÖK National Thesis Center Guide",
+  "version": "1.0.0",
+  "document_candidates": [
+    "outputs/drafts/thesis.md",
+    "outputs/drafts/dissertation.md",
+    "outputs/drafts/thesis-outline.md",
+    "outputs/thesis.md"
+  ],
+  "bilingual_abstract": {
+    "required": true,
+    "tr_aliases": [
+      "ozet",
+      "turkce ozet"
+    ],
+    "en_aliases": [
+      "abstract",
+      "english abstract"
+    ],
+    "min_words": 50,
+    "max_words": 350,
+    "keywords_min": 3,
+    "keywords_max": 6
+  },
+  "required_chapters": [
+    {
+      "id": "introduction",
+      "aliases": [
+        "introduction",
+        "giris",
+        "problem statement"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "proposal",
+        "literature",
+        "methodology",
+        "findings",
+        "writing",
+        "defense-ready"
+      ]
+    },
+    {
+      "id": "literature_review",
+      "aliases": [
+        "literature review",
+        "theoretical framework",
+        "related work",
+        "literatur",
+        "literatur taramasi",
+        "kavramsal cerceve",
+        "kuramsal cerceve"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "literature",
+        "methodology",
+        "findings",
+        "writing",
+        "defense-ready"
+      ]
+    },
+    {
+      "id": "methodology",
+      "aliases": [
+        "methodology",
+        "methods",
+        "research methodology",
+        "research design",
+        "yontem",
+        "arastirma yontemi",
+        "gerec ve yontem"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "proposal",
+        "methodology",
+        "findings",
+        "writing",
+        "defense-ready"
+      ]
+    },
+    {
+      "id": "findings",
+      "aliases": [
+        "findings",
+        "results",
+        "empirical findings",
+        "bulgular",
+        "arastirma bulgulari"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "findings",
+        "writing",
+        "defense-ready"
+      ]
+    },
+    {
+      "id": "discussion_conclusion",
+      "aliases": [
+        "discussion",
+        "conclusion",
+        "conclusions",
+        "discussion and conclusion",
+        "tartisma",
+        "sonuc",
+        "tartisma ve sonuc",
+        "sonuc ve oneriler"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "writing",
+        "defense-ready"
+      ]
+    },
+    {
+      "id": "references",
+      "aliases": [
+        "references",
+        "bibliography",
+        "kaynakca",
+        "kaynaklar"
+      ],
+      "min_chars": 20,
+      "stages": [
+        "proposal",
+        "literature",
+        "methodology",
+        "findings",
+        "writing",
+        "defense-ready"
+      ]
+    }
+  ],
+  "ethics_declaration": {
+    "stages": [
+      "writing",
+      "defense-ready"
+    ],
+    "aliases": [
+      "ethics",
+      "ethical approval",
+      "declaration of originality",
+      "academic integrity",
+      "etik",
+      "etik kurul",
+      "etik onay",
+      "ozgunluk beyani",
+      "bilimsel etik beyani"
+    ]
+  },
+  "citations": {
+    "all_cited": true,
+    "doi_required": true
+  },
+  "placeholders": [
+    "\\bTODO\\b",
+    "\\bXXX\\b",
+    "\\bTBD\\b",
+    "\\?\\?\\?",
+    "\\[KAYNAK",
+    "\\[DOĞRULANMADI",
+    "\\[CITATION",
+    "\\[UNVERIFIED",
+    "Lorem ipsum"
+  ]
+}

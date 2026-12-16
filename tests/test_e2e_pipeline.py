@@ -54,6 +54,12 @@ from research_intel.schemas import (  # noqa: E402
 )
 
 ALL_12_SKILLS = sorted((*CANONICAL_CORE_SKILLS, *CANONICAL_PACK_SKILLS["tubitak-2209a"]))
+ALL_16_SKILLS = sorted(
+    (
+        *CANONICAL_CORE_SKILLS,
+        *(skill for pack_skills in CANONICAL_PACK_SKILLS.values() for skill in pack_skills),
+    )
+)
 
 LEGACY_MATRIX_COLUMNS = [
     "Kaynak ID",
@@ -1051,7 +1057,7 @@ def test_e2e_global_and_local_skill_install_zero_symlinks(
     )
     assert c_init == int(ExitCode.OK)
 
-    # 1. Global install into fake home -> all 12 skills physically in BOTH roots, 0 symlinks
+    # 1A. Default global install into fake home -> all 5 packs (16 skills) in BOTH roots, 0 symlinks
     fake_home = tmp_path / "fake-home"
     c_glob, r_glob, _ = _run_cli_json(
         capsys,
@@ -1060,17 +1066,42 @@ def test_e2e_global_and_local_skill_install_zero_symlinks(
     assert c_glob == int(ExitCode.OK), r_glob
     assert r_glob["ok"] is True
     assert r_glob["data"]["mode"] == "global"
-    assert r_glob["data"]["skills_count"] == 12
+    assert r_glob["data"]["skills_count"] == 16
 
     agents_dir = fake_home / ".agents" / "skills"
     claude_dir = fake_home / ".claude" / "skills"
-    assert sorted(p.name for p in agents_dir.iterdir() if p.is_dir()) == ALL_12_SKILLS
-    assert sorted(p.name for p in claude_dir.iterdir() if p.is_dir()) == ALL_12_SKILLS
+    assert sorted(p.name for p in agents_dir.iterdir() if p.is_dir()) == ALL_16_SKILLS
+    assert sorted(p.name for p in claude_dir.iterdir() if p.is_dir()) == ALL_16_SKILLS
     assert check_ci_g1_mirror_parity(agents_dir, claude_dir).passed is True
     assert check_ci_g2_zero_symlinks(fake_home).passed is True
     for root_dir in (agents_dir, claude_dir):
         for path in root_dir.rglob("*"):
             assert not path.is_symlink(), f"Unexpected symlink: {path}"
+
+    # 1B. Pack-filtered global install (--packs tubitak-2209a) -> exact 12 skills, 0 symlinks
+    fake_home_2209a = tmp_path / "fake-home-2209a"
+    c_glob_p1, r_glob_p1, _ = _run_cli_json(
+        capsys,
+        [
+            "install-skills",
+            "--global",
+            "--home",
+            str(fake_home_2209a),
+            "--packs",
+            "tubitak-2209a",
+            "--json",
+        ],
+    )
+    assert c_glob_p1 == int(ExitCode.OK), r_glob_p1
+    assert r_glob_p1["ok"] is True
+    assert r_glob_p1["data"]["mode"] == "global"
+    assert r_glob_p1["data"]["skills_count"] == 12
+    agents_dir_p1 = fake_home_2209a / ".agents" / "skills"
+    claude_dir_p1 = fake_home_2209a / ".claude" / "skills"
+    assert sorted(p.name for p in agents_dir_p1.iterdir() if p.is_dir()) == ALL_12_SKILLS
+    assert sorted(p.name for p in claude_dir_p1.iterdir() if p.is_dir()) == ALL_12_SKILLS
+    assert check_ci_g1_mirror_parity(agents_dir_p1, claude_dir_p1).passed is True
+    assert check_ci_g2_zero_symlinks(fake_home_2209a).passed is True
 
     # User workspace MUST stay clean (0 duplicated skills!)
     assert not (user_ws / ".agents" / "skills").exists()

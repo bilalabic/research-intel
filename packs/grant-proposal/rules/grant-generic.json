@@ -1,0 +1,197 @@
+{
+  "_note": "Declarative generic competitive research grant proposal rules (funder-configurable caps, work-package 100% weight check, budget sum check, bilingual TR/EN).",
+  "standard": "Generic Competitive Research Grant Framework (Horizon / NSF / TÜBİTAK-Adjacent)",
+  "version": "1.0.0",
+  "document_candidates": [
+    "outputs/drafts/grant-proposal.md",
+    "outputs/grant-proposal.md",
+    "outputs/drafts/proposal.md"
+  ],
+  "required_sections": [
+    {
+      "id": "abstract",
+      "aliases": [
+        "abstract",
+        "executive summary",
+        "project summary",
+        "ozet",
+        "yonetici ozeti"
+      ],
+      "min_words": 50,
+      "max_words": 400,
+      "stages": [
+        "concept",
+        "literature",
+        "methodology",
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "objectives",
+      "aliases": [
+        "objectives",
+        "aims and objectives",
+        "specific aims",
+        "significance and objectives",
+        "amac",
+        "amac ve hedefler",
+        "ozgun deger"
+      ],
+      "min_chars": 150,
+      "stages": [
+        "concept",
+        "literature",
+        "methodology",
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "methodology",
+      "aliases": [
+        "methodology",
+        "methods",
+        "research plan",
+        "research design",
+        "yontem",
+        "arastirma yontemi"
+      ],
+      "min_chars": 180,
+      "stages": [
+        "methodology",
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "work_plan",
+      "aliases": [
+        "work plan",
+        "work packages",
+        "timeline",
+        "project management",
+        "calisma takvimi",
+        "is paketleri",
+        "proje yonetimi"
+      ],
+      "min_chars": 80,
+      "stages": [
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "risk_management",
+      "aliases": [
+        "risk management",
+        "risks and mitigation",
+        "contingency plan",
+        "risk yonetimi",
+        "riskler ve b plani"
+      ],
+      "min_chars": 60,
+      "stages": [
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "budget",
+      "aliases": [
+        "budget",
+        "budget justification",
+        "butce",
+        "butce gerekcesi"
+      ],
+      "min_chars": 50,
+      "stages": [
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "impact",
+      "aliases": [
+        "impact",
+        "broader impact",
+        "expected impact",
+        "dissemination and impact",
+        "yaygin etki",
+        "beklenen etki"
+      ],
+      "min_chars": 100,
+      "stages": [
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    },
+    {
+      "id": "references",
+      "aliases": [
+        "references",
+        "bibliography",
+        "kaynakca",
+        "kaynaklar"
+      ],
+      "min_chars": 20,
+      "stages": [
+        "literature",
+        "methodology",
+        "budget-timeline",
+        "review",
+        "submission-ready"
+      ]
+    }
+  ],
+  "work_plan": {
+    "section_aliases": [
+      "work plan",
+      "work packages",
+      "timeline",
+      "project management",
+      "calisma takvimi",
+      "is paketleri"
+    ],
+    "min_work_packages": 2,
+    "contribution_total": 100,
+    "default_max_months": 36
+  },
+  "budget": {
+    "section_aliases": [
+      "budget",
+      "budget justification",
+      "butce",
+      "butce gerekcesi"
+    ],
+    "default_max_budget": null,
+    "excluded_items": [
+      "alcohol",
+      "entertainment",
+      "unjustified overhead",
+      "temsil ve agirlama"
+    ]
+  },
+  "citations": {
+    "all_cited": true,
+    "doi_required": true
+  },
+  "placeholders": [
+    "\\bTODO\\b",
+    "\\bXXX\\b",
+    "\\bTBD\\b",
+    "\\?\\?\\?",
+    "\\[KAYNAK",
+    "\\[DOĞRULANMADI",
+    "\\[CITATION",
+    "\\[UNVERIFIED",
+    "Lorem ipsum"
+  ]
+}

@@ -32,7 +32,7 @@ SKILL_MAX_LINES: int = 500
 SKILL_MAX_BYTES: int = 24_000
 CLAUDE_MAX_LINES: int = 15
 
-# Canonical v2.0 12 consolidated lifecycle skills (9 Core + 3 Pack #1).
+# Canonical v2.0 Phase 2 consolidated lifecycle skills (9 Core + 7 Pack across 5 packs = 16).
 CANONICAL_CORE_SKILLS: tuple[str, ...] = (
     "init-research-workspace",
     "design-research-study",
@@ -51,9 +51,13 @@ CANONICAL_PACK_SKILLS: dict[str, tuple[str, ...]] = {
         "tubitak-2209a-prepare-final-report",
         "tubitak-2209a-sync-call-rules",
     ),
+    "literature-review": ("literature-review-run-prisma",),
+    "journal-article": ("journal-article-prepare-manuscript",),
+    "thesis": ("thesis-prepare-dissertation",),
+    "grant-proposal": ("grant-proposal-prepare-application",),
 }
 
-# MIT/Apache/BSD dependency hygiene blocklist (CI-G8, ADR-011).
+# MIT/Apache/BSD dependency & zero-framework hygiene blocklist (CI-G8, ADR-011).
 FORBIDDEN_DEPENDENCIES: frozenset[str] = frozenset(
     {
         "pymupdf",
@@ -61,20 +65,27 @@ FORBIDDEN_DEPENDENCIES: frozenset[str] = frozenset(
         "mineru",
         "magic-pdf",
         "marker-pdf",
+        "langgraph",
+        "crewai",
+        "langchain",
+        "autogen",
+        "pyautogen",
     }
 )
 
-# Verified Antigravity native tool allowlist for Phase 2 role compiler readiness (CI-G7).
+# Optional-only heavy/version-gated dependencies banned in core [project].dependencies (CI-G8).
+OPTIONAL_ONLY_PARSE_DEPENDENCIES: frozenset[str] = frozenset({"docling"})
+
+# Verified Antigravity native tool allowlist for Phase 2 role compiler (ADR-007 / CI-G7).
 ANTIGRAVITY_ALLOWED_TOOLS: frozenset[str] = frozenset(
     {
         "read_file",
-        "write_file",
         "edit_file",
+        "write_file",
         "run_command",
+        "manage_task",
         "search_web",
         "send_message",
-        "list_resources",
-        "read_resource",
     }
 )
 
@@ -84,6 +95,8 @@ _FRONTMATTER_RE: re.Pattern[str] = re.compile(
     r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL
 )
 _DEP_NAME_RE: re.Pattern[str] = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PY_LT_314_MARKER_RE: re.Pattern[str] = re.compile(r"""python_version\s*<\s*['"]3\.14['"]""")
+_MARKER_OR_RE: re.Pattern[str] = re.compile(r"\bor\b")
 _WILDCARD_OR_REGEX_RE: re.Pattern[str] = re.compile(r"(\*|\?|\.\*|\.\+|\[.*\]|\^|\$)")
 
 _FORBIDDEN_BODY_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -707,18 +720,14 @@ def check_ci_g6_claude_bridge(repo_root: Path) -> CiGateResult:
 
 
 def check_ci_g7_role_compiler(repo_root: Path) -> CiGateResult:
-    """CI-G7: Phase 2 role-compiler readiness stub (clean PASS when not enabled in Phase 1)."""
-    roles_dir = repo_root / "specs" / "roles"
-    role_files: list[Path] = []
-    if roles_dir.is_dir():
-        role_files = sorted(
-            p for p in roles_dir.iterdir() if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
-        )
+    """CI-G7: Phase 2 3-target role compiler freshness and tool-allowlist verification (ADR-007)."""
+    from research_intel.adapters.roles import RoleCompilationError, compile_roles
 
-    if not role_files:
+    roles_dir = repo_root / "specs" / "roles"
+    if not roles_dir.exists() and not roles_dir.is_symlink():
         return CiGateResult(
             gate_id="CI-G7",
-            name="Role Compiler Readiness (Phase 2)",
+            name="Role Compiler & Tool Allowlist (Phase 2)",
             passed=True,
             status="not_enabled_in_phase_1",
             violations=[],
@@ -726,44 +735,65 @@ def check_ci_g7_role_compiler(repo_root: Path) -> CiGateResult:
                 "phase": 1,
                 "roles_enabled": False,
                 "role_count": 0,
-                "message": "Phase 2 role compiler not enabled in Phase 1 (clean readiness pass).",
+                "message": "No specs/roles/*.yaml role specs present (clean pass).",
             },
         )
 
-    violations: list[str] = []
-    for rf in role_files:
-        role_id = rf.stem
-        try:
-            spec = yaml.safe_load(rf.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as exc:
-            violations.append(f"specs/roles/{rf.name}: unreadable YAML ({exc})")
-            continue
-        if isinstance(spec, dict):
-            ag_tools = spec.get("antigravity_tools", [])
-            if isinstance(ag_tools, list):
-                for tool_name in ag_tools:
-                    if tool_name not in ANTIGRAVITY_ALLOWED_TOOLS:
-                        violations.append(
-                            f"specs/roles/{rf.name}: unknown Antigravity tool {tool_name!r}."
-                        )
-        expected_targets = (
-            repo_root / ".claude" / "agents" / f"{role_id}.md",
-            repo_root / ".agents" / "agents" / f"{role_id}.md",
-            repo_root / ".codex" / "agents" / f"{role_id}.toml",
+    role_files: list[Path] = []
+    if roles_dir.is_dir() and not roles_dir.is_symlink():
+        role_files = sorted(
+            p
+            for p in roles_dir.iterdir()
+            if p.suffix.lower() in {".yaml", ".yml"} and (p.is_file() or p.is_symlink())
         )
-        for target in expected_targets:
-            if not target.is_file():
-                rel = target.relative_to(repo_root).as_posix()
-                violations.append(f"Missing compiled Phase 2 role target: {rel}")
+        if not role_files:
+            return CiGateResult(
+                gate_id="CI-G7",
+                name="Role Compiler & Tool Allowlist (Phase 2)",
+                passed=True,
+                status="not_enabled_in_phase_1",
+                violations=[],
+                details={
+                    "phase": 1,
+                    "roles_enabled": False,
+                    "role_count": 0,
+                    "message": "No specs/roles/*.yaml role specs present (clean pass).",
+                },
+            )
 
-    passed = len(violations) == 0
+    try:
+        report = compile_roles(repo_root, check=True)
+    except RoleCompilationError as exc:
+        return CiGateResult(
+            gate_id="CI-G7",
+            name="Role Compiler & Tool Allowlist (Phase 2)",
+            passed=False,
+            status="failed",
+            violations=[f"[{exc.code}] {exc}"],
+            details={
+                "phase": 2,
+                "roles_enabled": True,
+                "role_count": len(role_files),
+                "error_code": exc.code,
+                **exc.details,
+            },
+        )
+
+    passed = report.ok
     return CiGateResult(
         gate_id="CI-G7",
-        name="Role Compiler Readiness (Phase 2)",
+        name="Role Compiler & Tool Allowlist (Phase 2)",
         passed=passed,
         status="passed" if passed else "failed",
-        violations=violations,
-        details={"phase": 2, "roles_enabled": True, "role_count": len(role_files)},
+        violations=list(report.violations),
+        details={
+            "phase": 2,
+            "roles_enabled": True,
+            "role_count": len(report.roles),
+            "roles": list(report.roles),
+            "targets_count": len(report.targets),
+            "manifest_sha256": report.manifest_sha256,
+        },
     )
 
 
@@ -772,6 +802,15 @@ def _extract_dep_name(spec: str) -> str | None:
     if match is None:
         return None
     return match.group(1).lower().replace("_", "-")
+
+
+def _has_python_lt_314_marker(spec: str) -> bool:
+    if ";" not in spec:
+        return False
+    marker = spec.split(";", 1)[1].strip()
+    if not marker or _MARKER_OR_RE.search(marker):
+        return False
+    return _PY_LT_314_MARKER_RE.search(marker) is not None
 
 
 def _check_pyproject_licenses(pyproject_path: Path) -> tuple[list[str], int]:
@@ -822,8 +861,20 @@ def _check_pyproject_licenses(pyproject_path: Path) -> tuple[list[str], int]:
             if pkg in FORBIDDEN_DEPENDENCIES:
                 violations.append(
                     f"pyproject.toml ({section}): forbidden dependency {spec!r} "
-                    f"(AGPL/non-OSI license blocklist: {sorted(FORBIDDEN_DEPENDENCIES)})."
+                    f"(AGPL/non-OSI/framework blocklist: {sorted(FORBIDDEN_DEPENDENCIES)})."
                 )
+            elif pkg in OPTIONAL_ONLY_PARSE_DEPENDENCIES:
+                if section != "project.optional-dependencies.parse":
+                    violations.append(
+                        f"pyproject.toml ({section}): forbidden dependency {spec!r} "
+                        f"('{pkg}' is banned outside project.optional-dependencies.parse)."
+                    )
+                elif not _has_python_lt_314_marker(spec):
+                    violations.append(
+                        f"pyproject.toml ({section}): forbidden dependency {spec!r} "
+                        f"('{pkg}' in optional 'parse' extra must be gated with "
+                        "python_version < '3.14' marker)."
+                    )
     return violations, checked_deps
 
 

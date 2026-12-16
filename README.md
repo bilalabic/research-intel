@@ -4,8 +4,11 @@
 
 ## Architecture at a Glance
 
-- **Layer 1 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):** Zero LLM API calls inside Python. Handles Zero-Key Day-1 academic discovery (OpenAlex, Crossref Polite, Europe PMC, arXiv), Layer A multi-source verification + offline Retraction Watch + Preprint-to-VoR resolution, MIT-clean JATS XML & PDF (`pypdfium2` + `pdfplumber`) ingestion with span anchoring, fast Turkish-folded in-memory search, 5 non-linear Core Capability Gates (`CG1`..`CG5`), declarative Domain Packs (`packs/tubitak-2209a/`), privacy-scrubbed flat PROV-O logging, and academic exports (`BibTeX`, `CSL-JSON`, `XLSX`, `DOCX`, `PDF`, AI disclosures).
-- **Layer 2 — Portable 3-Platform Agent Layer (12 Consolidated Skills):** Strict 5-field `agentskills.io` frontmatter, 1-level flat kebab-case directories, progressive `references/*.md` disclosure, zero symlinks, and physical mirroring enforced by `CI-G1`..`CI-G8`.
+- **Layer 1 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):** Zero LLM API calls inside Python.
+  - **Discovery & Verification:** Zero-Key Day-1 discovery (OpenAlex, Crossref Polite, Europe PMC, arXiv), Turkish ecosystem connectors (`ri tr-discover`: TR Dizin paced JSON + CSV/XLSX, DergiPark OAI-PMH v2.0, YÖK Tez HITL, ULAKBİM Harman) + Semantic Scholar batch, Layer A reconciliation, offline Retraction Watch, and Preprint-to-VoR resolution.
+  - **Ingestion, Indexing & Statistics:** MIT-clean JATS XML & PDF (`pypdfium2` + `pdfplumber`) with span anchoring, optional `--extra parse` IBM Docling ONNX (`<3.14`) and GROBID TEI-XML adapters, fast Turkish-folded in-memory search, disposable SQLite + FTS5 index (`ri index`) with opt-in `--extra semantic` (`sqlite-vec`) hybrid RRF search, and extended analytical statistics (`ri stats`).
+  - **Governance, Interop & Evaluation:** 5 non-linear Core Capability Gates (`CG1`..`CG5`), **5 Declarative Domain Packs**, researcher tool interoperability (`ri interop`: Zotero Local API + BBT, Obsidian vault, Pandoc `--citeproc`), privacy-scrubbed flat PROV-O logging, multi-format exports (`BibTeX`, `CSL-JSON`, `XLSX`, `DOCX`, `PDF`, AI disclosures), and evaluation harness (`ri eval`: `pass@k`/`pass^k`, MAST trace scanner, 3-host parity, Promptfoo L2, opt-in `--extra eval` Inspect AI L3).
+- **Layer 2 — Portable 3-Platform Agent Layer (16 Consolidated Skills + 4 Compiled Roles):** Strict 5-field `agentskills.io` frontmatter, 1-level flat kebab-case directories, progressive `references/*.md` disclosure, optional 3-target role compiler (`specs/roles/*.yaml` -> `.claude/agents/*.md`, `.agents/agents/*.md`, `.codex/agents/*.toml`), dual plugin packager (Agent Plugins v1.0.0 + `.claude-plugin/`), zero symlinks, and physical mirroring enforced by `CI-G1`..`CI-G8`.
 
 ## Quick Start
 
@@ -13,7 +16,7 @@
 # 1. Install dependencies (MIT/Apache/BSD-clean core, Python 3.11–3.14)
 uv sync --group dev
 
-# 2. Verify environment & install 12 portable skills globally (zero symlinks)
+# 2. Verify environment & install 16 portable skills globally (zero symlinks)
 uv run ri doctor --json
 uv run ri install-skills --global --json
 
@@ -22,7 +25,7 @@ uv run ri init ./my-study --pack tubitak-2209a --locale tr --title "My Empirical
 uv run ri status --workspace ./my-study --json
 ```
 
-See [SETUP.md](SETUP.md) for detailed Windows, macOS, Linux, Claude Code, Codex, and Antigravity setup instructions.
+See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra parse`, `--extra semantic`, `--extra eval`), and Claude Code / Codex / Antigravity setup instructions.
 
 ## Core Scientific Guarantees
 
@@ -44,9 +47,9 @@ See [SETUP.md](SETUP.md) for detailed Windows, macOS, Linux, Claude Code, Codex,
 4. **`CG4_CLAIMS_AUDITED`** — `knowledge/claims.jsonl` linked (zero orphans), isolated Layer B entailment verified, zero synthetic leaks, consistent cross-doc numbers.
 5. **`CG5_PACK_VALIDATED`** — Active Domain Pack validators pass, privacy scan clean, AI disclosure exported.
 
-## Twelve Consolidated Lifecycle Skills
+## Five Declarative Domain Packs & Sixteen Lifecycle Skills
 
-| # | Layer | Canonical Skill Name | Progressive `references/` |
+| # | Layer / Pack | Canonical Skill Name | Progressive `references/` |
 | --: | :--- | :--- | :--- |
 | 1 | Core | `init-research-workspace` | `workspace-layout.md` |
 | 2 | Core | `design-research-study` | `methodology-checklists.md` |
@@ -57,18 +60,25 @@ See [SETUP.md](SETUP.md) for detailed Windows, macOS, Linux, Claude Code, Codex,
 | 7 | Core | `analyze-and-visualize-data` | `stats-and-plots.md` |
 | 8 | Core | `write-and-publish-manuscript` | `style-tr.md`, `style-en.md`, `docx-pdf-rules.md` |
 | 9 | Core | `audit-and-review-research` | `audit-checklist.md`, `reviewer-rubric.md`, `ai-disclosure.md` |
-| 10 | Pack #1 | `tubitak-2209a-prepare-proposal` | `tybs-rules.md`, `budget-timeline.md` |
-| 11 | Pack #1 | `tubitak-2209a-prepare-final-report` | `t07-template.md` |
-| 12 | Pack #1 | `tubitak-2209a-sync-call-rules` | `call-update-guide.md` |
+| 10 | `tubitak-2209a` | `tubitak-2209a-prepare-proposal` | `tybs-rules.md`, `budget-timeline.md` |
+| 11 | `tubitak-2209a` | `tubitak-2209a-prepare-final-report` | `t07-template.md` |
+| 12 | `tubitak-2209a` | `tubitak-2209a-sync-call-rules` | `call-update-guide.md` |
+| 13 | `literature-review` | `literature-review-run-prisma` | `prisma-2020.md` |
+| 14 | `journal-article` | `journal-article-prepare-manuscript` | `journal-styles.md` |
+| 15 | `thesis` | `thesis-prepare-dissertation` | `thesis-standards.md` |
+| 16 | `grant-proposal` | `grant-proposal-prepare-application` | `grant-budget-risks.md` |
 
-## Legacy Migration (`tubitak-2209a-kit` v0.1.x -> v2.0)
+## v1.1 / v1.2 CLI Capabilities
 
-Migrate existing v0.1 projects losslessly with SHA-256 backup and rollback support:
-
-```bash
-uv run ri migrate-legacy /path/to/old-project --out /path/to/new-workspace --dry-run --json
-uv run ri migrate-legacy /path/to/old-project --out /path/to/new-workspace --json
-```
+| Capability | Commands |
+| :--- | :--- |
+| **TR Ecosystem & S2** | `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` |
+| **FTS5 & Hybrid Search** | `ri index rebuild\|status\|query <q> [--semantic]` (`>500` FTS5, opt-in `--extra semantic` `sqlite-vec`) |
+| **Extended Statistics** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power (--input FILE \| --stdin)` |
+| **Researcher Interop** | `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` |
+| **Roles & Dual Plugins** | `ri compile-roles [--out-root DIR] [--check]` · `ri build-plugins --out DIR [--packs ID ...]` |
+| **Evaluation & Parity** | `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` (`evals/promptfoo/`, opt-in `--extra eval`) |
+| **Legacy Migration** | `ri migrate-legacy /path/to/old-project --out /path/to/new-workspace [--dry-run] --json` |
 
 ## Development & CI Portability Verification
 
@@ -76,9 +86,10 @@ uv run ri migrate-legacy /path/to/old-project --out /path/to/new-workspace --jso
 uv run ruff check .
 uv run pytest
 uv run ri sync-adapters --check --json
+uv run ri compile-roles --check --json
 ```
 
-`ri sync-adapters --check` enforces all eight portability gates (`CI-G1` mirror parity, `CI-G2` zero symlinks, `CI-G3` 5-field frontmatter & macro lint, `CI-G4` 1-level flat kebab-case & zero wildcard manifests, `CI-G5` size budgets, `CI-G6` `CLAUDE.md` bridge, `CI-G7` Phase 2 role-compiler readiness, `CI-G8` UTF-8 no-BOM LF/`.ps1` CRLF + MIT-clean dependency hygiene).
+`ri sync-adapters --check` enforces all eight portability gates (`CI-G1` mirror parity, `CI-G2` zero symlinks, `CI-G3` 5-field frontmatter & macro lint, `CI-G4` 1-level flat kebab-case & zero wildcard manifests, `CI-G5` size budgets, `CI-G6` `CLAUDE.md` bridge, `CI-G7` live 3-target role compiler freshness & Antigravity tool allowlist, `CI-G8` UTF-8 no-BOM LF/`.ps1` CRLF + MIT-clean dependency hygiene).
 
 ## License
 

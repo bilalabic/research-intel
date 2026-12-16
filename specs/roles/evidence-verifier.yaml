@@ -1,0 +1,17 @@
+schema_version: "2.0.0"
+name: evidence-verifier
+description: >-
+  Isolated Layer B entailment verifier that audits claim-to-evidence alignment,
+  tiered evidence boundaries (L1/L2/L3), and overreach without seeing draft
+  history or editing manuscripts.
+capability_profile: read_only_cli
+instructions_file: prompts/evidence-verifier.md
+antigravity_tools:
+  - read_file
+  - run_command
+  - send_message
+claude_tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash

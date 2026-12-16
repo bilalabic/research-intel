@@ -37,6 +37,13 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("research_intel.cli.cmd_pack", ("pack",)),
     ("research_intel.cli.cmd_migrate", ("migrate-legacy",)),
     ("research_intel.cli.cmd_adapters", ("install-skills", "sync-adapters")),
+    # Phase 2 pluggable command modules.
+    ("research_intel.cli.cmd_discover_tr", ("tr-discover",)),
+    ("research_intel.cli.cmd_index", ("index",)),
+    ("research_intel.cli.cmd_stats", ("stats",)),
+    ("research_intel.cli.cmd_interop", ("interop",)),
+    ("research_intel.cli.cmd_roles_plugins", ("compile-roles", "build-plugins")),
+    ("research_intel.cli.cmd_eval", ("eval",)),
 )
 
 

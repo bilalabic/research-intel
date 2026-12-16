@@ -1,0 +1,138 @@
+{
+  "schema_version": "2.0.0",
+  "pack_id": "journal-article",
+  "display_name": "Peer-Reviewed Journal Article (IMRaD)",
+  "version": "1.0.0",
+  "engine_compat": ">=1.0.0",
+  "supported_locales": ["tr", "en"],
+  "default_rules": "rules/imrad-styles.json",
+  "rules_catalog": [
+    {
+      "id": "imrad-styles",
+      "path": "rules/imrad-styles.json",
+      "sha256": "c5ed24169d19d1eb6c5f7e70a5ee6997312ba1162afb5920192525cfcf6c52c8"
+    }
+  ],
+  "workflow_stages": {
+    "mode": "cyclic",
+    "stages": [
+      {
+        "id": "scoping",
+        "title": "Journal Target, Style Profile & Outline",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID"
+        ]
+      },
+      {
+        "id": "draft",
+        "title": "IMRaD Manuscript Drafting",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "audit",
+        "title": "Evidence, Style & Disclosure Audit",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "submit",
+        "title": "Submission Package & Cover Checklist",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      },
+      {
+        "id": "revise-and-resubmit",
+        "title": "Peer Review Response & Revision Cycle",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      }
+    ]
+  },
+  "skills": [
+    {
+      "source_path": "skills/journal-article-prepare-manuscript/SKILL.md",
+      "materialized_name": "journal-article-prepare-manuscript",
+      "references": [
+        "references/journal-styles.md"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "imrad-manuscript",
+      "path": "templates/imrad-manuscript.md",
+      "format": "markdown",
+      "sha256": "f3185661e8e940ed187a9332660bb2c29bb098733450104e9b7a4faf14c2c5a4"
+    },
+    {
+      "id": "response-to-reviewers",
+      "path": "templates/response-to-reviewers.md",
+      "format": "markdown",
+      "sha256": "891342665cdd2218fb066850d6d37b355f09599f29dfa8d228da48d40c21da92"
+    }
+  ],
+  "validators": [
+    {
+      "id": "imrad-article",
+      "entry_point": "research_intel.packs.generic_validators:validate_imrad_article",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "submission-checklist",
+      "path": "checklists/submission-checklist.md"
+    }
+  ],
+  "disclosure_policy": {
+    "required": true,
+    "default_format": "ieee",
+    "standard_ref": "ICMJE / IEEE / COPE Author & AI Disclosure Standards"
+  },
+  "section_equivalence_map": [
+    {
+      "role": "abstract",
+      "label": "Abstract / Özet",
+      "document_patterns": {
+        "manuscript": ["abstract", "özet"]
+      },
+      "title_keywords": ["abstract", "özet"]
+    },
+    {
+      "role": "methods",
+      "label": "Methods / Yöntem",
+      "document_patterns": {
+        "manuscript": ["2", "2.*"]
+      },
+      "title_keywords": ["methods", "methodology", "yöntem"]
+    },
+    {
+      "role": "results",
+      "label": "Results / Bulgular",
+      "document_patterns": {
+        "manuscript": ["3", "3.*"]
+      },
+      "title_keywords": ["results", "findings", "bulgular"]
+    }
+  ]
+}

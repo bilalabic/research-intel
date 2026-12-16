@@ -1,0 +1,123 @@
+{
+  "schema_version": "2.0.0",
+  "pack_id": "thesis",
+  "display_name": "Graduate Thesis & Dissertation (MSc / PhD)",
+  "version": "1.0.0",
+  "engine_compat": ">=1.0.0",
+  "supported_locales": ["tr", "en"],
+  "default_rules": "rules/thesis-structure.json",
+  "rules_catalog": [
+    {
+      "id": "thesis-structure",
+      "path": "rules/thesis-structure.json",
+      "sha256": "6e4a9eec4344a11115b7a56e69c1fb36355384b12142c2ffb65fa4fc6ef36063"
+    }
+  ],
+  "workflow_stages": {
+    "mode": "linear",
+    "stages": [
+      {
+        "id": "proposal",
+        "title": "Thesis Proposal & Committee Approval",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID"
+        ]
+      },
+      {
+        "id": "literature",
+        "title": "Comprehensive Literature Review",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "methodology",
+        "title": "Research Design, Ethics & Protocol",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED"
+        ]
+      },
+      {
+        "id": "findings",
+        "title": "Data Analysis & Empirical Findings",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED"
+        ]
+      },
+      {
+        "id": "writing",
+        "title": "Full Dissertation Drafting & Bilingual Abstracts",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED"
+        ]
+      },
+      {
+        "id": "defense-ready",
+        "title": "Defense Readiness, Ethics & Format Audit",
+        "required_capability_gates": [
+          "CG1_WORKSPACE_VALID",
+          "CG2_SOURCES_VERIFIED",
+          "CG3_EVIDENCE_LINKED",
+          "CG4_CLAIMS_AUDITED",
+          "CG5_PACK_VALIDATED"
+        ]
+      }
+    ]
+  },
+  "skills": [
+    {
+      "source_path": "skills/thesis-prepare-dissertation/SKILL.md",
+      "materialized_name": "thesis-prepare-dissertation",
+      "references": [
+        "references/thesis-standards.md"
+      ]
+    }
+  ],
+  "templates": [
+    {
+      "id": "thesis-outline",
+      "path": "templates/thesis-outline.md",
+      "format": "markdown",
+      "sha256": "2443d94b0f7aac4276e09b07f54a1a6fbef8868b8e76e9e90681e6370009618e"
+    }
+  ],
+  "validators": [
+    {
+      "id": "thesis-structure",
+      "entry_point": "research_intel.packs.generic_validators:validate_thesis_workspace",
+      "gate": "CG5_PACK_VALIDATED",
+      "fail_closed": true
+    }
+  ],
+  "rubrics": [
+    {
+      "id": "defense-checklist",
+      "path": "checklists/defense-checklist.md"
+    }
+  ],
+  "disclosure_policy": {
+    "required": true,
+    "default_format": "generic",
+    "standard_ref": "YÖK Graduate Thesis Guide & Institutional Academic Integrity Policy"
+  },
+  "section_equivalence_map": [
+    {
+      "role": "bilingual_abstract",
+      "label": "Özet (TR) <-> Abstract (EN)",
+      "document_patterns": {
+        "thesis": ["özet", "abstract"]
+      },
+      "title_keywords": ["özet", "abstract"]
+    }
+  ]
+}

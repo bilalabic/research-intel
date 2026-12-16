@@ -1,0 +1,864 @@
+"""Obsidian Markdown Vault exporter for canonical Research Intelligence workspaces.
+
+Exports ``sources/catalog.json``, ``knowledge/evidence.jsonl``, ``knowledge/claims.jsonl``,
+and ``knowledge/synthesis/`` into Obsidian-ready Markdown notes with:
+- Structured YAML frontmatter (``citekey``, ``doi``, ``year``, ``evidence_tier``,
+  ``retraction_status``, ``tags``).
+- ``[[citekey]]``, ``[[evidence_id]]``, and ``[[claim_id]]`` wikilinks across sources,
+  evidence units, claims, and synthesis notes.
+- Visible Obsidian ``> [!quote]`` and ``> [!warning]`` callouts flagging
+  ``L2_ABSTRACT_ONLY``, ``L3_METADATA_CITED``, ``UNVERIFIED_BLOCKED``,
+  ``RETRACTED_BLOCKED``, and ``synthetic_demo`` data.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from research_intel.core.io_utils import read_text_utf8, write_text_utf8
+from research_intel.core.provenance import record_event
+from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.text import normalize_doi
+from research_intel.core.workspace import Workspace
+from research_intel.export.bib_csl import extract_year, sort_key
+from research_intel.knowledge.store import load_claims, load_evidence
+from research_intel.schemas.catalog import SourceRecord
+from research_intel.schemas.claims import ClaimRecord, EntailmentStatus
+from research_intel.schemas.common import CliMessage, EvidenceTier, utc_now_iso
+from research_intel.schemas.evidence import EvidenceUnit
+
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_PANDOC_CITEKEY_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]{2,64})")
+_WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
+_FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n", re.DOTALL)
+
+_BLOCKING_ENTAILMENT: frozenset[EntailmentStatus] = frozenset(
+    {
+        EntailmentStatus.OVERREACH,
+        EntailmentStatus.UNSUPPORTED_NEI,
+        EntailmentStatus.CONTRADICTED,
+    }
+)
+
+
+@dataclass
+class ObsidianExportResult:
+    """Structured result of ``export_obsidian_vault``."""
+
+    out_dir: Path
+    sources_exported: int = 0
+    evidence_exported: int = 0
+    claims_exported: int = 0
+    synthesis_exported: int = 0
+    flagged_warnings_count: int = 0
+    files_written: list[str] = field(default_factory=list)
+    warnings: list[CliMessage] = field(default_factory=list)
+    provenance_event_id: str | None = None
+
+
+def _safe_note_stem(raw: str) -> str:
+    """Sanitize an identifier/citekey into a cross-platform (Windows-safe) filename stem."""
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", raw.strip()).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return "note"
+    return cleaned
+
+
+def _wikilink(target_id: str) -> str:
+    """Render an Obsidian wikilink, aliasing when Windows-unsafe characters were sanitized."""
+    stem = _safe_note_stem(target_id)
+    if stem == target_id:
+        return f"[[{target_id}]]"
+    return f"[[{stem}|{target_id}]]"
+
+
+def _render_frontmatter(data: dict[str, Any]) -> str:
+    dumped = yaml.safe_dump(
+        data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    ).rstrip("\n")
+    return f"---\n{dumped}\n---\n"
+
+
+def _callout(kind: str, title: str, body_lines: list[str]) -> str:
+    lines = [f"> [!{kind}] {title}"]
+    for raw_line in body_lines:
+        for subline in str(raw_line).splitlines() or [""]:
+            lines.append(f"> {subline}" if subline else ">")
+    return "\n".join(lines)
+
+
+def _format_authors(rec: SourceRecord) -> str:
+    if not rec.csl.author:
+        return "Unknown"
+    names: list[str] = []
+    for author in rec.csl.author:
+        if author.family and author.given:
+            names.append(f"{author.family}, {author.given}")
+        elif author.family:
+            names.append(author.family)
+        elif author.literal:
+            names.append(author.literal)
+        elif author.given:
+            names.append(author.given)
+    return "; ".join(names) if names else "Unknown"
+
+
+def _parsed_year(rec: SourceRecord) -> int | None:
+    raw = extract_year(rec)
+    return int(raw) if raw.isdigit() else None
+
+
+def _clean_tags(base_tags: list[str], extra_tags: list[str] | None = None) -> list[str]:
+    out: list[str] = []
+    for raw in [*base_tags, *(extra_tags or [])]:
+        cleaned = re.sub(r"\s+", "-", str(raw).strip().lstrip("#"))
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _source_warning_callouts(rec: SourceRecord) -> list[str]:
+    """Build visible Obsidian ``> [!warning]`` callouts for tier/retraction/VoR caveats."""
+    callouts: list[str] = []
+
+    if (
+        rec.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+        or rec.verification.retraction_status == "retracted"
+        or rec.lifecycle_status == "blocked_retracted"
+    ):
+        reason = rec.verification.retraction_reason or "Retraction notice recorded."
+        body = [
+            f"This source is flagged **RETRACTED_BLOCKED** (`retraction_status: "
+            f"{rec.verification.retraction_status}`).",
+            f"Reason: {reason}",
+        ]
+        if rec.verification.allow_retracted_as_subject:
+            body.append(
+                "Exception active: `allow_retracted_as_subject=true` (meta-research subject only)."
+            )
+        else:
+            body.append("Do NOT cite or use this source to support claims or synthesis.")
+        callouts.append(_callout("warning", "RETRACTED_BLOCKED — Do Not Cite", body))
+    elif rec.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED:
+        callouts.append(
+            _callout(
+                "warning",
+                "UNVERIFIED_BLOCKED — Pending Layer A Verification",
+                [
+                    f"Verification status is `{rec.verification.status.value}` "
+                    f"(`retraction_status: {rec.verification.retraction_status}`).",
+                    "Run `ri verify catalog` before citing this source.",
+                ],
+            )
+        )
+    elif rec.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY:
+        callouts.append(
+            _callout(
+                "warning",
+                "L2_ABSTRACT_ONLY — Abstract Only (Full Text Not Read)",
+                [
+                    "Only the abstract has been inspected (`full_text_read: false`).",
+                    "Do not assert detailed methodological, sample, or subgroup claims without "
+                    "ingesting the full text.",
+                ],
+            )
+        )
+    elif rec.evidence_tier == EvidenceTier.L3_METADATA_CITED:
+        att = rec.user_attestation
+        att_line = (
+            f"Attestation: `{att.reason}` by `{att.attested_by}`"
+            + (f" — {att.notes}" if att.notes else "")
+            if att is not None
+            else "Missing `user_attestation` — add human attestation before submission."
+        )
+        callouts.append(
+            _callout(
+                "warning",
+                "L3_METADATA_CITED — Metadata Only (Full Text Not Ingested)",
+                [
+                    "Full text was not parsed (`full_text_read: false`, `span_verified: false`).",
+                    att_line,
+                ],
+            )
+        )
+
+    if rec.verification.retraction_status == "expression_of_concern":
+        callouts.append(
+            _callout(
+                "warning",
+                "Expression of Concern",
+                [
+                    rec.verification.retraction_reason
+                    or "An expression of concern has been issued for this work.",
+                ],
+            )
+        )
+
+    if rec.verification.vor_status == "superseded_by_vor" and rec.verification.superseded_by_doi:
+        callouts.append(
+            _callout(
+                "warning",
+                "Preprint Superseded by Version of Record (VoR)",
+                [
+                    f"Prefer the peer-reviewed Version of Record DOI: "
+                    f"`{rec.verification.superseded_by_doi}`."
+                ],
+            )
+        )
+
+    return callouts
+
+
+def _render_source_note(
+    rec: SourceRecord,
+    linked_evidence: list[EvidenceUnit],
+    linked_claims: list[ClaimRecord],
+) -> tuple[str, int]:
+    doi = normalize_doi(rec.identifiers.doi or rec.csl.DOI)
+    year = _parsed_year(rec)
+    frontmatter: dict[str, Any] = {
+        "source_id": rec.source_id,
+        "citekey": rec.citekey,
+        "title": rec.csl.title,
+        "doi": doi,
+        "year": year,
+        "evidence_tier": rec.evidence_tier.value,
+        "verification_status": rec.verification.status.value,
+        "retraction_status": rec.verification.retraction_status,
+        "lifecycle_status": rec.lifecycle_status,
+        "tags": _clean_tags(
+            ["research-intel/source", f"tier/{rec.evidence_tier.value}"],
+            rec.tags,
+        ),
+    }
+    if rec.identifiers.zotero_item_key:
+        frontmatter["zotero_item_key"] = rec.identifiers.zotero_item_key
+
+    parts: list[str] = [
+        _render_frontmatter(frontmatter),
+        f"# {rec.csl.title}",
+        "",
+        f"- **Citekey:** `@{rec.citekey}`",
+        f"- **Source ID:** `{rec.source_id}`",
+        f"- **Authors:** {_format_authors(rec)}",
+        f"- **Year:** {year if year is not None else 'n.d.'}",
+        f"- **Venue:** {rec.csl.container_title or 'N/A'}",
+        f"- **DOI:** `{doi}`" if doi else "- **DOI:** N/A",
+        f"- **Evidence Tier:** `{rec.evidence_tier.value}`",
+        f"- **Verification:** `{rec.verification.status.value}` "
+        f"(retraction: `{rec.verification.retraction_status}`)",
+    ]
+    if rec.identifiers.zotero_item_key:
+        zkey = rec.identifiers.zotero_item_key
+        parts.append(f"- **Zotero:** [Open in Zotero](zotero://select/library/items/{zkey})")
+    parts.append("")
+
+    warning_blocks = _source_warning_callouts(rec)
+    for block in warning_blocks:
+        parts.append(block)
+        parts.append("")
+
+    if rec.csl.abstract and rec.csl.abstract.strip():
+        parts.append("## Abstract")
+        parts.append("")
+        parts.append(_callout("quote", "Abstract", [rec.csl.abstract.strip()]))
+        parts.append("")
+
+    parts.append("## Linked Evidence")
+    parts.append("")
+    if linked_evidence:
+        for ev in linked_evidence:
+            loc = f"p. {ev.anchor.page_no}" if ev.anchor.page_no else ev.anchor.anchor_status
+            parts.append(
+                f"- {_wikilink(ev.evidence_id)} (`{ev.evidence_tier.value}`, `{ev.kind}`, {loc})"
+            )
+            parts.append(
+                _callout(
+                    "quote",
+                    f"{ev.evidence_id} ({ev.evidence_tier.value})",
+                    [ev.verbatim_quote],
+                )
+            )
+            parts.append("")
+    else:
+        parts.append("_No evidence units linked to this source yet._")
+        parts.append("")
+
+    parts.append("## Linked Claims")
+    parts.append("")
+    if linked_claims:
+        for claim in linked_claims:
+            parts.append(
+                f"- {_wikilink(claim.claim_id)} (`{claim.modality}`, "
+                f"`{claim.entailment.status.value}`): {claim.statement}"
+            )
+    else:
+        parts.append("_No claims linked to this source yet._")
+    parts.append("")
+
+    return "\n".join(parts), len(warning_blocks)
+
+
+def _render_evidence_note(
+    ev: EvidenceUnit,
+    source: SourceRecord | None,
+    linked_claims: list[ClaimRecord],
+) -> tuple[str, int]:
+    citekey = source.citekey if source is not None else ev.source_id
+    doi = normalize_doi(source.identifiers.doi or source.csl.DOI) if source is not None else None
+    year = _parsed_year(source) if source is not None else None
+    retraction_status = source.verification.retraction_status if source is not None else "unchecked"
+
+    frontmatter: dict[str, Any] = {
+        "evidence_id": ev.evidence_id,
+        "source_id": ev.source_id,
+        "citekey": citekey,
+        "doi": doi,
+        "year": year,
+        "evidence_tier": ev.evidence_tier.value,
+        "retraction_status": retraction_status,
+        "kind": ev.kind,
+        "anchor_status": ev.anchor.anchor_status,
+        "anchor_verified": ev.anchor_verified,
+        "data_origin": ev.data_origin,
+        "tags": _clean_tags(
+            [
+                "research-intel/evidence",
+                f"tier/{ev.evidence_tier.value}",
+                f"kind/{ev.kind}",
+            ]
+        ),
+    }
+
+    parts: list[str] = [
+        _render_frontmatter(frontmatter),
+        f"# Evidence `{ev.evidence_id}`",
+        "",
+        f"- **Source:** {_wikilink(citekey)} (`@{citekey}`, `{ev.source_id}`)",
+        f"- **Evidence Tier:** `{ev.evidence_tier.value}`",
+        f"- **Kind:** `{ev.kind}`",
+        f"- **Anchor:** `{ev.anchor.parser_engine}` / `{ev.anchor.anchor_status}` "
+        f"(verified: `{ev.anchor_verified}`)",
+    ]
+    if ev.anchor.page_no is not None:
+        parts.append(f"- **Page:** {ev.anchor.page_no}")
+    if ev.anchor.section_path:
+        parts.append(f"- **Section:** `{ev.anchor.section_path}`")
+    parts.append("")
+
+    warning_count = 0
+    if source is not None and (
+        source.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+        or source.verification.retraction_status == "retracted"
+    ):
+        parts.append(
+            _callout(
+                "warning",
+                "RETRACTED_BLOCKED Source",
+                [f"Parent source {_wikilink(citekey)} is retracted and blocked from synthesis."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+    elif ev.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY:
+        parts.append(
+            _callout(
+                "warning",
+                "L2_ABSTRACT_ONLY Evidence",
+                ["Extracted from abstract only (`full_text_read: false`)."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+    elif ev.evidence_tier == EvidenceTier.L3_METADATA_CITED:
+        parts.append(
+            _callout(
+                "warning",
+                "L3_METADATA_CITED Evidence",
+                ["Metadata-only attestation (`full_text_read: false`, `span_verified: false`)."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+
+    if ev.data_origin == "synthetic_demo":
+        parts.append(
+            _callout(
+                "warning",
+                "SYNTHETIC_DEMO Data",
+                ["This unit contains synthetic demonstration data; do not report as real results."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+
+    quote_title = f"Verbatim Quote ({ev.evidence_tier.value})"
+    if ev.anchor.page_no is not None:
+        quote_title += f" — p. {ev.anchor.page_no}"
+    parts.append(_callout("quote", quote_title, [ev.verbatim_quote]))
+    parts.append("")
+
+    if ev.surrounding_context:
+        parts.append("## Surrounding Context")
+        parts.append("")
+        parts.append(ev.surrounding_context)
+        parts.append("")
+
+    if ev.structured_values:
+        parts.append("## Structured Values")
+        parts.append("")
+        for k, v in sorted(ev.structured_values.items()):
+            parts.append(f"- **{k}:** `{v}`")
+        parts.append("")
+
+    parts.append("## Linked Claims")
+    parts.append("")
+    if linked_claims:
+        for claim in linked_claims:
+            parts.append(f"- {_wikilink(claim.claim_id)}: {claim.statement}")
+    else:
+        parts.append("_No claims reference this evidence unit yet._")
+    parts.append("")
+
+    return "\n".join(parts), warning_count
+
+
+def _render_claim_note(
+    claim: ClaimRecord,
+    evidence_by_id: dict[str, EvidenceUnit],
+    sources_by_id: dict[str, SourceRecord],
+) -> tuple[str, int]:
+    linked_sources: list[SourceRecord] = []
+    seen_sids: set[str] = set()
+    for link in claim.evidence_links:
+        ev = evidence_by_id.get(link.evidence_id)
+        if ev is not None:
+            src = sources_by_id.get(ev.source_id)
+            if src is not None and src.source_id not in seen_sids:
+                seen_sids.add(src.source_id)
+                linked_sources.append(src)
+
+    primary = linked_sources[0] if linked_sources else None
+    citekeys = [s.citekey for s in linked_sources]
+    retraction_status = "clean"
+    if any(
+        s.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+        or s.verification.retraction_status == "retracted"
+        for s in linked_sources
+    ):
+        retraction_status = "retracted"
+    elif any(s.verification.retraction_status == "expression_of_concern" for s in linked_sources):
+        retraction_status = "expression_of_concern"
+    elif not linked_sources or any(
+        s.verification.retraction_status == "unchecked" for s in linked_sources
+    ):
+        retraction_status = "unchecked"
+
+    frontmatter: dict[str, Any] = {
+        "claim_id": claim.claim_id,
+        "citekey": primary.citekey if primary is not None else None,
+        "citekeys": citekeys,
+        "doi": normalize_doi(primary.identifiers.doi or primary.csl.DOI)
+        if primary is not None
+        else None,
+        "year": _parsed_year(primary) if primary is not None else None,
+        "evidence_tier": claim.strongest_evidence_tier.value,
+        "retraction_status": retraction_status,
+        "modality": claim.modality,
+        "entailment_status": claim.entailment.status.value,
+        "tags": _clean_tags(
+            [
+                "research-intel/claim",
+                f"tier/{claim.strongest_evidence_tier.value}",
+                f"modality/{claim.modality}",
+            ]
+        ),
+    }
+
+    parts: list[str] = [
+        _render_frontmatter(frontmatter),
+        f"# Claim `{claim.claim_id}`",
+        "",
+        "## Statement",
+        "",
+        claim.statement,
+        "",
+        f"- **Modality:** `{claim.modality}`",
+        f"- **Strongest Evidence Tier:** `{claim.strongest_evidence_tier.value}`",
+        f"- **Entailment Status:** `{claim.entailment.status.value}`",
+    ]
+    if citekeys:
+        links_str = ", ".join(_wikilink(ck) for ck in citekeys)
+        parts.append(f"- **Linked Sources:** {links_str}")
+    parts.append("")
+
+    warning_count = 0
+    if retraction_status == "retracted":
+        parts.append(
+            _callout(
+                "warning",
+                "RETRACTED_BLOCKED Dependency",
+                ["One or more sources backing this claim are marked RETRACTED_BLOCKED."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+
+    if claim.strongest_evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY:
+        parts.append(
+            _callout(
+                "warning",
+                "L2_ABSTRACT_ONLY Claim",
+                [
+                    "Claim rests only on abstract-level evidence; verify full text before "
+                    "finalizing."
+                ],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+    elif claim.strongest_evidence_tier == EvidenceTier.L3_METADATA_CITED:
+        parts.append(
+            _callout(
+                "warning",
+                "L3_METADATA_CITED Claim",
+                ["Claim rests only on metadata-level human attestation (`full_text_read: false`)."],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+
+    if claim.entailment.status in _BLOCKING_ENTAILMENT or claim.entailment.overreach_flags:
+        flags = ", ".join(claim.entailment.overreach_flags) or "none"
+        parts.append(
+            _callout(
+                "warning",
+                f"Entailment Audit Flag (`{claim.entailment.status.value}`)",
+                [
+                    f"Overreach flags: `{flags}`.",
+                    claim.entailment.rationale or "Revision required before submission.",
+                ],
+            )
+        )
+        parts.append("")
+        warning_count += 1
+
+    if claim.scope_caveats:
+        parts.append("## Scope Caveats")
+        parts.append("")
+        for caveat in claim.scope_caveats:
+            parts.append(f"- {caveat}")
+        parts.append("")
+
+    parts.append("## Linked Evidence")
+    parts.append("")
+    for link in claim.evidence_links:
+        ev = evidence_by_id.get(link.evidence_id)
+        if ev is not None:
+            src = sources_by_id.get(ev.source_id)
+            ck_ref = f" ({_wikilink(src.citekey)})" if src is not None else ""
+            parts.append(
+                f"- `{link.relation}` -> {_wikilink(ev.evidence_id)}{ck_ref} "
+                f"[`{ev.evidence_tier.value}`]"
+            )
+            parts.append(_callout("quote", ev.evidence_id, [ev.verbatim_quote]))
+            parts.append("")
+        else:
+            parts.append(f"- `{link.relation}` -> {_wikilink(link.evidence_id)} _(missing unit)_")
+            parts.append("")
+
+    return "\n".join(parts), warning_count
+
+
+def _export_synthesis_file(
+    src_path: Path,
+    rel_path: Path,
+    dest_root: Path,
+    sources_by_citekey: dict[str, SourceRecord],
+) -> tuple[Path, int]:
+    """Export a ``knowledge/synthesis/*.md`` note with frontmatter & source wikilinks."""
+    raw = read_text_utf8(src_path)
+    out_path = resolve_safe_path(dest_root, rel_path)
+
+    referenced: list[SourceRecord] = []
+    seen_keys: set[str] = set()
+    for match in _PANDOC_CITEKEY_RE.finditer(raw):
+        ck = match.group(1)
+        rec = sources_by_citekey.get(ck)
+        if rec is not None and rec.citekey not in seen_keys:
+            seen_keys.add(rec.citekey)
+            referenced.append(rec)
+    for match in _WIKILINK_RE.finditer(raw):
+        target = match.group(1).strip()
+        rec = sources_by_citekey.get(target)
+        if rec is not None and rec.citekey not in seen_keys:
+            seen_keys.add(rec.citekey)
+            referenced.append(rec)
+
+    content = raw
+    if not _FRONTMATTER_RE.match(content):
+        fm: dict[str, Any] = {
+            "citekey": referenced[0].citekey if referenced else None,
+            "doi": normalize_doi(referenced[0].identifiers.doi or referenced[0].csl.DOI)
+            if referenced
+            else None,
+            "year": _parsed_year(referenced[0]) if referenced else None,
+            "evidence_tier": referenced[0].evidence_tier.value if referenced else None,
+            "retraction_status": referenced[0].verification.retraction_status
+            if referenced
+            else "unchecked",
+            "tags": ["research-intel/synthesis"],
+        }
+        content = _render_frontmatter(fm) + "\n" + content
+
+    warning_count = 0
+    if referenced:
+        footer: list[str] = ["", "## Referenced Sources", ""]
+        for rec in referenced:
+            footer.append(
+                f"- {_wikilink(rec.citekey)} — {rec.csl.title} "
+                f"(`{rec.evidence_tier.value}`, `{rec.verification.retraction_status}`)"
+            )
+            if (
+                rec.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+                or rec.verification.retraction_status == "retracted"
+            ):
+                footer.append(
+                    _callout(
+                        "warning",
+                        f"RETRACTED_BLOCKED Reference: {rec.citekey}",
+                        [f"Remove or quarantine retracted source {_wikilink(rec.citekey)}."],
+                    )
+                )
+                warning_count += 1
+            elif rec.evidence_tier in (
+                EvidenceTier.L2_ABSTRACT_ONLY,
+                EvidenceTier.L3_METADATA_CITED,
+            ):
+                warning_count += 1
+        content = content.rstrip("\n") + "\n" + "\n".join(footer) + "\n"
+
+    write_text_utf8(out_path, content)
+    return out_path, warning_count
+
+
+def export_obsidian_vault(
+    ws: Workspace,
+    out_dir: Path | str,
+) -> ObsidianExportResult:
+    """Export workspace catalog, evidence, claims, and synthesis into an Obsidian vault."""
+    target_dir = Path(out_dir).resolve()
+    sources_dir = target_dir / "sources"
+    evidence_dir = target_dir / "evidence"
+    claims_dir = target_dir / "claims"
+    synthesis_out_dir = target_dir / "synthesis"
+    for directory in (target_dir, sources_dir, evidence_dir, claims_dir, synthesis_out_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    cfg = ws.load_config()
+    catalog = ws.load_catalog()
+    evidence_list = load_evidence(ws)
+    claims_list = load_claims(ws)
+
+    sorted_sources = sorted(catalog.sources, key=sort_key)
+    sources_by_id = {s.source_id: s for s in sorted_sources}
+    sources_by_citekey = {s.citekey: s for s in sorted_sources}
+    evidence_by_id = {ev.evidence_id: ev for ev in evidence_list}
+
+    evidence_by_source: dict[str, list[EvidenceUnit]] = defaultdict(list)
+    for ev in evidence_list:
+        evidence_by_source[ev.source_id].append(ev)
+
+    claims_by_evidence: dict[str, list[ClaimRecord]] = defaultdict(list)
+    claims_by_source: dict[str, list[ClaimRecord]] = defaultdict(list)
+    for claim in claims_list:
+        seen_src: set[str] = set()
+        for link in claim.evidence_links:
+            claims_by_evidence[link.evidence_id].append(claim)
+            ev = evidence_by_id.get(link.evidence_id)
+            if ev is not None and ev.source_id not in seen_src:
+                seen_src.add(ev.source_id)
+                claims_by_source[ev.source_id].append(claim)
+
+    files_written: list[Path] = []
+    warnings: list[CliMessage] = []
+    flagged_warnings = 0
+
+    for rec in sorted_sources:
+        note_text, warn_cnt = _render_source_note(
+            rec,
+            evidence_by_source.get(rec.source_id, []),
+            claims_by_source.get(rec.source_id, []),
+        )
+        flagged_warnings += warn_cnt
+        note_path = resolve_safe_path(sources_dir, f"{_safe_note_stem(rec.citekey)}.md")
+        write_text_utf8(note_path, note_text)
+        files_written.append(note_path)
+
+    for ev in evidence_list:
+        note_text, warn_cnt = _render_evidence_note(
+            ev,
+            sources_by_id.get(ev.source_id),
+            claims_by_evidence.get(ev.evidence_id, []),
+        )
+        flagged_warnings += warn_cnt
+        note_path = resolve_safe_path(evidence_dir, f"{_safe_note_stem(ev.evidence_id)}.md")
+        write_text_utf8(note_path, note_text)
+        files_written.append(note_path)
+
+    for claim in claims_list:
+        note_text, warn_cnt = _render_claim_note(claim, evidence_by_id, sources_by_id)
+        flagged_warnings += warn_cnt
+        note_path = resolve_safe_path(claims_dir, f"{_safe_note_stem(claim.claim_id)}.md")
+        write_text_utf8(note_path, note_text)
+        files_written.append(note_path)
+
+    synthesis_exported = 0
+    synthesis_rel_names: list[str] = []
+    if ws.synthesis_dir.is_dir():
+        for md_file in sorted(ws.synthesis_dir.rglob("*.md")):
+            if not md_file.is_file():
+                continue
+            rel = md_file.relative_to(ws.synthesis_dir)
+            written, warn_cnt = _export_synthesis_file(
+                md_file,
+                rel,
+                synthesis_out_dir,
+                sources_by_citekey,
+            )
+            flagged_warnings += warn_cnt
+            files_written.append(written)
+            synthesis_exported += 1
+            synthesis_rel_names.append(rel.with_suffix("").as_posix())
+
+    retracted_sources = [
+        s
+        for s in sorted_sources
+        if s.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+        or s.verification.retraction_status == "retracted"
+    ]
+    if retracted_sources:
+        warnings.append(
+            CliMessage(
+                code="RETRACTED_SOURCES_FLAGGED",
+                message=(
+                    f"{len(retracted_sources)} retracted source(s) exported with visible "
+                    "RETRACTED_BLOCKED warning callouts."
+                ),
+            )
+        )
+
+    # Render vault Index.md MOC
+    index_fm: dict[str, Any] = {
+        "workspace_id": cfg.workspace_id,
+        "title": cfg.title,
+        "locale": cfg.locale,
+        "generated_at": utc_now_iso(),
+        "tags": ["research-intel/index"],
+    }
+    index_lines: list[str] = [
+        _render_frontmatter(index_fm),
+        f"# {cfg.title} — Research Vault",
+        "",
+        f"- **Workspace:** `{cfg.workspace_id}` (`{cfg.locale}`)",
+        f"- **Sources:** {len(sorted_sources)}",
+        f"- **Evidence Units:** {len(evidence_list)}",
+        f"- **Claims:** {len(claims_list)}",
+        f"- **Synthesis Notes:** {synthesis_exported}",
+        "",
+    ]
+    if retracted_sources:
+        index_lines.append(
+            _callout(
+                "warning",
+                "Blocked / Retracted Sources Present",
+                [
+                    "The following sources are flagged **RETRACTED_BLOCKED** — do not cite:",
+                    *[f"- {_wikilink(s.citekey)} (`{s.source_id}`)" for s in retracted_sources],
+                ],
+            )
+        )
+        index_lines.append("")
+
+    index_lines.extend(["## Sources", ""])
+    if sorted_sources:
+        for s in sorted_sources:
+            index_lines.append(
+                f"- {_wikilink(s.citekey)} — {s.csl.title} "
+                f"(`{s.evidence_tier.value}`, `{s.verification.retraction_status}`)"
+            )
+    else:
+        index_lines.append("_No sources in catalog._")
+    index_lines.extend(["", "## Claims", ""])
+    if claims_list:
+        for c in claims_list:
+            index_lines.append(
+                f"- {_wikilink(c.claim_id)} (`{c.strongest_evidence_tier.value}`): {c.statement}"
+            )
+    else:
+        index_lines.append("_No claims recorded._")
+    index_lines.extend(["", "## Synthesis", ""])
+    if synthesis_rel_names:
+        for name in synthesis_rel_names:
+            index_lines.append(f"- [[synthesis/{name}|{name}]]")
+    else:
+        index_lines.append("_No synthesis notes found._")
+    index_lines.append("")
+
+    index_path = resolve_safe_path(target_dir, "Index.md")
+    write_text_utf8(index_path, "\n".join(index_lines))
+    files_written.append(index_path)
+
+    # Compute deterministic vault manifest hash for provenance
+    hasher = hashlib.sha256()
+    for fpath in sorted(files_written, key=lambda p: p.relative_to(target_dir).as_posix()):
+        rel_posix = fpath.relative_to(target_dir).as_posix()
+        hasher.update(rel_posix.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(fpath.read_bytes())
+        hasher.update(b"\n")
+    vault_digest = hasher.hexdigest()
+
+    used_ids = [
+        *[s.source_id for s in sorted_sources],
+        *[e.evidence_id for e in evidence_list],
+        *[c.claim_id for c in claims_list],
+    ]
+    safe_note = redact_secrets(
+        f"Exported Obsidian vault to {target_dir.name} "
+        f"(sources={len(sorted_sources)}, evidence={len(evidence_list)}, "
+        f"claims={len(claims_list)}, synthesis={synthesis_exported})."
+    )[:480]
+    prov = record_event(
+        ws,
+        activity_type="export_artifact",
+        tool_name="ri interop obsidian-export",
+        used_entity_ids=used_ids[:100],
+        output_sha256=vault_digest,
+        llm_involved=False,
+        disclosure_category="none",
+        human_verified=False,
+        summary_note=safe_note,
+    )
+
+    return ObsidianExportResult(
+        out_dir=target_dir,
+        sources_exported=len(sorted_sources),
+        evidence_exported=len(evidence_list),
+        claims_exported=len(claims_list),
+        synthesis_exported=synthesis_exported,
+        flagged_warnings_count=flagged_warnings,
+        files_written=[str(p) for p in files_written],
+        warnings=warnings,
+        provenance_event_id=prov.prov_id,
+    )

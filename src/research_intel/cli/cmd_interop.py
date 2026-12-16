@@ -1,0 +1,550 @@
+"""CLI commands for researcher tool interoperability: ``ri interop ...``."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+from research_intel.cli.app import GLOBAL_PARENT_PARSER
+from research_intel.core.cli_envelope import emit_result
+from research_intel.core.security import redact_secrets
+from research_intel.core.workspace import Workspace
+from research_intel.interop.obsidian import export_obsidian_vault
+from research_intel.interop.pandoc import (
+    SUPPORTED_CSL_STYLES,
+    SUPPORTED_OUTPUT_FORMATS,
+    export_pandoc_bundle,
+    run_pandoc_if_available,
+)
+from research_intel.interop.zotero import (
+    DEFAULT_ZOTERO_BASE_URL,
+    ZoteroSecurityError,
+    import_better_bibtex_csl,
+    pull_from_zotero,
+    push_to_zotero,
+)
+from research_intel.schemas.common import CliMessage, ExitCode, Locale
+
+
+def _open_workspace_or_emit(
+    args: argparse.Namespace,
+    command: str,
+) -> tuple[
+    Workspace | None,
+    str | None,
+    Locale | None,
+    dict[str, str] | None,
+    int | None,
+]:
+    as_json = bool(getattr(args, "json", False))
+    try:
+        ws = Workspace.open(getattr(args, "workspace", None))
+    except FileNotFoundError as exc:
+        code = emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="WORKSPACE_NOT_FOUND",
+                    message=str(exc),
+                    remediation="Run 'ri init' or pass '--workspace <dir>'.",
+                )
+            ],
+        )
+        return None, None, None, None, code
+
+    ws_id: str | None = None
+    locale: Locale | None = None
+    gates: dict[str, str] | None = None
+    try:
+        cfg = ws.load_config()
+        ws_id = cfg.workspace_id
+        locale = cfg.locale
+    except (FileNotFoundError, ValueError):
+        pass
+    try:
+        gates = ws.load_state().capability_gates.as_status_dict()
+    except (FileNotFoundError, ValueError):
+        pass
+    return ws, ws_id, locale, gates, None
+
+
+def handle_interop_root(args: argparse.Namespace) -> int:
+    return emit_result(
+        "ri interop",
+        ok=False,
+        exit_code=ExitCode.USAGE_ERROR,
+        as_json=bool(getattr(args, "json", False)),
+        errors=[
+            CliMessage(
+                code="MISSING_SUBCOMMAND",
+                message=(
+                    "Specify an interop subcommand: 'zotero-pull', 'zotero-push', "
+                    "'bbt-import', 'obsidian-export', or 'pandoc-bundle'."
+                ),
+                remediation="Run 'ri interop --help' to view available subcommands.",
+            )
+        ],
+    )
+
+
+def handle_zotero_pull(args: argparse.Namespace) -> int:
+    cmd = "ri interop zotero-pull"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    try:
+        res = pull_from_zotero(
+            ws,
+            base_url=args.base_url,
+            collection_key=args.collection,
+            save=bool(args.save),
+            attested_by=args.attested_by,
+        )
+    except ZoteroSecurityError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="SSRF_HOST_REJECTED",
+                    message=redact_secrets(str(exc)),
+                    remediation=(
+                        "Use a local loopback Zotero endpoint such as "
+                        f"'{DEFAULT_ZOTERO_BASE_URL}'."
+                    ),
+                )
+            ],
+        )
+    except ValueError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[CliMessage(code="INVALID_ZOTERO_ARGS", message=redact_secrets(str(exc)))],
+        )
+
+    return emit_result(
+        cmd,
+        ok=res.ok,
+        exit_code=res.exit_code,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=res.warnings,
+        errors=res.errors,
+        provenance_event_id=res.provenance_event_id,
+        data={
+            "endpoint": res.endpoint,
+            "status_code": res.status_code,
+            "count": len(res.records),
+            "new_count": res.new_count,
+            "saved_count": res.saved_count,
+            "duplicates_skipped": res.duplicates_skipped,
+            "skipped_items": res.skipped_items,
+            "records": [r.model_dump(mode="json", by_alias=True) for r in res.records],
+        },
+    )
+
+
+def handle_zotero_push(args: argparse.Namespace) -> int:
+    cmd = "ri interop zotero-push"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    try:
+        res = push_to_zotero(
+            ws,
+            base_url=args.base_url,
+            confirm_write=bool(args.confirm_write),
+            include_blocked=bool(args.include_blocked),
+        )
+    except ZoteroSecurityError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="SSRF_HOST_REJECTED",
+                    message=redact_secrets(str(exc)),
+                    remediation=(
+                        "Use a local loopback Zotero endpoint such as "
+                        f"'{DEFAULT_ZOTERO_BASE_URL}'."
+                    ),
+                )
+            ],
+        )
+
+    return emit_result(
+        cmd,
+        ok=res.ok,
+        exit_code=res.exit_code,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=res.warnings,
+        errors=res.errors,
+        provenance_event_id=res.provenance_event_id,
+        data={
+            "endpoint": res.endpoint,
+            "status_code": res.status_code,
+            "pushed_count": res.pushed_count,
+            "skipped_blocked_count": res.skipped_blocked_count,
+            "failed_count": res.failed_count,
+            "pushed_source_ids": res.pushed_source_ids,
+        },
+    )
+
+
+def handle_bbt_import(args: argparse.Namespace) -> int:
+    cmd = "ri interop bbt-import"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    if not args.input:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="MISSING_INPUT",
+                    message="Specify --input <file.json> (Better BibTeX CSL-JSON export).",
+                )
+            ],
+        )
+
+    res = import_better_bibtex_csl(
+        ws,
+        args.input,
+        save=bool(args.save),
+        attested_by=args.attested_by,
+    )
+    return emit_result(
+        cmd,
+        ok=res.ok,
+        exit_code=res.exit_code,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=res.warnings,
+        errors=res.errors,
+        provenance_event_id=res.provenance_event_id,
+        data={
+            "input_path": res.input_path,
+            "count": len(res.records),
+            "new_count": res.new_count,
+            "saved_count": res.saved_count,
+            "duplicates_skipped": res.duplicates_skipped,
+            "skipped_items": res.skipped_items,
+            "records": [r.model_dump(mode="json", by_alias=True) for r in res.records],
+        },
+    )
+
+
+def handle_obsidian_export(args: argparse.Namespace) -> int:
+    cmd = "ri interop obsidian-export"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    if not args.out:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="MISSING_OUTPUT_DIR",
+                    message="Specify --out <dir> for Obsidian vault export.",
+                )
+            ],
+        )
+
+    res = export_obsidian_vault(ws, args.out)
+    return emit_result(
+        cmd,
+        ok=True,
+        exit_code=ExitCode.OK,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=res.warnings,
+        provenance_event_id=res.provenance_event_id,
+        data={
+            "out_dir": str(res.out_dir),
+            "sources_exported": res.sources_exported,
+            "evidence_exported": res.evidence_exported,
+            "claims_exported": res.claims_exported,
+            "synthesis_exported": res.synthesis_exported,
+            "flagged_warnings_count": res.flagged_warnings_count,
+            "files_written_count": len(res.files_written),
+            "files_written": res.files_written,
+        },
+    )
+
+
+def handle_pandoc_bundle(args: argparse.Namespace) -> int:
+    cmd = "ri interop pandoc-bundle"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    if not args.out:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="MISSING_OUTPUT_DIR",
+                    message="Specify --out <dir> for the Pandoc --citeproc bundle.",
+                )
+            ],
+        )
+
+    try:
+        bundle = export_pandoc_bundle(
+            ws,
+            args.md,
+            args.out,
+            csl_style=args.style,
+            output_format=args.format,
+            csl_file=args.csl,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[CliMessage(code="PANDOC_BUNDLE_ERROR", message=redact_secrets(str(exc)))],
+        )
+
+    exec_res = run_pandoc_if_available(bundle, execute=bool(args.execute))
+    all_warnings = [*bundle.warnings, *exec_res.warnings]
+    all_errors = list(exec_res.errors)
+    ok = exec_res.ok
+    exit_code = ExitCode.OK if ok else ExitCode.ERROR
+
+    data: dict[str, Any] = {
+        "out_dir": str(bundle.out_dir),
+        "source_markdown": str(bundle.source_markdown),
+        "normalized_markdown": str(bundle.normalized_markdown),
+        "bibliography_path": str(bundle.bibliography_path),
+        "manifest_path": str(bundle.manifest_path),
+        "output_path": str(bundle.output_path),
+        "csl_style": bundle.csl_style,
+        "output_format": bundle.output_format,
+        "bibliography_entries_count": bundle.bibliography_entries_count,
+        "excluded_blocked_count": bundle.excluded_blocked_count,
+        "normalized_citations_count": bundle.normalized_citations_count,
+        "cited_citekeys": bundle.cited_citekeys,
+        "blocked_citekeys": bundle.blocked_citekeys,
+        "unknown_citekeys": bundle.unknown_citekeys,
+        "command": bundle.command,
+        "command_str": bundle.command_str,
+        "executed": exec_res.executed,
+        "pandoc_available": exec_res.available,
+        "pandoc_returncode": exec_res.returncode,
+        "rendered_output_path": str(exec_res.output_path) if exec_res.output_path else None,
+    }
+
+    return emit_result(
+        cmd,
+        ok=ok,
+        exit_code=exit_code,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=all_warnings,
+        errors=all_errors,
+        provenance_event_id=bundle.provenance_event_id,
+        data=data,
+    )
+
+
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Register ``ri interop ...`` commands."""
+    p_interop = subparsers.add_parser(
+        "interop",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Researcher tool interoperability: Zotero Local API, Better BibTeX, "
+            "Obsidian vault, and Pandoc --citeproc."
+        ),
+    )
+    p_interop.set_defaults(handler=handle_interop_root)
+    sub = p_interop.add_subparsers(
+        dest="interop_action",
+        metavar="<zotero-pull|zotero-push|bbt-import|obsidian-export|pandoc-bundle>",
+    )
+
+    p_pull = sub.add_parser(
+        "zotero-pull",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Pull items from Zotero 7-9+ localhost read-only API into honest SourceRecords.",
+    )
+    p_pull.add_argument(
+        "--base-url",
+        default=DEFAULT_ZOTERO_BASE_URL,
+        metavar="URL",
+        help=f"Loopback Zotero local API URL (default: {DEFAULT_ZOTERO_BASE_URL}).",
+    )
+    p_pull.add_argument(
+        "--collection",
+        default=None,
+        metavar="KEY",
+        help="Optional Zotero collection key to pull.",
+    )
+    p_pull.add_argument(
+        "--save",
+        action="store_true",
+        help="Persist deduplicated items into sources/catalog.json.",
+    )
+    p_pull.add_argument(
+        "--attested-by",
+        default="researcher",
+        help="Human attester label for metadata-only L3 items (default: researcher).",
+    )
+    p_pull.set_defaults(handler=handle_zotero_pull)
+
+    p_push = sub.add_parser(
+        "zotero-push",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Push verified catalog sources to Zotero 10+ local write API (fail-closed).",
+    )
+    p_push.add_argument(
+        "--base-url",
+        default=DEFAULT_ZOTERO_BASE_URL,
+        metavar="URL",
+        help=f"Loopback Zotero local API URL (default: {DEFAULT_ZOTERO_BASE_URL}).",
+    )
+    p_push.add_argument(
+        "--confirm-write",
+        action="store_true",
+        help="Explicitly authorize writing to the local Zotero library (required).",
+    )
+    p_push.add_argument(
+        "--include-blocked",
+        action="store_true",
+        help="Include blocked/unverified sources when pushing (default: skip blocked).",
+    )
+    p_push.set_defaults(handler=handle_zotero_push)
+
+    p_bbt = sub.add_parser(
+        "bbt-import",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Import Better BibTeX pull-exported CSL-JSON file offline.",
+    )
+    p_bbt.add_argument(
+        "--input",
+        default=None,
+        metavar="FILE",
+        help="Path to Better BibTeX CSL-JSON file (.json).",
+    )
+    p_bbt.add_argument(
+        "--save",
+        action="store_true",
+        help="Persist deduplicated items into sources/catalog.json.",
+    )
+    p_bbt.add_argument(
+        "--attested-by",
+        default="researcher",
+        help="Human attester label for metadata-only L3 items (default: researcher).",
+    )
+    p_bbt.set_defaults(handler=handle_bbt_import)
+
+    p_obs = sub.add_parser(
+        "obsidian-export",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Export catalog, evidence, claims, and synthesis into an Obsidian Markdown vault.",
+    )
+    p_obs.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="Target Obsidian vault output directory.",
+    )
+    p_obs.set_defaults(handler=handle_obsidian_export)
+
+    p_pandoc = sub.add_parser(
+        "pandoc-bundle",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Export reproducible Pandoc --citeproc bundle and optionally render.",
+    )
+    p_pandoc.add_argument("md", help="Input Markdown document path.")
+    p_pandoc.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="Output bundle directory.",
+    )
+    p_pandoc.add_argument(
+        "--style",
+        choices=list(SUPPORTED_CSL_STYLES),
+        default="apa",
+        help="CSL citation style identifier (default: apa).",
+    )
+    p_pandoc.add_argument(
+        "--format",
+        choices=list(SUPPORTED_OUTPUT_FORMATS),
+        default="docx",
+        help="Target Pandoc output format (default: docx).",
+    )
+    p_pandoc.add_argument(
+        "--csl",
+        default=None,
+        metavar="FILE",
+        help="Optional explicit local .csl style file path.",
+    )
+    p_pandoc.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute pandoc if installed in PATH (gracefully degrades if absent).",
+    )
+    p_pandoc.set_defaults(handler=handle_pandoc_bundle)

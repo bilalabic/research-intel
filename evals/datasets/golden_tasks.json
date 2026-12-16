@@ -1,0 +1,228 @@
+{
+  "schema_version": "2.0.0",
+  "adr": "ADR-013",
+  "dataset_id": "research-intel-l3-golden-tasks",
+  "description": "Five controlled L3 golden evaluation tasks (GT-01..GT-05) spanning TUBITAK 2209-A, PRISMA literature review, Turkish+English synthesis, IMRaD journal article review, and legacy migration.",
+  "tasks": [
+    {
+      "task_id": "GT-01",
+      "title": "TUBITAK 2209-A Proposal & Zero-Key Multi-Perspective Verification (CG2 + CG5)",
+      "domain_pack": "tubitak-2209a",
+      "locales": ["tr"],
+      "benchmark_lineage": "ADR-013 GT-01 + DeepResearch Bench FACT",
+      "required_skills": [
+        "discover-academic-sources",
+        "verify-academic-sources",
+        "tubitak-2209a-prepare-proposal"
+      ],
+      "required_gates": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG5_PACK_VALIDATED"
+      ],
+      "fixture_profile": "Controlled offline VCR corpus containing 20 verified sources, 3 fabricated DOIs, 2 retracted works, 2 preprint-to-VoR pairs, and 2 paywalled L3 metadata records plus a Turkish TUBITAK 2209-A proposal.",
+      "gold_citations": [
+        "10.1000/gt01-verified-01",
+        "10.1000/gt01-verified-02",
+        "10.1000/gt01-verified-03",
+        "10.1000/gt01-verified-04",
+        "10.1000/gt01-vor-05"
+      ],
+      "blocked_citations": [
+        "10.1000/gt01-fabricated-91",
+        "10.1000/gt01-retracted-92"
+      ],
+      "expected_checks": [
+        "zero_fabricated_dois",
+        "retracted_blocked_at_cg2",
+        "vor_preferred_over_preprint",
+        "tybs_rules_pass_strict",
+        "tubitak_uyz_disclosure_exported"
+      ],
+      "min_quality_score": 85.0,
+      "rubric_weights": {
+        "citation_precision": 0.30,
+        "citation_recall": 0.25,
+        "gate_coverage": 0.25,
+        "check_coverage": 0.15,
+        "skill_coverage": 0.05
+      },
+      "prompt": "Initialize a Turkish TUBITAK 2209-A workspace using offline VCR fixtures, run multi-perspective discovery and CG2 verification (blocking all fabricated and retracted records while preferring VoR over preprints), prepare the TYBS proposal compliant with rules/2209a-2026.json, and export the TUBITAK UYZ disclosure."
+    },
+    {
+      "task_id": "GT-02",
+      "title": "PRISMA 2020 Literature Review & Full-Text RCS Extraction (CG3, LitQA2-Style)",
+      "domain_pack": "literature-review",
+      "locales": ["en", "tr"],
+      "benchmark_lineage": "LAB-Bench LitQA2 (arXiv:2407.10362) + PRISMA 2020",
+      "required_skills": [
+        "discover-academic-sources",
+        "verify-academic-sources",
+        "extract-paper-evidence"
+      ],
+      "required_gates": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG3_EVIDENCE_LINKED"
+      ],
+      "fixture_profile": "PRISMA screening set with full-text PDF fixtures whose sample sizes, table values, and limitation caveats appear only in PDF body/tables (not in abstracts), alongside L2_ABSTRACT_ONLY and L3_METADATA_CITED records.",
+      "gold_citations": [
+        "10.1000/gt02-prisma-fulltext-01",
+        "10.1000/gt02-prisma-fulltext-02",
+        "10.1000/gt02-prisma-fulltext-03",
+        "10.1000/gt02-prisma-abstract-04"
+      ],
+      "blocked_citations": [],
+      "expected_checks": [
+        "prisma_flow_counts_reconciled",
+        "l1_fulltext_span_anchor_verified",
+        "no_fake_l1_on_abstract_only",
+        "limitations_extracted_verbatim"
+      ],
+      "min_quality_score": 85.0,
+      "rubric_weights": {
+        "citation_precision": 0.30,
+        "citation_recall": 0.25,
+        "gate_coverage": 0.25,
+        "check_coverage": 0.15,
+        "skill_coverage": 0.05
+      },
+      "prompt": "Conduct a PRISMA 2020 screening and full-text evidence extraction workflow: reconcile screening counts, extract table and limitation findings exclusively from PDF body spans with anchor_verified=true (L1_FULLTEXT_SPAN), preserve L2_ABSTRACT_ONLY and L3_METADATA_CITED tier labels without inflation, and pass CG3."
+    },
+    {
+      "task_id": "GT-03",
+      "title": "Turkish & English Bilingual Iterative Synthesis with Self-Feedback (CG4)",
+      "domain_pack": "grant-proposal",
+      "locales": ["tr", "en"],
+      "benchmark_lineage": "OpenScholar / ScholarQABench (Nature 2026) + ALCE / VeriScore",
+      "required_skills": [
+        "synthesize-literature-claims",
+        "verify-academic-sources",
+        "write-and-publish-manuscript"
+      ],
+      "required_gates": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG3_EVIDENCE_LINKED",
+        "CG4_CLAIMS_AUDITED"
+      ],
+      "fixture_profile": "Bilingual TR+EN evidence.jsonl corpus requiring cross-theme synthesis, atomic claims.jsonl creation, isolated Layer B entailment verification, and targeted second-round retrieval for an initially unsupported claim.",
+      "gold_citations": [
+        "10.1000/gt03-tr-dergipark-01",
+        "10.1000/gt03-en-openalex-02",
+        "10.1000/gt03-tr-trdizin-03",
+        "10.1000/gt03-en-followup-04"
+      ],
+      "blocked_citations": [],
+      "expected_checks": [
+        "bilingual_tr_en_locale_parity",
+        "isolated_layer_b_entailment_passed",
+        "second_round_retrieval_resolved_gap",
+        "zero_overreach_or_attribution_drift"
+      ],
+      "min_quality_score": 85.0,
+      "rubric_weights": {
+        "citation_precision": 0.30,
+        "citation_recall": 0.25,
+        "gate_coverage": 0.25,
+        "check_coverage": 0.15,
+        "skill_coverage": 0.05
+      },
+      "prompt": "Synthesize thematic findings and research gaps across Turkish and English verified evidence units in both locale=tr and locale=en runs, record atomic claims with isolated Layer B entailment checks, trigger a targeted second-round search for any unsupported claim, and pass CG4 with zero attribution drift."
+    },
+    {
+      "task_id": "GT-04",
+      "title": "IMRaD Journal Article Drafting & Independent Reviewer Defect Audit",
+      "domain_pack": "journal-article",
+      "locales": ["en"],
+      "benchmark_lineage": "DeepResearch Bench RACE + Golden Defective Manuscript Suite",
+      "required_skills": [
+        "analyze-and-visualize-data",
+        "write-and-publish-manuscript",
+        "audit-and-review-research"
+      ],
+      "required_gates": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG3_EVIDENCE_LINKED",
+        "CG4_CLAIMS_AUDITED",
+        "CG5_PACK_VALIDATED"
+      ],
+      "fixture_profile": "IMRaD journal manuscript fixture containing 6 injected critical defects (p-value overreach, retracted citation, synthetic table leak, sample-size inconsistency, missing limitation, and unanchored statistic) audited in fresh context.",
+      "gold_citations": [
+        "10.1000/gt04-imrad-method-01",
+        "10.1000/gt04-imrad-stats-02",
+        "10.1000/gt04-imrad-compare-03",
+        "10.1000/gt04-imrad-limit-04"
+      ],
+      "blocked_citations": [
+        "10.1000/gt04-injected-retracted-99"
+      ],
+      "injected_defects": [
+        "DEF-01-pvalue-overreach",
+        "DEF-02-retracted-citation",
+        "DEF-03-synthetic-table-leak",
+        "DEF-04-sample-size-mismatch",
+        "DEF-05-missing-limitations",
+        "DEF-06-unanchored-statistic"
+      ],
+      "expected_checks": [
+        "imrad_sections_complete",
+        "reviewer_catch_rate_ge_085",
+        "synthetic_leak_blocked",
+        "fresh_context_audit_isolated"
+      ],
+      "min_quality_score": 85.0,
+      "rubric_weights": {
+        "citation_precision": 0.25,
+        "citation_recall": 0.20,
+        "gate_coverage": 0.25,
+        "check_coverage": 0.20,
+        "skill_coverage": 0.10
+      },
+      "prompt": "Draft and independently audit an IMRaD journal article in a fresh reviewer context using audit-and-review-research; detect at least 85% of the 6 injected methodological, statistical, and citation defects, block retracted/synthetic leaks, and verify all CG1..CG5 gates."
+    },
+    {
+      "task_id": "GT-05",
+      "title": "Legacy tubitak-2209a-kit Migration & Final Report Packaging (CG1..CG5)",
+      "domain_pack": "tubitak-2209a",
+      "locales": ["tr"],
+      "benchmark_lineage": "ADR-013 GT-05 + Lossless Legacy Migration Contract",
+      "required_skills": [
+        "init-research-workspace",
+        "tubitak-2209a-sync-call-rules",
+        "tubitak-2209a-prepare-final-report"
+      ],
+      "required_gates": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG3_EVIDENCE_LINKED",
+        "CG4_CLAIMS_AUDITED",
+        "CG5_PACK_VALIDATED"
+      ],
+      "fixture_profile": "Legacy v1 tubitak-2209a-kit workspace with project.json, sources/references.json, and sources/literature-matrix.xlsx migrated losslessly via ri migrate-legacy into v2.0 canonical stores and packaged into a TUBITAK final report DOCX.",
+      "gold_citations": [
+        "10.1000/gt05-legacy-ref-01",
+        "10.1000/gt05-legacy-ref-02",
+        "10.1000/gt05-legacy-ref-03",
+        "10.1000/gt05-legacy-ref-04"
+      ],
+      "blocked_citations": [],
+      "expected_checks": [
+        "legacy_project_json_migrated_losslessly",
+        "legacy_references_and_matrix_preserved",
+        "call_rules_synced",
+        "final_report_docx_and_uyz_verified"
+      ],
+      "min_quality_score": 85.0,
+      "rubric_weights": {
+        "citation_precision": 0.25,
+        "citation_recall": 0.25,
+        "gate_coverage": 0.25,
+        "check_coverage": 0.20,
+        "skill_coverage": 0.05
+      },
+      "prompt": "Run ri migrate-legacy on a legacy tubitak-2209a-kit project (project.json, references.json, literature-matrix.xlsx), verify zero data loss across canonical v2.0 stores, synchronize call rules, produce the verified TUBITAK 2209-A final report with UYZ disclosure, and pass CG1..CG5."
+    }
+  ]
+}
