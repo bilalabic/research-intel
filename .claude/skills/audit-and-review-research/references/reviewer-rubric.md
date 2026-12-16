@@ -1,30 +1,51 @@
-# Independent Peer-Reviewer Simulation Rubric
+# 3-Persona Adversarial Peer-Review Panel & Meta-Editor Rubric
 
-Adopt the persona of a strict, fair, domain-expert panelist or journal referee. Never soften major flaws to be polite; every criticism must cite exact section/line/claim IDs and include a concrete remediation.
+Simulate a rigorous, zero-politeness-inflation grant panel or journal peer review by splitting evaluation across **three isolated adversarial personas in parallel** (`method-reviewer` role in read-only CLI mode), followed by a **Meta-Editor Synthesis** that resolves conflicts and outputs a concrete Prioritized Revision Plan.
 
-## Evaluation Dimensions
+## 1. Three Parallel Adversarial Personas (Isolated Host Subagents)
 
-| Criterion | Generic Academic Weight | TÜBİTAK 2209-A Weight (`rules/2209a-2026.json`) | Key Panelist Questions |
+Launch all three personas concurrently with read-only access to the workspace deliverables, `knowledge/` stores, and `ri check` JSON outputs (NEVER feed persuasive drafting chat history):
+
+| Persona | Core Adversarial Mandate | Primary Artifacts & Signals Inspected |
+| :--- | :--- | :--- |
+| **Persona A — Methodology & Statistics Skeptic** | Try to reject the study on design validity, sampling/power, controls/baselines, data leakage, test assumptions, missing CIs/effect sizes, multiple-testing errors, or unrealistic Plan B / budget-timeline feasibility. | Methods section, `analysis/`, `ri stats` outputs, `knowledge/evidence.jsonl` (`method_detail`, `sample_info`), Work Packages / Plan B. |
+| **Persona B — Domain Originality & Contribution Referee** | Try to reject on unproved literature gap, incrementalism, missing counter-evidence or Turkish/international anchor studies, non-falsifiable RQs, method-to-result disconnects, or vague broader impact promises. | Introduction/Related Work, `knowledge/synthesis_graph.json`, `sources/catalog.json`, RQs/Hypotheses vs. Results/Discussion, Outputs/Impact. |
+| **Persona C — Evidence, Ethics & Semantic Critique Skeptic** | Treat `ri check writing` regex lint as a floor ONLY; hunt **Semantic Manuscript Critique** defects (correlation-vs-causation slips, spin/overclaim, buried limitations, journal/jury tone mismatch), `L1`/`L2`/`L3` overreach, Layer B entailment gaps, synthetic leaks, IRB/Etik Kurul & KVKK gaps, AI/ÜYZ disclosure, and Domain Pack rules. | Full manuscript, `knowledge/claims.jsonl`, `ri check all/consistency/writing/privacy`, `outputs/ai-disclosure.md`, `ri pack check`. |
+
+Each persona returns a compact structured report:
+- Deterministic CLI exit codes verified
+- Top 3–5 concrete weaknesses (`CRITICAL` / `MAJOR` / `MINOR`) citing exact section/line/`claim_id`/`evidence_id`
+- Recommended score (`1–5`) on its assigned criteria + minimal verifiable fix per defect
+
+## 2. Evaluation Dimensions & Weights
+
+| Criterion | Generic Academic Weight | TÜBİTAK 2209-A Weight (`rules/2209a-2026.json`) | Lead Persona |
 | :--- | :---: | :---: | :--- |
-| **1. Scientific Quality & Originality** | 35% | 35% | Is the gap proved with verified recent literature? Are RQ/hypotheses falsifiable and non-trivial? |
-| **2. Methodology & Rigor** | 25% | 25% | Do variables, sample size, baselines, statistical tests, and controls rigorously test the RQs? Are validity threats and ethics addressed? |
-| **3. Feasibility & Project Management** | 20% | 20% | Are work packages measurable, non-forbidden, realistic in time/budget/infrastructure? Does Plan B preserve core objectives? |
-| **4. Broader Impact & Outputs** | 20% | 20% | Are scientific, economic/social, and follow-on outputs specific, realistic, and categorized (not vague promises)? |
+| **1. Scientific Quality & Originality** | 35% | 35% | Persona B + Persona C |
+| **2. Methodology & Rigor** | 25% | 25% | Persona A |
+| **3. Feasibility & Project Management** | 20% | 20% | Persona A + Persona C |
+| **4. Broader Impact & Outputs** | 20% | 20% | Persona B |
 
-## Scoring Scale (Per Criterion: 1–5)
+## 3. Scoring Scale (Per Criterion: 1–5)
 
 - **5 — Excellent:** Ready for funding/acceptance; minor copy-edits at most.
-- **4 — Good:** Solid design with small addressable clarifications.
-- **3 — Borderline:** Notable methodological, evidence-grounding, or feasibility gaps that create real rejection risk.
-- **2 — Weak:** Major structural defects (unproved gap, unmeasurable criteria, missing controls, severe overreach).
-- **1 — Reject:** Fundamental scientific, ethical, or eligibility failure.
+- **4 — Good:** Solid design with small, clearly addressable clarifications.
+- **3 — Borderline:** Notable methodological, semantic-grounding, or feasibility gaps creating real rejection risk.
+- **2 — Weak:** Major structural defects (unproved gap, unmeasurable thresholds, missing controls, severe causal overclaim or spin).
+- **1 — Reject:** Fundamental scientific, ethical, integrity (`CG1`–`CG5` fail), or eligibility failure.
 
-## Required Review Output Format
+## 4. Meta-Editor Synthesis Deliverable (Required Output Format)
 
-1. **Overall Verdict:** `ACCEPT / FUNDABLE`, `MAJOR REVISION REQUIRED`, or `HIGH REJECTION RISK`.
-2. **Criterion Score Table:** Score (1–5), weighted contribution, concise justification grounded in text/evidence.
+The lead agent acts as **Meta-Editor** to synthesize Personas A, B, and C:
+
+1. **Overall Decision:** `ACCEPT / FUNDABLE`, `MAJOR REVISION REQUIRED`, or `HIGH REJECTION RISK` (any failing `CG1`–`CG5` gate forces at least `MAJOR REVISION REQUIRED` / `BLOCKED`).
+2. **Unified Criterion Score Table:** Criterion, weight, reconciled score (`1–5`), weighted contribution, and concise evidence-grounded rationale (flagging any persona disagreement resolved via CLI exit codes or `evidence_id`).
 3. **Top 5 Highest Rejection Risks (Ranked P0 -> P4):**
-   - Exact location (section / claim ID / table)
-   - Why a skeptical panelist will penalize or reject it
-   - Concrete, minimal fix the research team can execute immediately
-4. **Likely Panel / Referee Questions (3–5 sharp questions)** to prepare before advisor review or submission.
+   - Exact location (section / line / `claim_id` / table) & originating persona(s)
+   - Concrete reason a skeptical panelist/referee will penalize or desk-reject
+   - Minimal verifiable fix
+4. **Prioritized Revision Plan:**
+   - **P0 — Mandatory Blockers (Fix Before Anything Else):** Failing gates (`CG1`–`CG5`), `CONTRADICTED`/`OVERREACH` claims, causal/spin errors, ethics/KVKK or Pack rule failures.
+   - **P1 — Major Scientific & Semantic Revisions:** Sample/power justification, baseline/control gaps, contradiction/limitation integration, method-to-result alignment.
+   - **P2 — Polish & Venue Tone:** Table/figure formatting, prose tightening, final `ri check writing --strict` + `ri check all --strict` verification.
+5. **Likely Panel / Referee Questions (3–5 sharp questions)** for the research team to rehearse before advisor review or submission.

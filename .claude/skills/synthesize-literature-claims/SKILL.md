@@ -1,6 +1,6 @@
 ---
 name: synthesize-literature-claims
-description: Query canonical `knowledge/evidence.jsonl` via Turkish-folded in-memory search (`ri search`, `ri evidence query`), synthesize themes/contradictions/research gaps across multiple verified papers using OpenScholar self-feedback discipline, and register atomic evidence-linked claims (`ri claim add`). Use when writing a literature synthesis, mapping prior-work gaps, or linking claims to verified evidence.
+description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute Host-Agent cross-lingual (TR↔EN) semantic reranking with zero vector DB overhead, build an Argument & Contradiction Knowledge Graph (`SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` + evidence-backed gaps persisted via `python -m research_intel.knowledge.synthesis_graph`), and register atomic evidence-linked claims (`ri claim add`) ready for Layer B entailment. Use when writing a literature synthesis, mapping study contradictions, or proving prior-work gaps.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
@@ -9,54 +9,64 @@ metadata:
   gates: "CG3_EVIDENCE_LINKED,CG4_CLAIMS_AUDITED"
 ---
 
-# Synthesize Literature and Register Evidence-Linked Claims
+# Synthesize Literature, Rerank Semantically & Map Contradictions
 
-Synthesize multiple verified `EvidenceUnit` entries by theme, methodology, convergence, and contradiction — and encode every substantive factual claim as an atomic, evidence-linked `ClaimRecord` in `knowledge/claims.jsonl` ready for Layer B entailment auditing.
+Combine fast deterministic lexical candidate recall (`ri index query` / `ri search`) with **Host-Agent Cross-Lingual Semantic Reranking**, **Argument & Contradiction Mapping** (`python -m research_intel.knowledge.synthesis_graph`), and atomic evidence-linked `ClaimRecord` registration (`ri claim add`) — delivering deep cognitive synthesis with **zero vector DB overhead**.
 
 ## When to Use
 
-- Comparing 3+ verified studies from `knowledge/evidence.jsonl` to articulate the exact research gap and study positioning.
-- Querying the workspace knowledge store with Turkish `İ/i/I/ı`-safe search (`ri search`, `ri evidence query`).
-- Creating atomic `ClaimRecord` entries (`ri claim add --input <file.json>`) with zero orphan claims.
-- Preparing thematic synthesis notes in `knowledge/synthesis/` prior to drafting Introduction / Related Work sections.
+- Synthesizing 3+ verified studies from `knowledge/evidence.jsonl` into thematic comparisons, contradiction explanations, and evidence-backed research gaps.
+- Retrieving semantically relevant evidence across Turkish and English concepts without installing heavy embedding pipelines.
+- Persisting a fail-closed, ID-verified Argument & Contradiction Graph (`knowledge/synthesis_graph.json`) and Markdown Contradiction Matrix + Mermaid diagram.
+- Registering atomic `ClaimRecord` entries (`knowledge/claims.jsonl`) with zero orphan claims prior to Layer B entailment auditing.
 
 ## Step-by-Step Procedure
 
-1. **Query the Canonical Knowledge Store (No Spreadsheet Parsing):**
+1. **Pull Wide Top-40 Candidates & Run Host-Agent Semantic Reranking (Zero Vector DB):**
+   Retrieve a broad fast lexical candidate pool using deterministic Turkish-folded BM25 (`ri index query` auto-rebuilds `.research/index.db`) or in-memory search (`ri search`):
    ```powershell
-   uv run ri search "<theme or keyword>" --json
-   uv run ri evidence query "<method or variable>" --json
-   uv run ri evidence list --json
+   uv run ri index query "<concept or method>" --kind evidence --limit 40 --json
+   uv run ri search "<turkish or english synonym>" --kind evidence --limit 40 --json
    ```
-   Verify every evidence unit's `evidence_tier` (`L1_FULLTEXT_SPAN`, `L2_ABSTRACT_ONLY`, `L3_METADATA_CITED`) before building comparisons.
-2. **Cluster by Theme, Method, and Evidence Strength (Not Paper-by-Paper Summaries):**
-   - Group findings across studies into coherent thematic axes (e.g., measurement approaches, sample populations, benchmark performance, failure modes, contextual gaps).
-   - Explicitly surface **agreements**, **contradictions**, and **methodological boundary conditions** (sample size, setting, population differences).
-   - State the **research gap** strictly from what verified sources leave untested — never use generic filler like *"not enough studies exist"* without citing the exact scope boundary.
+   - For bilingual workspaces (`locale: "tr"`), run paired Turkish and English lexical queries and union the candidate `evidence_id` pool (plus `uv run ri evidence list --json` when total units <= 80).
+   - **Host-Agent Semantic Reranking Pass:** Inspect the top-40 compact hits (`evidence_id`, `source_id`, `evidence_tier`, `kind`, `verbatim_quote`, `structured_values`) and rerank them semantically against the active Research Question — bridging TR↔EN conceptual equivalents (e.g., *yapı geçerliği* <-> *construct validity*, *alan kayması* <-> *domain shift*), promoting high-`rcs_relevance_score` `L1_FULLTEXT_SPAN` units and `kind: "limitation"` caveats, and dropping lexical false positives.
+   - *(Optional scale note: `--extra semantic` `sqlite-vec` hybrid RRF exists only for corpora exceeding >2,000 docs; Host-Agent reranking over top-40 FTS5 hits is faster, cross-lingual, and zero-dependency for standard studies.)*
+
+2. **Cluster by Theme & Build the Argument & Contradiction Graph:**
+   Organize reranked evidence by thematic axis (never paper-by-paper summaries) and explicitly map relationships between claims/evidence units:
+   - **`SUPPORTS`:** Independent replication or convergent direction across studies.
+   - **`CONTRADICTS`:** Opposing effect direction, null vs. significant finding, or conflicting benchmark ranking — MUST explain **why** the studies disagree using a concrete `difference_axis` (`sample`, `method`, `instrument`, `geography`, `time_period`, `definition`, or `other`).
+   - **`QUALIFIES`:** Boundary condition, moderator, subgroup constraint, or hidden methodological flaw (`kind: "limitation"`) that narrows a claim's scope.
+   - **`EXTENDS`:** Generalizes or adapts a prior method/finding to a new task, population, or language.
+   - **Evidence-Backed Research Gaps:** Formulate prioritized gaps (`high` / `medium` / `low`) strictly linked to real `supporting_evidence_ids` — never write unsupported *"not enough studies exist"* filler.
+
 3. **Register Atomic Claims Linked to Verified Evidence (`knowledge/claims.jsonl`):**
-   Write a UTF-8 JSON payload to `.research/tmp/claims_batch.json` where every `ClaimRecord`:
-   - States one clear, falsifiable proposition in neutral academic phrasing calibrated to the underlying `evidence_tier`.
-   - Lists one or more existing `evidence_id` links (`evidence_links` non-empty — orphan claims are rejected fail-closed!).
-   - Respects tier ceilings: `L2_ABSTRACT_ONLY` supports only abstract-level claims; `L3_METADATA_CITED` supports bibliographic attribution only, never full-text findings.
-   Commit deterministically:
+   Write UTF-8 JSON to `.research/tmp/claims_batch.json` where every `ClaimRecord` states one falsifiable proposition, cites >=1 existing `evidence_id` (orphan claims fail closed!), and respects tier ceilings (`L2_ABSTRACT_ONLY` -> abstract scope only; `L3_METADATA_CITED` -> bibliographic attribution only). Commit deterministically:
    ```powershell
    uv run ri claim add --input .research/tmp/claims_batch.json --json
    uv run ri claim list --unverified --json
    ```
-4. **Run One OpenScholar Self-Feedback Pass:**
-   Review the draft synthesis in `knowledge/synthesis/<topic>.md` against three checks:
-   - *Coverage:* Are counter-evidence and author limitations represented fairly?
-   - *Calibration:* Do verbs match study design (observational = *associated with / ilişkili*; experimental = *reduced / azalttı*)?
-   - *Attribution:* Does every citation exist in `sources/catalog.json` and trace to `knowledge/claims.jsonl`?
-5. **Hand Off to Layer B Entailment (`audit-and-review-research`):**
-   All newly registered claims stay `unverified` for entailment until `ri audit prepare-entailment` and `ri audit record-entailment` run in an isolated verification pass (`CG4_CLAIMS_AUDITED`).
+
+4. **Validate, Persist & Render the Synthesis Graph Deterministically:**
+   Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator & Markdown/Mermaid renderer:
+   ```powershell
+   uv run python -m research_intel.knowledge.synthesis_graph --input .research/tmp/synthesis_graph.json --render-md knowledge/synthesis/contradiction-matrix.md --json
+   ```
+   - Layer 1 deterministically verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl` (failing closed on any fabricated or missing ID!), saves `knowledge/synthesis_graph.json`, logs a scrubbed `ProvenanceEvent`, and writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram.
+
+5. **Run One OpenScholar Self-Feedback Pass & Hand Off to Layer B (`CG4`):**
+   Audit `knowledge/synthesis/<topic>.md` and `contradiction-matrix.md`:
+   - *Coverage:* Are counter-evidence, `CONTRADICTS`/`QUALIFIES` edges, and hidden methodological flaws represented fairly?
+   - *Calibration:* Do verbs match study design (`associated with / ilişkili` vs. `reduced / azalttı`) and evidence tier (`L1`/`L2`/`L3`)?
+   - *Attribution:* Does every factual claim trace to `knowledge/claims.jsonl` and `sources/catalog.json`?
+   Hand off all newly registered claims immediately to **`audit-and-review-research`** (`ri audit prepare-entailment` -> isolated `evidence-verifier` -> `ri audit record-entailment`) to satisfy `CG4_CLAIMS_AUDITED`.
 
 ## Fail-Closed Guardrails
 
-- **Zero orphan claims:** Never include a factual literature claim in a synthesis note without a backing `evidence_id` in `knowledge/claims.jsonl`.
-- **Zero overreach from `L2`/`L3`:** Never extrapolate methodological details or causal effects from abstract-only (`L2`) or metadata-only (`L3`) records.
+- **Zero orphan claims & zero fabricated graph IDs:** Both `ri claim add` and `python -m research_intel.knowledge.synthesis_graph` reject unknown/fabricated `evidence_id` or `claim_id` values fail-closed.
+- **Zero overreach from `L2`/`L3`:** Never extrapolate methodological protocols, causal effects, or subgroup parameters from `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED` entries.
 - **No "first/unique" exaggeration:** Replace *"world's first"* with bounded phrasing (*"within the reviewed corpus (N=...)"* / *"incelenen literatür kapsamında"*).
 
 ## Progressive Disclosure
 
-Read `references/synthesis-patterns.md` for thematic comparison templates, gap-argument structures (both Turkish and English), and OpenScholar self-feedback criteria.
+Read `references/synthesis-patterns.md` for the Host-Agent Semantic Reranking rubric, contradiction `difference_axis` taxonomy, `SynthesisGraph` JSON schema example, gap-argument templates (TR/EN), and OpenScholar self-feedback criteria.

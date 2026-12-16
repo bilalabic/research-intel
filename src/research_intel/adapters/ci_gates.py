@@ -75,6 +75,7 @@ FORBIDDEN_DEPENDENCIES: frozenset[str] = frozenset(
 
 # Optional-only heavy/version-gated dependencies banned in core [project].dependencies (CI-G8).
 OPTIONAL_ONLY_PARSE_DEPENDENCIES: frozenset[str] = frozenset({"docling"})
+OPTIONAL_ONLY_BATCH_DEPENDENCIES: frozenset[str] = frozenset({"prefect"})
 
 # Verified Antigravity native tool allowlist for Phase 2 role compiler (ADR-007 / CI-G7).
 ANTIGRAVITY_ALLOWED_TOOLS: frozenset[str] = frozenset(
@@ -874,6 +875,12 @@ def _check_pyproject_licenses(pyproject_path: Path) -> tuple[list[str], int]:
                         f"pyproject.toml ({section}): forbidden dependency {spec!r} "
                         f"('{pkg}' in optional 'parse' extra must be gated with "
                         "python_version < '3.14' marker)."
+                    )
+            elif pkg in OPTIONAL_ONLY_BATCH_DEPENDENCIES:
+                if section != "project.optional-dependencies.batch":
+                    violations.append(
+                        f"pyproject.toml ({section}): forbidden dependency {spec!r} "
+                        f"('{pkg}' is banned outside project.optional-dependencies.batch)."
                     )
     return violations, checked_deps
 

@@ -1,14 +1,21 @@
-# Research Intelligence Kit (`research-intel`)
+# Research Intelligence Kit (`research-intel` v2.0.0)
 
 **Deterministic, evidence-grounded Research Intelligence Operating System** built for zero vendor lock-in across **Claude Code**, **OpenAI Codex**, and **Google Antigravity** (Windows 11 CPU-first, macOS, Linux; Python `>=3.11` including `3.14`).
 
-## Architecture at a Glance
+`research-intel` v2.0.0 keeps cognitive research intelligence **lean and bloat-free**: zero PydanticAI, LangChain, CrewAI, or heavy LLM SDKs in Python. Instead, a deterministic Python kernel enforces the fail-closed scientific safety floor while strong Host Agents execute structured cognitive playbooks.
 
-- **Layer 1 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):** Zero LLM API calls inside Python.
+## Architecture at a Glance (v2.0.0)
+
+- **Layer 1 — Deterministic Python Safety Floor (`src/research_intel/`, CLI `ri`):** Zero LLM API calls inside Python.
   - **Discovery & Verification:** Zero-Key Day-1 discovery (OpenAlex, Crossref Polite, Europe PMC, arXiv), Turkish ecosystem connectors (`ri tr-discover`: TR Dizin paced JSON + CSV/XLSX, DergiPark OAI-PMH v2.0, YÖK Tez HITL, ULAKBİM Harman) + Semantic Scholar batch, Layer A reconciliation, offline Retraction Watch, and Preprint-to-VoR resolution.
-  - **Ingestion, Indexing & Statistics:** MIT-clean JATS XML & PDF (`pypdfium2` + `pdfplumber`) with span anchoring, optional `--extra parse` IBM Docling ONNX (`<3.14`) and GROBID TEI-XML adapters, fast Turkish-folded in-memory search, disposable SQLite + FTS5 index (`ri index`) with opt-in `--extra semantic` (`sqlite-vec`) hybrid RRF search, and extended analytical statistics (`ri stats`).
-  - **Governance, Interop & Evaluation:** 5 non-linear Core Capability Gates (`CG1`..`CG5`), **5 Declarative Domain Packs**, researcher tool interoperability (`ri interop`: Zotero Local API + BBT, Obsidian vault, Pandoc `--citeproc`), privacy-scrubbed flat PROV-O logging, multi-format exports (`BibTeX`, `CSL-JSON`, `XLSX`, `DOCX`, `PDF`, AI disclosures), and evaluation harness (`ri eval`: `pass@k`/`pass^k`, MAST trace scanner, 3-host parity, Promptfoo L2, opt-in `--extra eval` Inspect AI L3).
-- **Layer 2 — Portable 3-Platform Agent Layer (16 Consolidated Skills + 4 Compiled Roles):** Strict 5-field `agentskills.io` frontmatter, 1-level flat kebab-case directories, progressive `references/*.md` disclosure, optional 3-target role compiler (`specs/roles/*.yaml` -> `.claude/agents/*.md`, `.agents/agents/*.md`, `.codex/agents/*.toml`), dual plugin packager (Agent Plugins v1.0.0 + `.claude-plugin/`), zero symlinks, and physical mirroring enforced by `CI-G1`..`CI-G8`.
+  - **Ingestion, Indexing, Graphs & Statistics:** MIT-clean JATS XML & PDF (`pypdfium2` + `pdfplumber`) with deterministic `page_no`/`charspan` span locking, optional `--extra parse` IBM Docling ONNX (`<3.14`), fast Turkish-folded search + disposable SQLite FTS5 (`ri index`, opt-in `--extra semantic` `sqlite-vec`), fail-closed **Argument & Contradiction Graph** validator/renderer (`python -m research_intel.knowledge.synthesis_graph`), and deterministic statistics (`ri stats`).
+  - **Governance, Interop, MCP `2026-07-28`, Batch & Eval:** 5 non-linear Core Capability Gates (`CG1`..`CG5`), **5 Declarative Domain Packs**, Zotero/BBT/Obsidian/Pandoc interop (`ri interop`), Thin Dual-Surface **MCP `2026-07-28`** server (`ri mcp`) + offline MCP Apps UI (`ui://research-intel/evidence-explorer`), **Optional Headless Batch Runner** (`ri batch`, optional `--extra batch` Prefect 3.0), privacy-scrubbed PROV-O provenance, multi-format exports (`BibTeX`, `CSL-JSON`, `XLSX`, `DOCX`, `PDF`, AI disclosures), and evaluation harness (`ri eval`, opt-in `--extra eval`).
+- **Layer 2 — Lean Agent-First Cognitive Playbooks (16 Flat Skills + 4 Compiled 3-Host Roles):**
+  - **STORM Multi-Perspective Discovery + OpenScholar 2nd-Round Gap Search** (`discover-academic-sources`, `lit-scout`): 3–5 competing lenses + TR↔EN synonym mapping driving `ri discover` & `ri tr-discover`.
+  - **PaperQA2 RCS Extraction + Hidden-Flaw Audit** (`extract-paper-evidence`, `paper-reader`): Question-conditioned extraction of RQ relevance, effect sizes, design/sample, and unreported methodological flaws committed via `ri evidence add --input --doc` so Python deterministically locks `page_no`/`charspan`.
+  - **Host-Agent TR↔EN Semantic Reranking + Contradiction Mapping** (`synthesize-literature-claims`): Top-40 fast lexical recall reranked semantically by the host model (zero vector DB overhead) + `SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` graph persisted via `python -m research_intel.knowledge.synthesis_graph`.
+  - **Semantic Manuscript Critique + 3-Persona Parallel Adversarial Peer Review** (`write-and-publish-manuscript`, `audit-and-review-research`, `method-reviewer`, `evidence-verifier`): Treats `ri check writing` regex lint strictly as a mechanical floor while host agents audit correlation-vs-causation slips, spin/overclaim, method-to-result gaps, buried limitations, and run 3 isolated adversarial review personas + Meta-Editor synthesis.
+  - Strict 5-field `agentskills.io` frontmatter, 1-level flat kebab-case directories, 3-target role compiler (`specs/roles/*.yaml` -> `.claude/agents/*.md`, `.agents/agents/*.md`, `.codex/agents/*.toml`), dual plugin packager, zero symlinks, and physical mirroring enforced by `CI-G1`..`CI-G8`.
 
 ## Quick Start
 
@@ -25,7 +32,7 @@ uv run ri init ./my-study --pack tubitak-2209a --locale tr --title "My Empirical
 uv run ri status --workspace ./my-study --json
 ```
 
-See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra parse`, `--extra semantic`, `--extra eval`), and Claude Code / Codex / Antigravity setup instructions.
+See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra parse`, `--extra semantic`, `--extra eval`, `--extra batch`), MCP `2026-07-28` host configs, headless batch specs, and Claude Code / Codex / Antigravity setup instructions.
 
 ## Core Scientific Guarantees
 
@@ -68,17 +75,18 @@ See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra pa
 | 15 | `thesis` | `thesis-prepare-dissertation` | `thesis-standards.md` |
 | 16 | `grant-proposal` | `grant-proposal-prepare-application` | `grant-budget-risks.md` |
 
-## v1.1 / v1.2 CLI Capabilities
+## v2.0.0 CLI Capabilities
 
 | Capability | Commands |
 | :--- | :--- |
 | **TR Ecosystem & S2** | `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` |
-| **FTS5 & Hybrid Search** | `ri index rebuild\|status\|query <q> [--semantic]` (`>500` FTS5, opt-in `--extra semantic` `sqlite-vec`) |
+| **FTS5 & Synthesis Graph** | `ri index rebuild\|status\|query <q> [--limit 40] [--semantic]` · `python -m research_intel.knowledge.synthesis_graph --input <f> --render-md <out.md>` |
 | **Extended Statistics** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power (--input FILE \| --stdin)` |
 | **Researcher Interop** | `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` |
+| **MCP `2026-07-28` & UI** | `ri mcp serve\|discover\|call\|generate-configs` (stdio + OAuth 2.1 Streamable HTTP `POST /mcp`, zero legacy SSE; offline MCP App `ui://research-intel/evidence-explorer`) |
+| **Headless Batch Runner** | `ri batch validate\|run\|status --spec <file.yaml>` (deterministic Layer 1 checkpoints + `--resume`; opt-in `--extra batch` Prefect 3.0 wrapper) |
 | **Roles & Dual Plugins** | `ri compile-roles [--out-root DIR] [--check]` · `ri build-plugins --out DIR [--packs ID ...]` |
-| **Evaluation & Parity** | `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` (`evals/promptfoo/`, opt-in `--extra eval`) |
-| **Legacy Migration** | `ri migrate-legacy /path/to/old-project --out /path/to/new-workspace [--dry-run] --json` |
+| **Evaluation & Migration** | `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` · `ri migrate-legacy <old> --out <new> [--dry-run]` |
 
 ## Development & CI Portability Verification
 

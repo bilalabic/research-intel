@@ -44,6 +44,9 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("research_intel.cli.cmd_interop", ("interop",)),
     ("research_intel.cli.cmd_roles_plugins", ("compile-roles", "build-plugins")),
     ("research_intel.cli.cmd_eval", ("eval",)),
+    # Phase 3 pluggable command modules.
+    ("research_intel.cli.cmd_mcp", ("mcp",)),
+    ("research_intel.cli.cmd_batch", ("batch",)),
 )
 
 
