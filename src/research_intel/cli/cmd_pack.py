@@ -9,19 +9,24 @@ from typing import Any
 from pydantic import ValidationError
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
+from research_intel.core.cli_envelope import emit_result, render_table
+from research_intel.core.cli_helpers import (
+    make_missing_subcommand_handler,
+    open_workspace_and_config,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.packs.registry import get_pack, list_packs, validate_pack_manifest
 from research_intel.packs.runner import validate_active_pack
-from research_intel.packs.tubitak_2209a import PACK_ID as TUBITAK_2209A_PACK_ID
-from research_intel.packs.tubitak_2209a import watch_call_sources
 from research_intel.schemas.common import CliMessage, ExitCode, utc_now_iso
 from research_intel.schemas.state import PackStageState
 from research_intel.schemas.workspace import ActivePackRef
 
+_DEFAULT_PACK_ID = "tubitak-2209a"
+
 
 def handle_pack_list(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     try:
         manifests = list_packs()
     except (ValidationError, ValueError, OSError) as exc:
@@ -30,7 +35,13 @@ def handle_pack_list(args: argparse.Namespace) -> int:
             ok=False,
             exit_code=ExitCode.ERROR,
             as_json=as_json,
-            errors=[CliMessage(code="PACK_DISCOVERY_ERROR", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="PACK_DISCOVERY_ERROR",
+                    message=str(exc),
+                    remediation="Run 'ri doctor' or check RESEARCH_INTEL_PACKS_DIR.",
+                )
+            ],
         )
 
     items = [
@@ -49,30 +60,67 @@ def handle_pack_list(args: argparse.Namespace) -> int:
         }
         for m in manifests
     ]
+
+    human_text: str | None = None
+    if not as_json:
+        rows = [
+            [
+                item["pack_id"],
+                item["version"],
+                ",".join(item["supported_locales"]),
+                item["default_rules"],
+                ", ".join(item["workflow_stages"]) or "-",
+            ]
+            for item in items
+        ]
+        human_text = "\n".join(
+            [
+                f"[OK] ri pack list ({len(items)} installed)",
+                render_table(
+                    ["Pack ID", "Version", "Locales", "Default Rules", "Stages"],
+                    rows,
+                    indent="  ",
+                    max_col_width=52,
+                ),
+            ]
+        )
+
     return emit_result(
         "ri pack list",
         ok=True,
         exit_code=ExitCode.OK,
         as_json=as_json,
+        human_text=human_text,
+        quiet=quiet,
         data={"count": len(items), "packs": items},
     )
 
 
 def handle_pack_validate(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     pack_id: str | None = getattr(args, "pack_id", None)
+    explicit_ws = getattr(args, "workspace", None)
     ws_id: str | None = None
     locale = None
 
     if not pack_id:
-        try:
-            ws = Workspace.open(getattr(args, "workspace", None))
-            cfg = ws.load_config()
+        if explicit_ws is not None:
+            ws, cfg, err_code = open_workspace_and_config(args, "ri pack validate")
+            if err_code is not None or ws is None or cfg is None:
+                return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
             pack_id = cfg.active_pack.pack_id
             ws_id = cfg.workspace_id
             locale = cfg.locale
-        except FileNotFoundError:
-            pack_id = TUBITAK_2209A_PACK_ID
+        else:
+            try:
+                ws = Workspace.open(None)
+                cfg = ws.load_config()
+                pack_id = cfg.active_pack.pack_id
+                ws_id = cfg.workspace_id
+                locale = cfg.locale
+            except FileNotFoundError:
+                pack_id = _DEFAULT_PACK_ID
 
     report = validate_pack_manifest(
         pack_id,
@@ -80,7 +128,16 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
     )
     ok = bool(report["ok"])
     warnings = [CliMessage(code="PACK_WARNING", message=w) for w in report.get("warnings", [])]
-    errors = [CliMessage(code="PACK_VALIDATION_ERROR", message=e) for e in report.get("errors", [])]
+    errors = [
+        CliMessage(
+            code="PACK_VALIDATION_ERROR",
+            message=e,
+            remediation=(
+                "Run 'ri pack list' to inspect valid packs and verify pack manifest hashes."
+            ),
+        )
+        for e in report.get("errors", [])
+    ]
 
     exit_code = ExitCode.OK if ok else ExitCode.GATE_BLOCKED
     if not ok and any("not found" in e.message.lower() for e in errors):
@@ -95,6 +152,7 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
         locale=locale,
         warnings=warnings,
         errors=errors,
+        quiet=quiet,
         data={
             "pack_id": report["pack_id"],
             "version": report.get("version"),
@@ -105,19 +163,12 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
 
 def handle_pack_enable(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     pack_id = str(args.pack_id).strip()
 
-    try:
-        ws = Workspace.open(getattr(args, "workspace", None))
-        config = ws.load_config()
-    except (FileNotFoundError, ValidationError, ValueError) as exc:
-        return emit_result(
-            "ri pack enable",
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[CliMessage(code="WORKSPACE_LOAD_ERROR", message=str(exc))],
-        )
+    ws, config, err_code = open_workspace_and_config(args, "ri pack enable")
+    if err_code is not None or ws is None or config is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     try:
         manifest = get_pack(pack_id)
@@ -129,7 +180,13 @@ def handle_pack_enable(args: argparse.Namespace) -> int:
             as_json=as_json,
             workspace_id=config.workspace_id,
             locale=config.locale,
-            errors=[CliMessage(code="PACK_NOT_FOUND", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="PACK_NOT_FOUND",
+                    message=str(exc),
+                    remediation="Run 'ri pack list' to view installed Domain Packs.",
+                )
+            ],
         )
 
     warnings: list[CliMessage] = []
@@ -181,6 +238,7 @@ def handle_pack_enable(args: argparse.Namespace) -> int:
         locale=config.locale,
         capability_gates=gates,
         warnings=warnings,
+        quiet=quiet,
         data={
             "active_pack": config.active_pack.model_dump(mode="json"),
             "supported_locales": list(manifest.supported_locales),
@@ -190,17 +248,10 @@ def handle_pack_enable(args: argparse.Namespace) -> int:
 
 def handle_pack_check(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    try:
-        ws = Workspace.open(getattr(args, "workspace", None))
-        config = ws.load_config()
-    except (FileNotFoundError, ValidationError, ValueError) as exc:
-        return emit_result(
-            "ri pack check",
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[CliMessage(code="WORKSPACE_LOAD_ERROR", message=str(exc))],
-        )
+    quiet = bool(getattr(args, "quiet", False))
+    ws, config, err_code = open_workspace_and_config(args, "ri pack check")
+    if err_code is not None or ws is None or config is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     stage = getattr(args, "stage", None)
     strict = bool(getattr(args, "strict", False))
@@ -209,7 +260,16 @@ def handle_pack_check(args: argparse.Namespace) -> int:
 
     gates = ws.load_state().capability_gates.as_status_dict() if ws.state_path.is_file() else None
     warnings = [CliMessage(code="PACK_CHECK_WARNING", message=w) for w in result["warnings"]]
-    errors = [CliMessage(code="PACK_CHECK_FAILED", message=e) for e in result["errors"]]
+    errors = [
+        CliMessage(
+            code="PACK_CHECK_FAILED",
+            message=e,
+            remediation=(
+                "Run 'ri pack list' for valid stages or fix the missing/invalid deliverable."
+            ),
+        )
+        for e in result["errors"]
+    ]
 
     return emit_result(
         "ri pack check",
@@ -221,6 +281,7 @@ def handle_pack_check(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=warnings,
         errors=errors,
+        quiet=quiet,
         data={
             "pack_id": result["pack_id"],
             "stage": stage,
@@ -231,7 +292,11 @@ def handle_pack_check(args: argparse.Namespace) -> int:
 
 
 def handle_pack_watch(args: argparse.Namespace) -> int:
+    from research_intel.packs.tubitak_2209a import PACK_ID as TUBITAK_2209A_PACK_ID
+    from research_intel.packs.tubitak_2209a import watch_call_sources
+
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     pack_id = str(args.pack_id).strip()
     cache_arg = getattr(args, "cache_dir", None)
     cache_dir = Path(cache_arg).resolve() if cache_arg else None
@@ -249,7 +314,13 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
             ok=False,
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
-            errors=[CliMessage(code="PACK_NOT_FOUND", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="PACK_NOT_FOUND",
+                    message=str(exc),
+                    remediation="Run 'ri pack list' to view installed Domain Packs.",
+                )
+            ],
         )
 
     if pack_id != TUBITAK_2209A_PACK_ID:
@@ -262,6 +333,7 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
                 CliMessage(
                     code="WATCH_NOT_SUPPORTED",
                     message=f"Pack {pack_id!r} does not declare call watch sources.",
+                    remediation="Currently only 'tubitak-2209a' declares official call watch URLs.",
                 )
             ],
         )
@@ -282,6 +354,9 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
                         f"recorded={item.get('recorded_sha256_16')} "
                         f"computed={item.get('computed_sha256_16')}"
                     ),
+                    remediation=(
+                        "Review the updated official document and update pack rules SHA-256."
+                    ),
                 )
             )
         elif st == "BLOCKED":
@@ -289,6 +364,7 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
                 CliMessage(
                     code="REDIRECT_BLOCKED",
                     message=f"{item['id']}: {item.get('note', 'redirect blocked')}",
+                    remediation="Inspect the redirected domain against the pack allowlist.",
                 )
             )
         elif st == "UNREACHABLE":
@@ -296,6 +372,7 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
                 CliMessage(
                     code="SOURCE_UNREACHABLE",
                     message=f"{item['id']}: {item.get('note', 'unreachable')}",
+                    remediation="Check network connectivity and retry 'ri pack watch'.",
                 )
             )
 
@@ -313,6 +390,7 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
         as_json=as_json,
         warnings=warnings,
         errors=errors,
+        quiet=quiet,
         data=report,
     )
 
@@ -323,6 +401,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "pack",
         parents=[GLOBAL_PARENT_PARSER],
         help="Manage and validate declarative Domain Packs (e.g., tubitak-2209a).",
+    )
+    p_pack.set_defaults(
+        handler=make_missing_subcommand_handler(
+            p_pack,
+            "ri pack",
+            valid_subcommands=("list", "validate", "enable", "check", "watch"),
+        )
     )
     pack_sub = p_pack.add_subparsers(
         dest="pack_action",
@@ -375,20 +460,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_check.add_argument(
         "--stage",
         default=None,
-        choices=[
-            "scoping",
-            "discovery",
-            "proposal",
-            "tybs",
-            "tybs_check",
-            "tybs-check",
-            "advisor_review",
-            "advisor-review",
-            "execution",
-            "final_report",
-            "final-report",
-        ],
-        help="Optional pack workflow stage to validate (proposal, tybs, final_report, ...).",
+        metavar="STAGE",
+        help=(
+            "Optional pack workflow stage validated dynamically against the active pack manifest "
+            "(run 'ri pack list' to view stages for each pack)."
+        ),
     )
     p_check.add_argument(
         "--strict",

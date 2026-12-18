@@ -11,6 +11,7 @@ Ported and cleaned from v0.1.1 ``check_application.py``, ``check_report.py``, an
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from docx import Document
 from docx.oxml.ns import qn
 
 from research_intel.core.io_utils import read_text_utf8, sha256_file
+from research_intel.core.security import validate_ooxml_zip
 from research_intel.core.text import (
     extract_citations,
     fold_tr,
@@ -63,6 +65,18 @@ PLACEHOLDER_PATTERNS: tuple[str, ...] = (
 
 _CAPTION_STYLES: frozenset[str] = frozenset({"RI Caption", "KL Caption", "Caption"})
 _REFERENCE_STYLES: frozenset[str] = frozenset({"RI Reference", "KL Reference"})
+_SUMMARY_ROW_LABELS: frozenset[str] = frozenset(
+    {"toplam", "genel toplam", "total", "grand total", "sum"}
+)
+_MAX_CONFIG_REGEX_LEN = 256
+
+
+def _is_summary_row(row: dict[str, str]) -> bool:
+    for val in row.values():
+        cleaned = re.sub(r"[*_`:]+", "", str(val or "")).strip()
+        if fold_tr(cleaned, ascii_fold=True) in _SUMMARY_ROW_LABELS:
+            return True
+    return False
 
 
 def _get_nested(data: dict[str, Any], dotted: str, default: Any = None) -> Any:
@@ -320,6 +334,8 @@ def _check_work_plan(
     step_count = 0
 
     for row in rows:
+        if _is_summary_row(row):
+            continue
         step_count += 1
         if col_pct is not None:
             cell = row.get(col_pct, "")
@@ -382,25 +398,40 @@ def _check_budget(
 
     if isinstance(items, dict):
         for item_name, amount in items.items():
-            if isinstance(amount, (int, float)) and amount > 0:
-                fname = fold_tr(str(item_name), ascii_fold=True)
-                for ex in excluded:
-                    ex_head = ex.split("(")[0].strip()
-                    if ex_head and ex_head in fname:
-                        errors.append(
-                            f"Bütçe dışı gider kalemi kullanılamaz: {item_name} ({amount} TL)"
-                        )
+            if isinstance(amount, bool):
+                errors.append(f"Bütçe gider kalemi geçersiz türde: {item_name}")
+                continue
+            if isinstance(amount, (int, float)):
+                if not math.isfinite(amount) or amount < 0:
+                    errors.append(
+                        "Bütçe gider kalemi negatif veya geçersiz olamaz: "
+                        f"{item_name} ({amount} TL)"
+                    )
+                    continue
+                if amount > 0:
+                    fname = fold_tr(str(item_name), ascii_fold=True)
+                    for ex in excluded:
+                        ex_head = ex.split("(")[0].strip()
+                        if ex_head and ex_head in fname:
+                            errors.append(
+                                f"Bütçe dışı gider kalemi kullanılamaz: {item_name} ({amount} TL)"
+                            )
 
-    if isinstance(total, (int, float)):
-        ok = 0 <= total <= max_tl
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        ok = math.isfinite(total) and (0 <= total <= max_tl)
         results.append({"rule": f"Bütçe ≤{max_tl} TL", "value": total, "ok": ok})
         if ok and total > 0 and _near(total, max_tl):
             warnings.append(f"Bütçe ({total} TL) üst sınıra yakın — elle kontrol et")
         if isinstance(items, dict) and items:
-            items_total = sum(v for v in items.values() if isinstance(v, (int, float)))
-            if items_total != total:
+            finite_vals = [
+                float(v)
+                for v in items.values()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            ]
+            items_total = sum(finite_vals)
+            if math.isfinite(total) and not math.isclose(items_total, float(total), abs_tol=0.01):
                 errors.append(
-                    f"Bütçe kalemleri toplamı ({items_total} TL) "
+                    f"Bütçe kalemleri toplamı ({items_total:.2f} TL) "
                     f"total_tl ({total} TL) ile uyuşmuyor"
                 )
 
@@ -556,7 +587,20 @@ def validate_tybs_application(
         for match in RELATIVE_LINK_RE.finditer(tybs_body):
             errors.append(f"İç kimlik/bağlantı TYBS metninde: {match.group(0)}")
         for pat in effective_id_patterns:
-            for match in re.finditer(pat, tybs_body):
+            if not isinstance(pat, str) or not pat:
+                continue
+            if len(pat) > _MAX_CONFIG_REGEX_LEN:
+                errors.append(
+                    f"Yapılandırma regex deseni çok uzun (>{_MAX_CONFIG_REGEX_LEN} karakter): "
+                    f"{pat[:40]!r}"
+                )
+                continue
+            try:
+                compiled_pat = re.compile(pat)
+            except re.error as exc:
+                errors.append(f"Geçersiz yapılandırma regex deseni ({pat!r}): {exc}")
+                continue
+            for match in compiled_pat.finditer(tybs_body):
                 errors.append(f"İç kimlik/bağlantı TYBS metninde: {match.group(0)}")
 
         if not refs_sec:
@@ -715,6 +759,7 @@ def validate_t07_report(
             "checks": checks,
         }
 
+    validate_ooxml_zip(report_path)
     doc = Document(str(report_path))
     paras = _iter_docx_paragraphs(doc)
 
@@ -1029,12 +1074,10 @@ def validate_workspace_t07(
 
     if doc_path is None:
         msg = "T07 sonuç raporu DOCX dosyası (outputs/final/*.docx) bulunamadı"
-        if norm_stage == "final-report":
+        if norm_stage == "final-report" or strict:
             errors.append(msg)
         else:
             warnings.append(msg)
-            if strict and norm_stage == "final-report":
-                errors.append(msg)
         return {
             "ok": len(errors) == 0,
             "errors": errors,

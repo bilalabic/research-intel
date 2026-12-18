@@ -16,7 +16,7 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
 
 ## When to Use
 
-- Preparing a competitive research grant application (`tr` or `en`) for national or international funders (e.g., Horizon, NSF, ERC, university BAP, foundation grants).
+- Preparing a competitive research grant application (`tr` or `en`) for national or international funders **outside TÜBİTAK 2209-A** (e.g., Horizon, NSF, ERC, university BAP, foundation grants; for 2209-A use `tubitak-2209a-prepare-proposal`).
 - Checking work-package contribution totals (`== 100%`), project duration bounds, and budget table summation against `workspace.json` `pack_config`.
 - Auditing proposal completeness and claim-evidence integrity prior to institutional sign-off and submission.
 
@@ -29,7 +29,8 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
    ```
    Record funder-specific limits in `workspace.json` (`pack_config.max_months`, `pack_config.budget.max_amount`, `pack_config.budget.excluded_items`) via `uv run ri config set --input <file.json> --json`.
 2. **Stages 2–3 — State of the Art & Methodology (`literature`, `methodology`):**
-   - Start from `packs/grant-proposal/templates/grant-proposal.md` to author `outputs/drafts/grant-proposal.md`.
+   - Delegate literature search, verification, extraction, and synthesis to `discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, and `synthesize-literature-claims`, and study design checks to `design-research-study`.
+   - Start from `packs/grant-proposal/templates/grant-proposal.md` to author `outputs/drafts/grant-proposal.md` (delegating prose polish and DOCX/PDF export to `write-and-publish-manuscript`).
    - Ground every state-of-the-art claim in verified catalog entries (`CG2_SOURCES_VERIFIED`) and anchored evidence (`CG3_EVIDENCE_LINKED`).
    - Distinguish completed pilot work cleanly from planned deliverables; never present unexecuted hypotheses as findings.
 3. **Stage 4 — Work Packages, Risks & Budget (`budget-timeline`):**
@@ -38,11 +39,11 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
    - Link every line item in `## Budget Justification` to a specific work package; verify line items sum strictly to the `Total` row, match `pack_config.budget.total` (if configured), stay within `max_amount`, and exclude ineligible categories.
 4. **Stages 5–6 — Mock Panel Review & Submission Readiness (`review`, `submission-ready`):**
    ```powershell
-   uv run ri pack check --strict --json
-   uv run ri audit gates --strict --json
+   uv run ri pack check --stage submission-ready --strict --json
+   uv run ri check gates --strict --json
    uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
    ```
-   Verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
+   Hand off to `audit-and-review-research` for Layer B entailment and 3-persona mock panel review, and verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
 
 ## Fail-Closed Guardrails
 

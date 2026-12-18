@@ -10,12 +10,13 @@ Implements ADR-009 & BUG-03 fix:
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from research_intel.core.text import norm_words, normalize_doi, text_similarity
-from research_intel.discovery import crossref, europe_pmc, openalex
+from research_intel.discovery import arxiv, crossref, europe_pmc, openalex
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
     FetchResult,
@@ -28,6 +29,90 @@ from research_intel.schemas.common import CliMessage, VerificationStatus
 
 TITLE_MATCH_THRESHOLD = 0.90
 DOI_HANDLES_API = "https://doi.org/api/handles"
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
+_ARXIV_VERSION_RE = re.compile(r"v[0-9]+$", re.IGNORECASE)
+
+
+def _strip_arxiv_version(arxiv_id: str | None) -> str | None:
+    if not arxiv_id:
+        return None
+    norm = arxiv.normalize_arxiv_id(arxiv_id) or arxiv_id.strip()
+    return _ARXIV_VERSION_RE.sub("", norm).lower() if norm else None
+
+
+def _are_linked_preprint_vor(a: ProviderRecord, b: ProviderRecord) -> bool:
+    doi_a = clean_doi_for_schema(a.doi)
+    doi_b = clean_doi_for_schema(b.doi)
+    vor_a = clean_doi_for_schema(a.vor_doi)
+    vor_b = clean_doi_for_schema(b.vor_doi)
+    pre_a = {d for x in a.preprint_dois if (d := clean_doi_for_schema(x))}
+    pre_b = {d for x in b.preprint_dois if (d := clean_doi_for_schema(x))}
+    if doi_a and doi_b and doi_a == doi_b:
+        return True
+    if doi_a and (vor_b == doi_a or doi_a in pre_b):
+        return True
+    if doi_b and (vor_a == doi_b or doi_b in pre_a):
+        return True
+    if vor_a and vor_b and vor_a == vor_b:
+        return True
+    arx_a = _strip_arxiv_version(a.arxiv_id)
+    arx_b = _strip_arxiv_version(b.arxiv_id)
+    if arx_a and arx_b and arx_a == arx_b:
+        return True
+    return False
+
+
+def _first_author_token(rec: ProviderRecord) -> str | None:
+    if not rec.authors:
+        return None
+    first = rec.authors[0]
+    if first.family and first.family.strip():
+        return first.family.strip()
+    if first.literal and first.literal.strip():
+        return first.literal.strip()
+    return None
+
+
+def _check_cross_provider_consistency(records: Sequence[ProviderRecord]) -> list[str]:
+    """Cross-check retrieved provider records to prevent merging two distinct papers."""
+    conflicts: list[str] = []
+    n = len(records)
+    for i in range(n):
+        for j in range(i + 1, n):
+            rec_a = records[i]
+            rec_b = records[j]
+            if _are_linked_preprint_vor(rec_a, rec_b):
+                continue
+
+            doi_a = clean_doi_for_schema(rec_a.doi)
+            doi_b = clean_doi_for_schema(rec_b.doi)
+            if doi_a and doi_b and doi_a != doi_b:
+                conflicts.append(
+                    f"Cross-provider DOI conflict: {rec_a.provider} ({doi_a}) != "
+                    f"{rec_b.provider} ({doi_b})"
+                )
+
+            if (
+                rec_a.year is not None
+                and rec_b.year is not None
+                and abs(rec_a.year - rec_b.year) > 1
+            ):
+                conflicts.append(
+                    f"Cross-provider year conflict: {rec_a.provider} ({rec_a.year}) != "
+                    f"{rec_b.provider} ({rec_b.year})"
+                )
+
+            first_a = _first_author_token(rec_a)
+            first_b = _first_author_token(rec_b)
+            if first_a and first_b:
+                a_matches_b = author_matches(first_a, rec_b.author_display_names())
+                b_matches_a = author_matches(first_b, rec_a.author_display_names())
+                if not (a_matches_b or b_matches_a):
+                    conflicts.append(
+                        f"Cross-provider author conflict: {rec_a.provider} ({first_a}) != "
+                        f"{rec_b.provider} ({first_b})"
+                    )
+    return conflicts
 
 
 def _is_subsequence(needle: list[str], tokens: list[str]) -> bool:
@@ -247,14 +332,20 @@ def reconcile_source(
     title: str | None = None,
     year: int | None = None,
     author: str | None = None,
+    arxiv_id: str | None = None,
     mailto: str | None = None,
     include_europe_pmc: bool = True,
 ) -> ReconciliationResult:
-    """Reconcile a bibliographic query across Crossref, OpenAlex, Europe PMC, and ``doi.org``."""
+    """Reconcile a query across Crossref, OpenAlex, Europe PMC, arXiv, and ``doi.org``."""
     norm_doi = normalize_doi(doi)
     clean_title = (title or "").strip() or None
-    if not norm_doi and not clean_title:
-        raise ValueError("reconcile_source requires either doi or title.")
+    clean_arxiv_id = arxiv.normalize_arxiv_id(arxiv_id) if arxiv_id else None
+    if clean_arxiv_id is None and norm_doi:
+        m_arx = _ARXIV_DOI_RE.match(norm_doi)
+        if m_arx:
+            clean_arxiv_id = arxiv.normalize_arxiv_id(m_arx.group(1))
+    if not norm_doi and not clean_title and not clean_arxiv_id:
+        raise ValueError("reconcile_source requires doi, title, or arxiv_id.")
 
     found: list[ProviderRecord] = []
     sources_consulted: list[AuthoritySource] = []
@@ -326,6 +417,13 @@ def reconcile_source(
             if best is not None:
                 found.append(best)
 
+    # 3b. Deterministic arXiv lookup when arxiv_id (or 10.48550/arXiv.* DOI) is present
+    if clean_arxiv_id:
+        arx_rec, arx_res = arxiv.lookup_arxiv_id(http, clean_arxiv_id)
+        _note_fetch("arxiv", arx_res)
+        if arx_rec is not None:
+            found.append(arx_rec)
+
     # 4. Compare retrieved records against reference query and resolve DOI via doi.org
     issues: list[str] = []
     agreeing: list[AuthoritySource] = []
@@ -396,6 +494,13 @@ def reconcile_source(
 
         if ok and rec.provider not in agreeing:
             agreeing.append(rec.provider)
+
+    # 4b. Cross-check retrieved records across providers (blocks distinct-paper merges)
+    if len(found) >= 2:
+        cross_conflicts = _check_cross_provider_consistency(found)
+        for msg in cross_conflicts:
+            if msg not in issues:
+                issues.append(msg)
 
     # 5. Preprint -> VoR detection
     canonical = _merge_canonical(found)

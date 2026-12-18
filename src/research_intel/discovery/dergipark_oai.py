@@ -31,7 +31,7 @@ from lxml import etree
 
 from research_intel.core.io_utils import read_text_utf8, sha256_bytes
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets
+from research_intel.core.security import redact_secrets, validate_public_http_url
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
@@ -130,7 +130,7 @@ class OaiPacer:
         min_interval_sec: float = OAI_DEFAULT_PACE_SEC,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if not (OAI_MIN_PACE_SEC <= min_interval_sec <= OAI_MAX_PACE_SEC):
             raise ValueError(
@@ -155,7 +155,7 @@ class OaiPacer:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_sec - elapsed
             if remaining > 0:
-                self._sleep_fn(remaining)
+                (self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 self.total_slept_sec += slept
                 now = self._clock()
@@ -202,7 +202,7 @@ class DergiParkImportResult:
 
 
 def validate_oai_base_url(url: str) -> str:
-    """Validate that ``url`` is an HTTPS OAI-PMH base URL (never file:// or bare HTML path)."""
+    """Validate that ``url`` is a public HTTPS OAI-PMH base URL (anti-SSRF, no creds)."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("OAI-PMH base URL must not be empty.")
@@ -213,6 +213,7 @@ def validate_oai_base_url(url: str) -> str:
         )
     if not parts.hostname:
         raise ValueError(f"OAI-PMH base URL is missing a valid hostname: {cleaned}")
+    validate_public_http_url(cleaned, allowed_schemes=("https",), check_dns=False)
     # Strip query/fragment from base URL so verb/metadataPrefix are always controlled cleanly
     return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc, parts.path, "", ""))
 
@@ -553,9 +554,11 @@ def harvest_oai_pmh(
     save: bool = False,
     http: AcademicHttpClient | None = None,
     pacer: OaiPacer | None = None,
+    url_validator: Callable[[str], Any] | None = None,
 ) -> OaiHarvestResult:
     """Standards-compliant OAI-PMH v2.0 ``oai_dc`` harvester (zero HTML scraping)."""
     clean_base = validate_oai_base_url(base_url)
+    hop_validator = url_validator or validate_oai_base_url
     validated_from = _validate_oai_date(from_date, "from_date")
     validated_until = _validate_oai_date(until_date, "until_date")
     if max_pages < 1:
@@ -610,6 +613,7 @@ def harvest_oai_pmh(
                     params=params,
                     headers={"Accept": "application/xml, text/xml;q=0.9"},
                     provider=authority,
+                    url_validator=hop_validator,
                 )
             else:
                 with active_pacer.request_slot():
@@ -618,16 +622,26 @@ def harvest_oai_pmh(
                         params=params,
                         headers={"Accept": "application/xml, text/xml;q=0.9"},
                         provider=authority,
+                        url_validator=hop_validator,
                     )
 
             if not res.ok or not isinstance(res.payload, str):
+                err_msg = redact_secrets(
+                    res.error_message
+                    or f"OAI-PMH request failed (HTTP {res.status_code})."
+                )
+                is_blocked = (
+                    not res.transient_error
+                    and res.status_code is None
+                    and any(
+                        tok in err_msg.lower()
+                        for tok in ("blocked", "disallowed", "allowlist", "ssrf", "banned")
+                    )
+                )
                 errors.append(
                     CliMessage(
-                        code="OAI_FETCH_FAILED",
-                        message=redact_secrets(
-                            res.error_message
-                            or f"OAI-PMH request failed (HTTP {res.status_code})."
-                        ),
+                        code="OAI_REDIRECT_BLOCKED" if is_blocked else "OAI_FETCH_FAILED",
+                        message=err_msg,
                     )
                 )
                 return OaiHarvestResult(
@@ -638,7 +652,7 @@ def harvest_oai_pmh(
                     cache_hits=cache_hits,
                     deleted_skipped=deleted_skipped,
                     ok=False,
-                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    exit_code=ExitCode.USAGE_ERROR if is_blocked else ExitCode.TRANSIENT_ERROR,
                     warnings=warnings,
                     errors=errors,
                     telemetry={

@@ -1,13 +1,16 @@
-"""Comprehensive tests for 3-platform adapter sync and CI-G1..CI-G8 portability gates."""
+"""Comprehensive tests for 3-platform adapter sync and CI-G1..CI-G9 portability/grammar gates."""
 
 from __future__ import annotations
 
+import inspect
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
 
+from research_intel.adapters import sync as sync_mod
 from research_intel.adapters.ci_gates import (
     CANONICAL_CORE_SKILLS,
     CANONICAL_PACK_SKILLS,
@@ -19,6 +22,7 @@ from research_intel.adapters.ci_gates import (
     check_ci_g6_claude_bridge,
     check_ci_g7_role_compiler,
     check_ci_g8_encoding_eol_license,
+    check_ci_g9_cli_and_doc_grammar_drift,
     run_all_ci_gates,
 )
 from research_intel.adapters.roles import compile_roles
@@ -29,6 +33,7 @@ from research_intel.adapters.sync import (
 )
 from research_intel.cli.app import main as cli_main
 from research_intel.core.workspace import Workspace
+from research_intel.export import stats as export_stats
 from research_intel.schemas.common import ExitCode
 
 REPO_ROOT = find_engine_root()
@@ -143,17 +148,28 @@ def test_live_repo_sync_adapters_check_cli_passes_all_gates(
     out = capsys.readouterr().out
     payload = json.loads(out)
 
-    assert code == int(ExitCode.OK)
+    assert code == int(ExitCode.OK), payload.get("errors")
     assert payload["ok"] is True
     assert payload["data"]["skills_count"] == 16
     gates = payload["data"]["ci_gates"]["gates"]
-    assert sorted(gates.keys()) == [f"CI-G{i}" for i in range(1, 9)]
+    assert sorted(gates.keys()) == [f"CI-G{i}" for i in range(1, 10)]
     for gid, gate in gates.items():
         assert gate["passed"] is True, f"{gid} failed: {gate['violations']}"
     assert gates["CI-G7"]["status"] == "passed"
     assert gates["CI-G7"]["details"]["phase"] == 2
     assert gates["CI-G7"]["details"]["role_count"] == 4
     assert gates["CI-G7"]["details"]["targets_count"] == 12
+    assert gates["CI-G9"]["status"] == "passed"
+    assert gates["CI-G9"]["details"]["commands_checked"] >= 200
+
+    # Codex configuration and AGENTS.md Skill Selection Matrix exist & parse cleanly
+    codex_cfg = REPO_ROOT / ".codex" / "config.toml"
+    assert codex_cfg.is_file()
+    parsed_cfg = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+    assert parsed_cfg["agents"]["dir"] == ".codex/agents"
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Codex Skill Selection Matrix" in agents_md
+    assert "16" in agents_md or "Sixteen" in agents_md
 
 
 def test_github_ci_workflow_matrix_and_commands() -> None:
@@ -637,3 +653,304 @@ def test_ci_g8_enforces_utf8_no_bom_and_lf_vs_ps1_crlf(tmp_path: Path) -> None:
     ps1.write_bytes(b"Write-Host 'hi'\r\nWrite-Host 'bye'\r\n")
     g8_ps1_crlf = check_ci_g8_encoding_eol_license(repo3)
     assert g8_ps1_crlf.passed is True
+
+
+# ---------------------------------------------------------------------------
+# CI-G9 mechanical CLI/doc grammar drift, AUD-043 pre-resolve symlink,
+# export.stats API smoke test, --include-roles/--with-roles/--dry-run & _bundled
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("bad_markdown", "expected_fragment"),
+    [
+        (
+            "```powershell\nuv run ri audit gates --strict --json\n```\n",
+            "Unknown subcommand 'gates'",
+        ),
+        (
+            "Run `ri check gates --gates CG2_SOURCES_VERIFIED`.\n",
+            "Unknown flag '--gates'",
+        ),
+        (
+            "Run `ri check gates --gate CG3_EVIDENCE_LINKED CG4_CLAIMS_AUDITED`.\n",
+            "Unexpected extra positional",
+        ),
+        (
+            "Table: `ri check gates|writing|consistency|privacy --strict`.\n",
+            "Unknown flag '--strict'",
+        ),
+        (
+            "Table: `ri batch validate|run|status --spec file.yaml`.\n",
+            "Unknown flag '--spec'",
+        ),
+        (
+            "Commit via `ri evidence add --input --doc`.\n",
+            "Missing value for flag '--input'",
+        ),
+        (
+            "Lint via `ri check writing --strict --json`.\n",
+            "Missing required positional",
+        ),
+        (
+            "Snowball via `ri discover snowball --direction references`.\n",
+            "Missing required positional",
+        ),
+        (
+            "Run `uv run python tools/check_application.py draft.md --tybs`.\n",
+            "tools/check_application.py",
+        ),
+        (
+            "Use `chi2_or_fisher` and `holm_adjust` and `classification_metrics`.\n",
+            "chi2_or_fisher",
+        ),
+        (
+            "Compute `wilson_ci(k, n, alpha=0.05)`.\n",
+            "alpha=",
+        ),
+    ],
+)
+def test_ci_g9_rejects_cli_grammar_legacy_script_and_stats_api_drifts(
+    tmp_path: Path,
+    bad_markdown: str,
+    expected_fragment: str,
+) -> None:
+    repo = _make_minimal_valid_repo(tmp_path / "repo")
+    skill_md = (
+        "---\n"
+        "name: sample-research-skill\n"
+        "description: Negative CI-G9 drift probe.\n"
+        "license: MIT\n"
+        "compatibility: Claude Code, Codex, Antigravity\n"
+        "metadata:\n"
+        "  layer: core\n"
+        "---\n\n"
+        "# Sample Skill\n\n"
+        f"{bad_markdown}"
+    )
+    _write_lf(repo / ".agents" / "skills" / "sample-research-skill" / "SKILL.md", skill_md)
+    _write_lf(repo / ".claude" / "skills" / "sample-research-skill" / "SKILL.md", skill_md)
+
+    g9 = check_ci_g9_cli_and_doc_grammar_drift(repo)
+    assert g9.passed is False
+    assert any(expected_fragment in v for v in g9.violations), g9.violations
+
+    suite = run_all_ci_gates(repo)
+    assert suite.ok is False
+    assert suite.gates["CI-G9"].passed is False
+
+
+def test_ci_g9_cli_exits_gate_blocked_and_supports_explicit_ignore_opt_out(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _make_minimal_valid_repo(tmp_path / "repo")
+    _write_lf(
+        repo / "README.md",
+        "# Demo\n\nRun `ri bogus-cmd --json`.\n",
+    )
+    code = cli_main(["sync-adapters", "--check", "--workspace", str(repo), "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert code == int(ExitCode.GATE_BLOCKED)
+    assert payload["ok"] is False
+    assert payload["data"]["ci_gates"]["gates"]["CI-G9"]["passed"] is False
+
+    # Opt-out marker allows intentional negative-example documentation blocks
+    _write_lf(
+        repo / "README.md",
+        (
+            "# Demo\n\n"
+            "<!-- ci-g9:ignore -->\n"
+            "```bash\n"
+            "ri audit gates --strict\n"
+            "```\n\n"
+            "Run `ri check gates --strict --json`.\n"
+        ),
+    )
+    g9_ok = check_ci_g9_cli_and_doc_grammar_drift(repo)
+    assert g9_ok.passed is True, g9_ok.violations
+
+
+def test_analyze_and_visualize_data_export_stats_api_signatures_smoke() -> None:
+    skill_text = (
+        REPO_ROOT / ".agents" / "skills" / "analyze-and-visualize-data" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    ref_text = (
+        REPO_ROOT
+        / ".agents"
+        / "skills"
+        / "analyze-and-visualize-data"
+        / "references"
+        / "stats-and-plots.md"
+    ).read_text(encoding="utf-8")
+
+    for dead in (
+        "chi2_or_fisher",
+        "holm_adjust",
+        "classification_metrics",
+        "wilson_ci(k, n, alpha",
+    ):
+        assert dead not in skill_text
+    assert '"measured"' not in ref_text
+    assert '"real_measured"' in ref_text
+
+    for fn_name in (
+        "wilson_ci",
+        "association_test",
+        "mcnemar_test",
+        "holm",
+        "cohen_kappa",
+        "prf1",
+        "worst_case_margin",
+    ):
+        fn = getattr(export_stats, fn_name, None)
+        assert callable(fn), f"Missing export.stats.{fn_name}"
+        assert fn_name in skill_text
+
+    wilson_params = inspect.signature(export_stats.wilson_ci).parameters
+    assert "confidence" in wilson_params
+    assert "alpha" not in wilson_params
+
+    for subcmd in ("wilson", "ttest", "mannwhitney", "anova", "kruskal", "kappa", "alpha", "power"):
+        assert f"ri stats {subcmd}" in skill_text
+
+
+def test_ci_g2_pre_resolve_symlink_root_detection_aud043(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dir = _make_minimal_valid_repo(tmp_path / "real_repo")
+    symlink_root = tmp_path / "symlink_repo"
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self == symlink_root:
+            return True
+        return orig_is_symlink(self)
+
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == symlink_root:
+            return orig_resolve(real_dir, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    # AUD-043: is_symlink() MUST fire BEFORE .resolve() dereferences symlink_root -> real_dir
+    g2 = check_ci_g2_zero_symlinks(symlink_root)
+    assert g2.passed is False
+    assert any("Symlink directory detected" in v for v in g2.violations)
+
+
+def test_install_skills_with_roles_and_dry_run_global_and_local(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home = tmp_path / "home_roles"
+
+    # 1. Global --dry-run --include-roles previews without writing any files
+    dry_code = cli_main(
+        [
+            "install-skills",
+            "--global",
+            "--home",
+            str(fake_home),
+            "--include-roles",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_code == int(ExitCode.OK), dry_payload
+    assert dry_payload["ok"] is True
+    assert dry_payload["data"]["dry_run"] is True
+    assert dry_payload["data"]["include_roles"] is True
+    assert dry_payload["data"]["roles_count"] == 4
+    assert dry_payload["data"]["changes"] == []
+    assert len(dry_payload["data"]["planned_changes"]) == 16 * 2 + 12
+    assert not fake_home.exists()
+
+    # 2. Global --with-roles (alias for --include-roles) writes 16 skills + 12 compiled roles
+    code = cli_main(
+        [
+            "install-skills",
+            "--global",
+            "--home",
+            str(fake_home),
+            "--with-roles",
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == int(ExitCode.OK), payload
+    assert payload["ok"] is True
+    assert payload["data"]["skills_count"] == 16
+    assert payload["data"]["roles_count"] == 4
+    assert payload["data"]["ci_gates"]["CI-G7"]["passed"] is True
+    for role in ("evidence-verifier", "lit-scout", "method-reviewer", "paper-reader"):
+        assert (fake_home / ".claude" / "agents" / f"{role}.md").is_file()
+        assert (fake_home / ".agents" / "agents" / f"{role}.md").is_file()
+        assert (fake_home / ".codex" / "agents" / f"{role}.toml").is_file()
+
+    # 3. Global --with-roles --check passes cleanly
+    chk_code = cli_main(
+        [
+            "install-skills",
+            "--global",
+            "--home",
+            str(fake_home),
+            "--with-roles",
+            "--check",
+            "--json",
+        ]
+    )
+    chk_payload = json.loads(capsys.readouterr().out)
+    assert chk_code == int(ExitCode.OK), chk_payload
+    assert chk_payload["ok"] is True
+    assert chk_payload["data"]["changes"] == []
+
+    # 4. Local workspace --include-roles installs 12 skills + 12 role targets
+    ws_dir = tmp_path / "ws_roles"
+    Workspace.init_workspace(ws_dir, pack_id="tubitak-2209a", locale="tr", title="Demo")
+    local_code = cli_main(
+        [
+            "install-skills",
+            "--local",
+            "--workspace",
+            str(ws_dir),
+            "--include-roles",
+            "--json",
+        ]
+    )
+    local_payload = json.loads(capsys.readouterr().out)
+    assert local_code == int(ExitCode.OK), local_payload
+    assert local_payload["ok"] is True
+    assert local_payload["data"]["roles_count"] == 4
+    assert (ws_dir / ".codex" / "agents" / "lit-scout.toml").is_file()
+
+
+def test_find_engine_root_uses_bundled_wheel_fallback_contract03(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bundled = tmp_path / "_bundled"
+    _write_lf(
+        fake_bundled / ".agents" / "skills" / "demo-skill" / "SKILL.md",
+        "---\nname: demo-skill\ndescription: Bundled skill.\n---\n",
+    )
+    (fake_bundled / "packs" / "demo-pack").mkdir(parents=True, exist_ok=True)
+    isolated_cwd = tmp_path / "isolated_dir"
+    isolated_cwd.mkdir()
+
+    fake_file = tmp_path / "site_packages" / "research_intel" / "adapters" / "sync.py"
+    fake_file.parent.mkdir(parents=True, exist_ok=True)
+    fake_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(sync_mod, "__file__", str(fake_file))
+    monkeypatch.setattr(sync_mod, "bundled_assets_root", lambda: fake_bundled)
+    monkeypatch.chdir(isolated_cwd)
+
+    resolved = sync_mod.find_engine_root()
+    assert resolved == fake_bundled.resolve()

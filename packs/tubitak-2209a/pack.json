@@ -118,13 +118,13 @@
       "id": "proposal",
       "path": "templates/proposal.md",
       "format": "markdown",
-      "sha256": "318040e12a39ad1074e407b6c7dddfd41a0a573a36b53cea40e42d46b8854382"
+      "sha256": "e05aad1bcbdde9b18072393784422daecb89d85608c2ed2e5b18c26bd13034ec"
     },
     {
       "id": "tybs-application",
       "path": "templates/tybs-application.md",
       "format": "markdown",
-      "sha256": "5f4655f8c090a76abebf44e0bd92d5bf25887ace7384419429bee9e3ff73930c"
+      "sha256": "aeb005f62579117ff44b15fa4963fbe24bed860f070091d7c90059cc2cfc0f8c"
     },
     {
       "id": "t07-final-report",

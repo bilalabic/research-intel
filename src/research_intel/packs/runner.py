@@ -7,6 +7,7 @@ from typing import Any
 
 from research_intel.core.workspace import Workspace
 from research_intel.packs.registry import (
+    ALLOWED_VALIDATOR_ENTRY_POINTS,
     get_pack,
     resolve_entry_point,
     validate_pack_manifest,
@@ -108,6 +109,10 @@ def validate_active_pack(
     validator_checks: dict[str, Any] = {}
     for spec in manifest.validators:
         try:
+            if spec.entry_point not in ALLOWED_VALIDATOR_ENTRY_POINTS:
+                raise ValueError(
+                    f"Validator entry point {spec.entry_point!r} is not in the built-in allowlist."
+                )
             fn = resolve_entry_point(spec.entry_point)
             res = fn(ws, stage=norm_stage, strict=strict, packs_dir=packs_dir)
         except Exception as exc:  # noqa: BLE001

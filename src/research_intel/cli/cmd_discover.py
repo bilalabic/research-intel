@@ -6,6 +6,8 @@ import argparse
 import sys
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
 from research_intel.core.io_utils import load_structured_input
@@ -57,7 +59,20 @@ def _open_optional_workspace(
         cfg = ws.load_config()
         ws_id = cfg.workspace_id
         locale = cfg.locale
-    except (FileNotFoundError, ValueError):
+    except (ValueError, ValidationError) as exc:
+        if required or explicit_ws is not None:
+            return (
+                None,
+                None,
+                None,
+                None,
+                CliMessage(
+                    code="WORKSPACE_SCHEMA_ERROR",
+                    message=f"Invalid workspace.json: {exc}",
+                    remediation="Run 'ri doctor' or repair workspace.json.",
+                ),
+            )
+    except FileNotFoundError:
         pass
     try:
         gates = ws.load_state().capability_gates.as_status_dict()

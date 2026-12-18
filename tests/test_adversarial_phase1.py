@@ -18,36 +18,31 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import matplotlib
 import pytest
 import respx
 from docx import Document
-from matplotlib.backends.backend_pdf import PdfPages
 from pydantic import ValidationError
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
-from research_intel.audit.capability_gates import evaluate_gates  # noqa: E402
-from research_intel.audit.consistency import check_consistency  # noqa: E402
-from research_intel.cli.app import main as cli_main  # noqa: E402
-from research_intel.core.io_utils import (  # noqa: E402
+from research_intel.audit.capability_gates import evaluate_gates
+from research_intel.audit.consistency import check_consistency
+from research_intel.cli.app import main as cli_main
+from research_intel.core.io_utils import (
     read_json,
     write_json,
     write_jsonl,
     write_text_utf8,
 )
-from research_intel.core.workspace import Workspace  # noqa: E402
-from research_intel.discovery import openalex  # noqa: E402
-from research_intel.discovery.http_client import AcademicHttpClient  # noqa: E402
-from research_intel.knowledge.store import (  # noqa: E402
+from research_intel.core.workspace import Workspace
+from research_intel.discovery import openalex
+from research_intel.discovery.http_client import AcademicHttpClient
+from research_intel.knowledge.store import (
     SourceBlockedError,
     add_evidence,
     load_claims,
     load_evidence,
 )
-from research_intel.packs.tubitak_2209a import validate_tybs_application  # noqa: E402
-from research_intel.schemas import (  # noqa: E402
+from research_intel.packs.tubitak_2209a import validate_tybs_application
+from research_intel.schemas import (
     CapabilityGateId,
     ClaimEntailment,
     ClaimRecord,
@@ -69,6 +64,7 @@ from research_intel.schemas import (  # noqa: E402
     SourceVerification,
     VerificationStatus,
 )
+from tests.conftest import make_text_pdf
 
 SAMPLE_SHA256 = "a" * 64
 
@@ -109,17 +105,7 @@ def _run_cli_json(
 
 
 def _make_pdf(path: Path, pages_lines: list[list[str]]) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with PdfPages(str(path)) as pdf:
-        for lines in pages_lines:
-            fig = plt.figure(figsize=(8.27, 11.69))
-            y = 0.88
-            for line in lines:
-                fig.text(0.10, y, line, fontsize=10, family="DejaVu Sans")
-                y -= 0.055
-            pdf.savefig(fig)
-            plt.close(fig)
-    return path
+    return make_text_pdf(path, pages_lines, a4=True)
 
 
 def _crossref_payload(

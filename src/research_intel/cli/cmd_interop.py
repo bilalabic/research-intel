@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
 from research_intel.core.security import redact_secrets
@@ -62,7 +64,22 @@ def _open_workspace_or_emit(
         cfg = ws.load_config()
         ws_id = cfg.workspace_id
         locale = cfg.locale
-    except (FileNotFoundError, ValueError):
+    except (ValueError, ValidationError) as exc:
+        code = emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="WORKSPACE_SCHEMA_ERROR",
+                    message=f"Invalid workspace.json: {exc}",
+                    remediation="Run 'ri doctor' or repair workspace.json.",
+                )
+            ],
+        )
+        return None, None, None, None, code
+    except FileNotFoundError:
         pass
     try:
         gates = ws.load_state().capability_gates.as_status_dict()
@@ -295,7 +312,39 @@ def handle_obsidian_export(args: argparse.Namespace) -> int:
             ],
         )
 
-    res = export_obsidian_vault(ws, args.out)
+    try:
+        res = export_obsidian_vault(ws, args.out)
+    except PermissionError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=redact_secrets(f"Cannot write Obsidian vault: {exc}"),
+                    remediation=(
+                        "Close any program locking target files "
+                        "(e.g. Obsidian/Explorer) and retry."
+                    ),
+                )
+            ],
+        )
+    except ValueError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[CliMessage(code="OBSIDIAN_EXPORT_ERROR", message=redact_secrets(str(exc)))],
+        )
     return emit_result(
         cmd,
         ok=True,
@@ -351,6 +400,23 @@ def handle_pandoc_bundle(args: argparse.Namespace) -> int:
             csl_style=args.style,
             output_format=args.format,
             csl_file=args.csl,
+        )
+    except PermissionError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=redact_secrets(f"Cannot write Pandoc bundle: {exc}"),
+                    remediation="Close any program locking target files and retry.",
+                )
+            ],
         )
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(

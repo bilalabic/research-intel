@@ -10,7 +10,7 @@ import argparse
 from pathlib import Path
 
 from research_intel.adapters.plugins import PluginBuildError, build_plugins
-from research_intel.adapters.roles import RoleCompilationError, compile_roles
+from research_intel.adapters.roles import RoleCompilationError, compile_roles, find_roles_root
 from research_intel.adapters.sync import find_engine_root
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
@@ -19,10 +19,15 @@ from research_intel.schemas.common import CliMessage, ExitCode
 
 def _resolve_repo_root(explicit_workspace: str | None, *, prefer_roles_dir: bool = False) -> Path:
     if explicit_workspace is not None:
-        return Path(explicit_workspace).resolve()
+        return Path(explicit_workspace)
     cwd = Path.cwd().resolve()
-    if prefer_roles_dir and (cwd / "specs" / "roles").is_dir():
-        return cwd
+    if prefer_roles_dir:
+        if (cwd / "specs" / "roles").is_dir():
+            return cwd
+        try:
+            return find_roles_root(cwd)
+        except FileNotFoundError:
+            pass
     if (cwd / ".agents" / "skills").is_dir() and (cwd / "packs").is_dir():
         return cwd
     try:

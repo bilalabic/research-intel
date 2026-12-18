@@ -256,6 +256,7 @@ def _build_record_from_reconciliation(
     reconciliation: ReconciliationResult,
     retraction: RetractionCheckResult,
     allow_retracted_as_subject: bool,
+    arxiv_id: str | None = None,
     existing: SourceRecord | None = None,
     existing_citekeys: set[str] | None = None,
     save_id: str | None = None,
@@ -272,7 +273,9 @@ def _build_record_from_reconciliation(
     else:
         norm_doi = clean_doi_for_schema(doi)
         fallback_title = (title or "").strip() or (
-            f"Unresolved DOI {norm_doi}" if norm_doi else "Unknown source"
+            f"Unresolved DOI {norm_doi}"
+            if norm_doi
+            else (f"Unresolved arXiv:{arxiv_id}" if arxiv_id else "Unknown source")
         )
         src_id = (
             make_source_id(explicit_id=save_id)
@@ -298,7 +301,7 @@ def _build_record_from_reconciliation(
                 issued=CslIssued(date_parts=[[year]]) if year else None,
                 DOI=norm_doi,
             ),
-            identifiers=SourceIdentifiers(doi=norm_doi),
+            identifiers=SourceIdentifiers(doi=norm_doi, arxiv_id=arxiv_id),
         )
 
     # Preserve existing local files, attestation, and tags if updating an existing catalog record
@@ -339,6 +342,9 @@ def _build_record_from_reconciliation(
         retraction_status=retraction.status,
         allow_retracted_as_subject=allow_retracted_as_subject,
         retraction_reason=retraction.reason,
+        retraction_doi=clean_doi_for_schema(retraction.retraction_doi),
+        retraction_date=retraction.retraction_date,
+        retraction_source=retraction.retraction_source,
         vor_status=reconciliation.vor_status,
         superseded_by_doi=clean_doi_for_schema(reconciliation.vor_doi),
         peer_reviewed=reconciliation.peer_reviewed,
@@ -356,6 +362,7 @@ def verify_source(
     title: str | None = None,
     year: int | None = None,
     author: str | None = None,
+    arxiv_id: str | None = None,
     save_id: str | None = None,
     allow_retracted_as_subject: bool = False,
     user_attestation: UserAttestation | None = None,
@@ -367,8 +374,9 @@ def verify_source(
     """Run full Layer A deterministic verification and classify into v2.0 Tiered Evidence."""
     norm_doi = normalize_doi(doi)
     clean_title = (title or "").strip() or None
-    if not norm_doi and not clean_title:
-        raise ValueError("verify_source requires either --doi or --title.")
+    clean_arxiv = (arxiv_id or "").strip() or None
+    if not norm_doi and not clean_title and not clean_arxiv:
+        raise ValueError("verify_source requires --doi, --title, or --arxiv-id.")
 
     own_http = http is None
     client = http or AcademicHttpClient(cache_dir=ws.cache_dir if ws is not None else None)
@@ -382,6 +390,7 @@ def verify_source(
             title=clean_title,
             year=year,
             author=author,
+            arxiv_id=clean_arxiv,
             mailto=mailto,
         )
 
@@ -418,6 +427,7 @@ def verify_source(
             reconciliation=reconciliation,
             retraction=retraction,
             allow_retracted_as_subject=allow_retracted_as_subject,
+            arxiv_id=clean_arxiv,
             existing=existing,
             existing_citekeys=existing_citekeys,
             save_id=save_id,
@@ -620,6 +630,7 @@ def verify_catalog(
         updated_sources: list[SourceRecord] = []
         for src in catalog.sources:
             src_doi = normalize_doi(src.identifiers.doi or src.csl.DOI)
+            src_arxiv_id = src.identifiers.arxiv_id
             src_title = src.csl.title
             src_year = (
                 src.csl.issued.date_parts[0][0]
@@ -630,6 +641,11 @@ def verify_catalog(
                 src.csl.author[0].family or src.csl.author[0].literal
                 if src.csl.author
                 else None
+            )
+            was_verified = (
+                src.verification.status in _VERIFIED_STATUSES
+                and src.evidence_tier
+                not in (EvidenceTier.UNVERIFIED_BLOCKED, EvidenceTier.RETRACTED_BLOCKED)
             )
 
             should_query_online = (
@@ -645,13 +661,15 @@ def verify_catalog(
             )
 
             provider_records: list[ProviderRecord] = []
-            if should_query_online and (src_doi or src_title):
+            recheck_transient_preserved = False
+            if should_query_online and (src_doi or src_title or src_arxiv_id):
                 recon = reconcile_source(
                     client,
                     doi=src_doi,
                     title=src_title,
                     year=src_year,
                     author=src_author,
+                    arxiv_id=src_arxiv_id,
                     mailto=mailto,
                 )
                 provider_records = recon.records
@@ -662,33 +680,67 @@ def verify_catalog(
                     rw_index=active_rw,
                     provider_records=provider_records,
                 )
-                # Update fields on src while preserving its source_id, citekey, files, attestation
-                if recon.canonical_record is not None:
-                    if not src.csl.abstract and recon.canonical_record.abstract:
-                        src.csl.abstract = recon.canonical_record.abstract
-                    if not src.identifiers.openalex_id and recon.canonical_record.openalex_id:
-                        src.identifiers.openalex_id = recon.canonical_record.openalex_id
-                    if not src.files.oa_pdf_url and recon.canonical_record.oa_pdf_url:
-                        src.files.oa_pdf_url = recon.canonical_record.oa_pdf_url
 
-                src.verification.status = (
-                    VerificationStatus.RETRACTED_BLOCKED
-                    if retraction.status == "retracted"
-                    else recon.status
+                is_transient_recon = recon.status in (
+                    VerificationStatus.TRANSIENT_ERROR,
+                    VerificationStatus.NETWORK_UNAVAILABLE,
                 )
-                src.verification.reconciliation_score = recon.reconciliation_score
-                src.verification.retraction_status = retraction.status
-                src.verification.retraction_reason = retraction.reason
-                src.verification.vor_status = recon.vor_status
-                src.verification.superseded_by_doi = clean_doi_for_schema(recon.vor_doi)
-                src.verification.peer_reviewed = recon.peer_reviewed
-                src.verification.sources_consulted = _merge_consulted(
-                    src.verification.sources_consulted,
-                    recon.sources_consulted,
-                    retraction.sources_consulted,
-                )
-                src.verification.issues = list(recon.issues)
-                src.verification.checked_at = utc_now_iso()
+                if is_transient_recon and was_verified and retraction.status != "retracted":
+                    # Preserve previously verified record across transient outages (AUD-016).
+                    recheck_transient_preserved = True
+                    if (
+                        retraction.status in ("expression_of_concern", "corrected_notice")
+                        and src.verification.retraction_status not in ("retracted",)
+                    ):
+                        src.verification.retraction_status = retraction.status
+                        src.verification.retraction_reason = (
+                            retraction.reason or src.verification.retraction_reason
+                        )
+                        src.verification.retraction_doi = (
+                            clean_doi_for_schema(retraction.retraction_doi)
+                            or src.verification.retraction_doi
+                        )
+                        src.verification.retraction_date = (
+                            retraction.retraction_date or src.verification.retraction_date
+                        )
+                        src.verification.retraction_source = (
+                            retraction.retraction_source or src.verification.retraction_source
+                        )
+                else:
+                    # Update fields on src preserving source_id, citekey, files, attestation
+                    if recon.canonical_record is not None:
+                        if not src.csl.abstract and recon.canonical_record.abstract:
+                            src.csl.abstract = recon.canonical_record.abstract
+                        if not src.identifiers.openalex_id and recon.canonical_record.openalex_id:
+                            src.identifiers.openalex_id = recon.canonical_record.openalex_id
+                        if not src.identifiers.arxiv_id and recon.canonical_record.arxiv_id:
+                            src.identifiers.arxiv_id = recon.canonical_record.arxiv_id
+                        if not src.files.oa_pdf_url and recon.canonical_record.oa_pdf_url:
+                            src.files.oa_pdf_url = recon.canonical_record.oa_pdf_url
+
+                    src.verification.status = (
+                        VerificationStatus.RETRACTED_BLOCKED
+                        if retraction.status == "retracted"
+                        else recon.status
+                    )
+                    src.verification.reconciliation_score = recon.reconciliation_score
+                    src.verification.retraction_status = retraction.status
+                    src.verification.retraction_reason = retraction.reason
+                    src.verification.retraction_doi = clean_doi_for_schema(
+                        retraction.retraction_doi
+                    )
+                    src.verification.retraction_date = retraction.retraction_date
+                    src.verification.retraction_source = retraction.retraction_source
+                    src.verification.vor_status = recon.vor_status
+                    src.verification.superseded_by_doi = clean_doi_for_schema(recon.vor_doi)
+                    src.verification.peer_reviewed = recon.peer_reviewed
+                    src.verification.sources_consulted = _merge_consulted(
+                        src.verification.sources_consulted,
+                        recon.sources_consulted,
+                        retraction.sources_consulted,
+                    )
+                    src.verification.issues = list(recon.issues)
+                    src.verification.checked_at = utc_now_iso()
             else:
                 # Always run offline Retraction Watch cross-check even without online recheck
                 retraction = check_retraction(
@@ -701,6 +753,16 @@ def verify_catalog(
                     src.verification.retraction_status = "retracted"
                     src.verification.retraction_reason = (
                         retraction.reason or src.verification.retraction_reason
+                    )
+                    src.verification.retraction_doi = (
+                        clean_doi_for_schema(retraction.retraction_doi)
+                        or src.verification.retraction_doi
+                    )
+                    src.verification.retraction_date = (
+                        retraction.retraction_date or src.verification.retraction_date
+                    )
+                    src.verification.retraction_source = (
+                        retraction.retraction_source or src.verification.retraction_source
                     )
                     src.verification.status = VerificationStatus.RETRACTED_BLOCKED
                     src.verification.sources_consulted = _merge_consulted(
@@ -715,6 +777,16 @@ def verify_catalog(
                     src.verification.retraction_status = retraction.status
                     src.verification.retraction_reason = (
                         retraction.reason or src.verification.retraction_reason
+                    )
+                    src.verification.retraction_doi = (
+                        clean_doi_for_schema(retraction.retraction_doi)
+                        or src.verification.retraction_doi
+                    )
+                    src.verification.retraction_date = (
+                        retraction.retraction_date or src.verification.retraction_date
+                    )
+                    src.verification.retraction_source = (
+                        retraction.retraction_source or src.verification.retraction_source
                     )
                 elif (
                     retraction.status == "clean"
@@ -731,6 +803,30 @@ def verify_catalog(
             src.evidence_tier = tier
             src.lifecycle_status = _lifecycle_for_tier(tier, current=src.lifecycle_status)
             tier_counts[tier.value] = tier_counts.get(tier.value, 0) + 1
+
+            if recheck_transient_preserved:
+                transient_ids.append(src.source_id)
+                warnings.append(
+                    CliMessage(
+                        code="RECHECK_TRANSIENT_PRESERVED",
+                        source_id=src.source_id,
+                        message=(
+                            f"Transient error while rechecking {src.source_id}; "
+                            f"preserved existing verified tier ({tier.value})."
+                        ),
+                        remediation="Retry 'ri verify catalog --recheck' once upstream recovers.",
+                    )
+                )
+                errors.append(
+                    CliMessage(
+                        code="TRANSIENT_ERROR",
+                        source_id=src.source_id,
+                        message=(
+                            f"Source {src.source_id} recheck encountered a transient error; "
+                            "existing verified record preserved."
+                        ),
+                    )
+                )
 
             if tier == EvidenceTier.RETRACTED_BLOCKED:
                 retracted_ids.append(src.source_id)

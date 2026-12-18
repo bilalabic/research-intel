@@ -455,15 +455,22 @@ def build_plugins(
         PluginBuildError: On unknown pack IDs (exit 2), missing skills (exit 2), symlinks
             (exit 4), or manifest validation failures (exit 4).
     """
-    root = Path(repo_root).resolve()
-    target_out = Path(out_dir).resolve()
-
-    if target_out.is_symlink():
+    raw_root = Path(repo_root)
+    if raw_root.is_symlink():
         raise PluginBuildError(
-            f"Refusing to build plugins into symlinked output directory: {target_out}",
+            f"Refusing to build plugins from symlinked repository root: {raw_root}",
             code="SYMLINK_FORBIDDEN",
             exit_code=ExitCode.GATE_BLOCKED,
         )
+    raw_out = Path(out_dir)
+    if raw_out.is_symlink():
+        raise PluginBuildError(
+            f"Refusing to build plugins into symlinked output directory: {raw_out}",
+            code="SYMLINK_FORBIDDEN",
+            exit_code=ExitCode.GATE_BLOCKED,
+        )
+    root = raw_root.resolve()
+    target_out = raw_out.resolve()
 
     try:
         core_skills = discover_core_skills(root)

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +15,9 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from research_intel.core.io_utils import read_text_utf8
+from research_intel.core.io_utils import atomic_replace, read_text_utf8
+from research_intel.core.security import PathEscapeError, resolve_safe_path
+from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.export.bib_csl import (
     CitationStyle,
@@ -21,22 +26,90 @@ from research_intel.export.bib_csl import (
     match_cited_sources,
 )
 from research_intel.export.docx_writer import (
+    DEFAULT_TEMPLATE_SECTIONS,
     FONT,
     STYLE_BODY,
+    STYLE_NOTE,
     STYLE_REFERENCE,
     TEXT_WIDTH_CM,
     SectionWriter,
     add_inline_runs,
     ensure_styles,
+    fill_cover,
+    fill_date,
+    fill_general_info,
+    open_template,
+    section_anchor,
+    signature_table,
 )
 from research_intel.schemas.catalog import SourceCatalog
 from research_intel.schemas.common import Locale
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)$")
-_FIGURE_RE = re.compile(r"^!\[(.+)\]\((.+?)\)(?:\{width=([\d.]+)\})?$")
+_FIGURE_RE = re.compile(r"^!\[(.+)\]\((.+?)\)(?:\{width=([^\}]+)\})?$")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
 _NUMBERED_RE = re.compile(r"^(\d+)\.\s+(.*)$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _resolve_confined_figure_path(
+    raw_ref: str,
+    *,
+    md_src: Path,
+    workspace: Workspace | None,
+) -> Path:
+    """Resolve Markdown figure path inside workspace (or md_src parent when standalone)."""
+    ref = raw_ref.strip()
+    if not ref:
+        raise PathEscapeError("Empty figure image path is not allowed.")
+    if "\x00" in ref:
+        raise PathEscapeError("Figure image path contains null byte.")
+    if ref.startswith(("\\\\", "//", "/")) or _WIN_DRIVE_RE.match(ref):
+        raise PathEscapeError(
+            f"Absolute, UNC, or drive-qualified figure path is forbidden: {ref!r}"
+        )
+    if ":" in ref:
+        raise PathEscapeError(f"Figure path contains forbidden ':' (NTFS ADS / URI): {ref!r}")
+
+    md_dir = md_src.parent.resolve()
+    if workspace is not None:
+        ws_root = workspace.root.resolve()
+        if md_dir.is_relative_to(ws_root):
+            rel_from_ws = md_dir.relative_to(ws_root) / ref
+            return resolve_safe_path(ws_root, rel_from_ws)
+    return resolve_safe_path(md_dir, ref)
+
+
+def _match_template_section_key(heading_text: str) -> str | None:
+    """Match a Markdown heading against T07 template section labels."""
+    folded = fold_tr(heading_text.strip(), ascii_fold=True)
+    folded = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", folded).strip()
+    if not folded:
+        return None
+    if folded in {"giris", "proje konusu hakkinda kisa bilgi"}:
+        return "intro"
+    for key, label in DEFAULT_TEMPLATE_SECTIONS.items():
+        flabel = fold_tr(label, ascii_fold=True)
+        if folded == flabel or folded.startswith(flabel):
+            return key
+    return None
+
+
+def _emit_code_block(writer: SectionWriter, code_lines: list[str]) -> None:
+    """Render fenced code block lines as monospace paragraphs (never headings or tables)."""
+    if not code_lines:
+        return
+    p = writer._para(STYLE_NOTE)
+    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    p.paragraph_format.line_spacing = 1.05
+    for idx, line in enumerate(code_lines):
+        if idx > 0:
+            p.add_run().add_break()
+        run = p.add_run(line)
+        run.font.name = "Consolas"
+        run.font.size = Pt(9)
 
 
 def _add_complex_field(paragraph: Any, instr: str, placeholder: str = "") -> None:
@@ -225,8 +298,15 @@ def build_docx(
     institution_aliases: dict[str, list[str]] | dict[str, str] | None = None,
     citation_style: CitationStyle = "tubitak",
     locale: Locale | None = None,
+    template_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Convert structured Markdown into an academic Word DOCX using neutral ``RI`` styles."""
+    """Convert structured Markdown into an academic Word DOCX using neutral ``RI`` styles.
+
+    When ``template_path`` is supplied (e.g. official TÜBİTAK T07 template), opens the
+    validated OOXML template, preserves its layout/tables/styles, populates cover/general
+    metadata if present in frontmatter, and routes matching T07 section headings directly
+    into their template anchors.
+    """
     src = Path(md_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Markdown source not found: {src}")
@@ -248,14 +328,56 @@ def build_docx(
     meta, lines = parse_frontmatter(raw.splitlines())
     body_text = "\n".join(lines)
 
-    doc = Document()
-    setup_document(doc)
-    if meta:
-        _render_cover(doc, meta)
-    if not doc.paragraphs:
-        doc.add_paragraph()
+    shared_counters: dict[str, int] = {"Şekil": 0, "Tablo": 0, "Figure": 0, "Table": 0}
+    used_template: str | None = None
+    has_sig_table = False
 
-    writer = SectionWriter(doc, doc.paragraphs[-1]._p, locale=resolved_locale)
+    if template_path is not None:
+        tpl = Path(template_path).resolve()
+        doc = open_template(tpl)
+        used_template = str(tpl)
+        if meta:
+            lead = str(meta.get("lead") or meta.get("lead_name") or "").strip()
+            advisor = str(meta.get("advisor") or "").strip()
+            title = str(meta.get("title") or "").strip()
+            if title or lead or advisor:
+                fill_cover(doc, title, lead, advisor)
+            gen_info = {
+                k: str(meta[k]).strip()
+                for k in ("subject", "lead", "advisor", "dates")
+                if k in meta and str(meta[k]).strip()
+            }
+            if gen_info and doc.tables:
+                fill_general_info(doc, gen_info)
+            if meta.get("date"):
+                fill_date(doc, str(meta["date"]).strip())
+        try:
+            signature_table(doc)
+            has_sig_table = True
+        except KeyError:
+            has_sig_table = False
+
+        if has_sig_table:
+            writer = SectionWriter.before_signature(
+                doc, counters=shared_counters, locale=resolved_locale
+            )
+        else:
+            if not doc.paragraphs:
+                doc.add_paragraph()
+            writer = SectionWriter(
+                doc, doc.paragraphs[-1]._p, counters=shared_counters, locale=resolved_locale
+            )
+    else:
+        doc = Document()
+        setup_document(doc)
+        if meta:
+            _render_cover(doc, meta)
+        if not doc.paragraphs:
+            doc.add_paragraph()
+        writer = SectionWriter(
+            doc, doc.paragraphs[-1]._p, counters=shared_counters, locale=resolved_locale
+        )
+
     break_next = False
     pending_caption: str | None = None
     para_buf: list[str] = []
@@ -269,7 +391,27 @@ def build_docx(
             para_buf.clear()
 
     def emit_heading(level: int, text: str) -> None:
-        nonlocal break_next
+        nonlocal break_next, writer
+        if used_template is not None:
+            sec_key = _match_template_section_key(text)
+            if sec_key is not None:
+                try:
+                    anchor_p = section_anchor(doc, sec_key)
+                    writer = SectionWriter(
+                        doc, anchor_p._p, counters=shared_counters, locale=resolved_locale
+                    )
+                    break_next = False
+                    return
+                except KeyError:
+                    pass
+            if has_sig_table and fold_tr(text.strip(), ascii_fold=True) in {
+                "kaynaklar",
+                "kaynakca",
+                "references",
+            }:
+                writer = SectionWriter.before_signature(
+                    doc, counters=shared_counters, locale=resolved_locale
+                )
         para = writer.heading(text, level=level)
         if break_next:
             para.paragraph_format.page_break_before = True
@@ -277,8 +419,45 @@ def build_docx(
 
     i = 0
     total_lines = len(lines)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    code_buf: list[str] = []
+
     while i < total_lines:
-        s = lines[i].strip()
+        raw_line = lines[i]
+        s = raw_line.strip()
+
+        if in_fence:
+            close_pat = re.match(
+                rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$",
+                raw_line,
+            )
+            if close_pat:
+                _emit_code_block(writer, code_buf)
+                code_buf.clear()
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            else:
+                code_buf.append(raw_line)
+            i += 1
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(raw_line)
+        if fence_match:
+            marker = fence_match.group(1)
+            info_str = fence_match.group(2)
+            # CommonMark: backtick fence info string cannot contain backticks
+            if not (marker[0] == "`" and "`" in info_str):
+                flush()
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                code_buf.clear()
+                i += 1
+                continue
+
         if not s:
             flush()
         elif s == "[[TOC]]":
@@ -343,10 +522,21 @@ def build_docx(
             continue
         elif m := _FIGURE_RE.match(s):
             flush()
-            img = (src.parent / m.group(2)).resolve()
+            img = _resolve_confined_figure_path(m.group(2), md_src=src, workspace=workspace)
             if not img.is_file():
-                raise FileNotFoundError(f"Figure image not found: {img}")
-            width = float(m.group(3) or 15.0)
+                raise FileNotFoundError(f"Figure image not found: {img.name}")
+            raw_width = m.group(3)
+            if raw_width is not None:
+                try:
+                    width = float(raw_width)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid figure width: {raw_width!r}") from exc
+            else:
+                width = 15.0
+            if not math.isfinite(width) or width <= 0.0 or width > TEXT_WIDTH_CM:
+                raise ValueError(
+                    f"Figure width {width} cm must be within (0, {TEXT_WIDTH_CM:.1f}] cm."
+                )
             writer.figure(img, m.group(1), width_cm=width)
         elif m := _BULLET_RE.match(s):
             flush()
@@ -366,15 +556,29 @@ def build_docx(
             para_buf.append(s)
         i += 1
 
+    if in_fence and code_buf:
+        _emit_code_block(writer, code_buf)
+        code_buf.clear()
+
     flush()
     out.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(out))
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".docx", dir=str(out.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        doc.save(str(tmp_path))
+        atomic_replace(tmp_path, out)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
     return {
         "source_md": str(src),
         "output_docx": str(out),
+        "template_path": used_template,
         "locale": resolved_locale,
-        "tables_count": writer.counters.get("Tablo", 0) + writer.counters.get("Table", 0),
-        "figures_count": writer.counters.get("Şekil", 0) + writer.counters.get("Figure", 0),
+        "tables_count": shared_counters.get("Tablo", 0) + shared_counters.get("Table", 0),
+        "figures_count": shared_counters.get("Şekil", 0) + shared_counters.get("Figure", 0),
         "references_count": ref_count,
         "warnings": warnings,
     }

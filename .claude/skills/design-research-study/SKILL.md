@@ -39,13 +39,14 @@ Transform an unrefined idea into a coherent, falsifiable, feasible research desi
 4. **Screen Ethics, Permissions, and Reproducibility:**
    - Human subjects, surveys, interviews, clinical/biological samples, or personal data -> flag Ethics Committee approval or exemption requirement early and log in `logs/open-questions.md`.
    - Confirm software versions, random seeds, open/licensed dataset terms, and data-minimization rules.
-5. **Persist Decisions and Verify Gate:**
+5. **Persist Decisions, Verify Gate & Hand Off:**
    - Record finalized design choices and rejected alternatives in `logs/decisions.md`.
    - Record open methodological questions (e.g., advisor sign-off on sample frame or IRB exemption) in `logs/open-questions.md`.
    - Update `workspace.json` metadata via `uv run ri config set --input <patch.json> --json` and check:
      ```powershell
      uv run ri check gates --gate CG1_WORKSPACE_VALID --json
      ```
+   - Hand off literature gap testing to **`discover-academic-sources`** and quantitative power calculations (`ri stats power`), statistical tests, and figure generation to **`analyze-and-visualize-data`**.
 
 ## Fail-Closed Guardrails
 

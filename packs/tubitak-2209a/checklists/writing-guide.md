@@ -81,7 +81,7 @@ ifade edilmiştir.
 | **Resmî:** Literatür tarama, rapor yazımı, sonuç paylaşımı ve malzeme alımı tek başına iş paketi olamaz. | Bu adımların ayrı iş paketi yapılması. | İP: "Literatür taraması" → yöntem adımlarının içine gömülü, çıktısı somut iş paketleri | T03 (rules `work_plan.forbidden_steps`) |
 | **Öneri:** Her iş paketinde sorumlu kişi(ler) belli, bir kişi çakışan işlerde değil. | Sorumsuz iş paketi; bir kişiye çakışan yük. | "Ekip yapar." → "İP2'den [ad] sorumludur; eş zamanlı İP3 [ad]'e verilmiştir." | genel rehber |
 | **Öneri:** Her iş paketi elle tutulur bir ara çıktıyla bitmeli (veri seti, çalışan modül, analiz tablosu); başarı ölçütü bu çıktıya bağlanmalı. Hangi iş paketinin hangisinin çıktısını beklediği yazılmalı. | İş paketi "devam eden çalışma" gibi biter; bağımlılık görünmez, gecikme zinciri fark edilmez. | "İP2: Veri toplama (2-5. ay)." → "İP2 (2-5. ay) çıktısı: temizlenmiş [n] kayıtlık veri seti. İP3 bu veri setine bağlıdır." | genel rehber (1002-A form yapısı) |
-| **Öneri:** Takvimi ay ay gösteren basit bir çubuk çizelge (Gantt) ekleyin; çakışan işler ve toplam süre tek bakışta görünür. | Takvimin yalnız düz metinle anlatılması. | Paragrafla anlatılan takvim → iş paketi × ay tablosu ya da `tools/figstyle.py` stiliyle çizilmiş çizelge | genel rehber |
+| **Öneri:** Takvimi ay ay gösteren basit bir çubuk çizelge (Gantt) ekleyin; çakışan işler ve toplam süre tek bakışta görünür. | Takvimin yalnız düz metinle anlatılması. | Paragrafla anlatılan takvim → iş paketi × ay tablosu ya da `research_intel.export.figstyle` stiliyle çizilmiş çizelge | genel rehber |
 
 ---
 
@@ -129,7 +129,7 @@ ifade edilmiştir.
 | Hakemin aradığı | Sık hata | Zayıf → güçlü (kurgusal) | Kaynak |
 | --- | --- | --- | --- |
 | **Resmî:** Güncel, metinde atıfla ilişkilendirilmiş kaynaklar; projede anılan her çalışmanın listede yer alması ve listenin yalnız atıf verilenleri içermesi; DOI'li kaynakta DOI. | Eski kaynaklar; metinle bağ kurulmayan ham liste; eksik/fazla künye. | Peş peşe özetlenen, projeyle bağ kurulmayan liste → "Smith (2023) A'yı gösterdi; B koşulu test edilmedi — bu, projemizin çıkış noktasıdır." | T03, T06, T08/T09 |
-| **Resmî:** ÜYZ uydurma kaynak üretebilir; her künye doğrulanmadan kullanılamaz. **Öneri:** Son metin düzenlemesinden sonra atıf-kaynakça eşlemesini bir kez daha çalıştırın; düzenleme sırasında atıf düşer ya da eklenir. | Kaynakçanın yalnız ilk taslakta denetlenmesi. | Son gün eklenen paragraftaki atıf listede yok → `tools/check_application.py` ve `tools/verify_source.py` son kez çalıştırıldı | T05 (rules `ethics.fake_references`), T06 |
+| **Resmî:** ÜYZ uydurma kaynak üretebilir; her künye doğrulanmadan kullanılamaz. **Öneri:** Son metin düzenlemesinden sonra atıf-kaynakça eşlemesini bir kez daha çalıştırın; düzenleme sırasında atıf düşer ya da eklenir. | Kaynakçanın yalnız ilk taslakta denetlenmesi. | Son gün eklenen paragraftaki atıf listede yok → `ri pack check --stage tybs --strict` ve `ri verify catalog --strict` son kez çalıştırıldı | T05 (rules `ethics.fake_references`), T06 |
 
 ---
 
@@ -195,7 +195,7 @@ veri analizi). Her türün kendi asgari denetimi vardır.
 | Hakemin / sistemin aradığı | Sık hata | Ne yapılmalı | Kaynak |
 | --- | --- | --- | --- |
 | **Resmî:** Başvuru ve akademik danışman onayı aynı kapanış saatine kadar tamamlanır; tamamlanmayan başvuru ön incelemede elenir. | Öğrenci onayını son gün vermek; danışmana onay için zaman kalmaması. | Kendi iç son gününüzü resmî tarihten birkaç iş günü önceye koyun. Tarihler rules `timeline`'da. | T02 §4.3.1, rules `pre_screening` |
-| **Resmî:** Biçime uymayan ya da en az karakter sayısını tutmayan başvuru elenir. | Bir zorunlu alanın boş ya da çok kısa kalması. | Onaydan önce `tools/check_application.py --tybs` çalıştırın; her alanın dolu olduğunu görün. | T02 §5.1.2, rules `section_min_chars` |
+| **Resmî:** Biçime uymayan ya da en az karakter sayısını tutmayan başvuru elenir. | Bir zorunlu alanın boş ya da çok kısa kalması. | Onaydan önce `ri pack check --stage tybs --strict --json` çalıştırın; her alanın dolu olduğunu görün. | T02 §5.1.2, rules `section_min_chars` |
 | **Resmî:** Metin "Proje Önerisini Önizle" ile kontrol edilip öyle onaylanır. | Başka yerden yapıştırılan metinde tablo kayması, bozuk özel karakter. | Önizlemeyi baştan sona okuyun; tablo ve şekilleri tek tek kontrol edin. | T03, rules `tybs_input` |
 | **Öneri:** Metni konuya yabancı birine okutun. | Ekip içinde anlaşılan ama hakeme kapalı anlatım. | Başka bölümden bir arkadaş özgün değeri ve yöntemi bir cümleyle anlatabiliyorsa metin hazırdır. | genel rehber (Innovate UK) |
 

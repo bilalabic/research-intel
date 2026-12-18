@@ -25,7 +25,8 @@ _TR_ASCII_MAP = str.maketrans(
 )
 
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})[ \t]*$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _SINGLE_COL_SEP_RE = re.compile(r"^\s*\|\s*:?-{3,}:?\s*\|\s*$")
 
@@ -69,22 +70,41 @@ _NOT_AUTHORS: frozenset[str] = frozenset(
 
 _TR_SUFFIX = r"(?:['’][a-zçğıöşü]+)?"
 _YEAR_PAT = r"(?:(?:18|19|20)\d{2}[a-z]?|t\.y\.|n\.d\.)"
-
-_MULTI_PAREN_RE = re.compile(
-    rf"^\s*([A-ZÇĞİÖŞÜ][\wçğıöşü]+(?:\s+[A-ZÇĞİÖŞÜa-zçğıöşü][\wçğıöşü]*){{1,4}}),\s*({_YEAR_PAT})",
+_YEAR_SINGLE_RE = re.compile(_YEAR_PAT)
+_PAREN_LEAD_PREFIX_RE = re.compile(
+    r"^(?:bkz\.|ör\.|örn\.|karş\.|see\s+also|see|cf\.|e\.g\.,?|i\.e\.,?)\s+",
+    re.IGNORECASE,
+)
+_PAREN_PART_RE = re.compile(
+    rf"^\s*([^,()]+?)\s*,\s*({_YEAR_PAT}(?:\s*,\s*{_YEAR_PAT})*)"
+    r"(?:\s*,\s*(?:s\.|ss\.|p\.|pp\.|ch\.|böl\.|sf\.)[^;]*)?\s*$",
+)
+_AUTHOR_TRAILING_NOISE_RE = re.compile(
+    rf"(?:\s+(?:vd\.{_TR_SUFFIX}|et\s+al\.{_TR_SUFFIX}|(?:ve|and|&)\s+.*$))",
+    re.IGNORECASE,
 )
 
 _INLINE_CITE_RE = re.compile(
     rf"([A-ZÇĞİÖŞÜ][\wçğıöşü-]+){_TR_SUFFIX}"
     rf"(?:\s+(?:vd\.{_TR_SUFFIX}|et\s+al\.{_TR_SUFFIX}|(?:ve|and|&)\s+[A-ZÇĞİÖŞÜ][\wçğıöşü-]+{_TR_SUFFIX}))?"
-    rf",?\s*\(?({_YEAR_PAT})\)?"
+    rf"\s*\(\s*({_YEAR_PAT}(?:\s*,\s*{_YEAR_PAT})*)\s*\)"
 )
 
 _STATUTE_CITE_RE = re.compile(r"\b(\d{4})\s+sayılı\s+Kanun(?:un)?\s*\((\d{4})\)")
 
+_TR_CASE_CLASSES: dict[str, str] = {
+    "i": "[iİ]",
+    "ı": "[ıI]",
+    "ş": "[şŞ]",
+    "ğ": "[ğĞ]",
+    "ç": "[çÇ]",
+    "ö": "[öÖ]",
+    "ü": "[üÜ]",
+}
+
 
 def fold_tr(text: str | None, *, ascii_fold: bool = True) -> str:
-    """Fold Turkish dotted/dotless I and diacritics deterministically.
+    """Fold Turkish dotted/dotless I and diacritics deterministically (NFC/NFD invariant).
 
     - ``ascii_fold=True`` (default): maps Turkish letters to ASCII and strips accents
       for search, fuzzy matching, and cross-locale comparison.
@@ -93,12 +113,13 @@ def fold_tr(text: str | None, *, ascii_fold: bool = True) -> str:
     """
     if not text:
         return ""
+    nfc = unicodedata.normalize("NFC", text).replace("i\u0307", "i")
     if ascii_fold:
-        mapped = text.translate(_TR_ASCII_MAP)
+        mapped = nfc.translate(_TR_ASCII_MAP)
         decomposed = unicodedata.normalize("NFKD", mapped)
         stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
         return stripped.lower()
-    lowered = text.replace("İ", "i").replace("I", "ı").lower()
+    lowered = nfc.replace("İ", "i").replace("I", "ı").lower()
     return unicodedata.normalize("NFC", lowered)
 
 
@@ -136,11 +157,33 @@ def normalize_doi(doi: str | None) -> str | None:
     return cleaned.lower()
 
 
+def _match_fence_open(line: str) -> tuple[str, int] | None:
+    fm = _FENCE_OPEN_RE.match(line)
+    if not fm:
+        return None
+    marker, info = fm.group(1), fm.group(2)
+    # Per CommonMark spec, info string on a backtick fence cannot contain backticks.
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    cm = _FENCE_CLOSE_RE.match(line)
+    if not cm:
+        return False
+    marker = cm.group(1)
+    return marker[0] == fence_char and len(marker) >= fence_len
+
+
 def parse_markdown_sections(md: str, *, max_level: int = 3) -> dict[str, str]:
     """Split Markdown into an ordered mapping of heading title -> section body.
 
-    Ignores ATX-like lines inside fenced code blocks (```` ``` ```` or ``~~~``).
+    Ignores ATX-like lines inside fenced code blocks (```` ``` ```` or ``~~~``) using
+    CommonMark fence rules, and merges duplicate heading titles non-destructively.
     """
+    if max_level < 1:
+        raise ValueError(f"max_level must be >= 1, got {max_level}")
     text = md.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     heading_re = re.compile(rf"^#{{1,{max_level}}}\s+(.+?)\s*#*\s*$")
 
@@ -151,14 +194,16 @@ def parse_markdown_sections(md: str, *, max_level: int = 3) -> dict[str, str]:
     fence_len = 0
 
     for line in text.splitlines():
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = opened
+                if current is not None:
+                    sections[current] += line + "\n"
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
@@ -166,12 +211,15 @@ def parse_markdown_sections(md: str, *, max_level: int = 3) -> dict[str, str]:
                 sections[current] += line + "\n"
             continue
 
-        if not in_fence:
-            hm = heading_re.match(line)
-            if hm:
-                current = hm.group(1).strip()
+        hm = heading_re.match(line)
+        if hm:
+            current = hm.group(1).strip()
+            if current in sections:
+                if sections[current].strip():
+                    sections[current] = sections[current].rstrip("\n") + "\n\n"
+            else:
                 sections[current] = ""
-                continue
+            continue
 
         if current is not None:
             sections[current] += line + "\n"
@@ -224,28 +272,35 @@ def parse_pipe_tables(md: str) -> list[list[dict[str, str]]]:
 
     while i < n:
         line = lines[i]
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = opened
+                i += 1
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
                 in_fence = False
+                fence_char = ""
+                fence_len = 0
             i += 1
             continue
 
         if (
-            not in_fence
-            and "|" in line
+            "|" in line
             and i + 1 < n
             and (_TABLE_SEP_RE.match(lines[i + 1]) or _SINGLE_COL_SEP_RE.match(lines[i + 1]))
         ):
             headers = _split_pipe_row(line)
             i += 2
             rows: list[dict[str, str]] = []
-            while i < n and "|" in lines[i] and lines[i].strip() and not _FENCE_RE.match(lines[i]):
+            while (
+                i < n
+                and "|" in lines[i]
+                and lines[i].strip()
+                and _match_fence_open(lines[i]) is None
+            ):
                 cells = _split_pipe_row(lines[i])
                 row_dict: dict[str, str] = {}
                 for idx, header in enumerate(headers):
@@ -278,6 +333,24 @@ def _build_alias_lookup(
     return lookup
 
 
+def _tr_ci_pattern(folded_phrase: str) -> str:
+    parts: list[str] = []
+    for ch in folded_phrase:
+        if ch in _TR_CASE_CLASSES:
+            parts.append(_TR_CASE_CLASSES[ch])
+        elif ch.isspace():
+            parts.append(r"\s+")
+        elif ch.isalpha():
+            up = ch.upper()
+            if up != ch and len(up) == 1:
+                parts.append(f"[{re.escape(ch)}{re.escape(up)}]")
+            else:
+                parts.append(re.escape(ch))
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
 def extract_citations(
     text: str,
     institution_aliases: dict[str, str] | dict[str, list[str]] | None = None,
@@ -285,41 +358,90 @@ def extract_citations(
     """Extract normalized ``(author_or_institution_key, year)`` citation pairs from text.
 
     Supports Turkish possessive/case suffixes, multi-word institution names, ``vd.`` /
-    ``et al.``, two-author forms, statutes (``6698 sayılı Kanun (2016)``), and optional
-    institution alias mapping (accepts both ``{alias: canonical}`` and
-    ``{canonical: [aliases]}``).
+    ``et al.``, two-author forms, multi-year citations (``(Yılmaz, 2020, 2021)``),
+    statutes (``6698 sayılı Kanun (2016)``), and Turkish-safe institution alias mapping
+    (accepts both ``{alias: canonical}`` and ``{canonical: [aliases]}``).
     """
+    nfc_text = unicodedata.normalize("NFC", text)
     aliases = _build_alias_lookup(institution_aliases)
     cited: set[tuple[str, str]] = set()
     covered: list[tuple[int, int]] = []
 
     def resolve_key(raw_phrase: str) -> str:
-        full_folded = fold_tr(raw_phrase.strip(), ascii_fold=False)
+        stripped = re.sub(r"\s+", " ", raw_phrase).strip()
+        full_folded = fold_tr(stripped, ascii_fold=False)
         if full_folded in aliases:
             return aliases[full_folded]
-        first_word = full_folded.split()[0] if full_folded.split() else full_folded
+        cleaned = _AUTHOR_TRAILING_NOISE_RE.sub("", stripped).strip()
+        cleaned = re.sub(rf"{_TR_SUFFIX}$", "", cleaned).strip()
+        cleaned_folded = fold_tr(cleaned, ascii_fold=False)
+        if cleaned_folded in aliases:
+            return aliases[cleaned_folded]
+        first_word = cleaned_folded.split()[0] if cleaned_folded.split() else full_folded
+        first_word = re.sub(rf"{_TR_SUFFIX}$", "", first_word)
         return aliases.get(first_word, first_word)
 
-    for group in re.finditer(rf"\(([^()]*?{_YEAR_PAT}[^()]*)\)", text):
+    # 1. Parenthetical citation groups: "(Author, 2020, 2021; Org Name, 2018)"
+    for group in re.finditer(rf"\(([^()]*?{_YEAR_PAT}[^()]*)\)", nfc_text):
         offset = group.start(1)
         for part in group.group(1).split(";"):
-            pm = _MULTI_PAREN_RE.match(part)
+            part_clean = _PAREN_LEAD_PREFIX_RE.sub("", part.strip())
+            pm = _PAREN_PART_RE.match(part_clean)
             if pm:
-                phrase = pm.group(1)
-                first_folded = fold_tr(phrase.split()[0], ascii_fold=False)
-                if first_folded not in _NOT_AUTHORS:
-                    cited.add((resolve_key(phrase), pm.group(2)))
-                    covered.append((offset + pm.start(1), offset + pm.end()))
+                phrase = pm.group(1).strip()
+                years = _YEAR_SINGLE_RE.findall(pm.group(2))
+                phrase_folded = fold_tr(phrase, ascii_fold=False)
+                is_known_alias = phrase_folded in aliases
+                first_tok = phrase.split()[0] if phrase.split() else ""
+                first_folded = fold_tr(
+                    re.sub(rf"{_TR_SUFFIX}$", "", first_tok), ascii_fold=False
+                )
+                if (
+                    years
+                    and first_folded not in _NOT_AUTHORS
+                    and (is_known_alias or (first_tok[:1].isupper() and first_tok[:1].isalpha()))
+                ):
+                    key = resolve_key(phrase)
+                    if key not in _NOT_AUTHORS:
+                        for yr in years:
+                            cited.add((key, yr))
+                        covered.append((offset, offset + len(part)))
             offset += len(part) + 1
 
-    for m in _INLINE_CITE_RE.finditer(text):
+    # 2. Narrative Turkish-safe multi-word institution alias citations: "Org Name (2024)"
+    if aliases:
+        sorted_aliases = sorted(
+            (a for a in aliases if a),
+            key=len,
+            reverse=True,
+        )
+        if sorted_aliases:
+            alias_alt = "|".join(_tr_ci_pattern(a) for a in sorted_aliases)
+            alias_cite_re = re.compile(
+                rf"(?<!\w)({alias_alt}){_TR_SUFFIX}"
+                rf"\s*\(\s*({_YEAR_PAT}(?:\s*,\s*{_YEAR_PAT})*)\s*\)"
+            )
+            for m in alias_cite_re.finditer(nfc_text):
+                if any(a <= m.start() < b for a, b in covered):
+                    continue
+                canonical = aliases.get(fold_tr(m.group(1), ascii_fold=False))
+                if canonical and canonical not in _NOT_AUTHORS:
+                    for yr in _YEAR_SINGLE_RE.findall(m.group(2)):
+                        cited.add((canonical, yr))
+                    covered.append((m.start(), m.end()))
+
+    # 3. Narrative inline citations requiring parenthesized year(s): "Yılmaz'ın (2020, 2021)"
+    for m in _INLINE_CITE_RE.finditer(nfc_text):
         if any(a <= m.start() < b for a, b in covered):
             continue
         author = fold_tr(m.group(1), ascii_fold=False)
         if author not in _NOT_AUTHORS:
-            cited.add((aliases.get(author, author), m.group(2)))
+            resolved = aliases.get(author, author)
+            for yr in _YEAR_SINGLE_RE.findall(m.group(2)):
+                cited.add((resolved, yr))
 
-    for m in _STATUTE_CITE_RE.finditer(text):
+    # 4. Turkish statute citations: "6698 sayılı Kanun (2016)"
+    for m in _STATUTE_CITE_RE.finditer(nfc_text):
         cited.add((m.group(1), m.group(2)))
 
     return cited

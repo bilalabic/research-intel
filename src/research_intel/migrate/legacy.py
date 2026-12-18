@@ -35,6 +35,7 @@ from research_intel.core.security import (
     detect_provenance_violations,
     redact_secrets,
     resolve_safe_path,
+    validate_ooxml_zip,
 )
 from research_intel.core.text import fold_tr, normalize_doi, parse_pipe_tables
 from research_intel.core.workspace import (
@@ -196,6 +197,37 @@ def _is_valid_tckn(digits: str) -> bool:
     return nums[9] == d10 and nums[10] == d11
 
 
+_PENDING_VERIFY_EXACT: frozenset[str] = frozenset(
+    {
+        "hayir",
+        "no",
+        "bekliyor",
+        "tbd",
+        "todo",
+        "pending",
+        "unverified",
+        "-",
+        "—",
+        "–",
+        "yok",
+        "n/a",
+        "na",
+    }
+)
+_PENDING_VERIFY_SUBSTRINGS: tuple[str, ...] = (
+    "bekliyor",
+    "kontrol etmeli",
+    "ad / tarih",
+    "ad/tarih",
+    "tbd",
+    "todo",
+    "pending",
+    "unverified",
+    "onaylanmadi",
+    "yapilmadi",
+)
+
+
 def _scrub_legacy_text(text: str) -> tuple[str, bool]:
     """Scrub API keys, bearer tokens, emails, TCKNs, and raw prompt dumps."""
     if not text:
@@ -215,6 +247,40 @@ def _scrub_legacy_text(text: str) -> tuple[str, bool]:
     cleaned = _PROMPT_TAG_RE.sub("[REDACTED_PROMPT]", cleaned)
     changed = had_violation or (cleaned != text)
     return cleaned.strip(), changed
+
+
+def _scrub_legacy_document(raw_text: str) -> tuple[str, bool]:
+    """Scrub secrets, PII, and prompts across a multi-line trace file keeping line breaks."""
+    if not raw_text:
+        return "", False
+    had_violation = bool(detect_provenance_violations(raw_text))
+    cleaned_multi = _USER_ASSISTANT_RE.sub("\n[REDACTED_PROMPT]", raw_text)
+    changed = had_violation or (cleaned_multi != raw_text)
+    out_lines: list[str] = []
+    for line in cleaned_multi.splitlines():
+        if not line.strip():
+            out_lines.append("")
+            continue
+        cleaned_line, line_changed = _scrub_legacy_text(line)
+        if line_changed:
+            changed = True
+        out_lines.append(cleaned_line)
+    result = "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
+    return result, changed
+
+
+def _is_human_verified_uyz(clean_verify: str) -> bool:
+    """Return True only when human verification column reflects completed verification (AUD-027)."""
+    folded = fold_tr(clean_verify, ascii_fold=True).strip()
+    if not folded or folded in _PENDING_VERIFY_EXACT:
+        return False
+    return not any(sub in folded for sub in _PENDING_VERIFY_SUBSTRINGS)
+
+
+def _rewrite_legacy_report_ref(raw_ref: str) -> str:
+    """Rewrite legacy ``report/...`` references to v2.0 ``outputs/...`` (AUD-056)."""
+    normalized = raw_ref.replace("\\", "/").strip()
+    return re.sub(r"(?<!\w)report/", "outputs/", normalized)
 
 
 def _slug_id(raw: str, *, min_len: int = 4, max_len: int = 56, fallback: str = "item") -> str:
@@ -361,10 +427,12 @@ def _is_git_dirty(repo_dir: Path) -> bool:
             cwd=str(repo_dir),
             capture_output=True,
             text=True,
-            timeout=15,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
@@ -407,6 +475,8 @@ def _create_verified_backup(
     copy_files: bool,
 ) -> tuple[Path, Path]:
     """Create SHA-256 verified backup directory and write ``manifest.sha256.json``."""
+    # Capture BEFORE backup_dir.mkdir() creates .research/ (AUD-036 rollback orphan fix)
+    had_research_dir = (source_root / ".research").exists()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup_dir = backup_parent / f"migration-backup-{stamp}"
     if backup_dir.exists():
@@ -437,7 +507,7 @@ def _create_verified_backup(
         "target_root": str(target_root.resolve()),
         "backup_dir": str(backup_dir.resolve()),
         "backup_files_dir": str(backup_files_dir.resolve()) if copy_files else None,
-        "had_research_dir": (source_root / ".research").exists(),
+        "had_research_dir": had_research_dir,
         "file_count": len(snapshot_files),
         "files": snapshot_files,
     }
@@ -921,6 +991,7 @@ def _convert_literature_matrix(
     row_order: list[str] = []
 
     if matrix_xlsx.is_file():
+        validate_ooxml_zip(matrix_xlsx)
         wb = load_workbook(matrix_xlsx, data_only=True)
         ws_sheet = wb["Matris"] if "Matris" in wb.sheetnames else wb.active
         rows_iter = list(ws_sheet.iter_rows(values_only=True))
@@ -1003,6 +1074,8 @@ def _convert_literature_matrix(
         structured: dict[str, str | int | float | bool | None] = {
             "legacy_import": True,
             "span_verified": False,
+            # AUD-026: explicit full_text_read=False on migrated L2/L3 evidence for CG3 compliance
+            "full_text_read": rec.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN,
         }
         for tr_col, en_key in _MATRIX_COL_MAP.items():
             val = row.get(tr_col)
@@ -1095,11 +1168,7 @@ def _convert_ai_use_log(
                     clean_stage, clean_nature
                 )
                 ts = _parse_iso_date(raw_date)
-                human_verified = bool(
-                    clean_verify
-                    and fold_tr(clean_verify, ascii_fold=True)
-                    not in {"hayir", "no", "bekliyor", "tbd", "-", "yok"}
-                )
+                human_verified = _is_human_verified_uyz(clean_verify)
 
                 note_parts = [
                     p
@@ -1117,7 +1186,8 @@ def _convert_ai_use_log(
                     f"{row_idx}|{ts}|{clean_tool}|{summary_note}".encode()
                 ).hexdigest()[:12]
                 prov_id = f"prov-leg-{digest}"
-                gen_entities = [clean_output] if clean_output else []
+                rewritten_output = _rewrite_legacy_report_ref(clean_output) if clean_output else ""
+                gen_entities = [rewritten_output] if rewritten_output else []
 
                 try:
                     ev = ProvenanceEvent(
@@ -1335,6 +1405,7 @@ def migrate_legacy(
     rollback_manifest: Path | str | None = None,
     *,
     allow_dirty: bool = False,
+    force: bool = False,
     packs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Migrate a legacy v0.1.x ``tubitak-2209a-kit`` workspace losslessly to v2.0.
@@ -1378,10 +1449,41 @@ def migrate_legacy(
 
     project_json_path = src_root / "project.json"
     if not project_json_path.is_file():
+        example_path = src_root / "project.example.json"
+        if example_path.is_file():
+            err_msg = (
+                f"Legacy project.json not found in {src_root} (only project.example.json exists). "
+                "Copy and populate project.example.json -> project.json first, or initialize a "
+                "fresh workspace with 'ri init --pack tubitak-2209a'."
+            )
+        else:
+            err_msg = f"Legacy project.json not found in {src_root}"
         return {
             "ok": False,
             "mode": "dry_run" if dry_run else ("in_place" if in_place else "out"),
-            "errors": [f"Legacy project.json not found in {src_root}"],
+            "errors": [err_msg],
+            "warnings": [],
+        }
+
+    target_root = src_root if in_place else (
+        Path(out_dir).resolve() if out_dir is not None else src_root
+    )
+    mode = "in_place" if in_place else ("out" if out_dir is not None else "dry_run")
+
+    if (
+        out_dir is not None
+        and not dry_run
+        and not force
+        and (target_root / "workspace.json").is_file()
+    ):
+        return {
+            "ok": False,
+            "mode": mode,
+            "errors": [
+                "Target directory already contains a v2.0 workspace "
+                f"({target_root / 'workspace.json'}). "
+                "Pass --force to overwrite or specify a different --out directory."
+            ],
             "warnings": [],
         }
 
@@ -1415,10 +1517,12 @@ def migrate_legacy(
             "Skipped legacy sources/cache/ (excluded to prevent BUG-02 API key cache leakage)."
         )
 
-    target_root = src_root if in_place else (
-        Path(out_dir).resolve() if out_dir is not None else src_root
-    )
-    mode = "in_place" if in_place else ("out" if out_dir is not None else "dry_run")
+    deduped_warnings = list(dict.fromkeys(warnings))
+    next_steps = [
+        f"ri verify catalog --workspace \"{target_root}\"",
+        f"ri check all --workspace \"{target_root}\"",
+        f"ri check privacy --workspace \"{target_root}\"",
+    ]
 
     summary: dict[str, Any] = {
         "ok": True,
@@ -1446,8 +1550,9 @@ def migrate_legacy(
         "skipped_legacy_cache": skipped_cache,
         "backup_manifest": None,
         "backup_dir": None,
+        "next_steps": next_steps,
         "errors": [],
-        "warnings": warnings,
+        "warnings": deduped_warnings,
     }
 
     if dry_run:
@@ -1499,12 +1604,18 @@ def migrate_legacy(
     write_jsonl(target_root / "logs" / "provenance.jsonl", prov_events)
 
     if raw_ai_log is not None:
-        write_text_utf8(target_root / ".research" / "traces" / "legacy-ai-use-log.md", raw_ai_log)
+        # AUD-027: scrub raw secrets, emails, TCKNs, and prompts BEFORE writing trace archive
+        scrubbed_ai_log, _ = _scrub_legacy_document(raw_ai_log)
+        write_text_utf8(
+            target_root / ".research" / "traces" / "legacy-ai-use-log.md",
+            scrubbed_ai_log,
+        )
 
     if raw_search_log is not None:
+        scrubbed_search_log, _ = _scrub_legacy_document(raw_search_log)
         write_text_utf8(
             target_root / "knowledge" / "synthesis" / "legacy-search-log.md",
-            raw_search_log,
+            scrubbed_search_log,
         )
     if search_entries:
         write_jsonl(target_root / "logs" / "search-history.jsonl", search_entries)

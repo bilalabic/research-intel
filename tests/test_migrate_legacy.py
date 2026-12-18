@@ -419,8 +419,13 @@ def test_migrate_legacy_out_lossless_and_schema_valid(
     assert not (out_dir / ".claude" / "skills").exists()
     assert (out_dir / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md\n"
 
-    # Idempotency check: second run produces identical deterministic IDs & no duplicate lines
-    report2 = migrate_legacy(legacy_dir, out_dir=out_dir)
+    # Existing --out workspace requires --force guard (V21-025)
+    blocked_overwrite = migrate_legacy(legacy_dir, out_dir=out_dir)
+    assert blocked_overwrite["ok"] is False
+    assert any("--force" in e for e in blocked_overwrite["errors"])
+
+    # Idempotency check with force=True produces identical deterministic IDs & no duplicate lines
+    report2 = migrate_legacy(legacy_dir, out_dir=out_dir, force=True)
     assert report2["ok"] is True
     assert len(read_jsonl(ws.evidence_path)) == 2
     assert len(read_jsonl(ws.provenance_path)) == 3
@@ -513,3 +518,118 @@ def test_in_place_refuses_dirty_git_without_allow_dirty(
     allowed = migrate_legacy(legacy_dir, in_place=True, allow_dirty=True)
     assert allowed["ok"] is True
     assert (legacy_dir / "workspace.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 4. V21-025 Hardening: CG3 full_text_read, Pending UYZ, Scrubbed Trace,
+#    Orphan .research/ Rollback, UTF-8 git status, project.example.json & --force
+# ---------------------------------------------------------------------------
+
+
+def test_v21_025_cg3_pending_uyz_scrubbed_trace_rollback_and_cli_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    from research_intel.audit.capability_gates import evaluate_gates
+    from research_intel.audit.privacy import scan_workspace_privacy
+    from research_intel.migrate.legacy import _is_git_dirty
+    from research_intel.schemas.common import CapabilityGateId
+
+    legacy_dir = _build_realistic_legacy_workspace(tmp_path / "legacy-v21")
+    # Append pending UYZ rows ('Bekliyor — ekip kontrol etmeli' & 'Ad / tarih')
+    ai_log = legacy_dir / "logs" / "ai-use-log.md"
+    ai_log.write_text(
+        ai_log.read_text(encoding="utf-8")
+        + "| 2026-10-20 | Claude | Literatür | Özet | report/drafts/proposal.md "
+        "| Bekliyor — ekip kontrol etmeli |\n"
+        + "| 2026-10-21 | Codex | Taslak | Taslak | report/drafts/proposal.md | Ad / tarih |\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "migrated-v21"
+    report = migrate_legacy(legacy_dir, out_dir=out_dir)
+    assert report["ok"] is True, report["errors"]
+    assert report["next_steps"]
+    assert len(report["warnings"]) == len(set(report["warnings"]))
+
+    ws = Workspace.open(out_dir)
+
+    # 1. AUD-026: L2/L3 evidence units carry full_text_read=False -> CG3 PASS
+    ev_units = [EvidenceUnit.model_validate(r) for r in read_jsonl(ws.evidence_path)]
+    for unit in ev_units:
+        assert unit.structured_values.get("full_text_read") is False
+    cg3_rep = evaluate_gates(ws, gates=[CapabilityGateId.CG3_EVIDENCE_LINKED])
+    assert cg3_rep["ok"] is True, cg3_rep["errors"]
+
+    # 2. AUD-027 & AUD-056: Pending UYZ rows -> human_verified=False; report/ -> outputs/
+    prov_events = [ProvenanceEvent.model_validate(r) for r in read_jsonl(ws.provenance_path)]
+    pending_evs = [
+        e
+        for e in prov_events
+        if "Bekliyor" in (e.summary_note or "") or "Ad / tarih" in (e.summary_note or "")
+    ]
+    assert len(pending_evs) == 2
+    assert all(e.human_verified is False for e in pending_evs)
+    assert all("outputs/drafts/proposal.md" in e.generated_entity_ids for e in pending_evs)
+    assert not any(
+        gid.startswith("report/") for e in prov_events for gid in e.generated_entity_ids
+    )
+
+    # 3. AUD-027: .research/traces/legacy-ai-use-log.md scrubbed -> ri check privacy exit 0!
+    trace_file = out_dir / ".research" / "traces" / "legacy-ai-use-log.md"
+    trace_text = trace_file.read_text(encoding="utf-8")
+    for secret in ("TOPSECRET999", "tok_supersecret123456", "student@uni.edu.tr", "10000000146"):
+        assert secret not in trace_text
+    priv = scan_workspace_privacy(ws)
+    assert priv["ok"] is True, priv["leaks"]
+
+    # 4. AUD-036: --in-place + --rollback leaves ZERO orphan .research/ directory!
+    ip_dir = _build_realistic_legacy_workspace(tmp_path / "inplace-no-research")
+    assert not (ip_dir / ".research").exists()
+    ip_res = migrate_legacy(ip_dir, in_place=True)
+    assert ip_res["ok"] is True
+    manifest = read_json(ip_res["backup_manifest"])
+    assert manifest["had_research_dir"] is False
+    rb_res = rollback_migration(ip_res["backup_manifest"])
+    assert rb_res["ok"] is True
+    assert not (ip_dir / ".research").exists()
+
+    # 5. AUD-056: uninitialized kit with only project.example.json gives clear guidance
+    uninit_dir = tmp_path / "uninit-kit"
+    uninit_dir.mkdir()
+    write_json(uninit_dir / "project.example.json", {"project": {"title": "Örnek"}})
+    uninit_res = migrate_legacy(uninit_dir, out_dir=tmp_path / "uninit-out")
+    assert uninit_res["ok"] is False
+    assert any("project.example.json" in e for e in uninit_res["errors"])
+
+    # 6. AUD-023 / WIN-01: _is_git_dirty uses UTF-8 encoding & catches TimeoutExpired
+    fake_repo = tmp_path / "git-repo"
+    (fake_repo / ".git").mkdir(parents=True)
+    captured_kwargs: dict[str, Any] = {}
+
+    def _fake_git_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+    monkeypatch.setattr("research_intel.migrate.legacy.subprocess.run", _fake_git_run)
+    assert _is_git_dirty(fake_repo) is False
+    assert captured_kwargs.get("encoding") == "utf-8"
+    assert captured_kwargs.get("errors") == "replace"
+    assert captured_kwargs.get("timeout") == 30
+
+    # 7. CLI --force and --allow-dirty flags work end-to-end
+    code_no_force, env_no_force = _run_cli_json(
+        capsys, ["migrate-legacy", str(legacy_dir), "--out", str(out_dir), "--json"]
+    )
+    assert code_no_force == int(ExitCode.USAGE_ERROR)
+    assert env_no_force["ok"] is False
+
+    code_force, env_force = _run_cli_json(
+        capsys, ["migrate-legacy", str(legacy_dir), "--out", str(out_dir), "--force", "--json"]
+    )
+    assert code_force == int(ExitCode.OK), env_force
+    assert env_force["ok"] is True
+

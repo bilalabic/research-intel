@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from research_intel.core.io_utils import sha256_file
+from research_intel.core.text import fold_tr
 from research_intel.ingest.models import (
     CanonicalDocument,
     DocumentPage,
@@ -27,6 +28,9 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _HEADING_LABELS: frozenset[str] = frozenset({"section_header", "title"})
 _ABSTRACT_TITLES: frozenset[str] = frozenset({"abstract", "özet", "ozet"})
 _SKIP_BODY_LABELS: frozenset[str] = frozenset({"page_header", "page_footer"})
+MAX_DOCLING_TABLE_ROWS: int = 2000
+MAX_DOCLING_TABLE_COLS: int = 200
+MAX_DOCLING_TABLE_CELLS: int = 100_000
 
 
 class OptionalDependencyMissingError(ImportError):
@@ -163,6 +167,22 @@ def _extract_table_grid(table_item: dict[str, Any]) -> tuple[list[str], list[lis
     if isinstance(data, dict):
         grid = data.get("grid")
         if isinstance(grid, list) and grid:
+            if len(grid) > MAX_DOCLING_TABLE_ROWS:
+                raise ValueError(
+                    "Docling table row count exceeds safety limit "
+                    f"({len(grid)} > {MAX_DOCLING_TABLE_ROWS})."
+                )
+            max_grid_cols = max((len(r) for r in grid if isinstance(r, list)), default=0)
+            if (
+                max_grid_cols > MAX_DOCLING_TABLE_COLS
+                or len(grid) * max_grid_cols > MAX_DOCLING_TABLE_CELLS
+            ):
+                raise ValueError(
+                    "Docling table dimensions exceed safety limits "
+                    f"({len(grid)}x{max_grid_cols}; "
+                    f"max {MAX_DOCLING_TABLE_ROWS}x{MAX_DOCLING_TABLE_COLS}, "
+                    f"{MAX_DOCLING_TABLE_CELLS} cells)."
+                )
             parsed_rows: list[list[str]] = []
             header_flags: list[bool] = []
             for row in grid:
@@ -197,13 +217,31 @@ def _extract_table_grid(table_item: dict[str, Any]) -> tuple[list[str], list[lis
 
         table_cells = data.get("table_cells")
         if isinstance(table_cells, list) and table_cells:
-            max_row = max(
+            row_indices = [
                 int(c.get("start_row_offset_idx", 0)) for c in table_cells if isinstance(c, dict)
-            )
-            max_col = max(
+            ]
+            col_indices = [
                 int(c.get("start_col_offset_idx", 0)) for c in table_cells if isinstance(c, dict)
-            )
-            matrix = [["" for _ in range(max_col + 1)] for _ in range(max_row + 1)]
+            ]
+            if not row_indices or not col_indices:
+                return [], []
+            if min(row_indices) < 0 or min(col_indices) < 0:
+                raise ValueError("Docling sparse table indices must be non-negative.")
+            max_row = max(row_indices)
+            max_col = max(col_indices)
+            n_rows = max_row + 1
+            n_cols = max_col + 1
+            if (
+                n_rows > MAX_DOCLING_TABLE_ROWS
+                or n_cols > MAX_DOCLING_TABLE_COLS
+                or (n_rows * n_cols) > MAX_DOCLING_TABLE_CELLS
+            ):
+                raise ValueError(
+                    f"Docling sparse table dimensions exceed safety limits "
+                    f"({n_rows}x{n_cols}; max {MAX_DOCLING_TABLE_ROWS}x{MAX_DOCLING_TABLE_COLS}, "
+                    f"{MAX_DOCLING_TABLE_CELLS} cells)."
+                )
+            matrix = [["" for _ in range(n_cols)] for _ in range(n_rows)]
             header_rows: set[int] = set()
             for cell in table_cells:
                 if not isinstance(cell, dict):
@@ -453,7 +491,11 @@ def convert_docling_dict(
                 char_end = pos + len(sec_title)
                 search_cursor = char_end
 
-        if abstract_text is None and sec_title.strip().lower() in _ABSTRACT_TITLES and sec_body:
+        if (
+            abstract_text is None
+            and fold_tr(sec_title.strip(), ascii_fold=False) in _ABSTRACT_TITLES
+            and sec_body
+        ):
             abstract_text = sec_body
 
         sections.append(

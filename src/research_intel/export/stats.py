@@ -37,8 +37,8 @@ def wilson_ci(successes: int, n: int, confidence: float = 0.95) -> Proportion:
     """Exact closed-form Wilson (1927) score interval for a binomial proportion."""
     if n <= 0 or not 0 <= successes <= n:
         raise ValueError("Require n > 0 and 0 <= successes <= n.")
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("Require 0 < confidence < 1.")
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("Require finite 0 < confidence < 1.")
 
     p_hat = successes / n
     z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
@@ -63,28 +63,39 @@ def worst_case_margin(n: int, confidence: float = 0.95) -> float:
     """Normal-approximation half-width at p=0.5 (for sample-size planning)."""
     if n <= 0:
         raise ValueError("Require n > 0.")
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("Require 0 < confidence < 1.")
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("Require finite 0 < confidence < 1.")
     z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
     return float(z * math.sqrt(0.25 / n))
 
 
 def holm(pvalues: Sequence[float], alpha: float = 0.05) -> list[dict[str, Any]]:
     """Holm-Bonferroni (1979) step-down multiple-testing adjustment."""
+    if not math.isfinite(alpha) or not (0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be finite and within [0, 1].")
     m = len(pvalues)
     if m == 0:
         return []
-    indexed = sorted(enumerate(pvalues), key=lambda pair: pair[1])
+    cleaned: list[float] = []
+    for idx, raw_p in enumerate(pvalues):
+        p_val = float(raw_p)
+        if not math.isfinite(p_val) or p_val < 0.0 or p_val > 1.0:
+            raise ValueError(
+                f"pvalues[{idx}]={raw_p!r} is invalid; all p-values must be finite and in [0, 1]."
+            )
+        cleaned.append(p_val)
+
+    indexed = sorted(enumerate(cleaned), key=lambda pair: pair[1])
     adjusted = [0.0] * m
     running_max = 0.0
     for rank, (orig_idx, p_val) in enumerate(indexed):
-        cand = (m - rank) * float(p_val)
+        cand = (m - rank) * p_val
         running_max = min(1.0, max(running_max, cand))
         adjusted[orig_idx] = running_max
 
     return [
         {"p": float(p), "p_holm": float(adj), "reject": bool(adj <= alpha)}
-        for p, adj in zip(pvalues, adjusted, strict=True)
+        for p, adj in zip(cleaned, adjusted, strict=True)
     ]
 
 
@@ -122,6 +133,8 @@ def cohen_kappa(
     confidence: float = 0.95,
 ) -> dict[str, Any]:
     """Unweighted Cohen's kappa (1960) with Fleiss-Cohen-Everitt (1969) asymptotic CI."""
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("Require finite 0 < confidence < 1.")
     if len(labels_a) != len(labels_b) or not labels_a:
         raise ValueError("Label sequences must be non-empty and have equal length.")
     cats = sorted(set(labels_a) | set(labels_b), key=str)
@@ -167,26 +180,28 @@ def cohen_kappa(
             min(1.0, float(kappa + z * se_kappa)),
         )
 
-    return {
+    out: dict[str, Any] = {
         "categories": cats,
         "table": table.tolist(),
         "raw_agreement": p_o,
         "kappa": float(kappa),
-        "kappa_ci95": ci,
+        "confidence": float(confidence),
+        "kappa_ci": ci,
         "n": n,
     }
+    if math.isclose(confidence, 0.95, abs_tol=1e-12):
+        out["kappa_ci95"] = ci
+    return out
 
 
 def prf1(tp: int, fp: int, fn: int) -> dict[str, Any]:
-    """Precision, recall, and F1 score with Wilson 95% confidence intervals."""
+    """Precision, recall, and F1 score with Wilson 95% confidence intervals (RFC-8259 finite)."""
     if any(v < 0 for v in (tp, fp, fn)):
         raise ValueError("Confusion counts tp, fp, fn must be non-negative.")
-    precision = tp / (tp + fp) if (tp + fp) else float("nan")
-    recall = tp / (tp + fn) if (tp + fn) else float("nan")
-    f1 = (
-        2.0 * precision * recall / (precision + recall)
-        if not math.isnan(precision) and not math.isnan(recall) and (precision + recall) > 0
-        else float("nan")
+    precision: float | None = (tp / (tp + fp)) if (tp + fp) > 0 else None
+    recall: float | None = (tp / (tp + fn)) if (tp + fn) > 0 else None
+    f1: float | None = (
+        (2.0 * tp) / (2.0 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else None
     )
     out: dict[str, Any] = {
         "tp": tp,
@@ -210,6 +225,26 @@ def association_test(table: Sequence[Sequence[int]]) -> dict[str, Any]:
         raise ValueError("Contingency table must be at least 2x2.")
     if (arr < 0).any():
         raise ValueError("Contingency counts must be non-negative.")
+    if int(arr.sum()) == 0:
+        raise ValueError("Contingency table cannot be all zeros.")
+
+    has_zero_marginal = bool((arr.sum(axis=1) == 0).any() or (arr.sum(axis=0) == 0).any())
+    if has_zero_marginal:
+        if arr.shape == (2, 2):
+            _, p_exact = stats.fisher_exact(arr)
+            return {
+                "method": "fisher_exact",
+                "p": float(p_exact),
+                "sparse": True,
+                "note": (
+                    "Degenerate 2x2 table with zero row or column marginal; "
+                    "evaluated via Fisher exact test."
+                ),
+            }
+        raise ValueError(
+            "Contingency table contains an all-zero row or column; "
+            "chi-square expected frequencies would be zero."
+        )
 
     chi2, p, dof, expected = stats.chi2_contingency(arr)
     sparse = bool((expected < 5).any())

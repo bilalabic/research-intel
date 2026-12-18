@@ -27,12 +27,12 @@ from research_intel.knowledge.store import (
 from research_intel.schemas.common import CliMessage, ExitCode
 
 
-def _open_ws_or_error(
+def _open_ws_and_config(
     args: argparse.Namespace, command: str
-) -> tuple[Workspace | None, int | None]:
+) -> tuple[Workspace | None, Any | None, int | None]:
     as_json = bool(getattr(args, "json", False))
     try:
-        return Workspace.open(getattr(args, "workspace", None)), None
+        ws = Workspace.open(getattr(args, "workspace", None))
     except FileNotFoundError as exc:
         code = emit_result(
             command,
@@ -47,7 +47,41 @@ def _open_ws_or_error(
                 )
             ],
         )
-        return None, code
+        return None, None, code
+
+    try:
+        cfg = ws.load_config()
+    except (ValueError, ValidationError) as exc:
+        code = emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="WORKSPACE_SCHEMA_ERROR",
+                    message=f"Invalid workspace.json: {exc}",
+                    remediation="Run 'ri doctor' or repair workspace.json.",
+                )
+            ],
+        )
+        return None, None, code
+    except PermissionError as exc:
+        code = emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=f"Cannot read workspace.json: {exc}",
+                    remediation="Close any program locking workspace files and retry.",
+                )
+            ],
+        )
+        return None, None, code
+    return ws, cfg, None
 
 
 def _missing_action(command: str, choices: str):
@@ -70,11 +104,9 @@ def _missing_action(command: str, choices: str):
 
 def handle_evidence_add(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri evidence add")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri evidence add")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     try:
         payload = load_structured_input(args.input, bool(args.stdin))
     except (FileNotFoundError, ValueError) as exc:
@@ -163,11 +195,9 @@ def handle_evidence_add(args: argparse.Namespace) -> int:
 
 def handle_evidence_list(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri evidence list")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri evidence list")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     units = list_evidence(
         ws,
         source_id=args.source_id,
@@ -190,11 +220,9 @@ def handle_evidence_list(args: argparse.Namespace) -> int:
 
 def handle_evidence_query(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri evidence query")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri evidence query")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     t0 = time.perf_counter()
     hits = query_evidence(ws, args.text, limit=args.limit)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -217,11 +245,9 @@ def handle_evidence_query(args: argparse.Namespace) -> int:
 
 def handle_claim_add(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri claim add")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri claim add")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     try:
         payload = load_structured_input(args.input, bool(args.stdin))
     except (FileNotFoundError, ValueError) as exc:
@@ -299,11 +325,9 @@ def handle_claim_add(args: argparse.Namespace) -> int:
 
 def handle_claim_list(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri claim list")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri claim list")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     claims = list_claims(ws, unverified_only=bool(args.unverified), limit=args.limit)
     return emit_result(
         "ri claim list",
@@ -322,11 +346,9 @@ def handle_claim_list(args: argparse.Namespace) -> int:
 
 def handle_search(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri search")
-    if ws is None:
+    ws, cfg, err_code = _open_ws_and_config(args, "ri search")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-
-    cfg = ws.load_config()
     index = InMemorySearchIndex.from_workspace(ws)
     kinds: set[SearchKind] | None = set(args.kind) if args.kind else None
 

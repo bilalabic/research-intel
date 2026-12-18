@@ -236,6 +236,7 @@ def lookup_doi(
     url = f"{OPENALEX_API_BASE}/works/doi:{urllib.parse.quote(norm, safe='/')}"
     res = http.get_json(
         url,
+        params={"include_pulled": "true"},
         provider="openalex",
         cost_tier="lookup",
         bearer_secret=secret,
@@ -264,6 +265,7 @@ def lookup_work_id(
     url = f"{OPENALEX_API_BASE}/works/{clean_id}"
     res = http.get_json(
         url,
+        params={"include_pulled": "true"},
         provider="openalex",
         cost_tier="lookup",
         bearer_secret=secret,
@@ -288,6 +290,7 @@ def search_works(
         "search": query,
         "per_page": max(1, min(per_page, 200)),
         "select": select,
+        "include_pulled": "true",
     }
     res = http.get_json(
         f"{OPENALEX_API_BASE}/works",
@@ -326,6 +329,7 @@ def get_cited_by(
         "filter": f"cites:{clean_id}",
         "per_page": max(1, min(per_page, 200)),
         "select": select,
+        "include_pulled": "true",
     }
     res = http.get_json(
         f"{OPENALEX_API_BASE}/works",
@@ -362,6 +366,7 @@ def get_works_by_ids(
         "filter": f"openalex:{'|'.join(clean_ids)}",
         "per_page": 100,
         "select": select,
+        "include_pulled": "true",
     }
     res = http.get_json(
         f"{OPENALEX_API_BASE}/works",

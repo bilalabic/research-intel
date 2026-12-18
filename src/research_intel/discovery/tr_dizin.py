@@ -35,7 +35,7 @@ from research_intel.core.io_utils import (
     write_json,
 )
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets
+from research_intel.core.security import redact_secrets, validate_ooxml_zip
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
@@ -204,7 +204,7 @@ class TrDizinPacer:
         min_interval_sec: float = TRDIZIN_MIN_INTERVAL_SEC,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if min_interval_sec < TRDIZIN_MIN_INTERVAL_SEC:
             raise ValueError(
@@ -230,7 +230,7 @@ class TrDizinPacer:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_sec - elapsed
             if remaining > 0:
-                self._sleep_fn(remaining)
+                (self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 self.total_slept_sec += slept
                 now = self._clock()
@@ -1000,6 +1000,7 @@ def _load_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def _load_xlsx_rows(path: Path) -> list[dict[str, str]]:
+    validate_ooxml_zip(path)
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         sheet = wb.active

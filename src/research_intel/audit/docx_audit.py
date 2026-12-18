@@ -12,6 +12,7 @@ from typing import Any
 from docx import Document
 from docx.oxml.ns import qn
 
+from research_intel.core.security import validate_ooxml_zip
 from research_intel.core.text import extract_citations, fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceCatalog
@@ -105,11 +106,36 @@ def _extract_seq_identifiers(p_el: Any) -> list[str]:
     return identifiers
 
 
-def _parse_reference_entry(entry: str) -> tuple[str, str] | None:
+def _resolve_ref_author_key(
+    entry: str,
+    institution_aliases: dict[str, list[str]] | None = None,
+) -> str | None:
+    if institution_aliases:
+        entry_folded = fold_tr(entry.lstrip(), ascii_fold=True)
+        candidates: list[tuple[str, str]] = []
+        for canonical, aliases in institution_aliases.items():
+            c_ascii = fold_tr(canonical, ascii_fold=True)
+            candidates.append((c_ascii, c_ascii))
+            for alias in aliases:
+                candidates.append((fold_tr(alias, ascii_fold=True), c_ascii))
+        for form, canon in sorted(candidates, key=lambda item: len(item[0]), reverse=True):
+            if form and entry_folded.startswith(form):
+                nxt = entry_folded[len(form) : len(form) + 1]
+                if not nxt or not nxt.isalnum():
+                    return canon
     m_author = re.match(rf"\s*({_SURNAME_RE})", entry)
+    if m_author:
+        return fold_tr(m_author.group(1), ascii_fold=True)
+    return None
+
+
+def _parse_reference_entry(
+    entry: str,
+    institution_aliases: dict[str, list[str]] | None = None,
+) -> tuple[str, str] | None:
+    author = _resolve_ref_author_key(entry, institution_aliases=institution_aliases)
     m_year = re.search(rf"\(({_YEAR_RE})\)", entry) or re.search(rf"\s({_YEAR_RE})\.\s", entry)
-    if m_author and m_year:
-        author = fold_tr(m_author.group(1), ascii_fold=True)
+    if author and m_year:
         year = m_year.group(1)
         year_norm = year[:4] if year and year[0].isdigit() else year
         return (author, year_norm)
@@ -182,6 +208,7 @@ def check_docx_report(
     if not target.is_file():
         raise FileNotFoundError(f"DOCX file not found: {target}")
 
+    validate_ooxml_zip(target)
     doc = Document(str(target))
     style_names = {s.style_id: s.name for s in doc.styles if s.style_id and s.name}
 
@@ -336,7 +363,7 @@ def check_docx_report(
 
     listed_refs: dict[tuple[str, str], str] = {}
     for entry in ref_entries:
-        parsed = _parse_reference_entry(entry)
+        parsed = _parse_reference_entry(entry, institution_aliases=institution_aliases)
         if parsed is not None:
             listed_refs[parsed] = entry
 
@@ -372,7 +399,11 @@ def check_docx_report(
                 if src.csl.issued and src.csl.issued.date_parts and src.csl.issued.date_parts[0]
                 else ""
             )
-            key = (fold_tr(first_name, ascii_fold=True), yr)
+            author_key = (
+                _resolve_ref_author_key(first_name, institution_aliases=institution_aliases)
+                or fold_tr(first_name, ascii_fold=True)
+            )
+            key = (author_key, yr)
             if key in listed_refs:
                 doi = src.identifiers.doi or src.csl.DOI
                 if doi and doi.lower() not in listed_refs[key].lower():

@@ -29,7 +29,8 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
    ```
    Set `pack_config.style_profile` in `workspace.json` (`apa7`, `ieee`, or `vancouver`) using `uv run ri config set --input <file.json> --json` and verify abstract/keyword bounds in `packs/journal-article/rules/imrad-styles.json`.
 2. **Stage 2 — IMRaD Drafting (`draft`):**
-   - Draft `outputs/drafts/imrad-manuscript.md` covering `Abstract`, `Introduction`, `Methods`, `Results`, `Discussion`, `Declarations`, and `References`.
+   - Delegate upstream literature discovery, verification, extraction, synthesis, and data analysis to core skills (`discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, `synthesize-literature-claims`, `analyze-and-visualize-data`).
+   - Draft `outputs/drafts/imrad-manuscript.md` covering `Abstract`, `Introduction`, `Methods`, `Results`, `Discussion`, `Declarations`, and `References`; delegate general academic prose revision, semantic critique, and DOCX/PDF formatting to `write-and-publish-manuscript`.
    - Use verified catalog entries (`CG2_SOURCES_VERIFIED`) and anchored evidence (`CG3_EVIDENCE_LINKED`) matching the exact citation format of the active style profile (`[1]` for IEEE, `(Author, Year)` for APA 7, numeric `[1]`/`(1)` for Vancouver).
    - Keep `Results` strictly empirical (effect sizes, uncertainty intervals, exact `N`) and separate interpretation and limitations into `Discussion`.
 3. **Mandatory Disclosures & AI Policy:**
@@ -42,10 +43,10 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
 4. **Stage 3–4 — Audit & Submission Package (`audit`, `submit`):**
    ```powershell
    uv run ri check writing outputs/drafts/imrad-manuscript.md --lang en --strict --json
-   uv run ri pack check --strict --json
-   uv run ri audit gates --strict --json
+   uv run ri pack check --stage submit --strict --json
+   uv run ri check gates --strict --json
    ```
-   Complete `packs/journal-article/checklists/submission-checklist.md` (including double-blind anonymization when applicable).
+   Hand off to `audit-and-review-research` for Layer B entailment and 3-persona adversarial review, and complete `packs/journal-article/checklists/submission-checklist.md` (including double-blind anonymization when applicable).
 5. **Stage 5 — Cyclic Peer-Review Revision (`revise-and-resubmit`):**
    - Draft `outputs/drafts/response-to-reviewers.md` from `packs/journal-article/templates/response-to-reviewers.md`, mapping every editor and reviewer comment to exact revised manuscript sections.
    - Verify any newly added references (`ri verify`) and re-run `CG2`..`CG5` checks before resubmission.

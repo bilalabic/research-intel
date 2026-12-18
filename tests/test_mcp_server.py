@@ -24,6 +24,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -1166,7 +1167,11 @@ def test_streamable_http_oauth21_bearer_and_zero_sse(
     port = httpd.server_address[1]
     base_url = f"http://127.0.0.1:{port}"
 
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     try:
         discover_req = {"jsonrpc": "2.0", "id": "http-1", "method": "server/discover"}
@@ -1473,3 +1478,632 @@ def test_direct_http_client_injection_for_discover_sources(tmp_path: Path) -> No
     finally:
         client.close()
         raw_client.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. v2.1 Security & Protocol Hardening Regressions (V21-001/008/013/014/037)
+# ---------------------------------------------------------------------------
+
+
+def _raw_http_exchange(port: int, payload: bytes, *, timeout: float = 2.0) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = sock.recv(4096)
+            except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def test_http_origin_host_content_type_and_non_loopback_auth_v21_001(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    # Non-loopback bind without require_auth=True MUST fail closed (API + CLI)
+    with pytest.raises(ValueError, match="non-loopback"):
+        create_streamable_http_app(server, host="0.0.0.0", port=0, require_auth=False)
+
+    monkeypatch.delenv(DEFAULT_AUTH_TOKEN_ENV, raising=False)
+    with pytest.raises(ValueError, match="non-empty Bearer token"):
+        create_streamable_http_app(server, host="0.0.0.0", port=0, require_auth=True)
+
+    cli_rc, cli_env = _run_cli_json(
+        capsys,
+        [
+            "mcp",
+            "serve",
+            "--transport",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--workspace-root",
+            str(ws.root),
+            "--json",
+        ],
+    )
+    assert cli_rc == int(ExitCode.USAGE_ERROR)
+    assert cli_env["ok"] is False
+    assert cli_env["errors"][0]["code"] == "NON_LOOPBACK_AUTH_REQUIRED"
+
+    # Loopback server with require_auth=False still enforces Host, Origin, and Content-Type
+    httpd = server.create_http_app(host="127.0.0.1", port=0, require_auth=False)
+    port = httpd.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        discover_req = {"jsonrpc": "2.0", "id": "sec-1", "method": "server/discover"}
+
+        # 1. Evil Origin -> 403 + Connection: close
+        status, hdrs, payload = _http_request(
+            f"{base_url}/mcp",
+            body=discover_req,
+            headers={"Origin": "https://evil.example"},
+        )
+        assert status == 403
+        assert hdrs.get("connection", "").lower() == "close"
+        assert payload["error"] == "forbidden_origin"
+
+        # 2. Sandboxed Origin: null -> 403
+        status, hdrs, _ = _http_request(
+            f"{base_url}/mcp",
+            body=discover_req,
+            headers={"Origin": "null"},
+        )
+        assert status == 403
+        assert hdrs.get("connection", "").lower() == "close"
+
+        # 3. Evil Host (DNS rebinding) on POST and GET -> 403 + Connection: close
+        raw_body = json.dumps(discover_req).encode("utf-8")
+        raw_evil_host_post = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: evil.example:{port}\r\n"
+            f"Origin: https://evil.example\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw_body)}\r\n"
+            f"\r\n"
+        ).encode("ascii") + raw_body
+        resp_post = _raw_http_exchange(port, raw_evil_host_post)
+        assert resp_post.startswith(b"HTTP/1.1 403")
+        assert b"connection: close" in resp_post.lower()
+
+        raw_evil_host_get = f"GET /mcp HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n".encode(
+            "ascii"
+        )
+        resp_get = _raw_http_exchange(port, raw_evil_host_get)
+        assert resp_get.startswith(b"HTTP/1.1 403")
+        assert b"connection: close" in resp_get.lower()
+
+        # 4. Content-Type: text/plain -> 415 Unsupported Media Type
+        status, hdrs, payload = _http_request(
+            f"{base_url}/mcp",
+            body=discover_req,
+            headers={"Content-Type": "text/plain"},
+        )
+        assert status == 415
+        assert hdrs.get("connection", "").lower() == "close"
+        assert payload["error"] == "unsupported_media_type"
+
+        # 5. Valid loopback request without Origin -> 200 OK
+        status, _, payload = _http_request(
+            f"{base_url}/mcp",
+            body=discover_req,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+        )
+        assert status == 200
+        assert payload["result"]["protocolVersion"] == MCP_PROTOCOL_VERSION
+
+        # 6. Valid local inspector Origin -> 200 OK
+        status, _, payload = _http_request(
+            f"{base_url}/mcp",
+            body=discover_req,
+            headers={"Origin": "http://localhost:3000"},
+        )
+        assert status == 200
+        assert payload["id"] == "sec-1"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_http_413_keepalive_smuggling_chunked_recursion_and_concurrency_v21_013(
+    tmp_path: Path,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+    httpd = create_streamable_http_app(
+        server,
+        host="127.0.0.1",
+        port=0,
+        require_auth=False,
+        max_body_bytes=512,
+        max_connections=2,
+        request_timeout=5.0,
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        # 1. Live MCP-11 keep-alive 413 request smuggling probe: socket MUST close after 413
+        smuggled_body = json.dumps(
+            {"jsonrpc": "2.0", "id": 999, "method": "server/discover"}
+        ).encode("utf-8")
+        smuggled_req = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(smuggled_body)}\r\n"
+            f"\r\n"
+        ).encode("ascii") + smuggled_body
+        padded_body = smuggled_req + (b"A" * (1024 - len(smuggled_req)))
+        smuggle_probe = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Connection: keep-alive\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(padded_body)}\r\n"
+            f"\r\n"
+        ).encode("ascii") + padded_body
+        raw_resp = _raw_http_exchange(port, smuggle_probe)
+        assert raw_resp.startswith(b"HTTP/1.1 413")
+        assert b"connection: close" in raw_resp.lower()
+        assert b"HTTP/1.1 200" not in raw_resp
+        assert b"999" not in raw_resp
+
+        # 2. Transfer-Encoding: chunked rejected with 411 Length Required + close
+        chunked_probe = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"\r\n"
+            f"2\r\n{{}}\r\n0\r\n\r\n"
+        ).encode("ascii")
+        chunked_resp = _raw_http_exchange(port, chunked_probe)
+        assert chunked_resp.startswith(b"HTTP/1.1 411")
+        assert b"connection: close" in chunked_resp.lower()
+
+        # 3. Duplicate Content-Length headers rejected with 400 + close
+        dup_cl_probe = (
+            f"POST /mcp HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: 2\r\n"
+            f"Content-Length: 2\r\n"
+            f"\r\n"
+            f"{{}}"
+        ).encode("ascii")
+        dup_resp = _raw_http_exchange(port, dup_cl_probe)
+        assert dup_resp.startswith(b"HTTP/1.1 400")
+        assert b"connection: close" in dup_resp.lower()
+
+        # 4. Deeply nested JSON (RecursionError) handled cleanly as 400 -32700 without crash
+        # Use separate app with higher max_body_bytes to deliver 2000 nested brackets
+        nested_httpd = create_streamable_http_app(
+            server,
+            host="127.0.0.1",
+            port=0,
+            require_auth=False,
+            max_connections=1,
+            request_timeout=3.0,
+        )
+        nport = nested_httpd.server_address[1]
+        nthread = threading.Thread(
+            target=nested_httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        nthread.start()
+        try:
+            deep_json = ("[" * 2000 + "]" * 2000).encode("ascii")
+            deep_req = (
+                f"POST /mcp HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{nport}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(deep_json)}\r\n"
+                f"\r\n"
+            ).encode("ascii") + deep_json
+            deep_resp = _raw_http_exchange(nport, deep_req)
+            assert deep_resp.startswith(b"HTTP/1.1 400")
+            assert b"-32700" in deep_resp
+
+            # 5. Bounded concurrency (max_connections=1): second connection gets 503
+            holder = socket.create_connection(("127.0.0.1", nport), timeout=2.0)
+            try:
+                # Send partial request so worker thread stays occupied inside socket read
+                holder.sendall(
+                    f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{nport}\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{".encode(
+                        "ascii"
+                    )
+                )
+                # Poll briefly until semaphore is acquired, then issue 2nd concurrent probe
+                busy_seen = False
+                for _ in range(20):
+                    probe = _raw_http_exchange(
+                        nport,
+                        f"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{nport}\r\n\r\n".encode("ascii"),
+                        timeout=1.0,
+                    )
+                    if probe.startswith(b"HTTP/1.1 503"):
+                        busy_seen = True
+                        break
+                assert busy_seen is True
+            finally:
+                holder.close()
+        finally:
+            nested_httpd.shutdown()
+            nested_httpd.server_close()
+            nthread.join(timeout=5)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_protocol_invalid_utf8_notifications_bool_id_and_schema_validation_v21_008(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    # 1. Invalid UTF-8 bytes -> -32700 Parse Error (never crashes)
+    bad_utf8 = server.handle_raw(b"\xff\xfe")
+    assert bad_utf8 is not None
+    assert bad_utf8["error"]["code"] == -32700
+    assert bad_utf8["id"] is None
+
+    # 2. Deep nesting & RecursionError -> -32700 Parse Error (never crashes)
+    deep = server.handle_raw("[" * 200 + "]" * 200)
+    assert deep is not None
+    assert deep["error"]["code"] == -32700
+
+    orig_loads = json.loads
+
+    def _raise_recursion(_s: str, *_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("research_intel.mcp.protocol.json.loads", _raise_recursion)
+    rec_resp = server.handle_raw('{"jsonrpc":"2.0","id":1,"method":"ping"}')
+    assert rec_resp is not None
+    assert rec_resp["error"]["code"] == -32700
+    monkeypatch.setattr("research_intel.mcp.protocol.json.loads", orig_loads)
+
+    # 3. Missing-id JSON-RPC notifications (even non-'notifications/*' methods) -> None
+    assert server.handle_raw('{"jsonrpc":"2.0","method":"tools/list"}') is None
+    assert server.handle_request({"jsonrpc": "2.0", "method": "server/discover"}) is None
+
+    # 4. Boolean id (True / False) -> -32600 Invalid Request
+    for bad_id in (True, False):
+        resp_bool = server.handle_request(
+            {"jsonrpc": "2.0", "id": bad_id, "method": "tools/list"}
+        )
+        assert resp_bool is not None
+        assert resp_bool["error"]["code"] == -32600
+
+    # 5. Integer 0 and string IDs remain valid
+    resp_zero = server.handle_request({"jsonrpc": "2.0", "id": 0, "method": "ping"})
+    assert resp_zero is not None
+    assert resp_zero["id"] == 0
+    assert resp_zero["result"]["ok"] is True
+
+    # 6. Runtime inputSchema validation -> -32602 INVALID_PARAMS
+    invalid_calls = [
+        ("verify_catalog", {"doi": 12345}),
+        ("discover_sources", {"query": "test", "providers": 123}),
+        ("discover_sources", {"query": "test", "providers": ["not_a_provider"]}),
+        ("query_evidence", {"query": "test", "limit": 10**20}),
+        ("query_evidence", {"query": "test", "limit": True}),
+        ("query_evidence", {"query": "x" * 2001}),
+        ("query_evidence", {}),
+    ]
+    for tool_name, bad_args in invalid_calls:
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": f"bad-{tool_name}",
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": bad_args},
+            }
+        )
+        assert resp is not None
+        assert "error" in resp, f"Expected -32602 for {tool_name}({bad_args})"
+        assert resp["error"]["code"] == -32602
+
+    # 7. Unexpected tool exception -> generic -32603 without leaking OS paths or secrets
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(
+            r"Disk failure at C:\Users\alice\secret_dir\file.py token=sk-live123456789012345678"
+        )
+
+    monkeypatch.setattr("research_intel.mcp.protocol.execute_tool", _boom)
+    err_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": "err-1",
+            "method": "tools/call",
+            "params": {"name": "audit_workspace", "arguments": {}},
+        }
+    )
+    assert err_resp is not None
+    assert err_resp["error"]["code"] == -32603
+    assert "C:\\Users\\alice" not in err_resp["error"]["message"]
+    assert "sk-live" not in err_resp["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "protected_rel",
+    [
+        "workspace.json",
+        "logs/provenance.jsonl",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".gitignore",
+        ".git/config",
+        ".research/evil.md",
+        "state/workflow.json",
+        "sources/catalog.json",
+        "outputs/carrier.xlsx:hidden_stream",
+        "outputs/NUL",
+        "outputs/CON.md",
+        "outputs/workspace.json.",
+        "outputs",
+    ],
+)
+def test_export_artifact_blocks_protected_files_and_ntfs_vectors_v21_014(
+    tmp_path: Path,
+    protected_rel: str,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    orig_ws_json = ws.config_path.read_text(encoding="utf-8")
+    orig_agents = (ws.root / "AGENTS.md").read_text(encoding="utf-8")
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    env = server.call_tool(
+        "export_artifact",
+        {
+            "workspace_root": str(ws.root),
+            "format": "ai-disclosure",
+            "out_rel_path": protected_rel,
+        },
+    )
+    assert env.ok is False
+    assert env.exit_code == int(ExitCode.GATE_BLOCKED)
+    assert env.errors[0].code == "WORKSPACE_BOUNDARY_VIOLATION"
+    assert ws.config_path.read_text(encoding="utf-8") == orig_ws_json
+    assert (ws.root / "AGENTS.md").read_text(encoding="utf-8") == orig_agents
+
+    # Also verify format="xlsx" blocks NTFS ADS stream creation
+    env_xlsx = server.call_tool(
+        "export_artifact",
+        {
+            "workspace_root": str(ws.root),
+            "format": "xlsx",
+            "out_rel_path": "outputs/carrier.xlsx:hidden_stream",
+        },
+    )
+    assert env_xlsx.ok is False
+    assert env_xlsx.errors[0].code == "WORKSPACE_BOUNDARY_VIOLATION"
+
+
+def test_export_artifact_allows_library_bib_only_for_bib_and_blocks_drive_relative_ws(
+    tmp_path: Path,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    # sources/library.bib allowed for format="bib", rejected for format="ai-disclosure"
+    ok_bib = server.call_tool(
+        "export_artifact",
+        {"workspace_root": str(ws.root), "format": "bib", "out_rel_path": "sources/library.bib"},
+    )
+    assert ok_bib.ok is True
+    assert ws.library_bib_path.is_file()
+
+    bad_disc = server.call_tool(
+        "export_artifact",
+        {
+            "workspace_root": str(ws.root),
+            "format": "ai-disclosure",
+            "out_rel_path": "sources/library.bib",
+        },
+    )
+    assert bad_disc.ok is False
+    assert bad_disc.errors[0].code == "WORKSPACE_BOUNDARY_VIOLATION"
+
+    # Drive-relative Windows path C:foo in workspace_root MUST be blocked (AUD-006 / MCP-09a)
+    bad_ws = server.call_tool("audit_workspace", {"workspace_root": "C:foo"})
+    assert bad_ws.ok is False
+    assert bad_ws.exit_code == int(ExitCode.GATE_BLOCKED)
+    assert bad_ws.errors[0].code == "WORKSPACE_BOUNDARY_VIOLATION"
+
+
+def test_resources_read_blocks_upward_workspace_open_escape_v21_014(tmp_path: Path) -> None:
+    parent_ws = _build_populated_workspace(tmp_path, name="parent-secret-ws")
+    sandbox_dir = parent_ws.root / "sandbox"
+    sandbox_dir.mkdir()
+    assert not (sandbox_dir / "workspace.json").exists()
+
+    server = ResearchIntelMcpServer(allowed_workspace_root=sandbox_dir)
+    for ws_arg in (None, str(sandbox_dir)):
+        params: dict[str, Any] = {"uri": DEFAULT_UI_RESOURCE_URI}
+        if ws_arg is not None:
+            params["workspace_root"] = ws_arg
+        resp = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": "res-upward",
+                "method": "resources/read",
+                "params": params,
+            }
+        )
+        assert resp is not None
+        assert "error" in resp
+        assert resp["error"]["code"] == -32602
+        assert resp["error"]["data"]["code"] == "WORKSPACE_BOUNDARY_VIOLATION"
+
+
+def test_stdio_windows_utf8_reconfigure_and_line_cap_v21_013(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    class _ReconfigurableStringIO(io.StringIO):
+        def __init__(self, initial: str = "") -> None:
+            super().__init__(initial)
+            self.reconfigured: list[tuple[str | None, str | None]] = []
+
+        def reconfigure(
+            self,
+            *,
+            encoding: str | None = None,
+            errors: str | None = None,
+        ) -> None:
+            self.reconfigured.append((encoding, errors))
+
+    turkish_req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": "tr-1",
+            "method": "tools/call",
+            "params": {
+                "name": "query_evidence",
+                "arguments": {"query": "İstanbul sensör", "mode": "mem", "limit": 5},
+            },
+        },
+        ensure_ascii=False,
+    )
+    fake_in = _ReconfigurableStringIO(turkish_req + "\n")
+    fake_out = _ReconfigurableStringIO()
+    fake_err = _ReconfigurableStringIO()
+    monkeypatch.setattr("sys.stdin", fake_in)
+    monkeypatch.setattr("sys.stdout", fake_out)
+    monkeypatch.setattr("sys.stderr", fake_err)
+
+    rc = server.serve_stdio()
+    assert rc == 0
+    assert fake_in.reconfigured == [("utf-8", "replace")]
+    assert fake_out.reconfigured == [("utf-8", "replace")]
+    assert fake_err.reconfigured == [("utf-8", "replace")]
+    reply = json.loads(fake_out.getvalue().strip())
+    assert reply["id"] == "tr-1"
+    assert reply["result"]["structuredContent"]["ok"] is True
+
+    # Oversized stdio line rejected with -32700 while preserving subsequent valid frame
+    oversized = '{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + ("x" * 300) + '"}\n'
+    valid_next = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    out2 = io.StringIO()
+    err2 = io.StringIO()
+    rc2 = server.serve_stdio(
+        stdin=io.StringIO(oversized + valid_next),
+        stdout=out2,
+        stderr=err2,
+        max_line_bytes=128,
+    )
+    assert rc2 == 0
+    lines = [json.loads(line) for line in out2.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert lines[0]["error"]["code"] == -32700
+    assert lines[1]["id"] == 2
+    assert lines[1]["result"]["ok"] is True
+
+
+def test_query_evidence_mem_evidence_tier_filter_before_limit_v21_037(tmp_path: Path) -> None:
+    ws = Workspace.init_workspace(tmp_path / "tier-parity-ws", title="Tier Filter Parity")
+    cat = ws.load_catalog()
+    cat.upsert(
+        _make_verified_source(
+            "src-l2-top",
+            "top2025",
+            "Quantum Quantum Quantum Metrology Review",
+            "10.1000/q.2025.1",
+            tier=EvidenceTier.L2_ABSTRACT_ONLY,
+            abstract="Quantum quantum quantum benchmark results.",
+        )
+    )
+    cat.upsert(
+        _make_verified_source(
+            "src-l1-match",
+            "l1match2025",
+            "Quantum Calibration Notes",
+            "10.1000/q.2025.2",
+            tier=EvidenceTier.L1_FULLTEXT_SPAN,
+            abstract="Single quantum mention.",
+        )
+    )
+    ws.save_catalog(cat)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    mem_env = server.call_tool(
+        "query_evidence",
+        {
+            "workspace_root": str(ws.root),
+            "query": "quantum",
+            "mode": "mem",
+            "limit": 1,
+            "evidence_tier": "L1_FULLTEXT_SPAN",
+        },
+    )
+    fts_env = server.call_tool(
+        "query_evidence",
+        {
+            "workspace_root": str(ws.root),
+            "query": "quantum",
+            "mode": "fts",
+            "limit": 1,
+            "evidence_tier": "L1_FULLTEXT_SPAN",
+        },
+    )
+    assert mem_env.ok is True
+    assert fts_env.ok is True
+    assert mem_env.data["count"] == fts_env.data["count"] == 1
+    assert mem_env.data["hits"][0]["record_id"] == "src-l1-match"
+    assert fts_env.data["hits"][0]["record_id"] == "src-l1-match"
+
+
+def test_mcp_server_facade_direct_methods_coverage_upg_11(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    server = ResearchIntelMcpServer(allowed_workspace_root=ws.root)
+
+    assert [t["name"] for t in server.list_tools()] == list(TOOL_NAMES)
+    assert any(r["uri"] == DEFAULT_UI_RESOURCE_URI for r in server.list_resources())
+    ping_raw = server.handle_raw('{"jsonrpc":"2.0","id":"m1","method":"ping"}')
+    assert ping_raw is not None and ping_raw["result"]["ok"] is True
+
+    # Exercise serve_http banner + clean KeyboardInterrupt shutdown without blocking
+    def _interrupt(_self: Any, *_args: Any, **_kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        "research_intel.mcp.transports.StreamableHttpMcpServer.serve_forever",
+        _interrupt,
+    )
+    err_buf = io.StringIO()
+    rc = server.serve_http(host="127.0.0.1", port=0, require_auth=False, stderr=err_buf)
+    assert rc == 0
+    assert "Streamable HTTP MCP" in err_buf.getvalue()

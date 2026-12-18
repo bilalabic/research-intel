@@ -33,7 +33,7 @@ from research_intel.batch import (
     run_batch,
 )
 from research_intel.cli.app import main as cli_main
-from research_intel.core.io_utils import write_json, write_jsonl, write_text_utf8
+from research_intel.core.io_utils import sha256_file, write_json, write_jsonl, write_text_utf8
 from research_intel.core.provenance import load_events, record_event
 from research_intel.core.workspace import Workspace
 from research_intel.schemas import (
@@ -1007,3 +1007,267 @@ def test_cli_batch_run_fail_fast_and_no_fail_fast_and_workspace_path(
     assert env["data"]["resumed"] is True
     assert env["data"]["resumed_step_ids"] == ["idx"]
     assert all(s["status"] == "passed" for s in env["data"]["steps"])
+
+
+# ---------------------------------------------------------------------------
+# 7. v2.1 Security & Resume Integrity Regressions (V21-014, V21-034, XMOD-07)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "protected_out",
+    [
+        "workspace.json",
+        "state/workflow.json",
+        "sources/catalog.json",
+        "logs/provenance.jsonl",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".git/config",
+        ".research/sneaky.md",
+        "outputs/disclosure.md:hidden_stream",
+        "outputs/NUL.md",
+        "outputs/report.md.",
+    ],
+)
+def test_batch_export_blocks_protected_files_and_ntfs_vectors_v21_014(
+    tmp_path: Path,
+    protected_out: str,
+) -> None:
+    ws = _make_populated_workspace(tmp_path)
+    orig_workflow = ws.state_path.read_text(encoding="utf-8")
+    spec = BatchSpec(
+        batch_name="protect-canonical",
+        steps=[
+            BatchStepSpec(
+                step_id="disc",
+                kind="export_disclosure",
+                params={"format": "generic", "out": protected_out},
+            )
+        ],
+    )
+    state = run_batch(ws, spec, run_id="protect-001")
+    assert state.status == "failed"
+    assert state.exit_code == int(ExitCode.GATE_BLOCKED)
+    assert state.steps[0].status == "failed"
+    assert ws.state_path.read_text(encoding="utf-8") == orig_workflow
+
+
+@pytest.mark.parametrize("bad_run_id", ["CON", "NUL", "COM1", "LPT1.run", "run."])
+def test_batch_rejects_windows_reserved_and_trailing_dot_run_ids_v21_014(
+    tmp_path: Path,
+    bad_run_id: str,
+) -> None:
+    ws = _make_populated_workspace(tmp_path)
+    spec = BatchSpec(
+        batch_name="win-run-id",
+        steps=[BatchStepSpec(step_id="idx", kind="rebuild_index")],
+    )
+    with pytest.raises(InvalidRunIdError):
+        run_batch(ws, spec, run_id=bad_run_id)
+
+
+def test_batch_provenance_sha_matches_disk_and_resume_detects_tamper_and_mutation_v21_034(
+    tmp_path: Path,
+) -> None:
+    ws = _make_populated_workspace(tmp_path)
+
+    # 1. Provenance output_sha256 MUST exactly equal sha256_file(checkpoint_path)
+    spec_ok = BatchSpec(
+        batch_name="sha-exact",
+        steps=[
+            BatchStepSpec(step_id="gates", kind="check_gates"),
+            BatchStepSpec(step_id="bib", kind="export_bib"),
+        ],
+    )
+    state_ok = run_batch(ws, spec_ok, run_id="sha-001")
+    assert state_ok.status == "passed"
+    assert state_ok.workspace_fingerprint_sha256 is not None
+    cp_path = checkpoint_path_for(ws, "sha-001")
+    events = load_events(ws)
+    prov_ev = next(e for e in events if e.prov_id == state_ok.provenance_event_id)
+    assert prov_ev.output_sha256 == sha256_file(cp_path)
+
+    # 2. Tampering checkpoint status='passed' on a failed check_gates MUST force re-execution
+    ws_tamper = _make_populated_workspace(tmp_path, name="tamper-ws")
+    cat = ws_tamper.load_catalog()
+    cat.sources.append(
+        _make_source(
+            source_id="src-tamper-ret",
+            citekey="RetTamper2024",
+            tier=EvidenceTier.RETRACTED_BLOCKED,
+            ver_status=VerificationStatus.RETRACTED_BLOCKED,
+            retraction_status="retracted",
+        )
+    )
+    ws_tamper.save_catalog(cat)
+    spec_tamper = BatchSpec(
+        batch_name="tamper-gates",
+        steps=[
+            BatchStepSpec(step_id="gates", kind="check_gates"),
+            BatchStepSpec(step_id="bib", kind="export_bib"),
+        ],
+    )
+    failed_run = run_batch(ws_tamper, spec_tamper, run_id="tamper-001")
+    assert failed_run.status == "failed"
+    assert failed_run.steps[0].status == "failed"
+
+    # Attacker edits checkpoint JSON to claim check_gates passed!
+    tamper_cp = checkpoint_path_for(ws_tamper, "tamper-001")
+    raw_cp = json.loads(tamper_cp.read_text(encoding="utf-8"))
+    raw_cp["steps"][0]["status"] = "passed"
+    raw_cp["steps"][0]["exit_code"] = 0
+    raw_cp["steps"][0]["error"] = None
+    write_json(tamper_cp, raw_cp)
+
+    resumed_tamper = run_batch(ws_tamper, spec_tamper, run_id="tamper-001", resume=True)
+    assert resumed_tamper.status == "failed"
+    assert resumed_tamper.exit_code == int(ExitCode.GATE_BLOCKED)
+    assert "gates" not in resumed_tamper.resumed_step_ids
+    assert resumed_tamper.steps[0].status == "failed"
+
+    # 3. Mutating catalog AFTER check_gates passed MUST force re-execution of check_gates on resume
+    ws_mut = _make_populated_workspace(tmp_path, name="mut-ws")
+    write_text_utf8(ws_mut.outputs_dir / "leak.md", "Email: author@example.edu\n")
+    spec_mut = BatchSpec(
+        batch_name="mut-gates",
+        steps=[
+            BatchStepSpec(step_id="gates", kind="check_gates"),
+            BatchStepSpec(step_id="priv", kind="check_privacy"),
+        ],
+    )
+    run_1 = run_batch(ws_mut, spec_mut, run_id="mut-001")
+    assert run_1.steps[0].status == "passed"
+    assert run_1.steps[1].status == "failed"
+
+    # Remove privacy leak BUT inject retracted source into catalog before resuming
+    (ws_mut.outputs_dir / "leak.md").unlink()
+    mut_cat = ws_mut.load_catalog()
+    mut_cat.sources.append(
+        _make_source(
+            source_id="src-late-ret",
+            citekey="LateRet2024",
+            tier=EvidenceTier.RETRACTED_BLOCKED,
+            ver_status=VerificationStatus.RETRACTED_BLOCKED,
+            retraction_status="retracted",
+        )
+    )
+    ws_mut.save_catalog(mut_cat)
+
+    run_2 = run_batch(ws_mut, spec_mut, run_id="mut-001", resume=True)
+    assert "gates" not in run_2.resumed_step_ids
+    assert run_2.status == "failed"
+    assert run_2.steps[0].status == "failed"
+
+
+def test_batch_symlink_skip_yaml_size_cap_and_explicit_workspace_override_v21_034(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ws_a = _make_populated_workspace(tmp_path, name="ws-a")
+    ws_b = _make_populated_workspace(tmp_path, name="ws-b")
+
+    # 1. 2 MiB spec size cap (AUD-054)
+    huge_spec = tmp_path / "huge.yaml"
+    huge_spec.write_bytes(b"schema_version: '2.0.0'\n# " + (b"x" * (2 * 1024 * 1024 + 64)))
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        load_batch_spec(huge_spec)
+
+    # 2. Explicit --workspace overrides spec.workspace_path
+    spec_file = tmp_path / "override.json"
+    write_json(
+        spec_file,
+        {
+            "schema_version": "2.0.0",
+            "batch_name": "override-ws",
+            "workspace_path": str(ws_b.root),
+            "steps": [{"step_id": "idx", "kind": "rebuild_index"}],
+        },
+    )
+    code, env = _run_cli_json(
+        capsys,
+        [
+            "batch",
+            "run",
+            "--spec",
+            str(spec_file),
+            "--run-id",
+            "ovr-001",
+            "--workspace",
+            str(ws_a.root),
+            "--json",
+        ],
+    )
+    assert code == int(ExitCode.OK)
+    assert env["ok"] is True
+    assert checkpoint_path_for(ws_a, "ovr-001").is_file()
+    assert not checkpoint_path_for(ws_b, "ovr-001").exists()
+
+    # 3. list_batch_runs skips symlink checkpoints & load_batch_run rejects symlinks
+    target_cp = checkpoint_path_for(ws_a, "ovr-001").resolve()
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self.resolve() == target_cp:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    assert list_batch_runs(ws_a) == []
+    with pytest.raises(batch_runner_mod.BatchRunnerError, match="Symlink"):
+        load_batch_run(ws_a, "ovr-001")
+
+
+def test_batch_transient_http_429_503_partial_failure_recovery_xmod_07(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = _make_populated_workspace(tmp_path)
+    spec = BatchSpec(
+        batch_name="transient-recovery",
+        fail_fast=True,
+        steps=[
+            BatchStepSpec(step_id="idx", kind="rebuild_index"),
+            BatchStepSpec(step_id="ver", kind="verify_catalog", params={"recheck": True}),
+            BatchStepSpec(step_id="bib", kind="export_bib"),
+        ],
+    )
+
+    real_verify = batch_runner_mod.verify_catalog
+    calls = 0
+
+    def _flaky_verify(workspace: Workspace, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return types.SimpleNamespace(
+                ok=False,
+                exit_code=ExitCode.TRANSIENT_ERROR,
+                total_sources=3,
+                tier_counts={"L1_FULLTEXT_SPAN": 1},
+                blocked_source_ids=[],
+                retracted_source_ids=[],
+                unverified_source_ids=[],
+                transient_error_source_ids=["src-cohen-1960"],
+                strict_violation_source_ids=[],
+                gate_status=types.SimpleNamespace(value="fail"),
+                provenance_event_id=None,
+                errors=[types.SimpleNamespace(message="Upstream HTTP 503 / 429 rate limited")],
+            )
+        return real_verify(workspace, offline=True)
+
+    monkeypatch.setattr(batch_runner_mod, "verify_catalog", _flaky_verify)
+
+    first = run_batch(ws, spec, run_id="transient-001")
+    assert first.status == "failed"
+    assert first.steps[0].status == "passed"
+    assert first.steps[1].status == "failed"
+    assert first.steps[1].exit_code == int(ExitCode.TRANSIENT_ERROR)
+    assert first.steps[2].status == "skipped"
+
+    resumed = run_batch(ws, spec, run_id="transient-001", resume=True)
+    assert resumed.status == "passed"
+    assert resumed.exit_code == int(ExitCode.OK)
+    assert resumed.resumed_step_ids == ["idx"]
+    assert all(s.status == "passed" for s in resumed.steps)

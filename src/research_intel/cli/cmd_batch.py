@@ -59,10 +59,14 @@ def _open_ws_for_batch_run(
     spec: BatchSpec,
     spec_path: Path,
 ) -> Workspace:
+    # Always honor explicit --workspace over spec.workspace_path
     if explicit_workspace is not None:
         return Workspace.open(explicit_workspace)
     if spec.workspace_path:
-        raw = Path(spec.workspace_path)
+        raw_str = spec.workspace_path.strip()
+        if "\x00" in raw_str or raw_str.startswith(("\\\\", "//")):
+            raise ValueError(f"Unsafe or network workspace_path in batch spec: {raw_str!r}")
+        raw = Path(raw_str)
         if raw.is_absolute():
             return Workspace.open(raw)
         rel_to_spec = (spec_path.resolve().parent / raw).resolve()
@@ -184,6 +188,14 @@ def handle_batch_run(args: argparse.Namespace) -> int:
 
     try:
         ws = _open_ws_for_batch_run(getattr(args, "workspace", None), spec, spec_path)
+    except ValueError as exc:
+        return emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[CliMessage(code="INVALID_WORKSPACE_PATH", message=str(exc))],
+        )
     except FileNotFoundError as exc:
         return emit_result(
             command,

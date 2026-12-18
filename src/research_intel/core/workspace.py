@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,12 @@ from research_intel.schemas.common import (
     SkillDistributionMode,
     utc_now_iso,
 )
-from research_intel.schemas.state import CapabilityGatesMap, GateCheckResult, WorkflowState
+from research_intel.schemas.state import (
+    CapabilityGatesMap,
+    GateCheckResult,
+    PackStageState,
+    WorkflowState,
+)
 from research_intel.schemas.workspace import (
     ActivePackRef,
     PrivacyPolicy,
@@ -26,6 +32,10 @@ from research_intel.schemas.workspace import (
 
 DEFAULT_PACK_RULES: dict[str, str] = {
     "tubitak-2209a": "rules/2209a-2026.json",
+    "journal-article": "rules/imrad-styles.json",
+    "literature-review": "rules/prisma-2020.json",
+    "thesis": "rules/thesis-structure.json",
+    "grant-proposal": "rules/grant-generic.json",
 }
 
 _WORKSPACE_GITIGNORE = """# Disposable and privacy-isolated Research Intelligence layer
@@ -44,6 +54,23 @@ __pycache__/
 .DS_Store
 Thumbs.db
 """
+
+_WORKSPACE_GITATTRIBUTES = """# Enforce pure LF line endings for cross-platform & CI-G8 hygiene
+* text=auto eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.bib text eol=lf
+*.py text eol=lf
+*.ps1 text eol=crlf
+"""
+
+
+def default_title_for_locale(locale: Locale) -> str:
+    """Return a clean localized default project title when ``--title`` is omitted."""
+    return "Araştırma Projesi" if locale == "tr" else "Research Intelligence Project"
 
 
 def slugify_workspace_id(raw: str) -> str:
@@ -68,7 +95,7 @@ def _render_agents_md(config: WorkspaceConfig) -> str:
 ## Operating Rules
 
 1. **Deterministic Kernel First:** Execute verification, ingestion, capability gate checks,
-   and exports via `uv run ri <cmd> --json`.
+   and exports via `ri <cmd> --json` (run `ri quickstart` for guided next steps).
 2. **PowerShell 5.1 UTF-8 Safety:** Always pass structured payloads via `--input <file.json>` or
    `--stdin` (never raw inline JSON CLI arguments).
 3. **Fail-Closed Evidence Discipline:** Never cite `UNVERIFIED_BLOCKED` or `RETRACTED_BLOCKED`
@@ -210,16 +237,19 @@ class Workspace:
         *,
         pack_id: str = "tubitak-2209a",
         locale: Locale = "tr",
-        title: str = "Research Intelligence Project",
+        title: str | None = None,
         workspace_id: str | None = None,
         project_type: ProjectType = "empirical_study",
-        pack_version: str = "1.0.0",
+        pack_version: str | None = None,
         rules_file: str | None = None,
         skill_distribution_mode: SkillDistributionMode = "global",
         pack_config: dict[str, Any] | None = None,
         force: bool = False,
+        with_templates: bool = False,
     ) -> Workspace:
         """Initialize a clean v2.0 Research Intelligence workspace (zero copied motor skills)."""
+        from research_intel.packs.registry import get_pack, list_packs
+
         root = Path(path).resolve()
         ws = cls(root)
         if ws.config_path.exists() and not force:
@@ -227,25 +257,58 @@ class Workspace:
                 f"Workspace already initialized at {ws.config_path}; pass force=True to overwrite."
             )
 
+        # Validate Domain Pack strictly against installed packs/ manifests (V21-010 / UPG-03).
+        try:
+            manifest = get_pack(pack_id)
+        except (FileNotFoundError, ValueError) as exc:
+            try:
+                installed = [m.pack_id for m in list_packs()]
+            except Exception:  # noqa: BLE001
+                installed = sorted(DEFAULT_PACK_RULES)
+            avail = ", ".join(installed) if installed else "(none discovered)"
+            raise ValueError(
+                f"Unknown or invalid Domain Pack {pack_id!r}. Installed packs: {avail}."
+            ) from exc
+
         now = utc_now_iso()
-        resolved_id = workspace_id or slugify_workspace_id(root.name or title)
-        resolved_rules = rules_file or DEFAULT_PACK_RULES.get(pack_id, f"rules/{pack_id}.json")
+        resolved_title = (
+            title.strip()
+            if isinstance(title, str) and title.strip()
+            else default_title_for_locale(locale)
+        )
+        resolved_id = workspace_id or slugify_workspace_id(root.name or resolved_title)
+        resolved_rules = (
+            rules_file
+            or manifest.default_rules
+            or DEFAULT_PACK_RULES.get(pack_id, f"rules/{pack_id}.json")
+        )
+        resolved_version = pack_version or manifest.version
 
         config = WorkspaceConfig(
             workspace_id=resolved_id,
-            title=title,
+            title=resolved_title,
             project_type=project_type,
             locale=locale,
             skill_distribution_mode=skill_distribution_mode,
             active_pack=ActivePackRef(
-                pack_id=pack_id,
-                pack_version=pack_version,
+                pack_id=manifest.pack_id,
+                pack_version=resolved_version,
                 rules_file=resolved_rules,
             ),
             privacy_policy=PrivacyPolicy(),
             pack_config=dict(pack_config or {}),
             created_at=now,
             updated_at=now,
+        )
+
+        initial_pack_stage = (
+            PackStageState(
+                pack_id=manifest.pack_id,
+                current_stage=manifest.workflow_stages.stages[0].id,
+                completed_stages=[],
+            )
+            if manifest.workflow_stages and manifest.workflow_stages.stages
+            else None
         )
 
         state = WorkflowState(
@@ -257,6 +320,7 @@ class Workspace:
                     checked_at=now,
                 )
             ),
+            pack_stage=initial_pack_stage,
             updated_at=now,
         )
 
@@ -293,9 +357,38 @@ class Workspace:
             write_text_utf8(ws.open_questions_path, "# Open Questions\n\n")
 
         write_text_utf8(ws.root / ".gitignore", _WORKSPACE_GITIGNORE)
+        write_text_utf8(ws.root / ".gitattributes", _WORKSPACE_GITATTRIBUTES)
         write_text_utf8(ws.root / "AGENTS.md", _render_agents_md(config))
         write_text_utf8(ws.root / "CLAUDE.md", "@AGENTS.md\n")
+
+        if with_templates:
+            ws.copy_pack_templates(force=force)
+
         return ws
+
+    def copy_pack_templates(self, *, force: bool = False) -> list[str]:
+        """Copy starter templates declared by the active Domain Pack into ``outputs/``."""
+        from research_intel.packs.registry import get_pack, pack_root
+
+        config = self.load_config()
+        manifest = get_pack(config.active_pack.pack_id)
+        p_root = pack_root(manifest.pack_id)
+        copied: list[str] = []
+
+        for tpl in manifest.templates:
+            src_path = resolve_safe_path(p_root, tpl.path)
+            if not src_path.is_file():
+                continue
+            target_subdir = "drafts" if tpl.format == "markdown" else "templates"
+            dest_dir = self.outputs_dir / target_subdir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = resolve_safe_path(dest_dir, src_path.name)
+            if dest_path.exists() and not force:
+                continue
+            shutil.copy2(src_path, dest_path)
+            copied.append(dest_path.relative_to(self.root).as_posix())
+
+        return copied
 
     def safe_path(self, rel: Path | str) -> Path:
         """Resolve a path strictly inside this workspace root."""

@@ -52,6 +52,7 @@ BatchRunStatus = Literal["pending", "running", "passed", "failed"]
 
 STEP_ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
 RUN_ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+MAX_BATCH_SPEC_BYTES = 2 * 1024 * 1024
 
 _VALID_PRIVACY_SCOPES: frozenset[str] = frozenset({"provenance", "outputs", "cache"})
 _VALID_DISCLOSURE_FORMATS: frozenset[str] = frozenset(
@@ -202,6 +203,7 @@ class BatchRunState(BaseModel):
     run_id: str = Field(..., min_length=1, max_length=64, pattern=RUN_ID_PATTERN)
     batch_name: str = Field(..., min_length=1, max_length=128)
     spec_sha256: Sha256Hex
+    workspace_fingerprint_sha256: Sha256Hex | None = None
     status: BatchRunStatus = "pending"
     started_at: IsoDatetime = Field(default_factory=utc_now_iso)
     finished_at: IsoDatetime | None = None
@@ -230,6 +232,13 @@ def load_batch_spec(path: Path | str) -> BatchSpec:
     spec_path = Path(path)
     if not spec_path.is_file():
         raise FileNotFoundError(f"Batch spec file not found: {spec_path}")
+
+    size_bytes = spec_path.stat().st_size
+    if size_bytes > MAX_BATCH_SPEC_BYTES:
+        raise ValueError(
+            f"Batch spec file exceeds maximum allowed size of {MAX_BATCH_SPEC_BYTES} bytes "
+            f"(got {size_bytes} bytes): {spec_path}"
+        )
 
     raw_text = read_text_utf8(spec_path).strip()
     if not raw_text:
@@ -272,6 +281,7 @@ __all__ = [
     "BatchSpec",
     "BatchStepKind",
     "BatchStepSpec",
+    "MAX_BATCH_SPEC_BYTES",
     "RUN_ID_PATTERN",
     "STEP_ID_PATTERN",
     "StepCheckpoint",

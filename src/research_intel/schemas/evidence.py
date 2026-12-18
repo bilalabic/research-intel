@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from research_intel.schemas.common import (
     SCHEMA_VERSION,
@@ -31,6 +38,7 @@ AnchorStatus = Literal[
     "abstract_matched",
     "metadata_attested",
     "legacy_unanchored",
+    "fuzzy_match",
     "mismatch",
 ]
 
@@ -53,6 +61,21 @@ _VERIFIED_ANCHOR_STATUSES: frozenset[str] = frozenset(
     {"exact_match", "normalized_match", "abstract_matched", "metadata_attested"}
 )
 
+# Statuses that can NEVER back ``anchor_verified=True`` (fail-closed). ``fuzzy_match`` is a
+# Stage-4 approximate locator: it offers correction coordinates only, never L1 verification.
+_NEVER_VERIFIED_ANCHOR_STATUSES: frozenset[str] = frozenset({"mismatch", "fuzzy_match"})
+
+# v2.1 strictly-optional additive SourceSpan fields. They are omitted from serialized output
+# while ``None`` so v2.0.0 evidence rows stay byte-identical (``SCHEMA_VERSION`` unchanged).
+_OPTIONAL_V21_SPAN_FIELDS: tuple[str, ...] = (
+    "page_end",
+    "page_end_char",
+    "match_score",
+    "match_diagnostics",
+)
+
+MatchDiagnosticValue = str | int | float | bool | None
+
 
 class SourceSpan(BaseModel):
     """Deterministic anchor pointing to a passage/cell in a parsed document or abstract."""
@@ -68,6 +91,11 @@ class SourceSpan(BaseModel):
     section_path: str | None = None
     xpath: str | None = None
     anchor_status: AnchorStatus
+    # --- v2.1 optional additive fields (backward compatible; dropped from dumps when None) ---
+    page_end: int | None = Field(default=None, ge=1)
+    page_end_char: int | None = Field(default=None, ge=0)
+    match_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    match_diagnostics: dict[str, MatchDiagnosticValue] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -91,7 +119,21 @@ class SourceSpan(BaseModel):
             and self.char_end < self.char_start
         ):
             raise ValueError("char_end must be >= char_start")
+        if self.page_end is not None:
+            if self.page_no is None or self.page_end < self.page_no:
+                raise ValueError("page_end requires page_no and must be >= page_no")
+        elif self.page_end_char is not None:
+            raise ValueError("page_end_char requires page_end")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_v21_fields(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in _OPTIONAL_V21_SPAN_FIELDS:
+                if key in data and data[key] is None:
+                    del data[key]
+        return data
 
     @property
     def charspan(self) -> tuple[int, int] | None:
@@ -127,5 +169,10 @@ class EvidenceUnit(BaseModel):
         if self.anchor_verified and self.anchor.anchor_status == "mismatch":
             raise ValueError(
                 "anchor_verified cannot be True when anchor.anchor_status is 'mismatch'"
+            )
+        if self.anchor_verified and self.anchor.anchor_status in _NEVER_VERIFIED_ANCHOR_STATUSES:
+            raise ValueError(
+                "anchor_verified cannot be True when anchor.anchor_status is "
+                f"{self.anchor.anchor_status!r} (Stage-4 fuzzy_match is fail-closed)"
             )
         return self

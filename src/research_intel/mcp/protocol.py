@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import html
 import json
+import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +24,16 @@ from research_intel import __version__
 from research_intel.core.security import redact_secrets
 from research_intel.discovery.http_client import AcademicHttpClient
 from research_intel.mcp.tools import (
+    MAX_QUERY_LENGTH,
     TOOL_NAMES,
     WorkspaceBoundaryError,
     execute_tool,
     get_tool_definitions,
-    validate_workspace_path,
+    open_confined_workspace,
 )
 from research_intel.verify.retraction import RetractionWatchIndex
+
+_logger = logging.getLogger(__name__)
 
 MCP_PROTOCOL_VERSION = "2026-07-28"
 DEFAULT_DISCOVER_TTL_MS = 300_000
@@ -43,6 +48,33 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+MAX_JSON_NESTING_DEPTH = 64
+
+
+def exceeds_json_depth(text: str, max_depth: int = MAX_JSON_NESTING_DEPTH) -> bool:
+    """Return True if raw JSON text nests objects/arrays deeper than ``max_depth``."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+    return False
 
 DEPRECATED_METHODS: dict[str, str] = {
     "roots/list": (
@@ -206,7 +238,11 @@ def _resolve_ui_resource_uri() -> str:
     return str(UI_RESOURCE_URI)
 
 
-def _render_ui_resource_html_lazy(workspace_root: Path) -> str:
+def _render_ui_resource_html_lazy(
+    workspace_root: Path,
+    *,
+    allowed_workspace_root: Path | None = None,
+) -> str:
     """Lazy-import ``apps_ui.render_evidence_explorer_html`` with safe offline fallback."""
     try:
         from research_intel.mcp.apps_ui import render_evidence_explorer_html
@@ -216,13 +252,18 @@ def _render_ui_resource_html_lazy(workspace_root: Path) -> str:
             return (
                 "<!doctype html>\n"
                 '<html lang="en">\n'
-                "<head><meta charset=\"utf-8\">"
+                '<head><meta charset="utf-8">'
                 "<title>Research Intelligence Evidence Explorer</title></head>\n"
                 f"<body><h1>Evidence Explorer</h1><p>Workspace: {safe_name}</p></body>\n"
                 "</html>\n"
             )
         raise
-    return str(render_evidence_explorer_html(workspace_root))
+    return str(
+        render_evidence_explorer_html(
+            workspace_root,
+            allowed_workspace_root=allowed_workspace_root,
+        )
+    )
 
 
 def _extract_request_meta(
@@ -260,6 +301,111 @@ def _build_response_meta(request_meta: dict[str, Any]) -> dict[str, Any]:
             response_meta[passthrough_key] = val
 
     return response_meta
+
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "null":
+        return value is None
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+        )
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    return False
+
+
+def _validate_value_against_schema(
+    arg_name: str,
+    value: Any,
+    prop_schema: dict[str, Any],
+) -> str | None:
+    raw_type = prop_schema.get("type")
+    if raw_type is not None:
+        allowed_types = [raw_type] if isinstance(raw_type, str) else list(raw_type)
+        if not any(_matches_json_type(value, t) for t in allowed_types):
+            return (
+                f"Argument {arg_name!r} has invalid type {type(value).__name__}; "
+                f"expected {allowed_types}."
+            )
+
+    if value is None:
+        return None
+
+    if "enum" in prop_schema and value not in prop_schema["enum"]:
+        return f"Argument {arg_name!r} must be one of {prop_schema['enum']}."
+
+    if isinstance(value, str):
+        min_len = prop_schema.get("minLength")
+        if isinstance(min_len, int) and len(value) < min_len:
+            return f"Argument {arg_name!r} length must be >= {min_len}."
+        max_len = prop_schema.get("maxLength")
+        if arg_name == "query" and max_len is None:
+            max_len = MAX_QUERY_LENGTH
+        if isinstance(max_len, int) and len(value) > max_len:
+            return f"Argument {arg_name!r} length must be <= {max_len}."
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = prop_schema.get("minimum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            return f"Argument {arg_name!r} must be >= {minimum}."
+        maximum = prop_schema.get("maximum")
+        if isinstance(maximum, (int, float)) and value > maximum:
+            return f"Argument {arg_name!r} must be <= {maximum}."
+
+    if isinstance(value, list) and isinstance(prop_schema.get("items"), dict):
+        item_schema = prop_schema["items"]
+        for idx, item in enumerate(value):
+            item_err = _validate_value_against_schema(f"{arg_name}[{idx}]", item, item_schema)
+            if item_err is not None:
+                return item_err
+
+    return None
+
+
+def _validate_tool_arguments(
+    tool_name: str,
+    schema: dict[str, Any],
+    arguments: dict[str, Any],
+) -> str | None:
+    properties: dict[str, dict[str, Any]] = schema.get("properties", {})
+    required_fields: list[str] = list(schema.get("required") or [])
+
+    missing = [req for req in required_fields if req not in arguments or arguments[req] is None]
+    if missing:
+        return f"Missing required argument(s) for tool {tool_name!r}: {missing}."
+
+    for key, val in arguments.items():
+        prop_schema = properties.get(key)
+        if prop_schema is None:
+            continue
+        err = _validate_value_against_schema(key, val, prop_schema)
+        if err is not None:
+            return err
+
+    return None
+
+
+def _is_valid_jsonrpc_id(req_id: Any) -> bool:
+    if isinstance(req_id, bool):
+        return False
+    if req_id is None:
+        return True
+    if isinstance(req_id, (str, int)):
+        return True
+    if isinstance(req_id, float):
+        return math.isfinite(req_id)
+    return False
 
 
 class McpProtocolDispatcher:
@@ -314,11 +460,25 @@ class McpProtocolDispatcher:
 
     def handle_raw(self, raw_payload: str | bytes) -> dict[str, Any] | None:
         """Parse and dispatch a raw UTF-8 JSON-RPC 2.0 payload."""
-        text = raw_payload.decode("utf-8-sig") if isinstance(raw_payload, bytes) else raw_payload
+        if isinstance(raw_payload, (bytes, bytearray)):
+            try:
+                text = raw_payload.decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                return jsonrpc_error(None, PARSE_ERROR, f"Invalid UTF-8 payload: {exc.reason}")
+        elif isinstance(raw_payload, str):
+            text = raw_payload
+        else:
+            return jsonrpc_error(None, PARSE_ERROR, "Raw payload must be UTF-8 bytes or string.")
+
+        if exceeds_json_depth(text):
+            return jsonrpc_error(None, PARSE_ERROR, "Parse error: JSON nesting depth exceeded.")
+
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
             return jsonrpc_error(None, PARSE_ERROR, f"Parse error: {exc.msg}")
+        except RecursionError:
+            return jsonrpc_error(None, PARSE_ERROR, "Parse error: JSON nesting depth exceeded.")
         return self.handle_request(parsed)
 
     def handle_request(self, request: Any) -> dict[str, Any] | None:
@@ -326,12 +486,19 @@ class McpProtocolDispatcher:
         if not isinstance(request, dict):
             return jsonrpc_error(None, INVALID_REQUEST, "JSON-RPC request must be a JSON object.")
 
-        req_id = request.get("id")
         has_id = "id" in request
+        req_id = request.get("id")
+
+        if has_id and not _is_valid_jsonrpc_id(req_id):
+            return jsonrpc_error(
+                None,
+                INVALID_REQUEST,
+                "JSON-RPC 'id' must be a string, finite number, or null (boolean is forbidden).",
+            )
 
         if request.get("jsonrpc") != JSONRPC_VERSION:
             return jsonrpc_error(
-                req_id,
+                req_id if has_id else None,
                 INVALID_REQUEST,
                 f"Invalid JSON-RPC version {request.get('jsonrpc')!r}; expected '2.0'.",
             )
@@ -339,10 +506,14 @@ class McpProtocolDispatcher:
         method = request.get("method")
         if not isinstance(method, str) or not method.strip():
             return jsonrpc_error(
-                req_id,
+                req_id if has_id else None,
                 INVALID_REQUEST,
                 "JSON-RPC request requires a non-empty string 'method'.",
             )
+
+        # JSON-RPC 2.0 Section 4.1: any request lacking 'id' is a Notification (no reply)
+        if not has_id:
+            return None
 
         raw_params = request.get("params")
         if raw_params is None:
@@ -368,10 +539,6 @@ class McpProtocolDispatcher:
                     "method": method,
                 },
             )
-
-        # JSON-RPC 2.0 notifications carry no id and expect no reply
-        if not has_id and method.startswith("notifications/"):
-            return None
 
         request_meta = _extract_request_meta(request, params)
         response_meta = _build_response_meta(request_meta)
@@ -460,7 +627,8 @@ class McpProtocolDispatcher:
                 "tools/call 'arguments' must be a JSON object.",
             )
 
-        allowed_props = set(self._tool_defs_by_name[tool_name]["inputSchema"]["properties"].keys())
+        input_schema = self._tool_defs_by_name[tool_name]["inputSchema"]
+        allowed_props = set(input_schema["properties"].keys())
         unknown_keys = sorted(k for k in arguments if k not in allowed_props)
         if unknown_keys:
             return jsonrpc_error(
@@ -468,6 +636,14 @@ class McpProtocolDispatcher:
                 INVALID_PARAMS,
                 f"Unexpected argument(s) for tool {tool_name!r}: {unknown_keys}.",
                 data={"unexpectedArguments": unknown_keys},
+            )
+
+        validation_error = _validate_tool_arguments(tool_name, input_schema, arguments)
+        if validation_error is not None:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                validation_error,
             )
 
         try:
@@ -479,10 +655,16 @@ class McpProtocolDispatcher:
                 rw_index=self._rw_index,
             )
         except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "MCP tool %r raised unexpected %s: %s",
+                tool_name,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             return jsonrpc_error(
                 req_id,
                 INTERNAL_ERROR,
-                f"Tool {tool_name!r} execution error: {type(exc).__name__}: {exc}",
+                f"Internal server error while executing tool {tool_name!r}.",
             )
 
         envelope_dict = envelope.model_dump(mode="json")
@@ -519,7 +701,7 @@ class McpProtocolDispatcher:
 
         ws_arg = params.get("workspace_root")
         try:
-            ws_path = validate_workspace_path(
+            ws = open_confined_workspace(
                 ws_arg,
                 allowed_workspace_root=self.allowed_workspace_root,
             )
@@ -530,21 +712,43 @@ class McpProtocolDispatcher:
                 str(exc),
                 data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
             )
-
-        try:
-            html_content = _render_ui_resource_html_lazy(ws_path)
-        except FileNotFoundError as exc:
+        except FileNotFoundError:
             return jsonrpc_error(
                 req_id,
                 INVALID_PARAMS,
-                f"Workspace not found for UI resource: {exc}",
+                "Workspace not found within allowed_workspace_root for UI resource.",
+                data={"code": "WORKSPACE_NOT_FOUND"},
+            )
+
+        try:
+            html_content = _render_ui_resource_html_lazy(
+                ws.root,
+                allowed_workspace_root=self.allowed_workspace_root,
+            )
+        except WorkspaceBoundaryError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except FileNotFoundError:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "Workspace not found within allowed_workspace_root for UI resource.",
                 data={"code": "WORKSPACE_NOT_FOUND"},
             )
         except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "MCP UI resource render failed (%s): %s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
             return jsonrpc_error(
                 req_id,
                 INTERNAL_ERROR,
-                f"Failed to render MCP Apps UI resource: {type(exc).__name__}: {exc}",
+                "Internal server error while rendering MCP Apps UI resource.",
             )
 
         return jsonrpc_result(
@@ -641,12 +845,14 @@ __all__ = [
     "INVALID_PARAMS",
     "INVALID_REQUEST",
     "JSONRPC_VERSION",
+    "MAX_JSON_NESTING_DEPTH",
     "MCP_PROTOCOL_VERSION",
     "METHOD_NOT_FOUND",
     "McpProtocolDispatcher",
     "PARSE_ERROR",
     "build_confirmation_elicitation",
     "build_form_elicitation",
+    "exceeds_json_depth",
     "jsonrpc_error",
     "jsonrpc_result",
 ]

@@ -20,6 +20,8 @@ from research_intel.adapters.ci_gates import (
     check_ci_g5_size_budgets,
     run_all_ci_gates,
 )
+from research_intel.adapters.roles import compile_roles
+from research_intel.core.cli_helpers import bundled_assets_root
 
 
 @dataclass(frozen=True)
@@ -32,15 +34,24 @@ class SyncReport:
     skills: list[str]
     changes: list[str]
     suite: CiSuiteResult
+    dry_run: bool = False
+    include_roles: bool = False
+    roles: list[str] = field(default_factory=list)
+    planned_changes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
             "target_root": str(self.target_root),
             "check_only": self.check_only,
+            "dry_run": self.dry_run,
+            "include_roles": self.include_roles,
             "skills_count": len(self.skills),
             "skills": list(self.skills),
+            "roles_count": len(self.roles),
+            "roles": list(self.roles),
             "changes": list(self.changes),
+            "planned_changes": list(self.planned_changes),
             "ci_gates": self.suite.to_dict(),
         }
 
@@ -57,6 +68,10 @@ class GlobalInstallReport:
     skills: list[str]
     changes: list[str]
     gates: dict[str, CiGateResult] = field(default_factory=dict)
+    dry_run: bool = False
+    include_roles: bool = False
+    roles: list[str] = field(default_factory=list)
+    planned_changes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,15 +80,24 @@ class GlobalInstallReport:
             "agents_skills_dir": str(self.agents_skills_dir),
             "claude_skills_dir": str(self.claude_skills_dir),
             "check_only": self.check_only,
+            "dry_run": self.dry_run,
+            "include_roles": self.include_roles,
             "skills_count": len(self.skills),
             "skills": list(self.skills),
+            "roles_count": len(self.roles),
+            "roles": list(self.roles),
             "changes": list(self.changes),
+            "planned_changes": list(self.planned_changes),
             "ci_gates": {gid: g.to_dict() for gid, g in self.gates.items()},
         }
 
 
 def find_engine_root(hint: Path | str | None = None) -> Path:
-    """Locate the ``research-intel`` engine root containing ``.agents/skills/`` and ``packs/``."""
+    """Locate the ``research-intel`` engine root containing ``.agents/skills/`` and ``packs/``.
+
+    Checks editable source checkouts and current working directory first, then falls back
+    to ``research_intel/_bundled`` for non-editable wheel installations (``CONTRACT-03``).
+    """
     candidates: list[Path] = []
     if hint is not None:
         candidates.append(Path(hint).resolve())
@@ -87,16 +111,24 @@ def find_engine_root(hint: Path | str | None = None) -> Path:
     candidates.append(cwd)
     candidates.extend(cwd.parents)
 
+    bundled = bundled_assets_root()
+    if bundled is not None:
+        candidates.append(bundled)
+
     seen: set[Path] = set()
+    unique_candidates: list[Path] = []
     for cand in candidates:
         if cand in seen:
             continue
         seen.add(cand)
+        unique_candidates.append(cand)
+
+    for cand in unique_candidates:
         if (cand / ".agents" / "skills").is_dir() and (cand / "packs").is_dir():
             return cand
 
     # Fallback: locate a directory containing .agents/skills directly
-    for cand in candidates:
+    for cand in unique_candidates:
         if (cand / ".agents" / "skills").is_dir():
             return cand
 
@@ -183,6 +215,17 @@ def _trees_equal(src: Path, dst: Path) -> bool:
     return True
 
 
+def _plan_skill_change(src_skill: Path, dst_skill: Path, *, label: str) -> str | None:
+    _assert_no_symlinks_in_tree(src_skill)
+    if dst_skill.is_symlink():
+        return f"would-replace-symlink:{label}"
+    if not dst_skill.exists():
+        return f"would-install:{label}"
+    if not _trees_equal(src_skill, dst_skill):
+        return f"would-update:{label}"
+    return None
+
+
 def _copy_skill_physical(src_skill: Path, dst_skill: Path) -> bool:
     """Physically mirror a single skill directory byte-for-byte with zero symlinks.
 
@@ -263,6 +306,18 @@ def _workspace_default_pack_ids(target_root: Path) -> list[str] | None:
     return None
 
 
+def _roles_source_root(target: Path, engine_root: Path | str | None) -> Path:
+    if (target / "specs" / "roles").is_dir():
+        return target
+    eng = find_engine_root(engine_root)
+    if (eng / "specs" / "roles").is_dir():
+        return eng
+    bundled = bundled_assets_root()
+    if bundled is not None and (bundled / "specs" / "roles").is_dir():
+        return bundled
+    return eng
+
+
 def sync_adapters(
     repo_root: Path | str,
     *,
@@ -270,20 +325,86 @@ def sync_adapters(
     check: bool = False,
     pack_ids: Sequence[str] | None = None,
     engine_root: Path | str | None = None,
+    include_roles: bool = False,
+    dry_run: bool = False,
 ) -> SyncReport:
     """Materialize pack skills flat into ``.agents/skills/`` and mirror to ``.claude/skills/``.
 
-    When ``check=True``, performs zero writes and verifies all portability gates (CI-G1..CI-G8).
+    When ``check=True``, performs zero writes and verifies all portability gates (CI-G1..CI-G9).
+    When ``dry_run=True``, performs zero writes and reports ``planned_changes`` without failing
+    on not-yet-installed destinations.
+    When ``include_roles=True``, also compiles 3-host agent roles into ``target_root``.
     """
     _ = local  # Always targets local repo/workspace root in sync_adapters.
-    target = Path(repo_root).resolve()
+    raw_target = Path(repo_root)
+    if raw_target.is_symlink():
+        raise ValueError(f"Refusing to sync symlinked target root: {raw_target}")
+    target = raw_target.resolve()
     agents_dir = target / ".agents" / "skills"
     claude_dir = target / ".claude" / "skills"
     changes: list[str] = []
+    planned_changes: list[str] = []
+    roles: list[str] = []
 
     is_engine_repo = (target / "packs").is_dir() and (
         engine_root is None or Path(engine_root).resolve() == target
     )
+
+    if dry_run:
+        if is_engine_repo:
+            pack_skills = discover_pack_skills(target, pack_ids=pack_ids)
+            for skill_name, src_skill in sorted(pack_skills.items()):
+                plan = _plan_skill_change(
+                    src_skill, agents_dir / skill_name, label=f".agents/skills/{skill_name}"
+                )
+                if plan:
+                    planned_changes.append(plan)
+            core_skills = discover_core_skills(target)
+            combined = dict(sorted({**core_skills, **pack_skills}.items()))
+        else:
+            eng = find_engine_root(engine_root)
+            selected_packs = (
+                list(pack_ids) if pack_ids is not None else _workspace_default_pack_ids(target)
+            )
+            core_skills = discover_core_skills(eng)
+            pack_skills = discover_pack_skills(eng, pack_ids=selected_packs)
+            combined = dict(sorted({**core_skills, **pack_skills}.items()))
+            for skill_name, src_skill in combined.items():
+                plan_a = _plan_skill_change(
+                    src_skill, agents_dir / skill_name, label=f".agents/skills/{skill_name}"
+                )
+                if plan_a:
+                    planned_changes.append(plan_a)
+
+        for skill_name, src_skill in combined.items():
+            plan_c = _plan_skill_change(
+                src_skill, claude_dir / skill_name, label=f".claude/skills/{skill_name}"
+            )
+            if plan_c:
+                planned_changes.append(plan_c)
+
+        if include_roles:
+            roles_src = _roles_source_root(target, engine_root)
+            role_rep = compile_roles(roles_src, out_root=target, dry_run=True)
+            roles = list(role_rep.roles)
+            planned_changes.extend(role_rep.changes)
+
+        g2 = check_ci_g2_zero_symlinks(target) if target.exists() else CiGateResult(
+            gate_id="CI-G2", name="Zero Symlinks", passed=True, status="passed"
+        )
+        suite = CiSuiteResult(ok=g2.passed, gates={"CI-G2": g2})
+        return SyncReport(
+            ok=suite.ok,
+            target_root=target,
+            check_only=True,
+            skills=sorted(combined.keys()),
+            changes=[],
+            suite=suite,
+            dry_run=True,
+            include_roles=include_roles,
+            roles=roles,
+            planned_changes=planned_changes,
+        )
 
     if not check:
         if is_engine_repo:
@@ -309,7 +430,35 @@ def sync_adapters(
             mirror_changes = _mirror_tree_exact(agents_dir, claude_dir)
             changes.extend(f".claude/skills/{c}" for c in mirror_changes)
 
+        if include_roles:
+            roles_src = _roles_source_root(target, engine_root)
+            role_rep = compile_roles(roles_src, out_root=target, check=False)
+            roles = list(role_rep.roles)
+            changes.extend(role_rep.changes)
+
     suite = run_all_ci_gates(target, pack_ids=pack_ids if is_engine_repo else None)
+    if include_roles and not (target / "specs" / "roles").is_dir():
+        roles_src = _roles_source_root(target, engine_root)
+        role_check = compile_roles(roles_src, out_root=target, check=True)
+        roles = list(role_check.roles)
+        gates = dict(suite.gates)
+        gates["CI-G7"] = CiGateResult(
+            gate_id="CI-G7",
+            name="Role Compiler & Tool Allowlist (Phase 2)",
+            passed=role_check.ok,
+            status="passed" if role_check.ok else "failed",
+            violations=list(role_check.violations),
+            details={
+                "phase": 2,
+                "roles_enabled": True,
+                "role_count": len(role_check.roles),
+                "roles": list(role_check.roles),
+                "targets_count": len(role_check.targets),
+                "manifest_sha256": role_check.manifest_sha256,
+            },
+        )
+        suite = CiSuiteResult(ok=all(g.passed for g in gates.values()), gates=gates)
+
     skills = (
         sorted(p.name for p in agents_dir.iterdir() if p.is_dir()) if agents_dir.is_dir() else []
     )
@@ -320,6 +469,10 @@ def sync_adapters(
         skills=skills,
         changes=changes,
         suite=suite,
+        dry_run=False,
+        include_roles=include_roles,
+        roles=roles,
+        planned_changes=[],
     )
 
 
@@ -329,19 +482,88 @@ def install_skills_global(
     *,
     check: bool = False,
     engine_root: Path | str | None = None,
+    include_roles: bool = False,
+    dry_run: bool = False,
 ) -> GlobalInstallReport:
     """Install canonical flat skills physically into ``<home>/.agents/skills/`` and
     ``<home>/.claude/skills/`` with zero symlinks (preserving unrelated user skills).
+
+    When ``include_roles=True``, also compiles all 4 roles into ``<home>/.claude/agents/``,
+    ``<home>/.agents/agents/``, and ``<home>/.codex/agents/``.
+    When ``dry_run=True``, previews all planned changes without writing to disk.
     """
-    home = Path(home_dir).resolve() if home_dir is not None else Path.home().resolve()
+    if home_dir is not None:
+        raw_home = Path(home_dir)
+        if raw_home.is_symlink():
+            raise ValueError(f"Refusing to install skills into symlinked home dir: {raw_home}")
+        home = raw_home.resolve()
+    else:
+        home = Path.home().resolve()
+
     eng = find_engine_root(engine_root)
     core_skills = discover_core_skills(eng)
     pack_skills = discover_pack_skills(eng, pack_ids=pack_ids)
     managed = dict(sorted({**core_skills, **pack_skills}.items()))
+    managed_names = frozenset(managed.keys())
 
     agents_dst = home / ".agents" / "skills"
     claude_dst = home / ".claude" / "skills"
     changes: list[str] = []
+    planned_changes: list[str] = []
+    roles: list[str] = []
+
+    if dry_run:
+        for skill_name, src_skill in managed.items():
+            plan_a = _plan_skill_change(
+                src_skill, agents_dst / skill_name, label=f".agents/skills/{skill_name}"
+            )
+            if plan_a:
+                planned_changes.append(plan_a)
+            plan_c = _plan_skill_change(
+                src_skill, claude_dst / skill_name, label=f".claude/skills/{skill_name}"
+            )
+            if plan_c:
+                planned_changes.append(plan_c)
+
+        if include_roles:
+            role_rep = compile_roles(eng, out_root=home, dry_run=True)
+            roles = list(role_rep.roles)
+            planned_changes.extend(role_rep.changes)
+
+        g2_violations: list[str] = []
+        for root_dir in (agents_dst, claude_dst):
+            if root_dir.is_symlink():
+                g2_violations.append(f"Symlink directory forbidden: {root_dir}")
+        g2 = CiGateResult(
+            gate_id="CI-G2",
+            name="Zero Symlinks",
+            passed=len(g2_violations) == 0,
+            status="passed" if not g2_violations else "failed",
+            violations=g2_violations,
+            details={"dry_run": True},
+        )
+        source_dirs = [eng / ".agents" / "skills"]
+        if (eng / "packs").is_dir():
+            for pdir in sorted(p for p in (eng / "packs").iterdir() if p.is_dir()):
+                if (pdir / "skills").is_dir():
+                    source_dirs.append(pdir / "skills")
+        g3 = check_ci_g3_frontmatter_and_macros(source_dirs, only_skill_names=managed_names)
+        g5 = check_ci_g5_size_budgets(None, source_dirs, only_skill_names=managed_names)
+        gates = {"CI-G2": g2, "CI-G3": g3, "CI-G5": g5}
+        return GlobalInstallReport(
+            ok=all(g.passed for g in gates.values()),
+            home_dir=home,
+            agents_skills_dir=agents_dst,
+            claude_skills_dir=claude_dst,
+            check_only=True,
+            skills=list(managed.keys()),
+            changes=[],
+            gates=gates,
+            dry_run=True,
+            include_roles=include_roles,
+            roles=roles,
+            planned_changes=planned_changes,
+        )
 
     if not check:
         agents_dst.mkdir(parents=True, exist_ok=True)
@@ -351,6 +573,10 @@ def install_skills_global(
                 changes.append(f"installed:.agents/skills/{skill_name}")
             if _copy_skill_physical(src_skill, claude_dst / skill_name):
                 changes.append(f"installed:.claude/skills/{skill_name}")
+        if include_roles:
+            role_write = compile_roles(eng, out_root=home, check=False)
+            roles = list(role_write.roles)
+            changes.extend(role_write.changes)
 
     # Verify parity for every managed skill across source, ~/.agents/skills, and ~/.claude/skills.
     parity_violations: list[str] = []
@@ -383,10 +609,16 @@ def install_skills_global(
         details={"managed_skills": len(managed)},
     )
 
-    managed_names = frozenset(managed.keys())
-    existing_scan_dirs = [d for d in (*managed_agents_dirs, *managed_claude_dirs) if d.exists()]
+    role_agent_dirs = (
+        [home / ".claude" / "agents", home / ".agents" / "agents", home / ".codex" / "agents"]
+        if include_roles
+        else []
+    )
+    existing_scan_dirs = [
+        d for d in (*managed_agents_dirs, *managed_claude_dirs, *role_agent_dirs) if d.exists()
+    ]
     g2_violations: list[str] = []
-    for root_dir in (agents_dst, claude_dst):
+    for root_dir in (agents_dst, claude_dst, *role_agent_dirs):
         if root_dir.is_symlink():
             g2_violations.append(f"Symlink directory forbidden: {root_dir}")
     if existing_scan_dirs:
@@ -411,7 +643,32 @@ def install_skills_global(
     )
     g5 = check_ci_g5_size_budgets(None, [agents_dst], only_skill_names=managed_names)
 
-    gates = {"CI-G1": g1, "CI-G2": g2, "CI-G3": g3, "CI-G4": g4, "CI-G5": g5}
+    gates: dict[str, CiGateResult] = {
+        "CI-G1": g1,
+        "CI-G2": g2,
+        "CI-G3": g3,
+        "CI-G4": g4,
+        "CI-G5": g5,
+    }
+    if include_roles:
+        role_check = compile_roles(eng, out_root=home, check=True)
+        roles = list(role_check.roles)
+        gates["CI-G7"] = CiGateResult(
+            gate_id="CI-G7",
+            name="Role Compiler & Tool Allowlist (Global)",
+            passed=role_check.ok,
+            status="passed" if role_check.ok else "failed",
+            violations=list(role_check.violations),
+            details={
+                "phase": 2,
+                "roles_enabled": True,
+                "role_count": len(role_check.roles),
+                "roles": list(role_check.roles),
+                "targets_count": len(role_check.targets),
+                "manifest_sha256": role_check.manifest_sha256,
+            },
+        )
+
     ok = all(g.passed for g in gates.values())
     return GlobalInstallReport(
         ok=ok,
@@ -422,4 +679,8 @@ def install_skills_global(
         skills=list(managed.keys()),
         changes=changes,
         gates=gates,
+        dry_run=False,
+        include_roles=include_roles,
+        roles=roles,
+        planned_changes=[],
     )

@@ -30,7 +30,7 @@ Every `EvidenceUnit` MUST be conditioned on an active Research Question (`questi
 | `selective_reporting` | Primary outcome switched, unadjusted multiple comparisons, or post-hoc subgroup emphasized over null primary result |
 | `construct_or_transfer_gap` | Proxy metric misaligned with claimed real-world outcome, or synthetic/single-language dataset generalized broadly |
 
-## 3. Canonical `EvidenceUnit` JSON Schema (`ri evidence add --input ... --doc ...`)
+## 3. Canonical `EvidenceUnit` JSON Schema (`ri evidence add --input <file.json> --doc <doc.json>`)
 
 `EvidenceUnit` uses strict Pydantic v2 validation (`extra="forbid"`). Keep `structured_values` strictly flat (`str | int | float | bool | None`, zero nested objects/arrays):
 
@@ -100,6 +100,6 @@ Key constraints enforced deterministically by `ri evidence add`:
 ## 5. Parallel Worker Blackboard Protocol (<= 10-Line Handoff)
 
 When reading 5+ papers in parallel via `paper-reader`:
-- Each worker writes ONLY to `.research/tmp/worker_<source_id>.json` (never directly edits shared synthesis or manuscripts).
-- Each worker returns at most 10 lines to the lead agent: payload path, `source_id`, `evidence_tier`, counts of extracted units (`findings`, `methods`, `limitations`, `hidden_flaws`), anchor verification exit code, and any blocker (e.g., scanned PDF).
-- Lead agent merges or verifies deterministically via `uv run ri evidence add --input <file> --doc <doc.json> --json`.
+- Each worker runs `ri ingest` into `.research/tmp/<source_id>.doc.json`, writes ONLY to `.research/tmp/worker_<source_id>.json`, and NEVER runs `ri evidence add` directly or edits shared synthesis/manuscripts (preventing concurrent `knowledge/evidence.jsonl` write races).
+- Each worker returns at most 10 lines to the lead agent: payload path (`.research/tmp/worker_<source_id>.json`), `.doc.json` path, `source_id`, `evidence_tier`, counts of extracted units (`findings`, `methods`, `limitations`, `hidden_flaws`), and any blocker (e.g., scanned PDF).
+- Lead agent commits each worker payload sequentially via `uv run ri evidence add --input .research/tmp/worker_<source_id>.json --doc .research/tmp/<source_id>.doc.json --json`.

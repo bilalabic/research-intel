@@ -583,13 +583,12 @@ def test_generate_mcp_configs_stdio_all_three_hosts(tmp_path: Path) -> None:
         assert text.endswith("\n")
         assert "sse" not in text.lower()
 
-    # 1. Claude Code (.mcp.json)
+    # 1. Claude Code (.mcp.json) — default global 'ri' launcher (UPG-04 / V21-014)
     claude_data = json.loads(claude_path.read_text(encoding="utf-8"))
     claude_srv = claude_data["mcpServers"]["research-intel"]
     assert claude_srv["type"] == "stdio"
-    assert claude_srv["command"] == "uv"
-    assert "--transport" in claude_srv["args"]
-    assert "stdio" in claude_srv["args"]
+    assert claude_srv["command"] == "ri"
+    assert claude_srv["args"][:4] == ["mcp", "serve", "--transport", "stdio"]
     assert "--workspace-root" in claude_srv["args"]
     assert ws_root.resolve().as_posix() in claude_srv["args"]
     assert claude_srv["env"]["OPENALEX_API_KEY"] == "${OPENALEX_API_KEY:-}"
@@ -601,14 +600,16 @@ def test_generate_mcp_configs_stdio_all_three_hosts(tmp_path: Path) -> None:
     assert "AGY-04" in agy_data["_note"]
     assert "${" not in agy_text
     agy_srv = agy_data["mcpServers"]["research-intel"]
-    assert agy_srv["command"] == "uv"
+    assert agy_srv["command"] == "ri"
+    assert agy_srv["args"][:4] == ["mcp", "serve", "--transport", "stdio"]
     assert "--workspace-root" in agy_srv["args"]
     assert "env" not in agy_srv
 
     # 3. OpenAI Codex (.codex/mcp_research_intel.toml) — tomllib verified
     codex_data = tomllib.loads(codex_path.read_text(encoding="utf-8"))
     codex_srv = codex_data["mcp_servers"]["research_intel"]
-    assert codex_srv["command"] == "uv"
+    assert codex_srv["command"] == "ri"
+    assert codex_srv["args"][:4] == ["mcp", "serve", "--transport", "stdio"]
     assert "--workspace-root" in codex_srv["args"]
     assert codex_srv["env_vars"] == list(CODEX_ENV_VARS_ALLOWLIST)
     assert codex_srv["startup_timeout_sec"] == DEFAULT_STARTUP_TIMEOUT_SEC
@@ -833,4 +834,73 @@ def test_generate_mcp_configs_rejects_symlinks(
 
     with pytest.raises(ValueError, match="Symlink forbidden"):
         generate_mcp_configs(out_root, transport="stdio")
+
+
+def test_apps_ui_postmessage_source_css_allowlist_and_csp_hardening_v21_036(
+    tmp_path: Path,
+) -> None:
+    ws = _build_populated_workspace(tmp_path)
+    rendered = render_evidence_explorer_html(ws.root, allowed_workspace_root=ws.root)
+
+    # 1. postMessage enforces event.source === window.parent
+    assert "event.source !== window.parent" in rendered
+
+    # 2. Explicit CSS variable allowlist excludes security-critical status colors
+    assert "ALLOWED_HOST_CSS_VARS" in rendered
+    assert '"--color-background-primary": true' in rendered
+    assert '"--font-sans": true' in rendered
+    js_block = rendered.split("var ALLOWED_HOST_CSS_VARS = {", 1)[1].split("};", 1)[0]
+    for forbidden_var in ("--fail-bg", "--fail-fg", "--pass-bg", "--pass-fg", "--warn-bg"):
+        assert forbidden_var not in js_block
+
+    # 3. Rejects url( / expression( / @import in host CSS variable values
+    assert "UNSAFE_CSS_VALUE_RE" in rendered
+    assert "url\\s*\\(" in rendered
+
+    # 4. Hardened CSP meta tag includes base-uri, form-action, object-src 'none'
+    assert "base-uri 'none'" in rendered
+    assert "form-action 'none'" in rendered
+    assert "object-src 'none'" in rendered
+
+    # 5. Direct render_evidence_explorer_html blocks upward Workspace.open() escape
+    sandbox = ws.root / "empty-sandbox"
+    sandbox.mkdir()
+    with pytest.raises(ValueError, match="escapes pinned"):
+        render_evidence_explorer_html(sandbox, allowed_workspace_root=sandbox)
+
+
+def test_generate_mcp_configs_optional_uv_run_launcher_and_invalid_launcher_v21_014(
+    tmp_path: Path,
+) -> None:
+    out_uv = tmp_path / "out-uv"
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+
+    rep = generate_mcp_configs(
+        out_uv,
+        workspace_root=ws_root,
+        transport="stdio",
+        launcher="uv-run",
+    )
+    assert rep["ok"] is True
+    assert rep["launcher"] == "uv-run"
+
+    claude_srv = json.loads((out_uv / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"][
+        "research-intel"
+    ]
+    assert claude_srv["command"] == "uv"
+    assert claude_srv["args"][:6] == ["run", "ri", "mcp", "serve", "--transport", "stdio"]
+
+    agy_srv = json.loads((out_uv / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))[
+        "mcpServers"
+    ]["research-intel"]
+    assert agy_srv["command"] == "uv"
+
+    codex_srv = tomllib.loads(
+        (out_uv / ".codex" / "mcp_research_intel.toml").read_text(encoding="utf-8")
+    )["mcp_servers"]["research_intel"]
+    assert codex_srv["command"] == "uv"
+
+    with pytest.raises(ValueError, match="Unsupported MCP stdio launcher"):
+        generate_mcp_configs(tmp_path / "bad-launcher", transport="stdio", launcher="npx")
 

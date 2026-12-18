@@ -1341,3 +1341,125 @@ def test_sqlite_fts_no_auto_rebuild_and_cli_error(
     assert hits and hits[0].record_id == "src-istanbul-01"
     assert index_db_path(ws).is_file()
 
+
+# ---------------------------------------------------------------------------
+# 6. V21-006 & AUD-061: Numerical Hardening, RFC-8259 JSON & Provenance SHA
+# ---------------------------------------------------------------------------
+
+
+def test_v21_006_stats_nan_inf_overflow_bounds_and_strict_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from research_intel.core.io_utils import sha256_file
+    from research_intel.export.stats import association_test, cohen_kappa, holm, prf1
+
+    # 1. holm() MUST reject NaN, Inf, and out-of-[0, 1] p-values (BUG-01 / AUD-018)
+    for bad_pvals in (
+        [0.01, float("nan"), 0.05],
+        [float("nan"), 0.01],
+        [float("inf"), 0.01],
+        [-0.2, 0.5],
+        [0.1, 1.5],
+    ):
+        with pytest.raises(ValueError):
+            holm(bad_pvals)
+    with pytest.raises(ValueError):
+        holm([0.01, 0.02], alpha=float("nan"))
+
+    # 2. cohen_kappa() confidence bounds + kappa_ci & kappa_ci95 (BUG-13 / AUD-064)
+    for bad_conf in (0.0, 1.0, 1.5, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            cohen_kappa(["a", "b", "a"], ["a", "b", "b"], confidence=bad_conf)
+
+    k95 = cohen_kappa(["a", "b", "a", "b"], ["a", "b", "b", "b"], confidence=0.95)
+    assert k95["confidence"] == 0.95
+    assert "kappa_ci" in k95 and "kappa_ci95" in k95
+    assert k95["kappa_ci"] == k95["kappa_ci95"]
+
+    k99 = cohen_kappa(["a", "b", "a", "b"], ["a", "b", "b", "b"], confidence=0.99)
+    assert k99["confidence"] == 0.99
+    assert "kappa_ci" in k99
+    assert "kappa_ci95" not in k99
+
+    # 3. association_test() zero-row 2x2 falls back safely to Fisher exact (BUG-13)
+    zero_2x2 = association_test([[0, 0], [5, 5]])
+    assert zero_2x2["method"] == "fisher_exact"
+    assert zero_2x2["p"] == pytest.approx(1.0)
+    json.dumps(zero_2x2, allow_nan=False)
+
+    with pytest.raises(ValueError):
+        association_test([[0, 0], [0, 0]])
+    with pytest.raises(ValueError):
+        association_test([[0, 0, 0], [1, 2, 3]])
+
+    # 4. prf1() zero denominators produce None (valid RFC-8259 JSON, zero NaN)
+    zero_prf = prf1(0, 0, 0)
+    assert zero_prf["precision"] is None
+    assert zero_prf["recall"] is None
+    assert zero_prf["f1"] is None
+    json.dumps(zero_prf, allow_nan=False)
+
+    # 5. stats_extended edge cases: identical groups, zero-var distinct, 1e155 scale, one-sided CI
+    edge_results = [
+        t_test_two_sample([1.0, 1.0, 1.0], [2.0, 2.0, 2.0]),
+        t_test_two_sample([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+        t_test_two_sample([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], alternative="greater"),
+        t_test_two_sample([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], alternative="less"),
+        t_test_two_sample([1e155, 2e155, 3e155], [1e155, 2e155, 4e155]),
+        mann_whitney_u([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+        kruskal_wallis([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+        anova_oneway([1.0, 1.0], [2.0, 2.0]),
+        anova_oneway([1e155, 2e155, 3e155], [1e155, 2e155, 4e155]),
+    ]
+    for res in edge_results:
+        serialized = json.dumps(res, allow_nan=False)
+        assert "NaN" not in serialized and "Infinity" not in serialized
+
+    assert edge_results[0]["statistic"] is None
+    assert edge_results[0]["cohens_d"] is None
+    assert edge_results[2]["ci_high"] is None
+    assert edge_results[3]["ci_low"] is None
+    assert edge_results[4]["sd_a"] is not None and math.isfinite(edge_results[4]["sd_a"])
+    assert edge_results[5]["p"] == 1.0
+    assert edge_results[6]["h_statistic"] == 0.0 and edge_results[6]["p"] == 1.0
+    assert edge_results[7]["f_statistic"] is None and edge_results[7]["p"] == 0.0
+
+    # 6. CLI cmd_stats.py AUD-061: provenance output_sha256 == sha256_file(out_path)
+    ws = Workspace.init_workspace(tmp_path / "ws-sha-stats", locale="tr", title="Stats SHA Test")
+    in_path = tmp_path / "ttest_one_sided.json"
+    out_path = tmp_path / "ttest_one_sided_out.json"
+    write_json(
+        in_path,
+        {"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0], "alternative": "greater"},
+    )
+    code, resp = _run_cli_json(
+        capsys,
+        [
+            "stats",
+            "ttest",
+            "--input",
+            str(in_path),
+            "--out",
+            str(out_path),
+            "--workspace",
+            str(ws.root),
+            "--json",
+        ],
+    )
+    assert code == int(ExitCode.OK), resp
+    assert resp["data"]["ci_high"] is None
+    events = load_events(ws)
+    assert len(events) == 1
+    assert events[0].output_sha256 == sha256_file(out_path)
+
+    # Invalid Literal alternative fails cleanly with USAGE_ERROR
+    bad_alt = tmp_path / "bad_alt.json"
+    write_json(bad_alt, {"a": [1, 2], "b": [3, 4], "alternative": "bogus"})
+    code_bad, resp_bad = _run_cli_json(
+        capsys,
+        ["stats", "ttest", "--input", str(bad_alt), "--workspace", str(ws.root), "--json"],
+    )
+    assert code_bad == int(ExitCode.USAGE_ERROR)
+    assert resp_bad["errors"][0]["code"] == "STATS_COMPUTATION_ERROR"
+
+

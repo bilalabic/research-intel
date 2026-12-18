@@ -31,7 +31,12 @@ from pydantic import SecretStr
 from research_intel import __version__
 from research_intel.core.io_utils import read_text_utf8, sha256_bytes, sha256_file
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets, sanitize_url
+from research_intel.core.security import (
+    is_mocked_httpx_client,
+    redact_secrets,
+    sanitize_url,
+    validate_public_http_url,
+)
 from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
@@ -137,6 +142,9 @@ class ZoteroSecurityError(ValueError):
     """Raised when a Zotero endpoint fails loopback/SSRF validation."""
 
 
+MAX_ZOTERO_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB response cap
+
+
 @dataclass
 class ZoteroPullResult:
     """Structured result of ``pull_from_zotero``."""
@@ -227,6 +235,36 @@ def validate_zotero_url(
             "or ::1 is allowed unless allow_non_loopback=True is explicitly specified."
         )
     return raw
+
+
+def _read_bounded_response(
+    http_client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_payload: Any = None,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = MAX_ZOTERO_RESPONSE_BYTES,
+) -> tuple[int, bytes]:
+    kwargs: dict[str, Any] = {"follow_redirects": False}
+    if params is not None:
+        kwargs["params"] = params
+    if json_payload is not None:
+        kwargs["json"] = json_payload
+    if headers is not None:
+        kwargs["headers"] = headers
+    with http_client.stream(method, url, **kwargs) as resp:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in resp.iter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"Zotero response exceeded maximum allowed size ({max_bytes} bytes)."
+                )
+            chunks.append(chunk)
+        return resp.status_code, b"".join(chunks)
 
 
 def _resolve_zotero_items_endpoint(
@@ -771,7 +809,24 @@ def pull_from_zotero(
     )
     try:
         try:
-            resp = http_client.get(endpoint, params={"format": "csljson"})
+            status, raw_body = _read_bounded_response(
+                http_client,
+                "GET",
+                endpoint,
+                params={"format": "csljson"},
+            )
+        except ValueError as exc:
+            return ZoteroPullResult(
+                ok=False,
+                exit_code=ExitCode.ERROR,
+                endpoint=clean_endpoint,
+                errors=[
+                    CliMessage(
+                        code="ZOTERO_RESPONSE_TOO_LARGE",
+                        message=redact_secrets(str(exc)),
+                    )
+                ],
+            )
         except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
             safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
             return ZoteroPullResult(
@@ -794,7 +849,6 @@ def pull_from_zotero(
         if own_client:
             http_client.close()
 
-    status = resp.status_code
     if 300 <= status < 400:
         return ZoteroPullResult(
             ok=False,
@@ -870,7 +924,7 @@ def pull_from_zotero(
         )
 
     try:
-        payload = resp.json()
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
         raw_items = _extract_item_list(payload)
     except (json.JSONDecodeError, ValueError) as exc:
         return ZoteroPullResult(
@@ -1063,6 +1117,20 @@ def push_to_zotero(
 
     payload_items = [_source_record_to_zotero_item(rec) for rec in eligible]
     secret_key = _get_zotero_api_key(api_key)
+    endpoint_parts = urllib.parse.urlsplit(endpoint)
+    endpoint_host = endpoint_parts.hostname or ""
+    if secret_key is not None and not _is_loopback_host(endpoint_host):
+        if endpoint_parts.scheme.lower() != "https":
+            raise ZoteroSecurityError(
+                "Sending Zotero-API-Key to a non-loopback host requires HTTPS "
+                "(plain HTTP remote API key transmission is blocked)."
+            )
+        check_dns = client is None or not is_mocked_httpx_client(client)
+        try:
+            validate_public_http_url(endpoint, allowed_schemes=("https",), check_dns=check_dns)
+        except ValueError as exc:
+            raise ZoteroSecurityError(str(exc)) from exc
+
     headers: dict[str, str] = {
         "User-Agent": _USER_AGENT,
         "Zotero-API-Version": "3",
@@ -1082,7 +1150,27 @@ def push_to_zotero(
     )
     try:
         try:
-            resp = http_client.post(endpoint, json=payload_items, headers=headers)
+            status, raw_body = _read_bounded_response(
+                http_client,
+                "POST",
+                endpoint,
+                json_payload=payload_items,
+                headers=headers,
+            )
+        except ValueError as exc:
+            return ZoteroPushResult(
+                ok=False,
+                exit_code=ExitCode.ERROR,
+                endpoint=clean_endpoint,
+                skipped_blocked_count=skipped_blocked,
+                warnings=warnings,
+                errors=[
+                    CliMessage(
+                        code="ZOTERO_RESPONSE_TOO_LARGE",
+                        message=redact_secrets(str(exc), extra_secrets=extra_secrets),
+                    )
+                ],
+            )
         except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
             safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets)
             return ZoteroPushResult(
@@ -1106,7 +1194,6 @@ def push_to_zotero(
         if own_client:
             http_client.close()
 
-    status = resp.status_code
     if status == 405:
         return ZoteroPushResult(
             ok=False,
@@ -1202,7 +1289,7 @@ def push_to_zotero(
     pushed_count = len(eligible)
     failed_count = 0
     try:
-        body = resp.json()
+        body = json.loads(raw_body.decode("utf-8", errors="replace"))
     except (json.JSONDecodeError, ValueError):
         body = None
     if isinstance(body, dict) and ("successful" in body or "failed" in body):

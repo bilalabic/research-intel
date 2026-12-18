@@ -19,6 +19,7 @@ from research_intel.mcp.transports import (
     DEFAULT_AUTH_TOKEN_ENV,
     DEFAULT_HTTP_HOST,
     DEFAULT_HTTP_PORT,
+    is_loopback_host,
 )
 from research_intel.schemas.common import CliMessage, ExitCode, Locale
 
@@ -189,8 +190,30 @@ def handle_mcp_serve(args: argparse.Namespace) -> int:
     if args.transport == "stdio":
         return server.serve_stdio()
 
+    host = str(args.host).strip()
     require_auth = bool(getattr(args, "require_auth", False))
     auth_env = str(getattr(args, "auth_token_env", DEFAULT_AUTH_TOKEN_ENV))
+
+    if not is_loopback_host(host) and not require_auth:
+        return emit_result(
+            "ri mcp serve",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="NON_LOOPBACK_AUTH_REQUIRED",
+                    message=(
+                        f"Binding Streamable HTTP MCP to non-loopback host {host!r} "
+                        "is forbidden without --require-auth."
+                    ),
+                    remediation=(
+                        f"Bind to 127.0.0.1 or pass --require-auth with a strong {auth_env}."
+                    ),
+                )
+            ],
+        )
+
     if require_auth and not (os.environ.get(auth_env) or "").strip():
         return emit_result(
             "ri mcp serve",
@@ -209,12 +232,21 @@ def handle_mcp_serve(args: argparse.Namespace) -> int:
             ],
         )
 
-    return server.serve_http(
-        host=str(args.host),
-        port=int(args.port),
-        require_auth=require_auth,
-        auth_token_env=auth_env,
-    )
+    try:
+        return server.serve_http(
+            host=host,
+            port=int(args.port),
+            require_auth=require_auth,
+            auth_token_env=auth_env,
+        )
+    except ValueError as exc:
+        return emit_result(
+            "ri mcp serve",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[CliMessage(code="INVALID_HTTP_CONFIG", message=redact_secrets(str(exc)))],
+        )
 
 
 def handle_mcp_generate_configs(args: argparse.Namespace) -> int:
@@ -253,6 +285,7 @@ def handle_mcp_generate_configs(args: argparse.Namespace) -> int:
             workspace_root=ws_root,
             transport=str(args.transport),
             server_url=getattr(args, "url", None),
+            launcher=str(getattr(args, "launcher", "ri")),
             check=bool(getattr(args, "check", False)),
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -405,6 +438,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=None,
         metavar="URL",
         help="Streamable HTTP endpoint URL (used when --transport http).",
+    )
+    p_gen.add_argument(
+        "--launcher",
+        choices=["ri", "uv-run"],
+        default="ri",
+        help="Stdio launcher executable for generated configs (default: ri; optional: uv-run).",
     )
     p_gen.add_argument(
         "--check",

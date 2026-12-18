@@ -7,57 +7,22 @@ import time
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.workspace import Workspace
-from research_intel.index.semantic_vec import query_hybrid
-from research_intel.index.sqlite_fts import index_status, rebuild_index
+from research_intel.core.cli_helpers import (
+    make_missing_subcommand_handler,
+    open_workspace_and_config,
+)
 from research_intel.schemas.common import CliMessage, ExitCode
 
 
-def _open_ws_or_error(
-    args: argparse.Namespace, command: str
-) -> tuple[Workspace | None, int | None]:
-    as_json = bool(getattr(args, "json", False))
-    try:
-        return Workspace.open(getattr(args, "workspace", None)), None
-    except FileNotFoundError as exc:
-        code = emit_result(
-            command,
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[
-                CliMessage(
-                    code="WORKSPACE_NOT_FOUND",
-                    message=str(exc),
-                    remediation="Run 'ri init' or pass '--workspace <dir>'.",
-                )
-            ],
-        )
-        return None, code
-
-
-def _missing_subcommand(args: argparse.Namespace) -> int:
-    return emit_result(
-        "ri index",
-        ok=False,
-        exit_code=ExitCode.USAGE_ERROR,
-        as_json=bool(getattr(args, "json", False)),
-        errors=[
-            CliMessage(
-                code="MISSING_SUBCOMMAND",
-                message="Specify an index subcommand: 'rebuild', 'query', or 'status'.",
-            )
-        ],
-    )
-
-
 def handle_index_rebuild(args: argparse.Namespace) -> int:
-    as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri index rebuild")
-    if ws is None:
-        return err_code or int(ExitCode.USAGE_ERROR)
+    from research_intel.index.sqlite_fts import rebuild_index
 
-    cfg = ws.load_config()
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri index rebuild")
+    if err_code is not None or ws is None or cfg is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
+
     stats = rebuild_index(ws)
     return emit_result(
         "ri index rebuild",
@@ -66,18 +31,21 @@ def handle_index_rebuild(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
+        quiet=quiet,
         telemetry={"elapsed_ms": stats.elapsed_ms, "total_docs": stats.total_docs},
         data=stats.model_dump(mode="json"),
     )
 
 
 def handle_index_query(args: argparse.Namespace) -> int:
-    as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri index query")
-    if ws is None:
-        return err_code or int(ExitCode.USAGE_ERROR)
+    from research_intel.index.semantic_vec import query_hybrid
 
-    cfg = ws.load_config()
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri index query")
+    if err_code is not None or ws is None or cfg is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
+
     t0 = time.perf_counter()
     try:
         hybrid = query_hybrid(
@@ -113,7 +81,13 @@ def handle_index_query(args: argparse.Namespace) -> int:
             as_json=as_json,
             workspace_id=cfg.workspace_id,
             locale=cfg.locale,
-            errors=[CliMessage(code="INVALID_INDEX_QUERY", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="INVALID_INDEX_QUERY",
+                    message=str(exc),
+                    remediation="Provide a non-empty search query and valid --kind/--tier filters.",
+                )
+            ],
         )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -134,6 +108,7 @@ def handle_index_query(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
+        quiet=quiet,
         telemetry={"elapsed_ms": elapsed_ms, "mode": hybrid.mode},
         warnings=warnings,
         data={
@@ -150,12 +125,14 @@ def handle_index_query(args: argparse.Namespace) -> int:
 
 
 def handle_index_status(args: argparse.Namespace) -> int:
-    as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri index status")
-    if ws is None:
-        return err_code or int(ExitCode.USAGE_ERROR)
+    from research_intel.index.sqlite_fts import index_status
 
-    cfg = ws.load_config()
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri index status")
+    if err_code is not None or ws is None or cfg is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
+
     status = index_status(ws)
     warnings: list[CliMessage] = []
     if status.is_stale:
@@ -189,6 +166,7 @@ def handle_index_status(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
+        quiet=quiet,
         warnings=warnings,
         data=status.model_dump(mode="json"),
     )
@@ -201,7 +179,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Manage and query disposable SQLite + FTS5 derived index (.research/index.db).",
     )
-    p_index.set_defaults(handler=_missing_subcommand)
+    p_index.set_defaults(
+        handler=make_missing_subcommand_handler(
+            p_index,
+            "ri index",
+            valid_subcommands=("rebuild", "query", "status"),
+        )
+    )
     sub = p_index.add_subparsers(dest="index_action", metavar="<rebuild|query|status>")
 
     p_rebuild = sub.add_parser(

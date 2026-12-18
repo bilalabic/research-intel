@@ -47,5 +47,5 @@ The lead agent acts as **Meta-Editor** to synthesize Personas A, B, and C:
 4. **Prioritized Revision Plan:**
    - **P0 — Mandatory Blockers (Fix Before Anything Else):** Failing gates (`CG1`–`CG5`), `CONTRADICTED`/`OVERREACH` claims, causal/spin errors, ethics/KVKK or Pack rule failures.
    - **P1 — Major Scientific & Semantic Revisions:** Sample/power justification, baseline/control gaps, contradiction/limitation integration, method-to-result alignment.
-   - **P2 — Polish & Venue Tone:** Table/figure formatting, prose tightening, final `ri check writing --strict` + `ri check all --strict` verification.
+   - **P2 — Polish & Venue Tone:** Table/figure formatting, prose tightening, final `ri check writing <manuscript.md> --strict` + `ri check all --strict` verification.
 5. **Likely Panel / Referee Questions (3–5 sharp questions)** for the research team to rehearse before advisor review or submission.

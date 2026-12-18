@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -17,6 +18,10 @@ from research_intel.mcp.transports import (
     DEFAULT_AUTH_TOKEN_ENV,
     DEFAULT_HTTP_HOST,
     DEFAULT_HTTP_PORT,
+    DEFAULT_HTTP_TIMEOUT_SEC,
+    DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONNECTIONS,
+    DEFAULT_MAX_STDIO_LINE_BYTES,
     StreamableHttpMcpServer,
     create_streamable_http_app,
     serve_stdio,
@@ -95,9 +100,16 @@ class ResearchIntelMcpServer:
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
         stderr: TextIO | None = None,
+        max_line_bytes: int = DEFAULT_MAX_STDIO_LINE_BYTES,
     ) -> int:
         """Serve line-delimited JSON-RPC 2.0 over stdio with stderr trust-boundary warning."""
-        return serve_stdio(self, stdin=stdin, stdout=stdout, stderr=stderr)
+        return serve_stdio(
+            self,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            max_line_bytes=max_line_bytes,
+        )
 
     def create_http_app(
         self,
@@ -107,6 +119,11 @@ class ResearchIntelMcpServer:
         require_auth: bool = False,
         auth_token_env: str = DEFAULT_AUTH_TOKEN_ENV,
         expected_token: str | None = None,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+        allowed_hosts: Iterable[str] | None = None,
+        allowed_origins: Iterable[str] | None = None,
     ) -> StreamableHttpMcpServer:
         """Create a Streamable HTTP ``POST /mcp`` server instance."""
         return create_streamable_http_app(
@@ -116,6 +133,11 @@ class ResearchIntelMcpServer:
             require_auth=require_auth,
             auth_token_env=auth_token_env,
             expected_token=expected_token,
+            max_body_bytes=max_body_bytes,
+            max_connections=max_connections,
+            request_timeout=request_timeout,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
         )
 
     def serve_http(
@@ -126,6 +148,11 @@ class ResearchIntelMcpServer:
         require_auth: bool = False,
         auth_token_env: str = DEFAULT_AUTH_TOKEN_ENV,
         expected_token: str | None = None,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
+        allowed_hosts: Iterable[str] | None = None,
+        allowed_origins: Iterable[str] | None = None,
         stderr: TextIO | None = None,
     ) -> int:
         """Serve Streamable HTTP ``POST /mcp`` with optional OAuth 2.1 Bearer authentication."""
@@ -136,6 +163,11 @@ class ResearchIntelMcpServer:
             require_auth=require_auth,
             auth_token_env=auth_token_env,
             expected_token=expected_token,
+            max_body_bytes=max_body_bytes,
+            max_connections=max_connections,
+            request_timeout=request_timeout,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
             stderr=stderr,
         )
 

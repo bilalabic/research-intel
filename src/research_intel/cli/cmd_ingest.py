@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import write_json
+from research_intel.core.io_utils import atomic_replace, write_json
 from research_intel.core.provenance import record_event
+from research_intel.core.security import is_windows_reserved_name, resolve_safe_path
 from research_intel.core.workspace import Workspace
-from research_intel.ingest.draft import import_draft, summarize_draft
-from research_intel.ingest.jats import parse_jats_file
-from research_intel.ingest.pdf_light import parse_pdf
 from research_intel.schemas.catalog import SourceRecord
 from research_intel.schemas.common import (
     CliMessage,
@@ -73,12 +75,62 @@ def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | N
     return (Workspace(root), None) if root is not None else (None, None)
 
 
-def _rel_or_abs(ws: Workspace, path: Path) -> str:
-    resolved = path.resolve()
+def _confine_source_file(
+    ws: Workspace,
+    src_path: Path,
+    *,
+    subdir: Path,
+    default_ext: str,
+    source_id: str | None = None,
+) -> str:
+    """Return workspace-relative POSIX path, copying external files safely into ``subdir``."""
+    resolved = src_path.resolve()
     try:
-        return resolved.relative_to(ws.root).as_posix()
+        rel_posix = resolved.relative_to(ws.root).as_posix()
+        ws.safe_path(rel_posix)
+        return rel_posix
     except ValueError:
-        return str(resolved)
+        subdir.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved.stem).strip("._ ")
+        if not stem or is_windows_reserved_name(stem):
+            stem = "document"
+        if source_id:
+            sid_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", source_id).strip("._ ")
+            if sid_clean and not stem.lower().startswith(sid_clean.lower()):
+                stem = f"{sid_clean}-{stem}"
+        ext = resolved.suffix.lower() or default_ext
+        dest_name = f"{stem[:96]}{ext}"
+        dest_path = resolve_safe_path(subdir, dest_name)
+        tmp_dest = dest_path.with_suffix(f"{ext}.tmp")
+        try:
+            shutil.copy2(resolved, tmp_dest)
+            atomic_replace(tmp_dest, dest_path)
+        except BaseException:
+            tmp_dest.unlink(missing_ok=True)
+            raise
+        return dest_path.relative_to(ws.root).as_posix()
+
+
+def _load_ws_config_safe(
+    ws: Workspace, command: str, as_json: bool
+) -> tuple[Any | None, int | None]:
+    try:
+        return ws.load_config(), None
+    except (ValueError, ValidationError) as exc:
+        code = emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="WORKSPACE_SCHEMA_ERROR",
+                    message=f"Invalid workspace.json: {exc}",
+                    remediation="Run 'ri doctor' or repair workspace.json schema fields.",
+                )
+            ],
+        )
+        return None, code
 
 
 def _missing_subcommand(args: argparse.Namespace) -> int:
@@ -108,6 +160,8 @@ def handle_ingest_pdf(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
         )
 
+    from research_intel.ingest.pdf_light import parse_pdf
+
     src_path = Path(args.file)
     try:
         doc = parse_pdf(src_path, source_id=args.source_id)
@@ -118,6 +172,23 @@ def handle_ingest_pdf(args: argparse.Namespace) -> int:
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
             errors=[CliMessage(code="INGEST_PDF_ERROR", message=str(exc))],
+        )
+    except PermissionError as exc:
+        return emit_result(
+            "ri ingest pdf",
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=f"File access denied: {exc}",
+                    remediation=(
+                        "Close any application (e.g. Adobe/Excel/Word) "
+                        "locking the file and retry."
+                    ),
+                )
+            ],
         )
 
     out_written: str | None = None
@@ -147,14 +218,22 @@ def handle_ingest_pdf(args: argparse.Namespace) -> int:
     tier_promoted = False
 
     if ws is not None:
-        cfg = ws.load_config()
+        cfg, cfg_err = _load_ws_config_safe(ws, "ri ingest pdf", as_json)
+        if cfg is None:
+            return cfg_err or int(ExitCode.USAGE_ERROR)
         ws_id = cfg.workspace_id
         locale = cfg.locale
         if args.source_id:
             catalog = ws.load_catalog()
             rec = catalog.get_by_id(args.source_id)
             if rec is not None:
-                rec.files.local_pdf_path = _rel_or_abs(ws, src_path)
+                rec.files.local_pdf_path = _confine_source_file(
+                    ws,
+                    src_path,
+                    subdir=ws.pdfs_dir,
+                    default_ext=".pdf",
+                    source_id=args.source_id,
+                )
                 rec.files.pdf_sha256 = doc.doc_sha256
                 if rec.files.ingest_method in {"metadata_only", "abstract_only"}:
                     rec.files.ingest_method = "manual_hitl_upload"
@@ -217,6 +296,8 @@ def handle_ingest_jats(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
         )
 
+    from research_intel.ingest.jats import parse_jats_file
+
     src_path = Path(args.file)
     try:
         doc = parse_jats_file(src_path, source_id=args.source_id)
@@ -227,6 +308,20 @@ def handle_ingest_jats(args: argparse.Namespace) -> int:
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
             errors=[CliMessage(code="INGEST_JATS_ERROR", message=str(exc))],
+        )
+    except PermissionError as exc:
+        return emit_result(
+            "ri ingest jats",
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=f"File access denied: {exc}",
+                    remediation="Close any application locking the file and retry.",
+                )
+            ],
         )
 
     out_written: str | None = None
@@ -242,14 +337,22 @@ def handle_ingest_jats(args: argparse.Namespace) -> int:
     tier_promoted = False
 
     if ws is not None:
-        cfg = ws.load_config()
+        cfg, cfg_err = _load_ws_config_safe(ws, "ri ingest jats", as_json)
+        if cfg is None:
+            return cfg_err or int(ExitCode.USAGE_ERROR)
         ws_id = cfg.workspace_id
         locale = cfg.locale
         if args.source_id:
             catalog = ws.load_catalog()
             rec = catalog.get_by_id(args.source_id)
             if rec is not None:
-                rec.files.jats_xml_path = _rel_or_abs(ws, src_path)
+                rec.files.jats_xml_path = _confine_source_file(
+                    ws,
+                    src_path,
+                    subdir=ws.sources_dir / "jats",
+                    default_ext=".xml",
+                    source_id=args.source_id,
+                )
                 rec.files.jats_sha256 = doc.doc_sha256
                 rec.files.ingest_method = "jats_xml"
                 tier_promoted = _promote_verified_source_to_l1(
@@ -313,6 +416,8 @@ def handle_ingest_draft(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
         )
 
+    from research_intel.ingest.draft import import_draft, summarize_draft
+
     try:
         result = import_draft(args.file, out_path=args.out, force=bool(args.force))
     except (FileNotFoundError, FileExistsError, ValueError) as exc:
@@ -323,12 +428,31 @@ def handle_ingest_draft(args: argparse.Namespace) -> int:
             as_json=as_json,
             errors=[CliMessage(code="INGEST_DRAFT_ERROR", message=str(exc))],
         )
+    except PermissionError as exc:
+        return emit_result(
+            "ri ingest draft",
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=f"File access denied: {exc}",
+                    remediation=(
+                        "Close any application (e.g. Microsoft Word) "
+                        "locking the file and retry."
+                    ),
+                )
+            ],
+        )
 
     ws_id: str | None = None
     locale = None
     prov_id: str | None = None
     if ws is not None:
-        cfg = ws.load_config()
+        cfg, cfg_err = _load_ws_config_safe(ws, "ri ingest draft", as_json)
+        if cfg is None:
+            return cfg_err or int(ExitCode.USAGE_ERROR)
         ws_id = cfg.workspace_id
         locale = cfg.locale
         prov = record_event(

@@ -1,6 +1,6 @@
 ---
 name: synthesize-literature-claims
-description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute Host-Agent cross-lingual (TR↔EN) semantic reranking with zero vector DB overhead, build an Argument & Contradiction Knowledge Graph (`SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` + evidence-backed gaps persisted via `python -m research_intel.knowledge.synthesis_graph`), and register atomic evidence-linked claims (`ri claim add`) ready for Layer B entailment. Use when writing a literature synthesis, mapping study contradictions, or proving prior-work gaps.
+description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute Host-Agent cross-lingual (TR↔EN) semantic reranking with zero vector DB overhead, build an Argument & Contradiction Knowledge Graph (`SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` + evidence-backed gaps persisted via `ri synthesis validate` / `ri synthesis render`), and register atomic evidence-linked claims (`ri claim add`) ready for Layer B entailment. Use when writing a literature synthesis, mapping study contradictions, or proving prior-work gaps.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
@@ -11,7 +11,7 @@ metadata:
 
 # Synthesize Literature, Rerank Semantically & Map Contradictions
 
-Combine fast deterministic lexical candidate recall (`ri index query` / `ri search`) with **Host-Agent Cross-Lingual Semantic Reranking**, **Argument & Contradiction Mapping** (`python -m research_intel.knowledge.synthesis_graph`), and atomic evidence-linked `ClaimRecord` registration (`ri claim add`) — delivering deep cognitive synthesis with **zero vector DB overhead**.
+Combine fast deterministic lexical candidate recall (`ri index query` / `ri search`) with **Host-Agent Cross-Lingual Semantic Reranking**, **Argument & Contradiction Mapping** (`ri synthesis validate` / `ri synthesis render`), and atomic evidence-linked `ClaimRecord` registration (`ri claim add`) — delivering deep cognitive synthesis with **zero vector DB overhead**.
 
 ## When to Use
 
@@ -50,7 +50,8 @@ Combine fast deterministic lexical candidate recall (`ri index query` / `ri sear
 4. **Validate, Persist & Render the Synthesis Graph Deterministically:**
    Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator & Markdown/Mermaid renderer:
    ```powershell
-   uv run python -m research_intel.knowledge.synthesis_graph --input .research/tmp/synthesis_graph.json --render-md knowledge/synthesis/contradiction-matrix.md --json
+   uv run ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
+   uv run ri synthesis render --out knowledge/synthesis/contradiction-matrix.md --locale bilingual --json
    ```
    - Layer 1 deterministically verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl` (failing closed on any fabricated or missing ID!), saves `knowledge/synthesis_graph.json`, logs a scrubbed `ProvenanceEvent`, and writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram.
 
@@ -59,11 +60,11 @@ Combine fast deterministic lexical candidate recall (`ri index query` / `ri sear
    - *Coverage:* Are counter-evidence, `CONTRADICTS`/`QUALIFIES` edges, and hidden methodological flaws represented fairly?
    - *Calibration:* Do verbs match study design (`associated with / ilişkili` vs. `reduced / azalttı`) and evidence tier (`L1`/`L2`/`L3`)?
    - *Attribution:* Does every factual claim trace to `knowledge/claims.jsonl` and `sources/catalog.json`?
-   Hand off all newly registered claims immediately to **`audit-and-review-research`** (`ri audit prepare-entailment` -> isolated `evidence-verifier` -> `ri audit record-entailment`) to satisfy `CG4_CLAIMS_AUDITED`.
+   Hand off all newly registered claims immediately to **`audit-and-review-research`** (`ri audit prepare-entailment` -> isolated `evidence-verifier` -> `ri audit record-entailment`) to satisfy `CG4_CLAIMS_AUDITED`, and verified thematic sections to **`write-and-publish-manuscript`**.
 
 ## Fail-Closed Guardrails
 
-- **Zero orphan claims & zero fabricated graph IDs:** Both `ri claim add` and `python -m research_intel.knowledge.synthesis_graph` reject unknown/fabricated `evidence_id` or `claim_id` values fail-closed.
+- **Zero orphan claims & zero fabricated graph IDs:** Both `ri claim add` and `ri synthesis validate` reject unknown/fabricated `evidence_id` or `claim_id` values fail-closed.
 - **Zero overreach from `L2`/`L3`:** Never extrapolate methodological protocols, causal effects, or subgroup parameters from `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED` entries.
 - **No "first/unique" exaggeration:** Replace *"world's first"* with bounded phrasing (*"within the reviewed corpus (N=...)"* / *"incelenen literatür kapsamında"*).
 

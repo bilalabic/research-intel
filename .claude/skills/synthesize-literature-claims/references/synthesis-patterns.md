@@ -28,7 +28,7 @@ Every `CONTRADICTS` or `QUALIFIES` edge in `knowledge/synthesis_graph.json` MUST
 | `definition` | Do the authors operationalize the target construct differently? | Study A defined dropout at 30 days; Study B defined dropout at 6 months. |
 | `other` | Explicit boundary condition outside the six standard axes (state clearly in `reason`). | Hardware/compute constraint or regulatory restriction. |
 
-## 3. Canonical `SynthesisGraph` JSON Payload (`python -m research_intel.knowledge.synthesis_graph`)
+## 3. Canonical `SynthesisGraph` JSON Payload (`ri synthesis validate`)
 
 Write `.research/tmp/synthesis_graph.json` (UTF-8, pure LF) referencing ONLY real `claim_id` / `evidence_id` entries already stored in `knowledge/claims.jsonl` and `knowledge/evidence.jsonl`:
 
@@ -76,7 +76,7 @@ Write `.research/tmp/synthesis_graph.json` (UTF-8, pure LF) referencing ONLY rea
 Validate, persist (`knowledge/synthesis_graph.json`), and render the Markdown Contradiction Matrix + HTML-free Mermaid diagram:
 
 ```powershell
-uv run python -m research_intel.knowledge.synthesis_graph --input .research/tmp/synthesis_graph.json --render-md knowledge/synthesis/contradiction-matrix.md --json
+uv run ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
 ```
 
 ## 4. Thematic Synthesis & Four Rigorous Gap-Argument Patterns

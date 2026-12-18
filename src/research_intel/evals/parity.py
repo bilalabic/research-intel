@@ -65,16 +65,37 @@ def normalize_host_name(raw: str) -> str:
     return _HOST_ALIASES.get(key, key.replace(" ", "_").replace("-", "_"))
 
 
+_GATE_STATUS_ALIASES: dict[str, str] = {
+    "pass": "PASS",
+    "passed": "PASS",
+    "ok": "PASS",
+    "fail": "FAIL",
+    "failed": "FAIL",
+    "error": "FAIL",
+    "pending": "PENDING",
+    "stale": "STALE",
+    "waived": "WAIVED_WITH_HUMAN_APPROVAL",
+    "waived_with_human_approval": "WAIVED_WITH_HUMAN_APPROVAL",
+}
+
+
+def _normalize_gate_value(val: Any) -> str:
+    if isinstance(val, Mapping) and "status" in val:
+        val = val["status"]
+    cleaned = str(val).strip().lower()
+    return _GATE_STATUS_ALIASES.get(cleaned, cleaned.upper())
+
+
 def _normalize_gate_decisions(run: Mapping[str, Any]) -> dict[str, str]:
     raw = run.get("gate_decisions")
     if raw is None:
         raw = run.get("capability_gates")
     if isinstance(raw, Mapping):
-        return {str(k): str(v).strip().lower() for k, v in sorted(raw.items())}
+        return {str(k): _normalize_gate_value(v) for k, v in sorted(raw.items())}
     if "gate_passed" in run:
-        return {"all_gates": "passed" if bool(run["gate_passed"]) else "failed"}
+        return {"all_gates": "PASS" if bool(run["gate_passed"]) else "FAIL"}
     if "l1_passed" in run:
-        return {"l1_contract": "passed" if bool(run["l1_passed"]) else "failed"}
+        return {"l1_contract": "PASS" if bool(run["l1_passed"]) else "FAIL"}
     return {}
 
 

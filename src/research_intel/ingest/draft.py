@@ -11,7 +11,8 @@ from docx.oxml.ns import qn
 from pydantic import BaseModel, ConfigDict, Field
 
 from research_intel.core.io_utils import read_text_utf8, sha256_file, write_text_utf8
-from research_intel.core.text import parse_pipe_tables
+from research_intel.core.security import validate_ooxml_zip
+from research_intel.core.text import fold_tr, parse_pipe_tables
 from research_intel.ingest.pdf_light import parse_pdf
 
 _NUMBERED_HEADING_RE = re.compile(r"^\s*((?:\d+\.)+\d*|\d+\.)\s+\S")
@@ -90,6 +91,7 @@ def _format_md_table(rows: list[list[str]]) -> list[str]:
 
 
 def _docx_to_markdown(path: Path) -> str:
+    validate_ooxml_zip(path)
     doc = Document(str(path))
     out: list[str] = []
     body = doc.element.body
@@ -164,7 +166,7 @@ def _pdf_to_markdown(path: Path) -> tuple[str, list[str]]:
                 prefix = line.split()[0].strip(".")
                 depth = prefix.count(".") + 1
                 out.extend(["", f"{'#' * min(depth + 1, 6)} {line}", ""])
-            elif line.casefold() in _COMMON_UNNUMBERED_HEADINGS:
+            elif fold_tr(line, ascii_fold=False) in _COMMON_UNNUMBERED_HEADINGS:
                 out.extend(["", f"## {line}", ""])
             else:
                 out.append(line)

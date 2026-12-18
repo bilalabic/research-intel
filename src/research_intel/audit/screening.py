@@ -1,0 +1,1052 @@
+"""PRISMA 2020 isolated dual-screener bridge (zero LLM calls in Python Layer 1).
+
+Workflow (``ri screen ...``):
+
+1. ``init_rubric`` validates a PICO/SPIDER :class:`ScreeningRubric` and persists it to
+   ``sources/screening_rubric.json``.
+2. ``prepare_screening`` writes one isolated packet per slot to
+   ``.research/screening/<batch_id>-<slot>.json``. Packets only carry bibliographic metadata
+   wrapped in ``<untrusted_source_excerpt>`` delimiters and **never** any screener vote, so
+   slot ``a`` cannot see slot ``b`` decisions (and vice versa) before committing.
+3. ``record_screening`` verifies the packet SHA-256 (tamper -> exit 4), the slot independence
+   lock (same ``(batch_id, screener_id)`` in both slots, duplicate slot commits -> exit 4),
+   full item coverage, and appends vote records to ``sources/screening.jsonl``.
+4. ``resolve_screening`` records **human-only** tie-breaks (AI-only or single-slot tie-breaks
+   fail closed with exit 4) and syncs ``sources/catalog.json`` lifecycle status to
+   ``screened_in`` / ``screened_out``.
+5. ``screening_stats`` reports Cohen's kappa, PABAK (PI/BI), Gwet's AC1 (SE + 95% CI) and the
+   automatic ``KAPPA_PREVALENCE_PARADOX_WARNING``.
+
+Every committing step appends a privacy-scrubbed ``ProvenanceEvent`` with
+``activity_type="screening_review"``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import secrets
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from research_intel.audit.entailment import wrap_untrusted_excerpt
+from research_intel.core.io_utils import (
+    append_jsonl,
+    read_json,
+    read_jsonl,
+    sha256_bytes,
+    write_json,
+)
+from research_intel.core.provenance import record_event
+from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.workspace import Workspace
+from research_intel.schemas.catalog import SourceRecord
+from research_intel.schemas.common import EvidenceTier, ExitCode, utc_now_iso
+from research_intel.schemas.screening import (
+    SCREENING_STAGES,
+    SLOT_INSTRUCTIONS,
+    STAGE_ABBREVIATIONS,
+    ScreeningPacket,
+    ScreeningPacketItem,
+    ScreeningRecord,
+    ScreeningResolvePayload,
+    ScreeningRubric,
+    ScreeningVotePayload,
+    SearchLogEntry,
+)
+
+SCREENING_LEDGER_FILENAME = "screening.jsonl"
+SCREENING_RUBRIC_FILENAME = "screening_rubric.json"
+SEARCH_LOG_FILENAME = "search_log.jsonl"
+
+STATUS_PENDING_SECOND_SLOT = "pending_second_slot"
+STATUS_AGREED_INCLUDE = "agreed_include"
+STATUS_AGREED_EXCLUDE = "agreed_exclude"
+STATUS_CONFLICT_PENDING = "conflict_pending"
+STATUS_RESOLVED_INCLUDE = "resolved_include"
+STATUS_RESOLVED_EXCLUDE = "resolved_exclude"
+
+_BLOCKED_LIFECYCLES: frozenset[str] = frozenset({"blocked_retracted", "blocked_unverified"})
+_SCREEN_IN_OVERRIDABLE: frozenset[str] = frozenset({"candidate", "verified", "screened_out"})
+_SCREEN_OUT_OVERRIDABLE: frozenset[str] = frozenset(
+    {"candidate", "verified", "screened_in", "full_text_parsed"}
+)
+_AGREEMENT_CATEGORIES: tuple[str, str] = ("include", "exclude")
+
+
+class ScreeningError(Exception):
+    """Structured screening error (default exit code 2)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "SCREENING_ERROR",
+        exit_code: ExitCode = ExitCode.USAGE_ERROR,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.exit_code = exit_code
+        self.details = dict(details or {})
+
+
+class ScreeningBlockedError(ScreeningError):
+    """Fail-closed integrity / independence violation returning ``ExitCode.GATE_BLOCKED``."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "SCREENING_BLOCKED",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, code=code, exit_code=ExitCode.GATE_BLOCKED, details=details)
+
+
+# ---------------------------------------------------------------------------
+# Paths & loaders
+# ---------------------------------------------------------------------------
+
+
+def screening_ledger_path(ws: Workspace) -> Path:
+    """Return ``sources/screening.jsonl``."""
+    return ws.sources_dir / SCREENING_LEDGER_FILENAME
+
+
+def screening_rubric_path(ws: Workspace) -> Path:
+    """Return ``sources/screening_rubric.json``."""
+    return ws.sources_dir / SCREENING_RUBRIC_FILENAME
+
+
+def search_log_path(ws: Workspace) -> Path:
+    """Return ``sources/search_log.jsonl``."""
+    return ws.sources_dir / SEARCH_LOG_FILENAME
+
+
+def screening_packets_dir(ws: Workspace) -> Path:
+    """Return the git-ignored isolation bridge directory ``.research/screening``."""
+    return ws.research_dir / "screening"
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return sha256_bytes(raw.encode("utf-8"))
+
+
+def compute_rubric_sha256(rubric: ScreeningRubric) -> str:
+    """Canonical SHA-256 over the rubric content (excluding ``created_at``)."""
+    return _canonical_sha256(rubric.model_dump(mode="json", exclude={"created_at"}))
+
+
+def compute_screening_packet_sha256(packet: ScreeningPacket) -> str:
+    """Canonical SHA-256 over every immutable packet field (excluding ``batch_sha256``)."""
+    return _canonical_sha256(packet.model_dump(mode="json", exclude={"batch_sha256"}))
+
+
+def load_rubric(ws: Workspace) -> ScreeningRubric | None:
+    """Load the active screening rubric, or ``None`` when absent."""
+    path = screening_rubric_path(ws)
+    if not path.is_file():
+        return None
+    return ScreeningRubric.model_validate(read_json(path))
+
+
+def load_screening_records(ws: Workspace) -> list[ScreeningRecord]:
+    """Load and validate every ledger line in ``sources/screening.jsonl``."""
+    return [ScreeningRecord.model_validate(row) for row in read_jsonl(screening_ledger_path(ws))]
+
+
+def load_search_log(ws: Workspace) -> list[SearchLogEntry]:
+    """Load and validate every entry in ``sources/search_log.jsonl``."""
+    return [SearchLogEntry.model_validate(row) for row in read_jsonl(search_log_path(ws))]
+
+
+def make_screening_batch_id(stage: str, source_ids: Iterable[str]) -> str:
+    """Deterministic batch id shared by both slots for the same item set."""
+    abbr = STAGE_ABBREVIATIONS.get(stage)
+    if abbr is None:
+        raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
+    digest = hashlib.sha256(
+        (stage + "\n" + "\n".join(sorted(source_ids))).encode("utf-8")
+    ).hexdigest()
+    return f"scr-{abbr}-{digest[:12]}"
+
+
+def _record_id(prefix: str) -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    return f"scrrec-{prefix}-{stamp}-{secrets.token_hex(4)}"
+
+
+# ---------------------------------------------------------------------------
+# Ledger state derivation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SourceScreeningState:
+    """Derived per-``(stage, source_id)`` screening state (never shown to screeners)."""
+
+    stage: str
+    source_id: str
+    votes: dict[str, ScreeningRecord] = field(default_factory=dict)
+    resolution: ScreeningRecord | None = None
+
+    @property
+    def status(self) -> str:
+        if self.resolution is not None:
+            return (
+                STATUS_RESOLVED_INCLUDE
+                if self.resolution.decision == "include"
+                else STATUS_RESOLVED_EXCLUDE
+            )
+        if len(self.votes) < 2:
+            return STATUS_PENDING_SECOND_SLOT
+        a, b = self.votes["a"].decision, self.votes["b"].decision
+        if a == b == "include":
+            return STATUS_AGREED_INCLUDE
+        if a == b == "exclude":
+            return STATUS_AGREED_EXCLUDE
+        return STATUS_CONFLICT_PENDING
+
+    @property
+    def final_decision(self) -> str | None:
+        status = self.status
+        if status in (STATUS_AGREED_INCLUDE, STATUS_RESOLVED_INCLUDE):
+            return "include"
+        if status in (STATUS_AGREED_EXCLUDE, STATUS_RESOLVED_EXCLUDE):
+            return "exclude"
+        return None
+
+    @property
+    def final_reason(self) -> str | None:
+        if self.resolution is not None:
+            return self.resolution.exclusion_reason
+        if self.status == STATUS_AGREED_EXCLUDE:
+            # Slot B applies the rubric strictly: its reason is canonical when both differ.
+            return self.votes["b"].exclusion_reason or self.votes["a"].exclusion_reason
+        return None
+
+    @property
+    def was_agreed_before_resolution(self) -> bool:
+        if len(self.votes) < 2:
+            return False
+        a, b = self.votes["a"].decision, self.votes["b"].decision
+        return a == b and a in ("include", "exclude")
+
+
+def screening_states(
+    records: Sequence[ScreeningRecord],
+) -> dict[tuple[str, str], SourceScreeningState]:
+    """Fold the append-only ledger into per-``(stage, source_id)`` states."""
+    states: dict[tuple[str, str], SourceScreeningState] = {}
+    for rec in records:
+        key = (rec.stage, rec.source_id)
+        st = states.setdefault(key, SourceScreeningState(stage=rec.stage, source_id=rec.source_id))
+        if rec.record_type == "vote" and rec.slot is not None:
+            st.votes[rec.slot] = rec
+        elif rec.record_type == "resolution":
+            st.resolution = rec
+    return states
+
+
+def _auto_advance_enabled(ws: Workspace, override: bool | None) -> bool:
+    if override:
+        return True
+    try:
+        rubric = load_rubric(ws)
+    except (ValidationError, ValueError):
+        return False
+    return bool(rubric and rubric.auto_advance_uncertain_title_abstract)
+
+
+def title_abstract_advanced_ids(
+    states: Mapping[tuple[str, str], SourceScreeningState],
+    *,
+    auto_advance_uncertain: bool,
+) -> list[str]:
+    """Source IDs that advance to full-text screening (final include or auto-advanced)."""
+    out: list[str] = []
+    for (stage, sid), st in sorted(states.items()):
+        if stage != "title_abstract":
+            continue
+        if st.final_decision == "include" or (
+            auto_advance_uncertain and st.status == STATUS_CONFLICT_PENDING
+        ):
+            out.append(sid)
+    return out
+
+
+def summarize_screening(
+    ws: Workspace, *, auto_advance_uncertain: bool | None = None
+) -> dict[str, Any]:
+    """Aggregate ledger status per stage (used by CG5 validators and PRISMA flow export)."""
+    path = screening_ledger_path(ws)
+    records = load_screening_records(ws)
+    states = screening_states(records)
+    auto_adv = _auto_advance_enabled(ws, auto_advance_uncertain)
+    stages: dict[str, Any] = {}
+    for stage in SCREENING_STAGES:
+        counter: Counter[str] = Counter()
+        conflicts: list[str] = []
+        for (st_stage, sid), st in sorted(states.items()):
+            if st_stage != stage:
+                continue
+            status = st.status
+            counter[status] += 1
+            if status == STATUS_CONFLICT_PENDING:
+                conflicts.append(sid)
+        stages[stage] = {
+            "sources_with_votes": sum(counter.values()),
+            "status_counts": dict(sorted(counter.items())),
+            "conflicts_pending": len(conflicts),
+            "conflicts_pending_ids": conflicts,
+            "pending_second_slot": counter.get(STATUS_PENDING_SECOND_SLOT, 0),
+        }
+    return {
+        "ledger_present": path.is_file(),
+        "records": len(records),
+        "auto_advance_uncertain": auto_adv,
+        "stages": stages,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Catalog lifecycle sync
+# ---------------------------------------------------------------------------
+
+
+def _sync_catalog_lifecycle(
+    ws: Workspace,
+    decisions: Mapping[str, str],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    if not decisions:
+        return [], []
+    catalog = ws.load_catalog()
+    updated: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    changed = False
+    for sid, decision in sorted(decisions.items()):
+        rec = catalog.get_by_id(sid)
+        if rec is None:
+            skipped.append(
+                {
+                    "code": "SCREENED_SOURCE_NOT_IN_CATALOG",
+                    "message": f"Screened source '{sid}' is no longer present in the catalog.",
+                    "source_id": sid,
+                }
+            )
+            continue
+        target = "screened_in" if decision == "include" else "screened_out"
+        allowed = _SCREEN_IN_OVERRIDABLE if decision == "include" else _SCREEN_OUT_OVERRIDABLE
+        if rec.lifecycle_status == target:
+            continue
+        if rec.lifecycle_status not in allowed:
+            skipped.append(
+                {
+                    "code": "LIFECYCLE_SYNC_SKIPPED",
+                    "message": (
+                        f"Source '{sid}' keeps lifecycle_status '{rec.lifecycle_status}' "
+                        f"(screening decision '{decision}' cannot override it)."
+                    ),
+                    "source_id": sid,
+                }
+            )
+            continue
+        rec.lifecycle_status = target  # type: ignore[assignment]
+        catalog.upsert(rec)
+        updated.append(sid)
+        changed = True
+    if changed:
+        ws.save_catalog(catalog)
+    return updated, skipped
+
+
+# ---------------------------------------------------------------------------
+# init-rubric
+# ---------------------------------------------------------------------------
+
+
+def init_rubric(ws: Workspace, payload: ScreeningRubric | Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and persist ``sources/screening_rubric.json`` (+ provenance)."""
+    rubric = (
+        payload if isinstance(payload, ScreeningRubric) else ScreeningRubric.model_validate(payload)
+    )
+    path = screening_rubric_path(ws)
+    previous = None
+    if path.is_file():
+        try:
+            previous = load_rubric(ws)
+        except (ValidationError, ValueError):
+            previous = None
+    write_json(path, rubric)
+    digest = compute_rubric_sha256(rubric)
+    prov = record_event(
+        ws,
+        activity_type="screening_review",
+        tool_name="ri screen init-rubric",
+        agent_kind="human",
+        agent_id="screening-rubric-author",
+        output_sha256=digest,
+        llm_involved=False,
+        disclosure_category="none",
+        human_verified=True,
+        summary_note=redact_secrets(
+            f"Screening rubric {rubric.rubric_id} v{rubric.rubric_version} "
+            f"({rubric.framework}, {len(rubric.criteria)} criteria) initialized."
+        )[:500],
+    )
+    return {
+        "rubric_id": rubric.rubric_id,
+        "rubric_version": rubric.rubric_version,
+        "rubric_sha256": digest,
+        "framework": rubric.framework,
+        "criteria_count": len(rubric.criteria),
+        "rubric_path": str(path),
+        "replaced_previous": previous is not None,
+        "provenance_event_id": prov.prov_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# prepare
+# ---------------------------------------------------------------------------
+
+
+def _packet_item(rec: SourceRecord) -> ScreeningPacketItem:
+    year: int | None = None
+    if rec.csl.issued and rec.csl.issued.date_parts and rec.csl.issued.date_parts[0]:
+        first = rec.csl.issued.date_parts[0][0]
+        year = int(first) if isinstance(first, int) else None
+    full_text = bool(
+        rec.files.local_pdf_path
+        or rec.files.jats_xml_path
+        or rec.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN
+    )
+    return ScreeningPacketItem(
+        source_id=rec.source_id,
+        citekey=rec.citekey,
+        title=wrap_untrusted_excerpt(rec.csl.title),
+        abstract=wrap_untrusted_excerpt(rec.csl.abstract) if rec.csl.abstract else None,
+        year=year,
+        venue=rec.csl.container_title,
+        doi=rec.identifiers.doi or rec.csl.DOI,
+        evidence_tier=rec.evidence_tier.value,
+        full_text_available=full_text,
+    )
+
+
+def prepare_screening(
+    ws: Workspace,
+    *,
+    stage: str,
+    slot: str,
+    batch_size: int | None = None,
+    auto_advance_uncertain: bool = False,
+) -> dict[str, Any]:
+    """Write an isolated, vote-free packet for one slot under ``.research/screening/``."""
+    if stage not in SCREENING_STAGES:
+        raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
+    if slot not in SLOT_INSTRUCTIONS:
+        raise ScreeningError(f"Unknown screener slot {slot!r}.", code="INVALID_SLOT")
+    if batch_size is not None and batch_size <= 0:
+        raise ScreeningError("batch_size must be a positive integer.", code="INVALID_BATCH_SIZE")
+
+    rubric = load_rubric(ws)
+    if rubric is None:
+        raise ScreeningError(
+            "No screening rubric found (sources/screening_rubric.json).",
+            code="SCREENING_RUBRIC_MISSING",
+            details={"remediation": "Run 'ri screen init-rubric --input rubric.json' first."},
+        )
+    config = ws.load_config()
+    catalog = ws.load_catalog()
+    states = screening_states(load_screening_records(ws))
+
+    already_voted = {
+        sid for (st_stage, sid), st in states.items() if st_stage == stage and slot in st.votes
+    }
+    if stage == "title_abstract":
+        pool = [
+            rec.source_id
+            for rec in catalog.sources
+            if rec.lifecycle_status not in _BLOCKED_LIFECYCLES
+        ]
+    else:
+        auto_adv = auto_advance_uncertain or rubric.auto_advance_uncertain_title_abstract
+        pool = title_abstract_advanced_ids(states, auto_advance_uncertain=auto_adv)
+
+    candidates = sorted(sid for sid in dict.fromkeys(pool) if sid not in already_voted)
+    if batch_size is not None:
+        candidates = candidates[:batch_size]
+    if not candidates:
+        raise ScreeningError(
+            f"No sources awaiting slot '{slot}' screening at stage '{stage}'.",
+            code="NO_SCREENING_CANDIDATES",
+            details={"stage": stage, "slot": slot},
+        )
+
+    items: list[ScreeningPacketItem] = []
+    for sid in candidates:
+        rec = catalog.get_by_id(sid)
+        if rec is None:
+            raise ScreeningBlockedError(
+                f"Screening candidate '{sid}' is missing from sources/catalog.json.",
+                code="SOURCE_NOT_IN_CATALOG",
+                details={"source_id": sid},
+            )
+        items.append(_packet_item(rec))
+
+    batch_id = make_screening_batch_id(stage, candidates)
+    packet = ScreeningPacket(
+        batch_id=batch_id,
+        slot=slot,  # type: ignore[arg-type]
+        stage=stage,  # type: ignore[arg-type]
+        workspace_id=config.workspace_id,
+        rubric_id=rubric.rubric_id,
+        rubric_version=rubric.rubric_version,
+        rubric_sha256=compute_rubric_sha256(rubric),
+        criteria=list(rubric.criteria),
+        allowed_exclusion_reasons=list(rubric.allowed_exclusion_reasons),
+        slot_instructions=SLOT_INSTRUCTIONS[slot],
+        items=items,
+    )
+    digest = compute_screening_packet_sha256(packet)
+    packet = packet.model_copy(update={"batch_sha256": digest})
+
+    out_dir = screening_packets_dir(ws)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    packet_path = resolve_safe_path(out_dir, f"{batch_id}-{slot}.json")
+    write_json(packet_path, packet)
+    return {
+        "batch_id": batch_id,
+        "batch_sha256": digest,
+        "slot": slot,
+        "stage": stage,
+        "packet_path": str(packet_path),
+        "item_count": len(items),
+        "source_ids": candidates,
+        "rubric_id": rubric.rubric_id,
+        "rubric_version": rubric.rubric_version,
+    }
+
+
+# ---------------------------------------------------------------------------
+# record
+# ---------------------------------------------------------------------------
+
+
+def _load_verified_packet(ws: Workspace, batch_id: str, slot: str) -> tuple[ScreeningPacket, str]:
+    try:
+        packet_path = resolve_safe_path(screening_packets_dir(ws), f"{batch_id}-{slot}.json")
+    except ValueError as exc:
+        raise ScreeningBlockedError(
+            f"Unsafe screening batch_id rejected: {exc}", code="INVALID_BATCH_ID"
+        ) from exc
+    if not packet_path.is_file():
+        raise ScreeningBlockedError(
+            f"Prepared screening packet not found for batch '{batch_id}' slot '{slot}'.",
+            code="SCREENING_BATCH_NOT_FOUND",
+            details={"batch_id": batch_id, "slot": slot},
+        )
+    try:
+        packet = ScreeningPacket.model_validate(read_json(packet_path))
+    except Exception as exc:  # noqa: BLE001
+        raise ScreeningBlockedError(
+            f"Stored screening packet '{batch_id}-{slot}' is corrupt or tampered: {exc}",
+            code="PACKET_CORRUPT",
+            details={"batch_id": batch_id, "slot": slot},
+        ) from exc
+    expected = compute_screening_packet_sha256(packet)
+    if packet.batch_sha256 != expected:
+        raise ScreeningBlockedError(
+            f"Stored screening packet '{batch_id}-{slot}' failed SHA-256 integrity verification "
+            "(modified after preparation).",
+            code="PACKET_TAMPERED",
+            details={"batch_id": batch_id, "slot": slot},
+        )
+    if packet.batch_id != batch_id or packet.slot != slot:
+        raise ScreeningBlockedError(
+            "Screening packet identity does not match its file name.",
+            code="PACKET_IDENTITY_MISMATCH",
+            details={"batch_id": batch_id, "slot": slot},
+        )
+    return packet, expected
+
+
+def record_screening(
+    ws: Workspace,
+    payload: ScreeningVotePayload | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate an isolated slot commit, enforce independence locks, and append votes."""
+    vote_payload = (
+        payload
+        if isinstance(payload, ScreeningVotePayload)
+        else ScreeningVotePayload.model_validate(payload)
+    )
+    packet, expected_sha = _load_verified_packet(ws, vote_payload.batch_id, vote_payload.slot)
+
+    config = ws.load_config()
+    if packet.workspace_id != config.workspace_id:
+        raise ScreeningBlockedError(
+            f"Packet workspace_id '{packet.workspace_id}' does not match active workspace.",
+            code="WORKSPACE_MISMATCH",
+        )
+    if vote_payload.batch_sha256 != expected_sha:
+        raise ScreeningBlockedError(
+            f"Screening payload batch_sha256 mismatch for '{vote_payload.batch_id}': packet may "
+            "be stale, tampered, or prompt-injected.",
+            code="BATCH_SHA256_MISMATCH",
+            details={
+                "batch_id": vote_payload.batch_id,
+                "expected_sha256": expected_sha,
+                "received_sha256": vote_payload.batch_sha256,
+            },
+        )
+
+    rubric = load_rubric(ws)
+    if rubric is None:
+        raise ScreeningError(
+            "No screening rubric found (sources/screening_rubric.json).",
+            code="SCREENING_RUBRIC_MISSING",
+        )
+    if compute_rubric_sha256(rubric) != packet.rubric_sha256:
+        raise ScreeningBlockedError(
+            "The active screening rubric changed after this packet was prepared.",
+            code="RUBRIC_CHANGED_SINCE_PREPARE",
+            details={"batch_id": packet.batch_id},
+        )
+
+    records = load_screening_records(ws)
+    other_slot = "b" if packet.slot == "a" else "a"
+    for rec in records:
+        if rec.record_type != "vote":
+            continue
+        if rec.batch_id == packet.batch_id and rec.slot == packet.slot:
+            raise ScreeningBlockedError(
+                f"Slot '{packet.slot}' already committed batch '{packet.batch_id}'.",
+                code="SLOT_ALREADY_COMMITTED",
+                details={"batch_id": packet.batch_id, "slot": packet.slot},
+            )
+        if (
+            rec.batch_id == packet.batch_id
+            and rec.slot == other_slot
+            and rec.actor_id == vote_payload.screener_id
+        ):
+            raise ScreeningBlockedError(
+                f"Screener '{vote_payload.screener_id}' already committed slot '{other_slot}' "
+                f"for batch '{packet.batch_id}'; dual screening requires two independent "
+                "screeners.",
+                code="SCREENER_SLOT_COLLISION",
+                details={"batch_id": packet.batch_id, "screener_id": vote_payload.screener_id},
+            )
+
+    states = screening_states(records)
+    expected_ids = [item.source_id for item in packet.items]
+    expected_set = set(expected_ids)
+    for sid in expected_ids:
+        st = states.get((packet.stage, sid))
+        if st is None:
+            continue
+        if packet.slot in st.votes:
+            raise ScreeningBlockedError(
+                f"Slot '{packet.slot}' already voted on '{sid}' at stage '{packet.stage}'.",
+                code="SLOT_ALREADY_COMMITTED",
+                details={"source_id": sid, "slot": packet.slot},
+            )
+        other = st.votes.get(other_slot)
+        if other is not None and other.actor_id == vote_payload.screener_id:
+            raise ScreeningBlockedError(
+                f"Screener '{vote_payload.screener_id}' already screened '{sid}' in slot "
+                f"'{other_slot}'; the same screener cannot occupy both slots.",
+                code="SCREENER_SLOT_COLLISION",
+                details={"source_id": sid, "screener_id": vote_payload.screener_id},
+            )
+
+    votes_by_id: dict[str, Any] = {}
+    for vote in vote_payload.votes:
+        if vote.source_id in votes_by_id:
+            raise ScreeningBlockedError(
+                f"Duplicate vote for '{vote.source_id}' in screening payload.",
+                code="DUPLICATE_VOTE",
+            )
+        if vote.source_id not in expected_set:
+            raise ScreeningBlockedError(
+                f"Unexpected source_id '{vote.source_id}' not present in batch "
+                f"'{packet.batch_id}'.",
+                code="UNEXPECTED_VOTE",
+            )
+        if vote.exclusion_reason is not None and (
+            vote.exclusion_reason not in rubric.allowed_exclusion_reasons
+        ):
+            raise ScreeningError(
+                f"Exclusion reason '{vote.exclusion_reason}' is not allowed by rubric "
+                f"'{rubric.rubric_id}'.",
+                code="EXCLUSION_REASON_NOT_ALLOWED",
+                details={"source_id": vote.source_id},
+            )
+        votes_by_id[vote.source_id] = vote
+    missing = sorted(expected_set - set(votes_by_id))
+    if missing:
+        raise ScreeningBlockedError(
+            f"Incomplete screening batch '{packet.batch_id}': missing vote(s) for {missing}.",
+            code="INCOMPLETE_SCREENING_BATCH",
+            details={"missing_source_ids": missing},
+        )
+
+    now = utc_now_iso()
+    new_records: list[ScreeningRecord] = []
+    for sid in expected_ids:
+        vote = votes_by_id[sid]
+        new_records.append(
+            ScreeningRecord(
+                record_id=_record_id("vote"),
+                record_type="vote",
+                stage=packet.stage,
+                source_id=sid,
+                batch_id=packet.batch_id,
+                batch_sha256=expected_sha,
+                slot=packet.slot,
+                actor_id=vote_payload.screener_id,
+                actor_kind=vote_payload.screener_kind,
+                model_id=vote_payload.model_id,
+                decision=vote.decision,
+                exclusion_reason=vote.exclusion_reason,
+                confidence=vote.confidence,
+                rationale=redact_secrets(vote.rationale)[:1000] if vote.rationale else None,
+                recorded_at=now,
+            )
+        )
+    ledger = screening_ledger_path(ws)
+    for rec in new_records:
+        append_jsonl(ledger, rec)
+
+    post_states = screening_states([*records, *new_records])
+    decision_counts: Counter[str] = Counter(v.decision for v in votes_by_id.values())
+    status_counts: Counter[str] = Counter()
+    lifecycle_decisions: dict[str, str] = {}
+    for sid in expected_ids:
+        st = post_states[(packet.stage, sid)]
+        status_counts[st.status] += 1
+        if st.final_decision is not None:
+            lifecycle_decisions[sid] = st.final_decision
+    updated, skipped = _sync_catalog_lifecycle(ws, lifecycle_decisions)
+
+    is_llm = vote_payload.screener_kind == "llm_model"
+    prov = record_event(
+        ws,
+        activity_type="screening_review",
+        tool_name="ri screen record",
+        agent_kind="llm_model" if is_llm else "human",
+        agent_id=f"screener-slot-{packet.slot}",
+        host_platform=vote_payload.host_platform or "cli_local",
+        model_id=vote_payload.model_id if is_llm else None,
+        used_entity_ids=list(expected_ids),
+        generated_entity_ids=[r.record_id for r in new_records],
+        input_sha256=expected_sha,
+        output_sha256=_canonical_sha256([r.model_dump(mode="json") for r in new_records]),
+        llm_involved=is_llm,
+        disclosure_category="literature_search_assist" if is_llm else "none",
+        human_verified=not is_llm,
+        summary_note=redact_secrets(
+            f"Recorded {packet.stage} slot {packet.slot} votes for {packet.batch_id}: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(decision_counts.items()))
+        )[:500],
+    )
+    return {
+        "ok": True,
+        "exit_code": ExitCode.OK,
+        "batch_id": packet.batch_id,
+        "batch_sha256": expected_sha,
+        "stage": packet.stage,
+        "slot": packet.slot,
+        "screener_kind": vote_payload.screener_kind,
+        "votes_recorded": len(new_records),
+        "decision_counts": dict(sorted(decision_counts.items())),
+        "status_counts": dict(sorted(status_counts.items())),
+        "conflicts_pending": status_counts.get(STATUS_CONFLICT_PENDING, 0),
+        "catalog_updated": updated,
+        "warnings": skipped,
+        "provenance_event_id": prov.prov_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# resolve (mandatory human tie-break)
+# ---------------------------------------------------------------------------
+
+
+def resolve_screening(
+    ws: Workspace,
+    payload: ScreeningResolvePayload | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Record human tie-breaks; AI-only or single-slot tie-breaks fail closed (exit 4)."""
+    if isinstance(payload, Mapping):
+        raw_items = payload.get("resolutions")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if isinstance(item, Mapping) and item.get("resolver_kind", "human") != "human":
+                    raise ScreeningBlockedError(
+                        "Tie-break resolutions must be made by a human resolver "
+                        f"(got resolver_kind={item.get('resolver_kind')!r}); AI-only "
+                        "tie-breaks are forbidden by RAISE 2025 / PRISMA-trAIce 2025.",
+                        code="TIE_BREAK_NOT_HUMAN",
+                        details={"source_id": item.get("source_id")},
+                    )
+        resolve_payload = ScreeningResolvePayload.model_validate(payload)
+    else:
+        resolve_payload = payload
+
+    rubric = load_rubric(ws)
+    records = load_screening_records(ws)
+    states = screening_states(records)
+    seen: set[tuple[str, str]] = set()
+    warnings: list[dict[str, Any]] = []
+    kinds: Counter[str] = Counter()
+    for res in resolve_payload.resolutions:
+        key = (res.stage, res.source_id)
+        if key in seen:
+            raise ScreeningBlockedError(
+                f"Duplicate tie-break for '{res.source_id}' at stage '{res.stage}'.",
+                code="DUPLICATE_RESOLUTION",
+            )
+        seen.add(key)
+        st = states.get(key)
+        if st is None or len(st.votes) < 2:
+            raise ScreeningBlockedError(
+                f"Cannot resolve '{res.source_id}' at stage '{res.stage}': both independent "
+                "slots must commit before a tie-break (single-slot screening fails closed).",
+                code="SINGLE_SLOT_TIE_BREAK",
+                details={"source_id": res.source_id, "stage": res.stage},
+            )
+        if st.resolution is not None:
+            raise ScreeningBlockedError(
+                f"'{res.source_id}' at stage '{res.stage}' was already resolved.",
+                code="ALREADY_RESOLVED",
+                details={"source_id": res.source_id, "stage": res.stage},
+            )
+        if (
+            rubric is not None
+            and res.exclusion_reason is not None
+            and res.exclusion_reason not in rubric.allowed_exclusion_reasons
+        ):
+            raise ScreeningError(
+                f"Exclusion reason '{res.exclusion_reason}' is not allowed by the rubric.",
+                code="EXCLUSION_REASON_NOT_ALLOWED",
+                details={"source_id": res.source_id},
+            )
+        voters = {v.actor_id for v in st.votes.values()}
+        if res.resolver_id in voters:
+            warnings.append(
+                {
+                    "code": "RESOLVER_WAS_SCREENER",
+                    "message": (
+                        f"Resolver '{res.resolver_id}' also screened '{res.source_id}'; an "
+                        "independent third reviewer is recommended."
+                    ),
+                    "source_id": res.source_id,
+                }
+            )
+        kinds["verification_sample" if st.was_agreed_before_resolution else "conflict"] += 1
+
+    now = utc_now_iso()
+    new_records = [
+        ScreeningRecord(
+            record_id=_record_id("res"),
+            record_type="resolution",
+            stage=res.stage,
+            source_id=res.source_id,
+            actor_id=res.resolver_id,
+            actor_kind="human",
+            decision=res.final_decision,
+            exclusion_reason=res.exclusion_reason,
+            rationale=redact_secrets(res.rationale)[:1000],
+            recorded_at=now,
+        )
+        for res in resolve_payload.resolutions
+    ]
+    ledger = screening_ledger_path(ws)
+    for rec in new_records:
+        append_jsonl(ledger, rec)
+
+    decisions = {res.source_id: res.final_decision for res in resolve_payload.resolutions}
+    updated, skipped = _sync_catalog_lifecycle(ws, decisions)
+    warnings.extend(skipped)
+    prov = record_event(
+        ws,
+        activity_type="screening_review",
+        tool_name="ri screen resolve",
+        agent_kind="human",
+        agent_id="screening-tie-breaker",
+        used_entity_ids=sorted({res.source_id for res in resolve_payload.resolutions}),
+        generated_entity_ids=[r.record_id for r in new_records],
+        output_sha256=_canonical_sha256([r.model_dump(mode="json") for r in new_records]),
+        llm_involved=False,
+        disclosure_category="none",
+        human_verified=True,
+        summary_note=(
+            f"Recorded {len(new_records)} human tie-break(s): "
+            + ", ".join(f"{k}={v}" for k, v in sorted(kinds.items()))
+        )[:500],
+    )
+    return {
+        "ok": True,
+        "exit_code": ExitCode.OK,
+        "resolved": len(new_records),
+        "resolution_kinds": dict(sorted(kinds.items())),
+        "final_decisions": dict(sorted(Counter(decisions.values()).items())),
+        "catalog_updated": updated,
+        "warnings": warnings,
+        "provenance_event_id": prov.prov_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# stats
+# ---------------------------------------------------------------------------
+
+
+def _binary(decision: str) -> str:
+    # Conservative screening convention: 'uncertain' counts as include (advances).
+    return "exclude" if decision == "exclude" else "include"
+
+
+def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any]:
+    """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1 + SE/CI) per stage."""
+    from research_intel.export.stats_agreement import gwet_ac1, pabak
+
+    if stage is not None and stage not in SCREENING_STAGES:
+        raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
+    rubric = load_rubric(ws)
+    sample_rate = rubric.human_verification_sample_rate if rubric is not None else 0.05
+    states = screening_states(load_screening_records(ws))
+    stages = [stage] if stage else list(SCREENING_STAGES)
+
+    out_stages: dict[str, Any] = {}
+    warnings: list[dict[str, Any]] = []
+    for stg in stages:
+        stage_states = [st for (s, _sid), st in sorted(states.items()) if s == stg]
+        paired = [st for st in stage_states if len(st.votes) == 2]
+        status_counts: Counter[str] = Counter(st.status for st in stage_states)
+        agreement: dict[str, Any] | None = None
+        if paired:
+            ratings_a = [_binary(st.votes["a"].decision) for st in paired]
+            ratings_b = [_binary(st.votes["b"].decision) for st in paired]
+            pab = pabak(ratings_a=ratings_a, ratings_b=ratings_b, categories=_AGREEMENT_CATEGORIES)
+            ac1 = gwet_ac1(
+                ratings_a=ratings_a, ratings_b=ratings_b, categories=_AGREEMENT_CATEGORIES
+            )
+            agreement = {
+                "n_pairs": len(paired),
+                "table": pab["table"],
+                "categories": list(_AGREEMENT_CATEGORIES),
+                "observed_agreement": pab["observed_agreement"],
+                "cohen_kappa": pab["cohen_kappa"],
+                "pabak": pab["pabak"],
+                "prevalence_index": pab["prevalence_index"],
+                "bias_index": pab["bias_index"],
+                "gwet_ac1": ac1["ac1"],
+                "gwet_ac1_se": ac1["se"],
+                "gwet_ac1_ci95": [ac1["ci_low"], ac1["ci_high"]],
+            }
+            for w in ac1["warnings"]:
+                warnings.append({**w, "stage": stg})
+
+        decided = [st for st in stage_states if st.final_decision is not None]
+        included = sum(1 for st in decided if st.final_decision == "include")
+        agreed_excl = status_counts.get(STATUS_AGREED_EXCLUDE, 0)
+        verified_excl = sum(
+            1
+            for st in stage_states
+            if st.resolution is not None
+            and st.was_agreed_before_resolution
+            and st.votes["a"].decision == "exclude"
+        )
+        required = math.ceil(sample_rate * (agreed_excl + verified_excl))
+        conflicts = status_counts.get(STATUS_CONFLICT_PENDING, 0)
+        if conflicts:
+            warnings.append(
+                {
+                    "code": "UNRESOLVED_SCREENING_CONFLICTS",
+                    "message": (
+                        f"{conflicts} unresolved {stg} conflict(s) require a human tie-break "
+                        "('ri screen resolve')."
+                        + (" Full-text conflicts block CG5." if stg == "full_text" else "")
+                    ),
+                    "stage": stg,
+                    "count": conflicts,
+                }
+            )
+        if verified_excl < required:
+            warnings.append(
+                {
+                    "code": "HUMAN_VERIFICATION_SAMPLE_PENDING",
+                    "message": (
+                        f"{stg}: {verified_excl}/{required} human verification(s) of agreed "
+                        f"exclusions recorded (sample rate {sample_rate:.0%})."
+                    ),
+                    "stage": stg,
+                }
+            )
+        out_stages[stg] = {
+            "sources_with_votes": len(stage_states),
+            "status_counts": dict(sorted(status_counts.items())),
+            "pending_second_slot": status_counts.get(STATUS_PENDING_SECOND_SLOT, 0),
+            "conflicts_pending": conflicts,
+            "final_included": included,
+            "final_excluded": len(decided) - included,
+            "inclusion_rate": (included / len(decided)) if decided else None,
+            "human_verification": {
+                "sample_rate": sample_rate,
+                "agreed_excludes": agreed_excl + verified_excl,
+                "required": required,
+                "verified": verified_excl,
+            },
+            "agreement": agreement,
+        }
+
+    blocking = out_stages.get("full_text", {}).get("conflicts_pending", 0)
+    return {
+        "stages": out_stages,
+        "warnings": warnings,
+        "full_text_conflicts_pending": blocking,
+        "rubric_id": rubric.rubric_id if rubric is not None else None,
+    }
+
+
+__all__ = [
+    "STATUS_AGREED_EXCLUDE",
+    "STATUS_AGREED_INCLUDE",
+    "STATUS_CONFLICT_PENDING",
+    "STATUS_PENDING_SECOND_SLOT",
+    "STATUS_RESOLVED_EXCLUDE",
+    "STATUS_RESOLVED_INCLUDE",
+    "ScreeningBlockedError",
+    "ScreeningError",
+    "SourceScreeningState",
+    "compute_rubric_sha256",
+    "compute_screening_packet_sha256",
+    "init_rubric",
+    "load_rubric",
+    "load_screening_records",
+    "load_search_log",
+    "make_screening_batch_id",
+    "prepare_screening",
+    "record_screening",
+    "resolve_screening",
+    "screening_ledger_path",
+    "screening_packets_dir",
+    "screening_rubric_path",
+    "screening_states",
+    "screening_stats",
+    "search_log_path",
+    "summarize_screening",
+    "title_abstract_advanced_ids",
+]

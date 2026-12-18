@@ -65,11 +65,38 @@ def _format_author_initials(author: CslAuthor) -> str:
     return family or given
 
 
+_BIB_ESCAPE_MAP: dict[str, str] = {
+    "\\": r"{\textbackslash}",
+    "{": r"{\textbraceleft}",
+    "}": r"{\textbraceright}",
+    "&": r"\&",
+    "%": r"\%",
+    "#": r"\#",
+    "$": r"\$",
+    "_": r"\_",
+    "^": r"{\textasciicircum}",
+    "~": r"{\textasciitilde}",
+}
+_VERBATIM_BIB_FIELDS: frozenset[str] = frozenset({"doi", "url"})
+
+
+def _bib_escape(value: str) -> str:
+    """Escape BibTeX/TeX specials in single pass so braces stay strictly balanced (BUG-14)."""
+    cleaned = re.sub(r"[\r\n]+", " ", value)
+    return "".join(_BIB_ESCAPE_MAP.get(ch, ch) for ch in cleaned)
+
+
+def _bib_verbatim(value: str) -> str:
+    """Keep verbatim URI/DOI characters (&, %, _, #) intact while neutralizing newlines/braces."""
+    cleaned = re.sub(r"[\r\n]+", "", value.strip())
+    return cleaned.replace("{", "%7B").replace("}", "%7D")
+
+
 def _format_author_bibtex(author: CslAuthor) -> str:
     if author.literal:
-        return "{" + author.literal.strip() + "}"
-    family = (author.family or "").strip()
-    given = (author.given or "").strip()
+        return "{" + _bib_escape(author.literal.strip()) + "}"
+    family = _bib_escape((author.family or "").strip())
+    given = _bib_escape((author.given or "").strip())
     if family and given:
         return f"{family}, {given}"
     return family or given
@@ -264,10 +291,6 @@ def format_entry_apa(rec: SourceRecord, *, locale: Locale = "tr") -> str:
     return " ".join(p for p in parts if p)
 
 
-def _bib_escape(value: str) -> str:
-    return value.replace("&", r"\&").replace("%", r"\%")
-
-
 def to_bibtex_entry(rec: SourceRecord) -> str:
     """Convert a ``SourceRecord`` to a deterministic BibTeX entry string."""
     kind = _CSL_TO_BIBTEX_TYPE.get(rec.csl.type, "misc")
@@ -291,21 +314,33 @@ def to_bibtex_entry(rec: SourceRecord) -> str:
     pages = (rec.csl.page or "").replace("–", "--").replace("-", "--").strip()
     pages = re.sub(r"-{3,}", "--", pages)
 
-    fields: dict[str, str | None] = {
+    preformatted_fields: dict[str, str | None] = {
         "author": authors or None,
-        "title": "{" + rec.csl.title.strip() + "}",
+        "title": "{" + _bib_escape(rec.csl.title.strip()) + "}",
         "year": extract_year(rec) or None,
-        venue_field: (rec.csl.container_title or "").strip() or None,
-        "volume": str(rec.csl.volume).strip() if rec.csl.volume is not None else None,
-        "number": str(rec.csl.issue).strip() if rec.csl.issue is not None else None,
-        "pages": pages or None,
-        "doi": doi,
-        "isbn": (rec.csl.ISBN or rec.identifiers.isbn or "").strip() or None,
-        "url": (rec.csl.URL or "").strip() or None,
-        "note": f"Tier: {rec.evidence_tier.value}; Status: {rec.verification.status.value}",
+        venue_field: (
+            _bib_escape(rec.csl.container_title.strip())
+            if rec.csl.container_title and rec.csl.container_title.strip()
+            else None
+        ),
+        "volume": (
+            _bib_escape(str(rec.csl.volume).strip()) if rec.csl.volume is not None else None
+        ),
+        "number": (
+            _bib_escape(str(rec.csl.issue).strip()) if rec.csl.issue is not None else None
+        ),
+        "pages": _bib_escape(pages) if pages else None,
+        "doi": _bib_verbatim(doi) if doi else None,
+        "isbn": (
+            _bib_escape((rec.csl.ISBN or rec.identifiers.isbn or "").strip()) or None
+        ),
+        "url": _bib_verbatim(rec.csl.URL) if (rec.csl.URL and rec.csl.URL.strip()) else None,
+        "note": _bib_escape(
+            f"Tier: {rec.evidence_tier.value}; Status: {rec.verification.status.value}"
+        ),
     }
     body = ",\n".join(
-        f"  {k} = {{{_bib_escape(v)}}}" for k, v in fields.items() if v
+        f"  {k} = {{{v}}}" for k, v in preformatted_fields.items() if v
     )
     return f"@{kind}{{{rec.citekey},\n{body}\n}}\n"
 
@@ -440,6 +475,18 @@ def _tr_word_pattern(word: str) -> str:
     return "".join(pieces)
 
 
+def _tr_capitalize(text: str) -> str:
+    """Turkish-aware capitalization ('i' -> 'İ', 'ı' -> 'I') preventing İ->I->ı corruption."""
+    if not text:
+        return text
+    first = text[0]
+    if first == "i":
+        return "İ" + text[1:]
+    if first == "ı":
+        return "I" + text[1:]
+    return first.upper() + text[1:]
+
+
 def _prepare_citation_text(
     text: str,
     institution_aliases: dict[str, list[str]] | dict[str, str] | None,
@@ -466,7 +513,7 @@ def _prepare_citation_text(
             + r"(?:['’][a-zçğıöşü]+)?(?=\s*\((?:(?:18|19|20)\d{2}[a-z]?|t\.y\.|n\.d\.)\))",
             re.IGNORECASE,
         )
-        token = canon[:1].upper() + canon[1:]
+        token = _tr_capitalize(canon)
         out = pattern.sub(token, out)
     return out
 

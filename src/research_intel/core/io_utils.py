@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,69 @@ from typing import Any
 import yaml
 from pydantic import BaseModel
 
+MAX_YAML_BYTES: int = 2 * 1024 * 1024  # 2 MiB safety bound for YAML inputs
+_MAX_YAML_ALIAS_EXPANSIONS: int = 1000
+_RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    """SafeLoader subclass that bounds YAML alias dereferences against alias-bomb DoS."""
+
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._alias_count = 0
+
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            self._alias_count += 1
+            if self._alias_count > _MAX_YAML_ALIAS_EXPANSIONS:
+                raise ValueError(
+                    f"YAML input exceeds maximum alias expansions ({_MAX_YAML_ALIAS_EXPANSIONS})."
+                )
+        return super().compose_node(parent, index)
+
+
+def safe_load_yaml(text: str, *, max_bytes: int = MAX_YAML_BYTES) -> Any:
+    """Parse YAML safely with bounded input size (2 MiB default) and alias expansion limit."""
+    encoded_len = len(text.encode("utf-8"))
+    if encoded_len > max_bytes:
+        raise ValueError(
+            "YAML structured input exceeds maximum allowed size "
+            f"({encoded_len} > {max_bytes} bytes)."
+        )
+    return yaml.load(text, Loader=_BoundedSafeLoader)
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return int(winerror) in _RETRYABLE_WINERRORS
+    return isinstance(exc, PermissionError) and os.name == "nt"
+
+
+def atomic_replace(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    max_attempts: int = 5,
+    base_delay_sec: float = 0.02,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows WinError 5/32 locks."""
+    attempts = max(1, int(max_attempts))
+    delay = max(0.0, float(base_delay_sec))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if attempt + 1 >= attempts or not _is_retryable_replace_error(exc):
+                raise
+            time.sleep(delay * (2**attempt))
+
 
 def configure_utf8_stdio() -> None:
-    """Configure stdout/stderr to UTF-8 safely (Windows PowerShell 5.1 compatible)."""
-    for stream in (sys.stdout, sys.stderr):
+    """Configure stdin/stdout/stderr to UTF-8 safely (Windows PowerShell 5.1 compatible)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             try:
@@ -53,7 +113,7 @@ def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> P
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(normalized)
-        os.replace(tmp_path, target)
+        atomic_replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -157,6 +217,10 @@ def load_structured_input(
         if not p.is_file():
             raise FileNotFoundError(f"Input file not found: {p}")
         is_yaml_file = p.suffix.lower() in {".yml", ".yaml"}
+        if is_yaml_file and allow_yaml and p.stat().st_size > MAX_YAML_BYTES:
+            raise ValueError(
+                f"YAML structured input file exceeds maximum allowed size ({MAX_YAML_BYTES} bytes)."
+            )
         raw_text = read_text_utf8(p)
 
     stripped = raw_text.strip()
@@ -164,14 +228,14 @@ def load_structured_input(
         raise ValueError("Structured input is empty.")
 
     if is_yaml_file and allow_yaml:
-        return yaml.safe_load(stripped)
+        return safe_load_yaml(stripped)
 
     try:
         return json.loads(stripped)
     except json.JSONDecodeError as exc:
         if allow_yaml:
             try:
-                parsed = yaml.safe_load(stripped)
+                parsed = safe_load_yaml(stripped)
                 if isinstance(parsed, (dict, list)):
                     return parsed
             except yaml.YAMLError:

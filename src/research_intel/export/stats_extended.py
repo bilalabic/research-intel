@@ -23,6 +23,14 @@ PowerAlternative = Literal["two-sided", "one-sided"]
 MannWhitneyMethod = Literal["auto", "exact", "asymptotic"]
 
 _MAX_POWER_SEARCH_N = 10_000_000
+_SCALE_GUARD_THRESHOLD = 1e140
+
+
+def _finite_or_none(value: float | None) -> float | None:
+    if value is None:
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
 
 
 def _to_1d_finite(values: Sequence[float], *, name: str, min_len: int = 1) -> np.ndarray:
@@ -45,8 +53,8 @@ def t_test_two_sample(
     alternative: AlternativeTwoSample = "two-sided",
 ) -> dict[str, Any]:
     """Two-sample independent t-test (Welch default or Student) with Cohen's d, Hedges' g, CI."""
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("Require 0 < confidence < 1.")
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("Require finite 0 < confidence < 1.")
     if alternative not in {"two-sided", "less", "greater"}:
         raise ValueError(
             f"Unsupported alternative {alternative!r}; expected 'two-sided', 'less', or 'greater'."
@@ -57,85 +65,120 @@ def t_test_two_sample(
 
     n1 = int(x.size)
     n2 = int(y.size)
-    mean_a = float(np.mean(x))
-    mean_b = float(np.mean(y))
-    sd_a = float(np.std(x, ddof=1))
-    sd_b = float(np.std(y, ddof=1))
-    var_a = sd_a * sd_a
-    var_b = sd_b * sd_b
-    mean_diff = mean_a - mean_b
+
+    # Scale-invariant guard preventing float64 overflow on extreme magnitudes (e.g. ~1e155)
+    max_abs = float(max(np.max(np.abs(x)), np.max(np.abs(y))))
+    scale = max_abs if max_abs > _SCALE_GUARD_THRESHOLD else 1.0
+    xs = x / scale if scale != 1.0 else x
+    ys = y / scale if scale != 1.0 else y
+
+    mean_a_s = float(np.mean(xs))
+    mean_b_s = float(np.mean(ys))
+    sd_a_s = float(np.std(xs, ddof=1))
+    sd_b_s = float(np.std(ys, ddof=1))
+    var_a_s = sd_a_s * sd_a_s
+    var_b_s = sd_b_s * sd_b_s
+    mean_diff_s = mean_a_s - mean_b_s
 
     df_pooled = float(n1 + n2 - 2)
-    pooled_var = ((n1 - 1) * var_a + (n2 - 1) * var_b) / df_pooled
-    pooled_sd = math.sqrt(max(0.0, pooled_var))
+    pooled_var_s = ((n1 - 1) * var_a_s + (n2 - 1) * var_b_s) / df_pooled
+    pooled_sd_s = math.sqrt(max(0.0, pooled_var_s))
 
     if equal_var:
         df = df_pooled
-        se_diff = math.sqrt(max(0.0, pooled_var * (1.0 / n1 + 1.0 / n2)))
+        se_diff_s = math.sqrt(max(0.0, pooled_var_s * (1.0 / n1 + 1.0 / n2)))
     else:
-        se2 = var_a / n1 + var_b / n2
-        se_diff = math.sqrt(max(0.0, se2))
-        if se2 > 0.0:
-            denom = ((var_a / n1) ** 2) / (n1 - 1) + ((var_b / n2) ** 2) / (n2 - 1)
-            df = float((se2 * se2) / denom) if denom > 0.0 else df_pooled
+        se2_s = var_a_s / n1 + var_b_s / n2
+        se_diff_s = math.sqrt(max(0.0, se2_s))
+        if se2_s > 0.0:
+            denom = ((var_a_s / n1) ** 2) / (n1 - 1) + ((var_b_s / n2) ** 2) / (n2 - 1)
+            df = float((se2_s * se2_s) / denom) if denom > 0.0 else df_pooled
         else:
             df = df_pooled
 
-    if se_diff == 0.0 and mean_diff == 0.0:
+    note: str | None = None
+    t_stat: float | None
+    if se_diff_s == 0.0 and mean_diff_s == 0.0:
         t_stat = 0.0
         p_val = 1.0
+    elif se_diff_s == 0.0:
+        # Both samples are constant with distinct means -> finite RFC-8259 safe representation
+        t_stat = None
+        if alternative == "two-sided":
+            p_val = 0.0
+        elif alternative == "greater":
+            p_val = 0.0 if mean_diff_s > 0.0 else 1.0
+        else:
+            p_val = 0.0 if mean_diff_s < 0.0 else 1.0
+        note = (
+            "Zero within-group variance with distinct group means; "
+            "t-statistic and standardized effect size are undefined."
+        )
     else:
-        res = stats.ttest_ind(x, y, equal_var=equal_var, alternative=alternative)
-        t_stat = float(res.statistic)
+        res = stats.ttest_ind(xs, ys, equal_var=equal_var, alternative=alternative)
+        t_stat = _finite_or_none(float(res.statistic))
         p_val = float(res.pvalue)
+        if not math.isfinite(p_val):
+            p_val = 1.0 if mean_diff_s == 0.0 else 0.0
         res_df = getattr(res, "df", None)
         if res_df is not None and math.isfinite(float(res_df)):
             df = float(res_df)
 
     alpha = 1.0 - confidence
+    ci_low: float | None
+    ci_high: float | None
     if alternative == "two-sided":
         t_crit = float(stats.t.ppf(1.0 - alpha / 2.0, df))
-        ci_low = float(mean_diff - t_crit * se_diff)
-        ci_high = float(mean_diff + t_crit * se_diff)
+        ci_low = _finite_or_none((mean_diff_s - t_crit * se_diff_s) * scale)
+        ci_high = _finite_or_none((mean_diff_s + t_crit * se_diff_s) * scale)
     elif alternative == "greater":
         t_crit = float(stats.t.ppf(1.0 - alpha, df))
-        ci_low = float(mean_diff - t_crit * se_diff)
-        ci_high = float("inf")
+        ci_low = _finite_or_none((mean_diff_s - t_crit * se_diff_s) * scale)
+        ci_high = None
     else:
         t_crit = float(stats.t.ppf(1.0 - alpha, df))
-        ci_low = float("-inf")
-        ci_high = float(mean_diff + t_crit * se_diff)
+        ci_low = None
+        ci_high = _finite_or_none((mean_diff_s + t_crit * se_diff_s) * scale)
 
-    if pooled_sd == 0.0:
-        cohens_d = 0.0 if mean_diff == 0.0 else math.copysign(float("inf"), mean_diff)
+    cohens_d: float | None
+    hedges_g: float | None
+    if pooled_sd_s == 0.0:
+        if mean_diff_s == 0.0:
+            cohens_d = 0.0
+            hedges_g = 0.0
+        else:
+            cohens_d = None
+            hedges_g = None
     else:
-        cohens_d = mean_diff / pooled_sd
+        cohens_d = _finite_or_none(mean_diff_s / pooled_sd_s)
+        # Hedges (1981) small-sample bias correction factor J
+        correction_j = 1.0 - 3.0 / (4.0 * df_pooled - 1.0)
+        hedges_g = _finite_or_none(cohens_d * correction_j) if cohens_d is not None else None
 
-    # Hedges (1981) small-sample bias correction factor J
-    correction_j = 1.0 - 3.0 / (4.0 * df_pooled - 1.0)
-    hedges_g = cohens_d * correction_j
-
-    return {
+    out: dict[str, Any] = {
         "method": "student_t" if equal_var else "welch_t",
         "equal_var": bool(equal_var),
         "alternative": alternative,
         "n_a": n1,
         "n_b": n2,
-        "mean_a": mean_a,
-        "mean_b": mean_b,
-        "sd_a": sd_a,
-        "sd_b": sd_b,
-        "mean_diff": mean_diff,
-        "se_diff": se_diff,
+        "mean_a": float(mean_a_s * scale),
+        "mean_b": float(mean_b_s * scale),
+        "sd_a": float(sd_a_s * scale),
+        "sd_b": float(sd_b_s * scale),
+        "mean_diff": _finite_or_none(mean_diff_s * scale),
+        "se_diff": _finite_or_none(se_diff_s * scale),
         "statistic": t_stat,
-        "df": df,
-        "p": p_val,
+        "df": float(df),
+        "p": float(p_val),
         "confidence": float(confidence),
         "ci_low": ci_low,
         "ci_high": ci_high,
-        "cohens_d": float(cohens_d),
-        "hedges_g": float(hedges_g),
+        "cohens_d": cohens_d,
+        "hedges_g": hedges_g,
     }
+    if note is not None:
+        out["note"] = note
+    return out
 
 
 def mann_whitney_u(
@@ -161,7 +204,8 @@ def mann_whitney_u(
     n2 = int(y.size)
 
     combined = np.concatenate((x, y))
-    has_ties = bool(np.unique(combined).size < combined.size)
+    unique_count = int(np.unique(combined).size)
+    has_ties = bool(unique_count < combined.size)
 
     if method == "exact" and has_ties:
         # SciPy falls back to asymptotic or raises when exact cannot handle ties; use asymptotic
@@ -171,14 +215,25 @@ def mann_whitney_u(
     else:
         resolved_method = method
 
-    res = stats.mannwhitneyu(x, y, alternative=alternative, method=resolved_method)
-    u1 = float(res.statistic)
     n_prod = float(n1 * n2)
-    u2 = n_prod - u1
-    # Signed rank-biserial correlation r = (U1 - U2) / (n1 * n2) = 2*U1/(n1*n2) - 1
-    rank_biserial_r = (2.0 * u1 / n_prod) - 1.0
+    note: str | None = None
+    if unique_count <= 1:
+        u1 = 0.5 * n_prod
+        u2 = 0.5 * n_prod
+        p_val = 1.0
+        rank_biserial_r = 0.0
+        note = "All observations across both groups are identical; U is centered and p=1.0."
+    else:
+        res = stats.mannwhitneyu(x, y, alternative=alternative, method=resolved_method)
+        u1 = float(res.statistic)
+        u2 = n_prod - u1
+        p_val = float(res.pvalue)
+        if not math.isfinite(p_val):
+            p_val = 1.0
+        # Signed rank-biserial correlation r = (U1 - U2) / (n1 * n2) = 2*U1/(n1*n2) - 1
+        rank_biserial_r = (2.0 * u1 / n_prod) - 1.0
 
-    return {
+    out: dict[str, Any] = {
         "method": "mann_whitney_u",
         "pvalue_method": resolved_method,
         "alternative": alternative,
@@ -189,9 +244,12 @@ def mann_whitney_u(
         "median_b": float(np.median(y)),
         "u_statistic": u1,
         "u_complement": u2,
-        "p": float(res.pvalue),
+        "p": p_val,
         "rank_biserial_r": float(rank_biserial_r),
     }
+    if note is not None:
+        out["note"] = note
+    return out
 
 
 def anova_oneway(*groups: Sequence[float]) -> dict[str, Any]:
@@ -208,58 +266,79 @@ def anova_oneway(*groups: Sequence[float]) -> dict[str, Any]:
             f"Total observations ({n_total}) must exceed number of groups ({k}) for ANOVA."
         )
 
-    means = [float(np.mean(g)) for g in arrays]
-    sds = [float(np.std(g, ddof=1)) if g.size > 1 else 0.0 for g in arrays]
-    grand_mean = float(np.mean(np.concatenate(arrays)))
+    max_abs = float(max(np.max(np.abs(g)) for g in arrays))
+    scale = max_abs if max_abs > _SCALE_GUARD_THRESHOLD else 1.0
+    scaled = [g / scale if scale != 1.0 else g for g in arrays]
 
-    ss_between = float(
-        sum(n_i * ((m_i - grand_mean) ** 2) for n_i, m_i in zip(ns, means, strict=True))
+    means_s = [float(np.mean(g)) for g in scaled]
+    sds_s = [float(np.std(g, ddof=1)) if g.size > 1 else 0.0 for g in scaled]
+    grand_mean_s = float(np.mean(np.concatenate(scaled)))
+
+    ss_between_s = float(
+        sum(n_i * ((m_i - grand_mean_s) ** 2) for n_i, m_i in zip(ns, means_s, strict=True))
     )
-    ss_within = float(
-        sum(float(np.sum((g - m_i) ** 2)) for g, m_i in zip(arrays, means, strict=True))
+    ss_within_s = float(
+        sum(float(np.sum((g - m_i) ** 2)) for g, m_i in zip(scaled, means_s, strict=True))
     )
-    ss_total = ss_between + ss_within
+    ss_total_s = ss_between_s + ss_within_s
 
     df_between = k - 1
     df_within = n_total - k
-    ms_between = ss_between / df_between
-    ms_within = ss_within / df_within
+    ms_between_s = ss_between_s / df_between
+    ms_within_s = ss_within_s / df_within
 
-    if ss_total == 0.0:
+    note: str | None = None
+    f_stat: float | None
+    if ss_total_s == 0.0:
         f_stat = 0.0
         p_val = 1.0
         eta_sq = 0.0
         omega_sq_raw = 0.0
         omega_sq = 0.0
+    elif ss_within_s == 0.0:
+        f_stat = None
+        p_val = 0.0
+        eta_sq = 1.0
+        omega_sq_raw = 1.0
+        omega_sq = 1.0
+        note = "Zero within-group variance with distinct group means; F-statistic is undefined."
     else:
-        res = stats.f_oneway(*arrays)
-        f_stat = float(res.statistic)
+        res = stats.f_oneway(*scaled)
+        f_stat = _finite_or_none(float(res.statistic))
         p_val = float(res.pvalue)
-        eta_sq = ss_between / ss_total
-        denom = ss_total + ms_within
-        omega_sq_raw = (ss_between - df_between * ms_within) / denom if denom > 0.0 else 0.0
+        if not math.isfinite(p_val):
+            p_val = 1.0 if ss_between_s == 0.0 else 0.0
+        eta_sq = ss_between_s / ss_total_s
+        denom = ss_total_s + ms_within_s
+        omega_sq_raw = (ss_between_s - df_between * ms_within_s) / denom if denom > 0.0 else 0.0
         omega_sq = max(0.0, omega_sq_raw)
 
-    return {
+    scale_sq = (scale * scale) if scale == 1.0 else (
+        float("inf") if scale > 1e153 else scale * scale
+    )
+    out: dict[str, Any] = {
         "method": "anova_oneway",
         "k_groups": k,
         "n_total": n_total,
         "group_sizes": ns,
-        "group_means": means,
-        "group_sds": sds,
+        "group_means": [float(m * scale) for m in means_s],
+        "group_sds": [float(s * scale) for s in sds_s],
         "df_between": df_between,
         "df_within": df_within,
-        "ss_between": ss_between,
-        "ss_within": ss_within,
-        "ss_total": ss_total,
-        "ms_between": ms_between,
-        "ms_within": ms_within,
+        "ss_between": _finite_or_none(ss_between_s * scale_sq),
+        "ss_within": _finite_or_none(ss_within_s * scale_sq),
+        "ss_total": _finite_or_none(ss_total_s * scale_sq),
+        "ms_between": _finite_or_none(ms_between_s * scale_sq),
+        "ms_within": _finite_or_none(ms_within_s * scale_sq),
         "f_statistic": f_stat,
-        "p": p_val,
+        "p": float(p_val),
         "eta_squared": float(eta_sq),
         "omega_squared": float(omega_sq),
         "omega_squared_raw": float(omega_sq_raw),
     }
+    if note is not None:
+        out["note"] = note
+    return out
 
 
 def kruskal_wallis(*groups: Sequence[float]) -> dict[str, Any]:
@@ -274,9 +353,20 @@ def kruskal_wallis(*groups: Sequence[float]) -> dict[str, Any]:
     if n_total < 3:
         raise ValueError("kruskal_wallis requires at least 3 total observations.")
 
-    res = stats.kruskal(*arrays)
-    h_stat = float(res.statistic)
-    p_val = float(res.pvalue)
+    combined = np.concatenate(arrays)
+    note: str | None = None
+    if int(np.unique(combined).size) <= 1:
+        h_stat = 0.0
+        p_val = 1.0
+        note = "All observations across groups are identical; H=0.0 and p=1.0."
+    else:
+        res = stats.kruskal(*arrays)
+        h_stat = float(res.statistic)
+        p_val = float(res.pvalue)
+        if not math.isfinite(h_stat):
+            h_stat = 0.0
+        if not math.isfinite(p_val):
+            p_val = 1.0
 
     # Tomczak & Tomczak (2014) Eq. 5: E^2_R = H / ((N^2 - 1) / (N + 1)) = H / (N - 1)
     epsilon_sq = float(min(1.0, max(0.0, h_stat / (n_total - 1))))
@@ -284,7 +374,7 @@ def kruskal_wallis(*groups: Sequence[float]) -> dict[str, Any]:
         float(min(1.0, max(0.0, (h_stat - k + 1.0) / (n_total - k)))) if n_total > k else 0.0
     )
 
-    return {
+    out: dict[str, Any] = {
         "method": "kruskal_wallis",
         "k_groups": k,
         "n_total": n_total,
@@ -296,6 +386,9 @@ def kruskal_wallis(*groups: Sequence[float]) -> dict[str, Any]:
         "epsilon_squared": epsilon_sq,
         "eta_squared_h": eta_sq_h,
     }
+    if note is not None:
+        out["note"] = note
+    return out
 
 
 def cronbach_alpha(
@@ -307,8 +400,8 @@ def cronbach_alpha(
 
     ``matrix`` has shape ``(n_respondents, k_items)``.
     """
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("Require 0 < confidence < 1.")
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("Require finite 0 < confidence < 1.")
 
     arr = np.asarray(matrix, dtype=float)
     if arr.ndim != 2:
@@ -321,14 +414,18 @@ def cronbach_alpha(
     if not np.all(np.isfinite(arr)):
         raise ValueError("cronbach_alpha matrix must contain only finite numeric values.")
 
-    item_vars = np.var(arr, axis=0, ddof=1)
-    sum_item_vars = float(np.sum(item_vars))
-    total_scores = np.sum(arr, axis=1)
-    total_var = float(np.var(total_scores, ddof=1))
-    if total_var <= 0.0:
+    max_abs = float(np.max(np.abs(arr)))
+    scale = max_abs if max_abs > _SCALE_GUARD_THRESHOLD else 1.0
+    arr_s = arr / scale if scale != 1.0 else arr
+
+    item_vars_s = np.var(arr_s, axis=0, ddof=1)
+    sum_item_vars_s = float(np.sum(item_vars_s))
+    total_scores_s = np.sum(arr_s, axis=1)
+    total_var_s = float(np.var(total_scores_s, ddof=1))
+    if not math.isfinite(total_var_s) or total_var_s <= 0.0:
         raise ValueError("Total score variance is zero; Cronbach's alpha is undefined.")
 
-    alpha_val = float((k / (k - 1.0)) * (1.0 - sum_item_vars / total_var))
+    alpha_val = float((k / (k - 1.0)) * (1.0 - sum_item_vars_s / total_var_s))
 
     # Feldt (1965) F-distribution confidence interval for Cronbach's alpha
     tail = (1.0 - confidence) / 2.0
@@ -339,6 +436,9 @@ def cronbach_alpha(
     ci_low = float(1.0 - (1.0 - alpha_val) * f_upper)
     ci_high = float(1.0 - (1.0 - alpha_val) * f_lower)
 
+    scale_sq = (scale * scale) if scale == 1.0 else (
+        float("inf") if scale > 1e153 else scale * scale
+    )
     return {
         "method": "cronbach_alpha",
         "n": n,
@@ -347,9 +447,9 @@ def cronbach_alpha(
         "confidence": float(confidence),
         "ci_low": ci_low,
         "ci_high": ci_high,
-        "sum_item_variances": sum_item_vars,
-        "total_variance": total_var,
-        "item_variances": [float(v) for v in item_vars],
+        "sum_item_variances": _finite_or_none(sum_item_vars_s * scale_sq),
+        "total_variance": _finite_or_none(total_var_s * scale_sq),
+        "item_variances": [_finite_or_none(float(v) * scale_sq) for v in item_vars_s],
     }
 
 

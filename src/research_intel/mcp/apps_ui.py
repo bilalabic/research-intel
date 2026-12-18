@@ -1469,9 +1469,24 @@ _CLIENT_JS = """
     });
   }
 
-  // Optional MCP Apps host theme/CSS-variable synchronization (strict allowlist).
+  // Optional MCP Apps host theme/CSS-variable synchronization (strict parent + allowlist).
+  var ALLOWED_HOST_CSS_VARS = {
+    "--color-background-primary": true,
+    "--color-background-secondary": true,
+    "--color-background-tertiary": true,
+    "--color-text-primary": true,
+    "--color-text-secondary": true,
+    "--color-border-primary": true,
+    "--color-ring-primary": true,
+    "--font-sans": true
+  };
+  var UNSAFE_CSS_VALUE_RE = /url\\s*\\(|expression\\s*\\(|@import|[;{}<>]/i;
+
   window.addEventListener("message", function (event) {
-    var msg = event && event.data;
+    if (!event || event.source !== window.parent) {
+      return;
+    }
+    var msg = event.data;
     if (!msg || typeof msg !== "object") {
       return;
     }
@@ -1486,7 +1501,13 @@ _CLIENT_JS = """
         for (var i = 0; i < keys.length; i += 1) {
           var key = keys[i];
           var val = vars[key];
-          if (/^--[a-z0-9-]+$/.test(key) && typeof val === "string" && val.length < 120) {
+          if (
+            Object.prototype.hasOwnProperty.call(ALLOWED_HOST_CSS_VARS, key) &&
+            typeof val === "string" &&
+            val.length > 0 &&
+            val.length < 120 &&
+            !UNSAFE_CSS_VALUE_RE.test(val)
+          ) {
             document.documentElement.style.setProperty(key, val);
           }
         }
@@ -1497,9 +1518,21 @@ _CLIENT_JS = """
 """
 
 
-def render_evidence_explorer_html(workspace_root: Path | str) -> str:
+def render_evidence_explorer_html(
+    workspace_root: Path | str,
+    *,
+    allowed_workspace_root: Path | str | None = None,
+) -> str:
     """Render a self-contained offline HTML5 MCP App Evidence Explorer for ``workspace_root``."""
-    ws = Workspace.open(workspace_root)
+    if allowed_workspace_root is not None:
+        from research_intel.mcp.tools import open_confined_workspace
+
+        ws = open_confined_workspace(
+            workspace_root,
+            allowed_workspace_root=allowed_workspace_root,
+        )
+    else:
+        ws = Workspace.open(workspace_root)
     config = ws.load_config()
     state = _load_state_safe(ws, config.workspace_id)
     catalog = _load_catalog_safe(ws)
@@ -1565,8 +1598,9 @@ def render_evidence_explorer_html(workspace_root: Path | str) -> str:
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta http-equiv="Content-Security-Policy" '
-        'content="default-src \'none\'; style-src \'unsafe-inline\'; '
-        'script-src \'unsafe-inline\'; img-src data:; font-src data:;">\n'
+        "content=\"default-src 'none'; style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; img-src data:; font-src data:; "
+        "base-uri 'none'; form-action 'none'; object-src 'none';\">\n"
         f"<title>Research Intelligence Evidence Explorer — {_esc(config.title)}</title>\n"
         f"<style>{_CSS_STYLES}</style>\n"
         "</head>\n"

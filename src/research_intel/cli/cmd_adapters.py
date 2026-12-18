@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from research_intel.adapters.roles import RoleCompilationError
 from research_intel.adapters.sync import (
     find_engine_root,
     install_skills_global,
@@ -21,7 +22,7 @@ from research_intel.schemas.common import CliMessage, ExitCode
 
 def _resolve_target_root(explicit_workspace: str | None) -> Path:
     if explicit_workspace is not None:
-        return Path(explicit_workspace).resolve()
+        return Path(explicit_workspace)
     cwd = Path.cwd().resolve()
     if (cwd / ".agents" / "skills").is_dir() or (cwd / "packs").is_dir():
         return cwd
@@ -39,6 +40,8 @@ def handle_install_skills(args: argparse.Namespace) -> int:
     use_local = bool(getattr(args, "local", False))
     pack_ids: list[str] | None = getattr(args, "packs", None)
     check_only = bool(getattr(args, "check", False))
+    include_roles = bool(getattr(args, "include_roles", False))
+    dry_run = bool(getattr(args, "dry_run", False))
 
     if use_local:
         target = _resolve_target_root(getattr(args, "workspace", None))
@@ -48,6 +51,16 @@ def handle_install_skills(args: argparse.Namespace) -> int:
                 local=True,
                 check=check_only,
                 pack_ids=pack_ids,
+                include_roles=include_roles,
+                dry_run=dry_run,
+            )
+        except RoleCompilationError as exc:
+            return emit_result(
+                "ri install-skills",
+                ok=False,
+                exit_code=exc.exit_code,
+                as_json=as_json,
+                errors=[CliMessage(code=exc.code, message=str(exc), details=exc.details)],
             )
         except (FileNotFoundError, ValueError) as exc:
             return emit_result(
@@ -76,6 +89,16 @@ def handle_install_skills(args: argparse.Namespace) -> int:
             home_dir=home_dir,
             pack_ids=pack_ids,
             check=check_only,
+            include_roles=include_roles,
+            dry_run=dry_run,
+        )
+    except RoleCompilationError as exc:
+        return emit_result(
+            "ri install-skills",
+            ok=False,
+            exit_code=exc.exit_code,
+            as_json=as_json,
+            errors=[CliMessage(code=exc.code, message=str(exc), details=exc.details)],
         )
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(
@@ -140,7 +163,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "install-skills",
         parents=[GLOBAL_PARENT_PARSER],
         help=(
-            "Install 12 flat portable skills physically into ~/.agents/skills/ and "
+            "Install 16 flat portable skills physically into ~/.agents/skills/ and "
             "~/.claude/skills/ (--global default) or workspace (--local) with zero symlinks."
         ),
     )
@@ -172,6 +195,23 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Explicit domain pack IDs whose skills to install (defaults to all available packs).",
     )
     p_install.add_argument(
+        "--include-roles",
+        "--with-roles",
+        dest="include_roles",
+        action="store_true",
+        default=False,
+        help=(
+            "Also compile and install all 4 3-host subagent roles (.claude/agents, "
+            ".agents/agents, .codex/agents) into the target root."
+        ),
+    )
+    p_install.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview planned skill and role installations/updates without writing files.",
+    )
+    p_install.add_argument(
         "--check",
         action="store_true",
         default=False,
@@ -184,7 +224,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help=(
             "Materialize pack skills into .agents/skills/, mirror physically to .claude/skills/, "
-            "and verify portability gates CI-G1..CI-G8."
+            "and verify portability and grammar gates CI-G1..CI-G9."
         ),
     )
     p_sync.add_argument(
@@ -197,7 +237,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--check",
         action="store_true",
         default=False,
-        help="Run CI-G1..CI-G8 verification without modifying any files (fail-closed).",
+        help="Run CI-G1..CI-G9 verification without modifying any files (fail-closed).",
     )
     p_sync.add_argument(
         "--packs",

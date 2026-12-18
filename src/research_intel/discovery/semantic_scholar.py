@@ -36,6 +36,8 @@ from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
     DEFAULT_USER_AGENT,
+    MAX_RESPONSE_BYTES,
+    MAX_RETRY_AFTER_SEC,
     AcademicHttpClient,
     FetchResult,
     ProviderRecord,
@@ -120,7 +122,7 @@ class S2Pacer:
         min_interval_sec: float = S2_MIN_INTERVAL_SEC,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if min_interval_sec < S2_MIN_INTERVAL_SEC:
             raise ValueError(
@@ -145,7 +147,7 @@ class S2Pacer:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_sec - elapsed
             if remaining > 0:
-                self._sleep_fn(remaining)
+                (self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 self.total_slept_sec += slept
                 now = self._clock()
@@ -521,7 +523,11 @@ def _execute_s2_request(
     wire_url = canonical_cache_url(str(httpx.URL(url, params=safe_params)))
 
     user_agent = http.user_agent if http is not None else DEFAULT_USER_AGENT
-    sleep_fn = http.sleep_fn if http is not None else pacer._sleep_fn
+    raw_sleep_fn = http.sleep_fn if http is not None else pacer._sleep_fn
+
+    def _bounded_sleep(delay: float) -> None:
+        (raw_sleep_fn or time.sleep)(min(max(0.0, float(delay)), MAX_RETRY_AFTER_SEC))
+
     req_headers: dict[str, str] = {
         "User-Agent": user_agent,
         "Accept": "application/json",
@@ -544,7 +550,7 @@ def _execute_s2_request(
     else:
         client = httpx.Client(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": user_agent},
         )
         own_client = True
@@ -554,10 +560,40 @@ def _execute_s2_request(
         for attempt in range(max(1, max_retries)):
             with pacer.request_slot():
                 try:
+                    stream_kwargs: dict[str, Any] = {
+                        "headers": req_headers,
+                        "follow_redirects": False,
+                    }
                     if method.upper() == "POST":
-                        resp = client.post(wire_url, headers=req_headers, json=json_body)
-                    else:
-                        resp = client.get(wire_url, headers=req_headers)
+                        stream_kwargs["json"] = json_body
+                    with client.stream(method.upper(), wire_url, **stream_kwargs) as resp:
+                        status = resp.status_code
+                        resp_headers = resp.headers
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        for chunk in resp.iter_bytes():
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_RESPONSE_BYTES:
+                                raise ValueError(
+                                    f"Semantic Scholar response exceeded max size "
+                                    f"({MAX_RESPONSE_BYTES} bytes)."
+                                )
+                            chunks.append(chunk)
+                        raw_body = b"".join(chunks)
+                except ValueError as exc:
+                    safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                    _warn_stderr(
+                        f"Semantic Scholar {method} {wire_url} -> {safe_err}",
+                        extra_secrets=extra_secrets,
+                        emit=emit_stderr_warnings,
+                    )
+                    return FetchResult(
+                        status_code=None,
+                        payload=None,
+                        transient_error=True,
+                        error_message=safe_err,
+                        url=wire_url,
+                    )
                 except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                     safe_err = redact_secrets(
                         f"{type(exc).__name__}: {exc}",
@@ -571,7 +607,7 @@ def _execute_s2_request(
                         url=wire_url,
                     )
                     if attempt < max_retries - 1:
-                        sleep_fn(backoff_base * (2**attempt))
+                        _bounded_sleep(backoff_base * (2**attempt))
                         continue
                     _warn_stderr(
                         f"Semantic Scholar {method} {wire_url} -> {safe_err}",
@@ -580,7 +616,21 @@ def _execute_s2_request(
                     )
                     return last_result
 
-            status = resp.status_code
+            if 300 <= status < 400:
+                msg = redact_secrets(
+                    f"HTTP {status} redirect blocked for {wire_url} (x-api-key SSRF protection).",
+                    extra_secrets=extra_secrets,
+                )
+                _warn_stderr(msg, extra_secrets=extra_secrets, emit=emit_stderr_warnings)
+                return FetchResult(
+                    status_code=status,
+                    payload=None,
+                    not_found=False,
+                    transient_error=False,
+                    error_message=msg,
+                    url=wire_url,
+                )
+
             if status in (404, 410):
                 return FetchResult(
                     status_code=status,
@@ -591,10 +641,15 @@ def _execute_s2_request(
                     url=wire_url,
                 )
 
+            resp_text = raw_body.decode("utf-8", errors="replace")
             if status == 429 or 500 <= status < 600:
-                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-                delay = retry_after if retry_after is not None else backoff_base * (2**attempt)
-                body_snippet = redact_secrets((resp.text or "")[:160], extra_secrets=extra_secrets)
+                retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
+                delay = (
+                    retry_after
+                    if retry_after is not None
+                    else min(backoff_base * (2**attempt), MAX_RETRY_AFTER_SEC)
+                )
+                body_snippet = redact_secrets(resp_text[:160], extra_secrets=extra_secrets)
                 msg = redact_secrets(
                     f"HTTP {status} (transient) for {wire_url}: {body_snippet}".strip(": "),
                     extra_secrets=extra_secrets,
@@ -607,13 +662,13 @@ def _execute_s2_request(
                     url=wire_url,
                 )
                 if attempt < max_retries - 1:
-                    sleep_fn(delay)
+                    _bounded_sleep(delay)
                     continue
                 _warn_stderr(msg, extra_secrets=extra_secrets, emit=emit_stderr_warnings)
                 return last_result
 
             if status < 200 or status >= 300:
-                body_snippet = redact_secrets((resp.text or "")[:200], extra_secrets=extra_secrets)
+                body_snippet = redact_secrets(resp_text[:200], extra_secrets=extra_secrets)
                 msg = redact_secrets(
                     f"HTTP {status} for {wire_url}: {body_snippet}".strip(": "),
                     extra_secrets=extra_secrets,
@@ -629,7 +684,7 @@ def _execute_s2_request(
                 )
 
             try:
-                payload = resp.json()
+                payload = json.loads(resp_text)
             except (json.JSONDecodeError, ValueError) as exc:
                 safe_err = redact_secrets(
                     f"Invalid JSON from Semantic Scholar: {exc}",
@@ -708,7 +763,7 @@ def fetch_papers_batch(
         )
     )
     active_pacer = pacer or S2Pacer(
-        sleep_fn=http.sleep_fn if http is not None else time.sleep,
+        sleep_fn=http.sleep_fn if http is not None else None,
     )
 
     existing_citekeys: set[str] = set()
@@ -826,6 +881,13 @@ def fetch_papers_batch(
                 message=f"{len(errors)} batch chunk(s) failed while {chunks_succeeded} succeeded.",
             )
         )
+        for chunk_err in errors:
+            warnings.append(
+                CliMessage(
+                    code="S2_PARTIAL_CHUNK_ERROR",
+                    message=chunk_err.message,
+                )
+            )
 
     saved_count = 0
     if save and ws is not None and records:
@@ -882,6 +944,7 @@ def fetch_papers_batch(
             "chunk_size": effective_chunk_size,
             "min_interval_sec": active_pacer.min_interval_sec,
             "total_slept_sec": round(active_pacer.total_slept_sec, 4),
+            "partial_error_count": len(errors),
         },
         provenance_event_id=prov_id,
     )
@@ -923,7 +986,7 @@ def search_papers(
         )
     )
     active_pacer = pacer or S2Pacer(
-        sleep_fn=http.sleep_fn if http is not None else time.sleep,
+        sleep_fn=http.sleep_fn if http is not None else None,
     )
 
     params = {

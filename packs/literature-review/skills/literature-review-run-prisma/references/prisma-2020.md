@@ -16,22 +16,26 @@
 
 ## 2. Example `workspace.json` `pack_config.prisma` Payload
 
+Pass this exact structure to `ri config set --input <patch.json> --json` (outer `pack_config` key is required by `WorkspaceConfig` with `extra="forbid"`):
+
 ```json
 {
-  "prisma": {
-    "records_identified": 420,
-    "duplicates_removed": 110,
-    "records_screened": 310,
-    "records_excluded_title_abstract": 255,
-    "reports_sought": 55,
-    "reports_not_retrieved": 5,
-    "reports_assessed": 50,
-    "reports_excluded_fulltext": 32,
-    "studies_included": 18,
-    "exclusion_reasons": {
-      "wrong_population": 12,
-      "wrong_intervention": 11,
-      "insufficient_outcome_data": 9
+  "pack_config": {
+    "prisma": {
+      "records_identified": 420,
+      "duplicates_removed": 110,
+      "records_screened": 310,
+      "records_excluded_title_abstract": 255,
+      "reports_sought": 55,
+      "reports_not_retrieved": 5,
+      "reports_assessed": 50,
+      "reports_excluded_fulltext": 32,
+      "studies_included": 18,
+      "exclusion_reasons": {
+        "wrong_population": 12,
+        "wrong_intervention": 11,
+        "insufficient_outcome_data": 9
+      }
     }
   }
 }

@@ -42,6 +42,13 @@ HybridMode = Literal["fts5_only", "hybrid_rrf", "fts5_fallback"]
 SemanticBackendKind = Literal["sqlite_vec_vec0", "sqlite_vec_blob_compat"]
 
 _VALID_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
+SQLITE_BUSY_TIMEOUT_MS = 5000
+
+
+def _connect_sqlite(db_path: Any) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
+    return conn
 
 
 class OptionalSemanticDependencyError(ImportError):
@@ -329,13 +336,30 @@ def deserialize_float32(blob: bytes) -> np.ndarray:
     return np.frombuffer(blob, dtype="<f4")
 
 
-def cosine_similarity(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
-    """Compute cosine similarity in ``[-1.0, 1.0]`` safely (returns 0.0 for zero vectors)."""
-    norm_a = float(np.linalg.norm(vec_a))
-    norm_b = float(np.linalg.norm(vec_b))
-    if norm_a == 0.0 or norm_b == 0.0:
+def cosine_similarity(
+    vec_a: np.ndarray | Sequence[float],
+    vec_b: np.ndarray | Sequence[float],
+) -> float:
+    """Compute cosine similarity in ``[-1.0, 1.0]`` safely (returns 0.0 for zero/non-finite)."""
+    arr_a = np.asarray(vec_a, dtype=np.float64)
+    arr_b = np.asarray(vec_b, dtype=np.float64)
+    if arr_a.size == 0 or arr_a.shape != arr_b.shape:
         return 0.0
-    sim = float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
+    if not (np.all(np.isfinite(arr_a)) and np.all(np.isfinite(arr_b))):
+        return 0.0
+    norm_a = float(np.linalg.norm(arr_a))
+    norm_b = float(np.linalg.norm(arr_b))
+    if not (math.isfinite(norm_a) and math.isfinite(norm_b)) or norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    denom = norm_a * norm_b
+    if not math.isfinite(denom) or denom == 0.0:
+        return 0.0
+    dot_val = float(np.dot(arr_a, arr_b))
+    if not math.isfinite(dot_val):
+        return 0.0
+    sim = dot_val / denom
+    if not math.isfinite(sim):
+        return 0.0
     return max(-1.0, min(1.0, sim))
 
 
@@ -505,17 +529,33 @@ def build_semantic_index(
         raise ValueError("embedder.dimensions must be > 0.")
 
     built_at = utc_now_iso()
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    with contextlib.closing(_connect_sqlite(db_path)) as conn:
         sqlite_vec_mod = _load_sqlite_vec(conn)
         docs = _load_index_documents_for_embedding(conn)
         texts = [d["embed_text"] for d in docs]
         vectors = embedder.embed(texts) if texts else []
 
-        conn.execute("DROP TABLE IF EXISTS docs_vec_meta;")
-        conn.execute("DROP TABLE IF EXISTS docs_vec;")
+        # Validate all vector dimensions & encode blobs BEFORE mutating existing DB tables
+        # so an error never wipes an existing semantic index (AUD-041).
+        if len(vectors) != len(docs):
+            raise ValueError(
+                f"Embedder returned {len(vectors)} vector(s) for {len(docs)} document(s)."
+            )
+        encoded_rows: list[tuple[int, dict[str, Any], bytes]] = []
+        for row_id, (doc, vec) in enumerate(zip(docs, vectors, strict=True), start=1):
+            if len(vec) != dims:
+                raise ValueError(
+                    f"Vector dimensionality mismatch: expected {dims}, got {len(vec)}."
+                )
+            if not all(math.isfinite(float(x)) for x in vec):
+                raise ValueError(
+                    f"Non-finite vector component detected for document {doc['record_id']!r}."
+                )
+            encoded_rows.append((row_id, doc, _encode_vector_blob(sqlite_vec_mod, vec)))
+
         conn.execute(
             """
-            CREATE TABLE docs_vec_meta (
+            CREATE TABLE IF NOT EXISTS docs_vec_meta (
                 vec_rowid INTEGER PRIMARY KEY,
                 kind TEXT NOT NULL,
                 record_id TEXT NOT NULL,
@@ -528,11 +568,14 @@ def build_semantic_index(
             );
             """
         )
-        conn.execute("CREATE INDEX idx_docs_vec_meta_kind ON docs_vec_meta(kind);")
-        conn.execute("CREATE INDEX idx_docs_vec_meta_tier ON docs_vec_meta(evidence_tier);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_vec_meta_kind ON docs_vec_meta(kind);")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_vec_meta_tier ON docs_vec_meta(evidence_tier);"
+        )
 
         backend: SemanticBackendKind = "sqlite_vec_vec0"
         has_vec0 = False
+        conn.execute("DROP TABLE IF EXISTS docs_vec;")
         try:
             conn.execute(
                 f"CREATE VIRTUAL TABLE docs_vec USING vec0("
@@ -543,12 +586,8 @@ def build_semantic_index(
             backend = "sqlite_vec_blob_compat"
 
         with conn:
-            for row_id, (doc, vec) in enumerate(zip(docs, vectors, strict=True), start=1):
-                if len(vec) != dims:
-                    raise ValueError(
-                        f"Vector dimensionality mismatch: expected {dims}, got {len(vec)}."
-                    )
-                blob = _encode_vector_blob(sqlite_vec_mod, vec)
+            conn.execute("DELETE FROM docs_vec_meta;")
+            for row_id, doc, blob in encoded_rows:
                 conn.execute(
                     """
                     INSERT INTO docs_vec_meta (
@@ -652,7 +691,7 @@ def query_vector_index(
         return []
     q_arr = np.asarray(q_vecs[0], dtype=np.float32)
 
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    with contextlib.closing(_connect_sqlite(db_path)) as conn:
         sqlite_vec_mod = _load_sqlite_vec(conn)
         has_meta = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs_vec_meta'"
@@ -866,7 +905,7 @@ def query_hybrid(
     db_path = index_db_path(ws)
     needs_build = True
     if db_path.is_file():
-        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        with contextlib.closing(_connect_sqlite(db_path)) as conn:
             needs_build = not _has_compatible_semantic_table(conn, embedder)
 
     if needs_build:

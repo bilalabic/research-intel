@@ -28,12 +28,17 @@ from research_intel.batch.spec import (
 )
 from research_intel.core.io_utils import (
     read_json,
+    read_jsonl,
     sha256_bytes,
     sha256_file,
     write_json,
     write_text_utf8,
 )
-from research_intel.core.provenance import export_ai_disclosure, record_event
+from research_intel.core.provenance import (
+    export_ai_disclosure,
+    generate_prov_id,
+    record_event,
+)
 from research_intel.core.security import redact_secrets, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.evals.mast_scanner import (
@@ -50,6 +55,36 @@ from research_intel.verify.service import verify_catalog
 
 _RUN_ID_RE = re.compile(RUN_ID_PATTERN)
 _EMAIL_SCRUB_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_PROTECTED_TOP_LEVEL_NAMES: frozenset[str] = frozenset(
+    {
+        "workspace.json",
+        "agents.md",
+        "claude.md",
+        ".gitignore",
+        ".gitattributes",
+        ".git",
+        ".research",
+        "state",
+        "knowledge",
+        "logs",
+        "data",
+        "analysis",
+    }
+)
+_VERIFICATION_GATE_STEP_KINDS: frozenset[str] = frozenset(
+    {"verify_catalog", "check_gates", "check_privacy", "mast_scan"}
+)
 
 
 class BatchRunnerError(Exception):
@@ -117,11 +152,134 @@ def batch_runs_dir(ws: Workspace) -> Path:
 
 
 def validate_run_id(run_id: str) -> str:
-    """Validate ``run_id`` strictly to prevent path traversal or invalid filenames."""
+    """Validate ``run_id`` strictly to prevent path traversal or reserved Windows filenames."""
     cleaned = str(run_id).strip()
     if not cleaned or ".." in cleaned or not _RUN_ID_RE.match(cleaned):
         raise InvalidRunIdError(f"Invalid batch run_id: {run_id!r}")
+    if cleaned.endswith((".", " ")):
+        raise InvalidRunIdError(f"Batch run_id must not end with a dot or space: {run_id!r}")
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise InvalidRunIdError(f"Batch run_id uses reserved Windows device name: {run_id!r}")
     return cleaned
+
+
+def _resolve_batch_output_path(
+    ws: Workspace,
+    out_raw: str | Path,
+    *,
+    allow_library_bib: bool = False,
+) -> Path:
+    """Resolve a batch export path strictly inside ``outputs/`` (or ``sources/library.bib``)."""
+    raw = str(out_raw).strip()
+    if not raw:
+        raise ValueError("Batch export output path must not be empty.")
+    if "\x00" in raw or raw.startswith(("\\\\", "//")):
+        raise ValueError(f"Unsafe or network batch export path rejected: {raw!r}")
+
+    # Resolve via ws.safe_path first so escaping paths report consistent 'escapes root' errors
+    candidate = ws.safe_path(raw)
+    ws_resolved = ws.root.resolve()
+
+    raw_obj = Path(raw)
+    if (
+        raw_obj.is_absolute()
+        or bool(raw_obj.anchor)
+        or _WINDOWS_DRIVE_PREFIX_RE.match(raw) is not None
+        or raw.startswith(("/", "\\"))
+    ):
+        raise ValueError(f"Batch export path must be relative inside outputs/: {raw!r}")
+
+    raw_segments = [seg for seg in raw.replace("\\", "/").split("/") if seg]
+    rel_parts = candidate.relative_to(ws_resolved).parts
+    if not rel_parts:
+        raise ValueError("Batch export path must not target the workspace root directory.")
+
+    for seg in (*raw_segments, *rel_parts):
+        if ":" in seg:
+            raise ValueError(f"NTFS alternate data stream path rejected: {raw!r}")
+        if seg.endswith((".", " ")) or seg != seg.rstrip(" ."):
+            raise ValueError(f"Trailing dot or whitespace in export path rejected: {raw!r}")
+        if seg.split(".", 1)[0].upper() in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise ValueError(f"Reserved Windows device name in export path rejected: {raw!r}")
+
+    if rel_parts[0].lower() in _PROTECTED_TOP_LEVEL_NAMES:
+        raise ValueError(
+            f"Batch export cannot overwrite protected workspace path under {rel_parts[0]!r}."
+        )
+
+    outputs_resolved = ws.outputs_dir.resolve()
+    in_outputs = candidate.is_relative_to(outputs_resolved) and candidate != outputs_resolved
+    is_allowed_bib = allow_library_bib and candidate == ws.library_bib_path.resolve()
+    if not (in_outputs or is_allowed_bib):
+        raise ValueError(
+            "Batch export path must reside strictly inside outputs/ "
+            "(or sources/library.bib for export_bib)."
+        )
+    return candidate
+
+
+def compute_workspace_fingerprint(ws: Workspace) -> str:
+    """Compute a deterministic SHA-256 fingerprint over canonical workspace data & outputs."""
+    canonical_files: dict[str, str | None] = {}
+    for label, path in (
+        ("workspace.json", ws.config_path),
+        ("sources/catalog.json", ws.catalog_path),
+        ("knowledge/evidence.jsonl", ws.evidence_path),
+        ("knowledge/claims.jsonl", ws.claims_path),
+    ):
+        if path.is_file() and not path.is_symlink():
+            canonical_files[label] = sha256_file(path)
+        else:
+            canonical_files[label] = None
+
+    outputs_hashes: dict[str, str] = {}
+    if ws.outputs_dir.is_dir():
+        for file_path in sorted(ws.outputs_dir.rglob("*")):
+            if file_path.is_symlink() or not file_path.is_file():
+                continue
+            rel = file_path.relative_to(ws.outputs_dir).as_posix()
+            outputs_hashes[rel] = sha256_file(file_path)
+
+    traces_hashes: dict[str, str] = {}
+    if ws.traces_dir.is_dir():
+        for trace_path in sorted(ws.traces_dir.glob("*.jsonl")):
+            if trace_path.is_symlink() or not trace_path.is_file():
+                continue
+            traces_hashes[trace_path.name] = sha256_file(trace_path)
+
+    payload = json.dumps(
+        {
+            "canonical": canonical_files,
+            "outputs": outputs_hashes,
+            "traces": traces_hashes,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return sha256_bytes(payload)
+
+
+def _is_checkpoint_provenance_valid(
+    ws: Workspace,
+    stored: BatchRunState,
+    cp_path: Path,
+) -> bool:
+    """Verify checkpoint file SHA-256 matches its recorded ``logs/provenance.jsonl`` entry."""
+    if cp_path.is_symlink() or not cp_path.is_file():
+        return False
+    if not stored.provenance_event_id or not ws.provenance_path.is_file():
+        return False
+    try:
+        actual_sha = sha256_file(cp_path)
+        events = read_jsonl(ws.provenance_path)
+    except (OSError, ValueError):
+        return False
+    for row in reversed(events):
+        if row.get("prov_id") == stored.provenance_event_id:
+            return row.get("output_sha256") == actual_sha
+    return False
 
 
 def generate_run_id() -> str:
@@ -147,6 +305,12 @@ def _save_checkpoint(ws: Workspace, state: BatchRunState) -> Path:
 def load_batch_run(ws: Workspace, run_id: str) -> BatchRunState:
     """Load and validate a persisted ``BatchRunState`` checkpoint by ``run_id``."""
     path = checkpoint_path_for(ws, run_id)
+    if path.is_symlink():
+        raise BatchRunnerError(
+            f"Symlink batch checkpoint is forbidden: {run_id!r}",
+            code="SYMLINK_CHECKPOINT_REJECTED",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
     if not path.is_file():
         raise BatchRunNotFoundError(
             f"Batch run checkpoint '{run_id}' not found at {path}."
@@ -162,7 +326,7 @@ def list_batch_runs(ws: Workspace) -> list[BatchRunState]:
 
     runs: list[BatchRunState] = []
     for path in sorted(runs_dir.glob("*.json")):
-        if path.name.startswith(".ri_tmp_"):
+        if path.name.startswith(".ri_tmp_") or path.is_symlink():
             continue
         try:
             runs.append(BatchRunState.model_validate(read_json(path)))
@@ -318,7 +482,7 @@ def _execute_step(
         text = export_ai_disclosure(ws, fmt=fmt)
         out_raw = params.get("out")
         out_path = (
-            ws.safe_path(out_raw)
+            _resolve_batch_output_path(ws, out_raw, allow_library_bib=False)
             if out_raw is not None
             else (ws.outputs_dir / f"ai-disclosure-{fmt}.md")
         )
@@ -337,7 +501,11 @@ def _execute_step(
         catalog = ws.load_catalog()
         content = export_bibtex(catalog, include_blocked=include_blocked)
         out_raw = params.get("out")
-        out_path = ws.safe_path(out_raw) if out_raw is not None else ws.library_bib_path
+        out_path = (
+            _resolve_batch_output_path(ws, out_raw, allow_library_bib=True)
+            if out_raw is not None
+            else ws.library_bib_path
+        )
         write_text_utf8(out_path, content, atomic=True)
         digest = sha256_file(out_path)
         entries_count = content.count("\n@") + (1 if content.lstrip().startswith("@") else 0)
@@ -387,11 +555,33 @@ def run_batch(
                 f"(checkpoint={stored.spec_sha256[:12]}..., current={spec_sha[:12]}...)."
             )
 
+        stored_cp_path = checkpoint_path_for(ws, stored.run_id)
+        current_fingerprint = compute_workspace_fingerprint(ws)
+        provenance_verified = _is_checkpoint_provenance_valid(ws, stored, stored_cp_path)
+        workspace_unchanged = (
+            stored.workspace_fingerprint_sha256 is not None
+            and stored.workspace_fingerprint_sha256 == current_fingerprint
+        )
+
         stored_by_id = {cp.step_id: cp for cp in stored.steps}
         merged_steps: list[StepCheckpoint] = []
         for step_spec in spec.steps:
             prev = stored_by_id.get(step_spec.step_id)
-            if prev is not None and prev.status == "passed":
+            step_consistent = (
+                prev is not None
+                and prev.status == "passed"
+                and prev.exit_code == int(ExitCode.OK)
+                and prev.error is None
+                and prev.kind == step_spec.kind
+                and prev.required == step_spec.required
+            )
+            is_gate_step = step_spec.kind in _VERIFICATION_GATE_STEP_KINDS
+            can_skip = (
+                step_consistent
+                and provenance_verified
+                and (workspace_unchanged if is_gate_step else True)
+            )
+            if can_skip and prev is not None:
                 merged_steps.append(prev.model_copy(deep=True))
             else:
                 merged_steps.append(
@@ -407,6 +597,7 @@ def run_batch(
             run_id=stored.run_id,
             batch_name=spec.batch_name,
             spec_sha256=spec_sha,
+            workspace_fingerprint_sha256=current_fingerprint,
             status="running",
             started_at=stored.started_at,
             finished_at=None,
@@ -416,7 +607,7 @@ def run_batch(
             resumed=True,
             resumed_step_ids=[],
             provenance_event_id=None,
-            checkpoint_path=str(checkpoint_path_for(ws, stored.run_id)),
+            checkpoint_path=str(stored_cp_path),
         )
     else:
         resolved_run_id = validate_run_id(run_id) if run_id is not None else generate_run_id()
@@ -424,6 +615,7 @@ def run_batch(
             run_id=resolved_run_id,
             batch_name=spec.batch_name,
             spec_sha256=spec_sha,
+            workspace_fingerprint_sha256=compute_workspace_fingerprint(ws),
             status="running",
             started_at=utc_now_iso(),
             finished_at=None,
@@ -504,6 +696,13 @@ def run_batch(
         state.status = "passed"
         state.exit_code = int(ExitCode.OK)
 
+    # Pre-generate prov_id and capture post-run workspace fingerprint BEFORE single atomic write
+    # so provenance output_sha256 matches the exact final checkpoint bytes on disk.
+    prov_id = generate_prov_id()
+    state.workspace_fingerprint_sha256 = compute_workspace_fingerprint(ws)
+    state.provenance_event_id = prov_id
+    state.checkpoint_path = str(checkpoint_path_for(ws, state.run_id))
+
     cp_path = _save_checkpoint(ws, state)
     checkpoint_sha = sha256_file(cp_path)
 
@@ -528,7 +727,7 @@ def run_batch(
         f"fail_fast={effective_fail_fast}, status={state.status}): "
         f"passed={passed_count}, failed={failed_count}, skipped={skipped_count}."
     )
-    prov_ev = record_event(
+    record_event(
         ws,
         activity_type="source_verify",
         tool_name="ri batch run",
@@ -542,10 +741,8 @@ def run_batch(
         disclosure_category="none",
         human_verified=False,
         summary_note=summary_note,
+        prov_id=prov_id,
     )
-    state.provenance_event_id = prov_ev.prov_id
-    state.checkpoint_path = str(cp_path)
-    _save_checkpoint(ws, state)
     return state
 
 
@@ -556,6 +753,7 @@ __all__ = [
     "InvalidRunIdError",
     "batch_runs_dir",
     "checkpoint_path_for",
+    "compute_workspace_fingerprint",
     "generate_run_id",
     "list_batch_runs",
     "load_batch_run",

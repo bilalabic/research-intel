@@ -261,7 +261,7 @@ Bütün çıktılar ekip tarafından okunmuş ve kaynaklarla karşılaştırılm
 SINIR (rules `references`): max_chars (2026: 32.000); doi_required (DOI'li
 kaynakta DOI zorunlu); all_cited (metinde atıf verilen her kaynak listede ve
 liste yalnız atıf verilenleri içerir). Biçim: TÜBİTAK "Bibliyografik Verilerin
-Düzenlenmesi". Liste `uv run python tools/bibkit.py list` ile üretilir.
+Düzenlenmesi". Liste `ri export citations --style tubitak --json` (veya `ri export bib`) ile üretilir.
 SIK HATA: atıf–kaynakça eşleşmemesi; DOI'siz künye.
 -->
 [[KAYNAKCA]]

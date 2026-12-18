@@ -52,6 +52,34 @@ TOOL_NAMES: tuple[str, ...] = (
 )
 
 _WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_PROTECTED_TOP_LEVEL_NAMES: frozenset[str] = frozenset(
+    {
+        "workspace.json",
+        "agents.md",
+        "claude.md",
+        ".gitignore",
+        ".gitattributes",
+        ".git",
+        ".research",
+        "state",
+        "knowledge",
+        "logs",
+        "data",
+        "analysis",
+    }
+)
+MAX_QUERY_LENGTH = 2000
 _VALID_QUERY_MODES: frozenset[str] = frozenset({"auto", "mem", "fts", "hybrid"})
 _VALID_QUERY_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
 _VALID_EXPORT_FORMATS: frozenset[str] = frozenset(
@@ -80,6 +108,35 @@ def _has_forbidden_raw_prefix(raw_path: str) -> bool:
     return False
 
 
+def _assert_safe_relative_segments(segments: Sequence[str], *, context: str) -> None:
+    """Reject Windows NTFS ADS colons, reserved device names, and trailing dots/spaces."""
+    for seg in segments:
+        if not seg or seg in {".", ".."}:
+            continue
+        if ":" in seg:
+            raise WorkspaceBoundaryError(
+                f"NTFS alternate data stream or ':' in {context} segment rejected."
+            )
+        if seg.endswith((".", " ")) or seg != seg.rstrip(" ."):
+            raise WorkspaceBoundaryError(
+                f"Trailing dot or whitespace in {context} segment rejected."
+            )
+        stem = seg.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise WorkspaceBoundaryError(
+                f"Reserved Windows device name in {context} segment rejected: {seg!r}"
+            )
+
+
+def _extract_raw_non_drive_segments(raw_path: str) -> list[str]:
+    normalized = raw_path.replace("\\", "/")
+    if re.match(r"^[A-Za-z]:/", normalized):
+        normalized = normalized[3:]
+    elif normalized.startswith("/"):
+        normalized = normalized.lstrip("/")
+    return [segment for segment in normalized.split("/") if segment]
+
+
 def validate_workspace_path(
     workspace_root: str | Path | None,
     *,
@@ -87,8 +144,9 @@ def validate_workspace_path(
 ) -> Path:
     """Resolve and strictly confine ``workspace_root`` inside ``allowed_workspace_root``.
 
-    Rejects null bytes, UNC paths, ``..`` traversal segments, absolute paths outside the
-    pinned root, and symlinks resolving outside ``allowed_workspace_root``.
+    Rejects null bytes, UNC paths, Windows drive-relative paths, NTFS ADS streams,
+    reserved Windows device names, trailing dot/space segments, ``..`` traversal
+    segments, absolute paths outside the pinned root, and escaping symlinks.
     """
     pinned: Path | None = (
         Path(allowed_workspace_root).resolve() if allowed_workspace_root is not None else None
@@ -103,19 +161,31 @@ def validate_workspace_path(
 
     raw = str(workspace_root).strip()
     if _has_forbidden_raw_prefix(raw):
-        raise WorkspaceBoundaryError(f"Unsafe or network workspace path rejected: {raw!r}")
+        raise WorkspaceBoundaryError("Unsafe or network workspace_root path rejected.")
+    if _WINDOWS_DRIVE_RELATIVE_RE.match(raw) is not None:
+        raise WorkspaceBoundaryError("Drive-relative Windows workspace_root path rejected.")
     if _contains_traversal_segment(raw):
-        raise WorkspaceBoundaryError(f"Path traversal ('..') in workspace_root rejected: {raw!r}")
+        raise WorkspaceBoundaryError("Path traversal ('..') in workspace_root rejected.")
+    _assert_safe_relative_segments(
+        _extract_raw_non_drive_segments(raw),
+        context="workspace_root",
+    )
 
     if pinned is not None:
         try:
             candidate = resolve_safe_path(pinned, raw)
         except ValueError as exc:
             raise WorkspaceBoundaryError(
-                f"Workspace path {raw!r} escapes pinned root {pinned}"
+                "Requested workspace_root escapes pinned allowed_workspace_root."
             ) from exc
         if not candidate.is_relative_to(pinned):
-            raise WorkspaceBoundaryError(f"Workspace path {raw!r} escapes pinned root {pinned}")
+            raise WorkspaceBoundaryError(
+                "Requested workspace_root escapes pinned allowed_workspace_root."
+            )
+        _assert_safe_relative_segments(
+            candidate.relative_to(pinned).parts,
+            context="workspace_root",
+        )
         return candidate
 
     candidate = Path(raw).resolve()
@@ -127,15 +197,22 @@ def resolve_confined_output_path(
     out_rel_path: str | Path,
     *,
     allowed_workspace_root: Path | None = None,
+    export_format: str | None = None,
 ) -> Path:
-    """Resolve a relative export path strictly inside ``workspace_root`` (and pinned root)."""
+    """Resolve a relative export path strictly inside ``outputs/`` (or ``sources/library.bib``).
+
+    Explicitly blocks canonical/governance files (``workspace.json``, ``state/``,
+    ``knowledge/``, ``logs/``, ``sources/catalog.json``, ``AGENTS.md``, ``CLAUDE.md``,
+    ``.gitignore``, ``.git/``, ``.research/``), traversal, symlinks escaping ``outputs/``,
+    NTFS ADS, Windows drive-relative paths, reserved device names, and trailing dots/spaces.
+    """
     raw = str(out_rel_path).strip()
     if not raw:
         raise WorkspaceBoundaryError("out_rel_path must not be empty.")
     if _has_forbidden_raw_prefix(raw):
-        raise WorkspaceBoundaryError(f"Unsafe or network out_rel_path rejected: {raw!r}")
+        raise WorkspaceBoundaryError("Unsafe or network out_rel_path rejected.")
     if _contains_traversal_segment(raw):
-        raise WorkspaceBoundaryError(f"Path traversal ('..') in out_rel_path rejected: {raw!r}")
+        raise WorkspaceBoundaryError("Path traversal ('..') in out_rel_path rejected.")
 
     rel_obj = Path(raw)
     if (
@@ -145,29 +222,54 @@ def resolve_confined_output_path(
         or raw.startswith(("/", "\\"))
     ):
         raise WorkspaceBoundaryError(
-            f"out_rel_path must be a relative path inside the workspace, got: {raw!r}"
+            "out_rel_path must be a relative path inside the workspace outputs/ directory."
         )
+
+    raw_segments = [seg for seg in raw.replace("\\", "/").split("/") if seg]
+    if not raw_segments:
+        raise WorkspaceBoundaryError("out_rel_path must target a file or subdirectory in outputs/.")
+    _assert_safe_relative_segments(raw_segments, context="out_rel_path")
 
     ws_resolved = workspace_root.resolve()
     try:
         candidate = resolve_safe_path(ws_resolved, raw)
     except ValueError as exc:
-        raise WorkspaceBoundaryError(
-            f"out_rel_path {raw!r} escapes workspace root {ws_resolved}"
-        ) from exc
+        raise WorkspaceBoundaryError("out_rel_path escapes workspace boundary.") from exc
 
     if not candidate.is_relative_to(ws_resolved):
-        raise WorkspaceBoundaryError(f"out_rel_path {raw!r} escapes workspace root {ws_resolved}")
+        raise WorkspaceBoundaryError("out_rel_path escapes workspace boundary.")
 
     if allowed_workspace_root is not None:
         pinned = allowed_workspace_root.resolve()
         if not candidate.is_relative_to(pinned):
-            raise WorkspaceBoundaryError(f"out_rel_path {raw!r} escapes pinned root {pinned}")
+            raise WorkspaceBoundaryError("out_rel_path escapes pinned allowed_workspace_root.")
+
+    rel_parts = candidate.relative_to(ws_resolved).parts
+    if not rel_parts:
+        raise WorkspaceBoundaryError("out_rel_path must not target the workspace root directory.")
+    _assert_safe_relative_segments(rel_parts, context="out_rel_path")
+
+    top_lower = rel_parts[0].lower()
+    if top_lower in _PROTECTED_TOP_LEVEL_NAMES:
+        raise WorkspaceBoundaryError(
+            f"Overwriting protected workspace path under {rel_parts[0]!r} is forbidden."
+        )
+
+    outputs_resolved = (ws_resolved / "outputs").resolve()
+    in_outputs = candidate.is_relative_to(outputs_resolved) and candidate != outputs_resolved
+    library_bib_resolved = (ws_resolved / "sources" / "library.bib").resolve()
+    is_allowed_bib = export_format == "bib" and candidate == library_bib_resolved
+
+    if not (in_outputs or is_allowed_bib):
+        raise WorkspaceBoundaryError(
+            "out_rel_path must reside strictly inside outputs/ "
+            "(or sources/library.bib when format='bib')."
+        )
 
     return candidate
 
 
-def _open_confined_workspace(
+def open_confined_workspace(
     workspace_root: str | Path | None,
     *,
     allowed_workspace_root: Path | str | None = None,
@@ -181,16 +283,19 @@ def _open_confined_workspace(
     else:
         found = Workspace.find_root(candidate)
         if found is None:
-            raise FileNotFoundError(f"No workspace.json found at or above {candidate}")
+            raise FileNotFoundError("No workspace.json found within allowed_workspace_root.")
         if pinned is not None and not found.resolve().is_relative_to(pinned):
             raise WorkspaceBoundaryError(
-                f"Resolved workspace {found} escapes pinned root {pinned}"
+                "Resolved workspace escapes pinned allowed_workspace_root."
             )
         ws = Workspace(found)
 
     if pinned is not None and not ws.root.resolve().is_relative_to(pinned):
-        raise WorkspaceBoundaryError(f"Workspace {ws.root} escapes pinned root {pinned}")
+        raise WorkspaceBoundaryError("Workspace escapes pinned allowed_workspace_root.")
     return ws
+
+
+_open_confined_workspace = open_confined_workspace
 
 
 def _workspace_meta(ws: Workspace) -> tuple[str | None, Locale | None, dict[str, str] | None]:
@@ -310,7 +415,23 @@ def discover_sources(
             ],
         )
 
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+    if len(query) > MAX_QUERY_LENGTH:
+        return CliEnvelope(
+            command=command,
+            ok=False,
+            exit_code=int(ExitCode.USAGE_ERROR),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="QUERY_TOO_LONG",
+                    message=f"query exceeds maximum length of {MAX_QUERY_LENGTH} characters.",
+                )
+            ],
+        )
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 100:
         return CliEnvelope(
             command=command,
             ok=False,
@@ -321,7 +442,7 @@ def discover_sources(
             errors=[
                 CliMessage(
                     code="INVALID_LIMIT",
-                    message=f"limit must be a positive integer, got {limit!r}.",
+                    message=f"limit must be an integer between 1 and 100, got {limit!r}.",
                 )
             ],
         )
@@ -527,6 +648,22 @@ def query_evidence(
             ],
         )
 
+    if len(query) > MAX_QUERY_LENGTH:
+        return CliEnvelope(
+            command=command,
+            ok=False,
+            exit_code=int(ExitCode.USAGE_ERROR),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="QUERY_TOO_LONG",
+                    message=f"query exceeds maximum length of {MAX_QUERY_LENGTH} characters.",
+                )
+            ],
+        )
+
     if mode not in _VALID_QUERY_MODES:
         return CliEnvelope(
             command=command,
@@ -565,7 +702,7 @@ def query_evidence(
             ],
         )
 
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 200:
         return CliEnvelope(
             command=command,
             ok=False,
@@ -576,7 +713,7 @@ def query_evidence(
             errors=[
                 CliMessage(
                     code="INVALID_LIMIT",
-                    message=f"limit must be a positive integer, got {limit!r}.",
+                    message=f"limit must be an integer between 1 and 200, got {limit!r}.",
                 )
             ],
         )
@@ -598,10 +735,26 @@ def query_evidence(
     if resolved_mode == "mem":
         index = InMemorySearchIndex.from_workspace(ws)
         kinds_filter: set[SearchKind] | None = None if kind == "all" else {kind}
-        hits = index.search(query, kinds=kinds_filter, limit=limit)
-        if evidence_tier is not None and evidence_tier.strip():
-            tier_clean = evidence_tier.strip()
-            hits = [h for h in hits if h.evidence_tier == tier_clean]
+        tier_clean = (
+            evidence_tier.strip()
+            if isinstance(evidence_tier, str) and evidence_tier.strip()
+            else None
+        )
+        try:
+            hits = index.search(
+                query,
+                kinds=kinds_filter,
+                limit=limit,
+                evidence_tier=tier_clean,
+            )
+        except TypeError:
+            raw_limit = max(index.document_count, limit, 1) if tier_clean else limit
+            raw_hits = index.search(query, kinds=kinds_filter, limit=raw_limit)
+            hits = (
+                [h for h in raw_hits if h.evidence_tier == tier_clean][:limit]
+                if tier_clean
+                else raw_hits
+            )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return CliEnvelope(
             command="ri search",
@@ -793,6 +946,7 @@ def export_artifact(
                 ws.root,
                 out_rel_path,
                 allowed_workspace_root=pinned,
+                export_format=format,
             )
         except WorkspaceBoundaryError as exc:
             return _boundary_error_envelope(command, exc)
@@ -998,6 +1152,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "query": {
                         "type": "string",
                         "minLength": 1,
+                        "maxLength": MAX_QUERY_LENGTH,
                         "description": "Academic literature search query.",
                     },
                     "providers": {
@@ -1110,6 +1265,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                     "query": {
                         "type": "string",
                         "minLength": 1,
+                        "maxLength": MAX_QUERY_LENGTH,
                         "description": "Full-text or hybrid search query.",
                     },
                     "mode": {
@@ -1304,6 +1460,7 @@ def execute_tool(
 
 __all__ = [
     "ExportFormat",
+    "MAX_QUERY_LENGTH",
     "QueryKind",
     "QueryMode",
     "TOOL_NAMES",
@@ -1313,6 +1470,7 @@ __all__ = [
     "execute_tool",
     "export_artifact",
     "get_tool_definitions",
+    "open_confined_workspace",
     "query_evidence",
     "resolve_confined_output_path",
     "validate_workspace_path",

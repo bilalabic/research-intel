@@ -3,7 +3,7 @@
 <!--
 Jenerik, projeye özgü olmayan resmî kaynak kaydı. Kimlikler (T01–T07)
 `rules/<year>.json` içindeki `sources[]` listesiyle AYNIDIR. Her çağrı yılında
-`call-update` skill'iyle her kaydı yeniden doğrulayın (URL, sürüm, SHA-256) ve
+`tubitak-2209a-sync-call-rules` skill'iyle her kaydı yeniden doğrulayın (URL, sürüm, SHA-256) ve
 erişim tarihini güncelleyin. Erişim tarihi ve SHA değerleri başlangıçta boştur;
 doğrulamada doldurulur.
 -->
@@ -36,7 +36,7 @@ veya tutar buraya girmez.
 - Raporlar dönem sonunda toplu değerlendirilir; uygun bulunmayanlar için düzeltme istenir.
 - Süresinde yüklenmeyen veya revizyonu kabul edilmeyen proje kusura göre yürürlükten kaldırılır veya iptal edilir.
 
-**Sonuç raporu şablon yapısı (T07):** Kapakta proje başlığı; GENEL BİLGİLER (konu, yürütücü, danışman, başlangıç–bitiş); ardından 1. Giriş, 2. Rapor dönemlerinde yapılan çalışmalar, 3. Sonuç, 4. Çıktılar (yayınlar, sunumlar vb.), 5. Harcama kalemleri; imza tablosu; tarih. Resmî şablonun kendisi `project/official-report-template.docx` içindedir; yapısına dokunulmaz.
+**Sonuç raporu şablon yapısı (T07):** Kapakta proje başlığı; GENEL BİLGİLER (konu, yürütücü, danışman, başlangıç–bitiş); ardından 1. Giriş, 2. Rapor dönemlerinde yapılan çalışmalar, 3. Sonuç, 4. Çıktılar (yayınlar, sunumlar vb.), 5. Harcama kalemleri; imza tablosu; tarih. Resmî şablonun kendisi `packs/tubitak-2209a/templates/official-report-template.docx` içindedir; yapısına dokunulmaz.
 
 **ÜYZ beyan içeriği (T05 §1.2.2, T02):** Önemli ölçüde kullanım (taslak, kod, analiz, görsel) beyan edilir. Beyanda rules `ai_disclosure.content` alanları yer alır: araç adı ve sürümü, aşama/bölüm, kullanımın niteliği. Tüm çıktıların doğrulanması başvuru sahibinin sorumluluğundadır; danışman da ÜYZ içeriğini kontrol eder ve nihai sorumluluğu üstlenir. ÜYZ Rehberi (T05 §1.2.2, s.12) bu beyanın TÜBİTAK çevrimiçi başvuru sisteminde bu amaçla ayrılmış bölümde yapılmasını ister. 2026 TYBS başvuru ekranında bu amaçla ayrılmış serbest beyan alanı görülmedi (yalnız ÜYZ Kaynakça Taahhütnamesi vardı) — bu bir gözlemdir; alanın yeri rules `ai_disclosure.note` uyarınca BİDEB'e/danışmana sorulur. Rehberin isteği ile ekranda görülen bu ikisi ayrı tutulur.
 

@@ -18,6 +18,7 @@ def handle_migrate_legacy(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     rollback_manifest = getattr(args, "rollback", None)
     allow_dirty = bool(getattr(args, "allow_dirty", False))
+    force = bool(getattr(args, "force", False))
 
     try:
         report = migrate_legacy(
@@ -27,6 +28,7 @@ def handle_migrate_legacy(args: argparse.Namespace) -> int:
             dry_run=dry_run,
             rollback_manifest=rollback_manifest,
             allow_dirty=allow_dirty,
+            force=force,
         )
     except (ValueError, FileNotFoundError) as exc:
         return emit_result(
@@ -34,7 +36,13 @@ def handle_migrate_legacy(args: argparse.Namespace) -> int:
             ok=False,
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
-            errors=[CliMessage(code="MIGRATE_USAGE_ERROR", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="MIGRATE_USAGE_ERROR",
+                    message=str(exc),
+                    remediation="Run 'ri migrate-legacy --help' to inspect valid options.",
+                )
+            ],
         )
 
     ok = bool(report.get("ok", False))
@@ -82,6 +90,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--allow-dirty",
         action="store_true",
         help="Allow --in-place migration on a git repository with uncommitted changes.",
+    )
+    p_mig.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting an existing v2.0 workspace in the --out target directory.",
     )
     p_mig.add_argument(
         "--dry-run",

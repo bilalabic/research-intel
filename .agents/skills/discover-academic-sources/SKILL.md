@@ -44,6 +44,7 @@ Combine **Host-Agent STORM Multi-Perspective Query Expansion** and **OpenScholar
      uv run ri tr-discover yok-plan "<thesis topic>" --year-from 2019 --out .research/tmp/yok_plan.md --json
      ```
      For offline portal exports or manual YÖK theses, ingest deterministically via `ri tr-discover trdizin-import --input <file.csv|xlsx> --save --json`, `ri tr-discover yok-import --input <meta.json> --save --json`, or `ri discover import --input <file.bib|ris> --json`. Use `ri tr-discover s2-batch --input .research/tmp/s2_ids.json --save --json` for Semantic Scholar batch enrichment when `S2_API_KEY` is configured.
+   - **Optional Parallel Role Delegation (`lit-scout`):** For multi-lens bilingual discovery or large snowball runs, delegate perspective execution to the compiled **`lit-scout`** subagent role (operating strictly via `ri discover`, `ri tr-discover`, and `ri verify` with a <=10-line blackboard handoff).
 
 3. **Run Citation Snowballing & Layer A Verification:**
    ```powershell

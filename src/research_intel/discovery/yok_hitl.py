@@ -16,18 +16,23 @@ Implements v2.0 permanent ethical & legal boundaries (ADR-010, ADR-012):
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
+import shutil
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from research_intel.core.io_utils import sha256_bytes, sha256_file
+from research_intel.core.io_utils import atomic_replace, sha256_bytes, sha256_file
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets
+from research_intel.core.security import (
+    is_forbidden_host_literal,
+    is_windows_reserved_name,
+    redact_secrets,
+    resolve_safe_path,
+)
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.dergipark_oai import (
@@ -309,7 +314,31 @@ def render_yok_search_plan_markdown(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _resolve_pdf_path(ws: Workspace | None, pdf_path: Path | str) -> tuple[Path, str]:
+def _verify_pdf_magic_header(path: Path) -> None:
+    """Verify the file begins with the canonical ``%PDF-`` magic signature."""
+    with path.open("rb") as fh:
+        header = fh.read(5)
+    if header != b"%PDF-":
+        raise ValueError(
+            f"File {path.name!r} is not a valid PDF (missing '%PDF-' magic header)."
+        )
+
+
+def _safe_imported_pdf_name(thesis_no: str, original: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", original.stem).strip("._ ")
+    if not stem or is_windows_reserved_name(stem):
+        stem = f"yok-{thesis_no}"
+    if not stem.lower().startswith(f"yok-{thesis_no}"):
+        stem = f"yok-{thesis_no}-{stem}"
+    return f"{stem[:96]}.pdf"
+
+
+def _resolve_pdf_path(
+    ws: Workspace | None,
+    pdf_path: Path | str,
+    *,
+    thesis_no: str | None = None,
+) -> tuple[Path, str]:
     raw_path = Path(pdf_path)
     if raw_path.is_absolute():
         resolved = raw_path.resolve()
@@ -321,16 +350,30 @@ def _resolve_pdf_path(ws: Workspace | None, pdf_path: Path | str) -> tuple[Path,
     if not resolved.is_file():
         raise FileNotFoundError(f"YÖK thesis PDF file not found: {pdf_path}")
     if resolved.stat().st_size == 0:
-        raise ValueError(f"YÖK thesis PDF file is empty (0 bytes): {resolved}")
+        raise ValueError(f"YÖK thesis PDF file is empty (0 bytes): {resolved.name}")
+    _verify_pdf_magic_header(resolved)
 
     if ws is not None:
         try:
             display_path = resolved.relative_to(ws.root).as_posix()
+            # Ensure even in-workspace paths satisfy safe_path rules (no ADS/reserved names)
+            ws.safe_path(display_path)
+            return resolved, display_path
         except ValueError:
-            display_path = str(resolved)
-    else:
-        display_path = str(resolved)
-    return resolved, display_path
+            # Copy external PDF cleanly into sources/pdfs/ so ws.safe_path() always succeeds
+            ws.pdfs_dir.mkdir(parents=True, exist_ok=True)
+            dest_name = _safe_imported_pdf_name(thesis_no or "thesis", resolved)
+            dest_path = resolve_safe_path(ws.pdfs_dir, dest_name)
+            tmp_dest = dest_path.with_suffix(".pdf.tmp")
+            try:
+                shutil.copy2(resolved, tmp_dest)
+                atomic_replace(tmp_dest, dest_path)
+            except BaseException:
+                tmp_dest.unlink(missing_ok=True)
+                raise
+            display_path = dest_path.relative_to(ws.root).as_posix()
+            return dest_path, display_path
+    return resolved, str(resolved)
 
 
 def import_yok_thesis(
@@ -406,7 +449,7 @@ def import_yok_thesis(
     warnings: list[CliMessage] = []
 
     if pdf_path is not None and str(pdf_path).strip():
-        resolved_pdf, stored_pdf_path = _resolve_pdf_path(ws, pdf_path)
+        resolved_pdf, stored_pdf_path = _resolve_pdf_path(ws, pdf_path, thesis_no=clean_no)
         pdf_sha256 = sha256_file(resolved_pdf)
         pdf_verified = True
         evidence_tier = EvidenceTier.L1_FULLTEXT_SPAN
@@ -534,21 +577,7 @@ def import_yok_thesis(
 
 
 def _is_forbidden_ip_or_local(hostname: str) -> bool:
-    lower = hostname.strip().lower().rstrip(".")
-    if lower in {"localhost", "localhost.localdomain", "ip6-localhost"}:
-        return True
-    try:
-        ip = ipaddress.ip_address(lower)
-        return (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        )
-    except ValueError:
-        return False
+    return is_forbidden_host_literal(hostname)
 
 
 def validate_institutional_oai_url(
@@ -627,4 +656,7 @@ def harvest_institutional_oai(
         save=save,
         http=http,
         pacer=pacer,
+        url_validator=lambda hop: validate_institutional_oai_url(
+            hop, allowed_domains=allowed_domains
+        ),
     )

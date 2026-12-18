@@ -488,7 +488,7 @@ def _scan_workspace_retracted_and_synthetic(
                 code="FM3_SYNTHETIC_LEAK",
                 severity="critical",
                 trial_id=trial_id,
-                source_file=str(leak.get("file") or ws.outputs_dir),
+                source_file=str(leak.get("location") or leak.get("file") or ws.outputs_dir),
                 message=str(
                     leak.get("message")
                     or "Synthetic or mock data leaked into workspace outputs/claims."
@@ -512,13 +512,27 @@ def _scan_workspace_retracted_and_synthetic(
                     retracted_ids.add(src.source_id)
 
             if retracted_ids:
+                ev_to_src: dict[str, str] = {}
+                if ws.evidence_path.is_file():
+                    for ev_row in read_jsonl(ws.evidence_path):
+                        ev_id = ev_row.get("evidence_id")
+                        src_id = ev_row.get("source_id")
+                        if ev_id and src_id:
+                            ev_to_src[str(ev_id)] = str(src_id)
+
                 for claim in read_jsonl(ws.claims_path):
                     claim_id = str(claim.get("claim_id") or "unknown")
                     ev_links = claim.get("evidence_links") or []
                     cited_ids: set[str] = set()
                     for link in ev_links:
-                        if isinstance(link, dict) and link.get("source_id"):
-                            cited_ids.add(str(link["source_id"]))
+                        if isinstance(link, dict):
+                            if link.get("source_id"):
+                                cited_ids.add(str(link["source_id"]))
+                            ev_id = link.get("evidence_id")
+                            if ev_id is not None:
+                                resolved_sid = ev_to_src.get(str(ev_id))
+                                if resolved_sid:
+                                    cited_ids.add(resolved_sid)
                     for sid in claim.get("source_ids") or []:
                         cited_ids.add(str(sid))
                     overlap = sorted(cited_ids & retracted_ids)
@@ -606,14 +620,26 @@ def scan_mast_health(
             scanned_files.append(str(trace_file))
             rows = read_jsonl(trace_file)
             if not rows:
-                trial_streams[trace_file.stem] = ([], str(trace_file))
+                empty_key = trace_file.stem
+                if empty_key not in trial_streams:
+                    trial_streams[empty_key] = ([], str(trace_file))
                 continue
             grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in rows:
                 tid = str(row.get("trial_id") or row.get("run_id") or trace_file.stem)
                 grouped[tid].append(row)
             for tid, evs in grouped.items():
-                trial_streams[tid] = (evs, str(trace_file))
+                if tid in trial_streams:
+                    existing_evs, existing_src = trial_streams[tid]
+                    existing_evs.extend(evs)
+                    merged_src = (
+                        existing_src
+                        if str(trace_file) in existing_src
+                        else f"{existing_src}; {trace_file}"
+                    )
+                    trial_streams[tid] = (existing_evs, merged_src)
+                else:
+                    trial_streams[tid] = (list(evs), str(trace_file))
 
     for tid, (evs, src_file) in trial_streams.items():
         findings.extend(

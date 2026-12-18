@@ -10,14 +10,9 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import matplotlib
 import pytest
 from docx import Document
-from matplotlib.backends.backend_pdf import PdfPages
 from openpyxl import load_workbook
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from research_intel.cli.app import main as cli_main
 from research_intel.core.io_utils import write_json, write_text_utf8
@@ -38,12 +33,6 @@ from research_intel.export.docx_writer import (
     SectionWriter,
     ensure_styles,
 )
-from research_intel.export.figstyle import (
-    DEFAULT_SYNTHETIC_WATERMARK,
-    turkish_decimal,
-)
-from research_intel.export.figstyle import apply as apply_figstyle
-from research_intel.export.figstyle import save as save_figure
 from research_intel.export.md_to_docx import build_docx
 from research_intel.export.pdf_check import check_pdf
 from research_intel.export.pdf_render import render_docx_to_pdf, word_script_path
@@ -92,6 +81,7 @@ from research_intel.schemas import (
     UserAttestation,
     VerificationStatus,
 )
+from tests.conftest import make_text_pdf
 
 SAMPLE_JATS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <article article-type="research-article">
@@ -145,18 +135,8 @@ SAMPLE_JATS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def _make_sample_pdf(path: Path, pages_lines: list[list[str]], *, a4: bool = True) -> Path:
-    """Create a real multi-page vector PDF via matplotlib PdfPages (zero binary fixtures)."""
-    figsize = (8.27, 11.69) if a4 else (6.0, 6.0)
-    with PdfPages(str(path)) as pdf:
-        for lines in pages_lines:
-            fig = plt.figure(figsize=figsize)
-            y = 0.88
-            for line in lines:
-                fig.text(0.14, y, line, fontsize=11, family="DejaVu Sans")
-                y -= 0.055
-            pdf.savefig(fig)
-            plt.close(fig)
-    return path
+    """Create a real multi-page vector PDF via pure-Python PDF 1.4 generator (zero matplotlib)."""
+    return make_text_pdf(path, pages_lines, a4=a4)
 
 
 def _make_source(
@@ -887,7 +867,11 @@ def test_bib_csl_apa_tubitak_and_xlsx_matrix_export(
             kind="finding",
             verbatim_quote="Kappa accounts for chance agreement.",
             anchor=SourceSpan(
-                parser_engine="pypdfium2", page_no=1, charspan=(0, 36), anchor_status="exact_match"
+                parser_engine="pypdfium2",
+                doc_sha256="a" * 64,
+                page_no=1,
+                charspan=(0, 36),
+                anchor_status="exact_match",
             ),
             anchor_verified=True,
         ),
@@ -1042,6 +1026,18 @@ def test_docx_writer_instance_counters_neutral_styles_and_md_to_docx(
     )
 
     # Create a quick figure PNG via figstyle (synthetic=True) to embed in Markdown
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from research_intel.export.figstyle import (
+        DEFAULT_SYNTHETIC_WATERMARK,
+        turkish_decimal,
+    )
+    from research_intel.export.figstyle import apply as apply_figstyle
+    from research_intel.export.figstyle import save as save_figure
+
     apply_figstyle()
     fig, ax = plt.subplots(figsize=(5, 3))
     ax.bar(["A", "B"], [0.75, 0.88])

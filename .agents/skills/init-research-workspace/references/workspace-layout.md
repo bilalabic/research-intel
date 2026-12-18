@@ -13,8 +13,9 @@
 | `knowledge/evidence.jsonl` | Yes | Atomic `EvidenceUnit` records with `SourceSpan` anchors |
 | `knowledge/claims.jsonl` | Yes | Atomic `ClaimRecord` statements linked to `evidence_id` + Layer B entailment verdicts |
 | `knowledge/synthesis/` | Yes | Thematic synthesis notes and gap matrices |
-| `analysis/` | Yes | Reproducible Python analysis scripts and structured summaries |
-| `outputs/` | Yes | Drafts, exports (`docx`, `pdf`, `xlsx`, `bib`), AI disclosure statements |
+| `analysis/` | Yes | Reproducible Python analysis scripts, structured results JSON, and derived `analysis/tables/` CSVs |
+| `data/raw/` | No (`.gitignore`) | Raw private/personal datasets (created on demand; never committed) |
+| `outputs/` | Yes | Drafts (`outputs/drafts/`), figures (`outputs/figures/` 4-file bundles), final exports (`outputs/final/*.docx|pdf`, `outputs/references.csl.json`, `xlsx`, AI disclosures) |
 | `logs/provenance.jsonl` | Yes | Flat PROV-O audit log (strictly privacy-scrubbed; zero secrets/PII/prompts) |
 | `logs/decisions.md` | Yes | Human/researcher methodological decisions log |
 | `logs/open-questions.md` | Yes | Explicit unknowns waiting for researcher/advisor confirmation |

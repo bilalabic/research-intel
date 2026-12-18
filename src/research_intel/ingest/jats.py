@@ -167,6 +167,8 @@ def parse_jats_bytes(
     parser = etree.XMLParser(
         resolve_entities=False,
         no_network=True,
+        load_dtd=False,
+        dtd_validation=False,
         remove_comments=True,
         huge_tree=False,
     )

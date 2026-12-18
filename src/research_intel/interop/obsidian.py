@@ -24,7 +24,11 @@ import yaml
 
 from research_intel.core.io_utils import read_text_utf8, write_text_utf8
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.security import (
+    is_windows_reserved_name,
+    redact_secrets,
+    resolve_safe_path,
+)
 from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.export.bib_csl import extract_year, sort_key
@@ -35,6 +39,8 @@ from research_intel.schemas.common import CliMessage, EvidenceTier, utc_now_iso
 from research_intel.schemas.evidence import EvidenceUnit
 
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_ZOTERO_ITEM_KEY_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
+_MAX_NOTE_STEM_LEN = 120
 _PANDOC_CITEKEY_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 _FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n", re.DOTALL)
@@ -63,12 +69,34 @@ class ObsidianExportResult:
     provenance_event_id: str | None = None
 
 
-def _safe_note_stem(raw: str) -> str:
-    """Sanitize an identifier/citekey into a cross-platform (Windows-safe) filename stem."""
+def _safe_note_stem(raw: str, *, max_len: int = _MAX_NOTE_STEM_LEN) -> str:
+    """Sanitize an identifier/citekey into a cross-platform (Windows NTFS-safe) filename stem."""
     cleaned = _UNSAFE_FILENAME_RE.sub("_", raw.strip()).strip(" .")
     if not cleaned or cleaned in {".", ".."}:
         return "note"
+    if is_windows_reserved_name(cleaned):
+        cleaned = f"note_{cleaned}"
+    if len(cleaned) > max_len:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        cleaned = f"{cleaned[: max(1, max_len - 9)].rstrip(' ._-')}_{digest}"
     return cleaned
+
+
+def _allocate_unique_stem(raw: str, seen_lower: set[str]) -> str:
+    """Allocate a case-insensitively unique NTFS-safe filename stem."""
+    base = _safe_note_stem(raw)
+    if base.lower() not in seen_lower:
+        seen_lower.add(base.lower())
+        return base
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    trimmed = base[: max(1, _MAX_NOTE_STEM_LEN - 9)].rstrip(" ._-")
+    candidate = f"{trimmed}_{digest}"
+    counter = 2
+    while candidate.lower() in seen_lower:
+        candidate = f"{trimmed}_{digest}_{counter}"
+        counter += 1
+    seen_lower.add(candidate.lower())
+    return candidate
 
 
 def _wikilink(target_id: str) -> str:
@@ -242,7 +270,9 @@ def _render_source_note(
         ),
     }
     if rec.identifiers.zotero_item_key:
-        frontmatter["zotero_item_key"] = rec.identifiers.zotero_item_key
+        zkey_clean = rec.identifiers.zotero_item_key.strip()
+        if _ZOTERO_ITEM_KEY_RE.fullmatch(zkey_clean):
+            frontmatter["zotero_item_key"] = zkey_clean
 
     parts: list[str] = [
         _render_frontmatter(frontmatter),
@@ -259,8 +289,12 @@ def _render_source_note(
         f"(retraction: `{rec.verification.retraction_status}`)",
     ]
     if rec.identifiers.zotero_item_key:
-        zkey = rec.identifiers.zotero_item_key
-        parts.append(f"- **Zotero:** [Open in Zotero](zotero://select/library/items/{zkey})")
+        zkey = rec.identifiers.zotero_item_key.strip()
+        if _ZOTERO_ITEM_KEY_RE.fullmatch(zkey):
+            parts.append(f"- **Zotero:** [Open in Zotero](zotero://select/library/items/{zkey})")
+        else:
+            safe_zkey = re.sub(r"[\r\n`\[\]()]+", "_", zkey)[:64]
+            parts.append(f"- **Zotero Key:** `{safe_zkey}`")
     parts.append("")
 
     warning_blocks = _source_warning_callouts(rec)
@@ -694,6 +728,7 @@ def export_obsidian_vault(
     warnings: list[CliMessage] = []
     flagged_warnings = 0
 
+    seen_source_stems: set[str] = set()
     for rec in sorted_sources:
         note_text, warn_cnt = _render_source_note(
             rec,
@@ -701,10 +736,12 @@ def export_obsidian_vault(
             claims_by_source.get(rec.source_id, []),
         )
         flagged_warnings += warn_cnt
-        note_path = resolve_safe_path(sources_dir, f"{_safe_note_stem(rec.citekey)}.md")
+        stem = _allocate_unique_stem(rec.citekey, seen_source_stems)
+        note_path = resolve_safe_path(sources_dir, f"{stem}.md")
         write_text_utf8(note_path, note_text)
         files_written.append(note_path)
 
+    seen_evidence_stems: set[str] = set()
     for ev in evidence_list:
         note_text, warn_cnt = _render_evidence_note(
             ev,
@@ -712,26 +749,38 @@ def export_obsidian_vault(
             claims_by_evidence.get(ev.evidence_id, []),
         )
         flagged_warnings += warn_cnt
-        note_path = resolve_safe_path(evidence_dir, f"{_safe_note_stem(ev.evidence_id)}.md")
+        stem = _allocate_unique_stem(ev.evidence_id, seen_evidence_stems)
+        note_path = resolve_safe_path(evidence_dir, f"{stem}.md")
         write_text_utf8(note_path, note_text)
         files_written.append(note_path)
 
+    seen_claim_stems: set[str] = set()
     for claim in claims_list:
         note_text, warn_cnt = _render_claim_note(claim, evidence_by_id, sources_by_id)
         flagged_warnings += warn_cnt
-        note_path = resolve_safe_path(claims_dir, f"{_safe_note_stem(claim.claim_id)}.md")
+        stem = _allocate_unique_stem(claim.claim_id, seen_claim_stems)
+        note_path = resolve_safe_path(claims_dir, f"{stem}.md")
         write_text_utf8(note_path, note_text)
         files_written.append(note_path)
 
     synthesis_exported = 0
     synthesis_rel_names: list[str] = []
     if ws.synthesis_dir.is_dir():
+        synth_root_resolved = ws.synthesis_dir.resolve()
         for md_file in sorted(ws.synthesis_dir.rglob("*.md")):
-            if not md_file.is_file():
+            if md_file.is_symlink():
+                continue
+            try:
+                resolved_md = md_file.resolve()
+            except OSError:
+                continue
+            if not resolved_md.is_relative_to(synth_root_resolved):
+                continue
+            if not resolved_md.is_file():
                 continue
             rel = md_file.relative_to(ws.synthesis_dir)
             written, warn_cnt = _export_synthesis_file(
-                md_file,
+                resolved_md,
                 rel,
                 synthesis_out_dir,
                 sources_by_citekey,

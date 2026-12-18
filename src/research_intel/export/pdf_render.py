@@ -6,9 +6,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+
+from research_intel.core.io_utils import atomic_replace
 
 WORD_TIMEOUT = 120
 SOFFICE_TIMEOUT = 120
@@ -78,13 +81,20 @@ def convert_with_word(
     *,
     timeout: int = WORD_TIMEOUT,
 ) -> PdfRenderResult:
-    """Render DOCX to PDF/A-1 via single-pass Microsoft Word COM (Windows)."""
+    """Render DOCX to PDF/A-1 via single-pass Microsoft Word COM (Windows) atomically."""
     ps = find_powershell()
     if not ps:
         raise RuntimeError("PowerShell executable not found.")
     script = word_script_path()
     if not script.is_file():
         raise FileNotFoundError(f"Word COM script not found: {script}")
+
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".pdf", dir=str(pdf.parent))
+    os.close(fd)
+    tmp_pdf = Path(tmp_name)
+    # Remove empty placeholder so Word creates the PDF fresh (and never leaves a 0-byte artifact)
+    tmp_pdf.unlink(missing_ok=True)
 
     cmd = [
         ps,
@@ -93,26 +103,32 @@ def convert_with_word(
         "Bypass",
         "-File",
         str(script),
+        "-Docx",
         str(docx),
         "-Pdf",
-        str(pdf),
+        str(tmp_pdf),
     ]
     try:
-        res = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Word PDF conversion timed out after {timeout}s.") from exc
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Word PDF conversion timed out after {timeout}s.") from exc
 
-    if res.returncode != 0 or not pdf.exists():
-        detail = res.stderr.strip() or res.stdout.strip() or "Word produced no PDF output"
-        raise RuntimeError(f"Word PDF conversion failed: {detail}")
+        if res.returncode != 0 or not tmp_pdf.exists() or tmp_pdf.stat().st_size == 0:
+            detail = res.stderr.strip() or res.stdout.strip() or "Word produced no PDF output"
+            raise RuntimeError(f"Word PDF conversion failed: {detail}")
+
+        atomic_replace(tmp_pdf, pdf)
+    finally:
+        tmp_pdf.unlink(missing_ok=True)
 
     return PdfRenderResult(
         docx_path=docx,
@@ -130,38 +146,44 @@ def convert_with_soffice(
     *,
     timeout: int = SOFFICE_TIMEOUT,
 ) -> PdfRenderResult:
-    """Render DOCX to PDF via headless LibreOffice ``soffice``."""
-    cmd = [
-        soffice,
-        "--headless",
-        "--convert-to",
-        "pdf",
-        "--outdir",
-        str(pdf.parent),
-        str(docx),
-    ]
-    try:
-        res = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"LibreOffice PDF conversion timed out after {timeout}s.") from exc
+    """Render DOCX to PDF via isolated headless LibreOffice ``soffice`` atomically."""
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="ri-lo-profile-") as profile_dir,
+        tempfile.TemporaryDirectory(prefix=".tmp-lo-out-", dir=str(pdf.parent)) as out_dir,
+    ):
+        work_outdir = Path(out_dir)
+        profile_uri = Path(profile_dir).resolve().as_uri()
+        cmd = [
+            soffice,
+            f"-env:UserInstallation={profile_uri}",
+            "--headless",
+            "--convert-to",
+            "pdf",
+            "--outdir",
+            str(work_outdir),
+            "--",
+            str(docx),
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"LibreOffice PDF conversion timed out after {timeout}s.") from exc
 
-    produced = pdf.parent / f"{docx.stem}.pdf"
-    if res.returncode != 0 or not produced.exists():
-        detail = res.stderr.strip() or res.stdout.strip() or "soffice produced no PDF output"
-        raise RuntimeError(f"LibreOffice PDF conversion failed: {detail}")
+        produced = work_outdir / f"{docx.stem}.pdf"
+        if res.returncode != 0 or not produced.exists() or produced.stat().st_size == 0:
+            detail = res.stderr.strip() or res.stdout.strip() or "soffice produced no PDF output"
+            raise RuntimeError(f"LibreOffice PDF conversion failed: {detail}")
 
-    if produced.resolve() != pdf.resolve():
-        if pdf.exists():
-            pdf.unlink()
-        produced.rename(pdf)
+        atomic_replace(produced, pdf)
 
     return PdfRenderResult(
         docx_path=docx,

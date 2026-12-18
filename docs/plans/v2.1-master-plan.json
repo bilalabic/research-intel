@@ -1,0 +1,1921 @@
+{
+  "schema_version": "1.0.0",
+  "plan_id": "research-intel-v2.1-master-plan",
+  "generated_at_utc": "2026-12-18T09:50:00Z",
+  "author_agent": "lead-master-planner",
+  "role": "Stage 2 Integrator & Independent Red-Team Verifier",
+  "target_repository": {
+    "path": "c:/Users/bilal/projects/research-intel",
+    "base_version": "2.0.0",
+    "base_commit": "db6cb52",
+    "target_version": "2.1.0",
+    "workspace_schema_version_preserved": "2.0.0",
+    "target_platform": "Windows 11 + macOS/Linux, Python >=3.11 (verified on Python 3.14.7 CPU)"
+  },
+  "stage1_inputs": [
+    {
+      "board_seq": 149,
+      "author": "lead-code-audit",
+      "md_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/01-deep-code-security-audit.md",
+      "json_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/01-deep-code-security-audit.json",
+      "counts": {
+        "verified_findings": 64,
+        "p0_critical": 2,
+        "p1_high": 25,
+        "p2_medium": 25,
+        "p3_low": 12,
+        "hypotheses": 2,
+        "verified_safe_controls": 14
+      }
+    },
+    {
+      "board_seq": 145,
+      "author": "lead-frontier-research",
+      "md_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/02-frontier-capabilities-research.md",
+      "json_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/02-frontier-capabilities-research.json",
+      "counts": {
+        "verified_codebase_bugs": 5,
+        "roi_ranked_capabilities": 9,
+        "verified_primary_sources": 46,
+        "new_runtime_dependencies": 0
+      }
+    },
+    {
+      "board_seq": 148,
+      "author": "lead-dx-testing",
+      "md_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/03-dx-testing-audit.md",
+      "json_path": "C:/Users/bilal/.gemini/antigravity/brain/60fef3b7-628a-424e-a0b2-e49090d237c2/scratch/v21/03-dx-testing-audit.json",
+      "counts": {
+        "live_fuzz_defects": 15,
+        "fuzz_targets": 13,
+        "perf_recommendations": 7,
+        "windows_risks": 5,
+        "cross_module_gaps": 10,
+        "canonical_skill_cli_api_drifts": 55,
+        "doc_mismatches": 9,
+        "handoff_role_path_overlap_findings": 20,
+        "roadmap_upgrades": 17
+      }
+    }
+  ],
+  "zero_bloat_and_license_verification": {
+    "new_mandatory_runtime_dependencies": 0,
+    "preserved_runtime_dependencies_11": [
+      "pydantic>=2.9",
+      "httpx>=0.27",
+      "pypdfium2>=4.30",
+      "pdfplumber>=0.11",
+      "python-docx>=1.1",
+      "openpyxl>=3.1",
+      "scipy>=1.13",
+      "numpy>=1.26",
+      "matplotlib>=3.9",
+      "pypdf>=5.0",
+      "pyyaml>=6.0"
+    ],
+    "requires_python": ">=3.11",
+    "python_314_windows_cpu_compatible": true,
+    "license_policy": "MIT/Apache-2.0/BSD/PSF clean; ZERO GPL/LGPL/AGPL code or dependencies; clean-room MIT statcheck/GRIM/A-GRIMMER using only stdlib + scipy.stats",
+    "rejected_heavy_stacks": [
+      "PydanticAI",
+      "LangGraph",
+      "CrewAI",
+      "AutoGen",
+      "local neural NLI/LLM/PyTorch/ONNX models",
+      "CRAN statcheck (GPL-3.0)",
+      "hplisiecki/statcheck_python (GPL-3.0)",
+      "mandatory defusedxml runtime dependency",
+      "mandatory hypothesis or pytest-xdist CI dependency"
+    ],
+    "red_team_interventions": [
+      {
+        "id": "RT-01",
+        "source_conflict": "AUD-028 proposed adding defusedxml>=0.7.1 to pyproject.toml runtime dependencies",
+        "resolution": "REJECTED new dependency. Enforce zero-dep XXE/Billion-Laughs protection inside core/security.py:validate_ooxml_zip() (streaming scan rejecting <!DOCTYPE and <!ENTITY in every .xml/.rels member before openpyxl/python-docx opens the archive) + lxml hardened XMLParser (already transitive via python-docx) with DTD pre-check in discovery/arxiv.py and load_dtd=False, dtd_validation=False in ingest/jats.py."
+      },
+      {
+        "id": "RT-02",
+        "source_conflict": "CRAN statcheck and hplisiecki/statcheck_python are GNU GPL-3.0 licensed",
+        "resolution": "HARD BAN on copying any code, regex, or test fixture from GPL statcheck repos. Implement clean-room MIT audit/stats_integrity.py strictly from published mathematical formulas (Nuijten 2016/2020, Brown & Heathers 2017, Allard 2018) using Python stdlib Decimal/re/math + existing scipy.stats."
+      },
+      {
+        "id": "RT-03",
+        "source_conflict": "Wave B teams would collide on cli/app.py, cli/cmd_audit.py, cli/cmd_export.py, schemas/provenance.py, schemas/catalog.py, and export/stats.py",
+        "resolution": "Zero-collision pluggable slot architecture wired in Wave A: (a) cli/app.py pre-registers cmd_screen and cmd_synthesis; (b) cli/cmd_audit.py loads CHECK_EXTENSION_MODULES (ext_check_stats, ext_check_living, ext_check_drift) and AUDIT_EXTENSION_MODULES (ext_audit_citation_context); (c) cli/cmd_export.py loads EXPORT_EXTENSION_MODULES (ext_export_prisma); (d) schemas/provenance.py adds 5 additive ActivityType literals in Wave A; (e) schemas/catalog.py + verify/service.py + discovery/openalex.py finish living-watch schema/API prep in Wave A; (f) pabak/gwet_ac1 live in new export/stats_agreement.py lazily re-exported by export/__init__.py."
+      },
+      {
+        "id": "RT-04",
+        "source_conflict": "ingest/pdf_light.py appears in AUD-025 (P1), AUD-035 (P2), BUG-11, BUG-V20-02, BUG-V20-03, and 3 Wave B capabilities",
+        "resolution": "Assign src/research_intel/ingest/pdf_light.py EXCLUSIVELY to Wave B v21-pdf-layout so zero rework and zero cross-wave file collision occur; Wave C release gate verifies AUD-025/AUD-035/BUG-11 closure alongside all Wave A P0/P1 fixes."
+      },
+      {
+        "id": "RT-05",
+        "source_conflict": "CI-G9 grammar gate in Wave A vs brand-new Wave B CLI subcommands",
+        "resolution": "In Wave A, v21-skills-cig9 aligns all skills/checklists/docs to the Wave A live CLI grammar (including Wave A's ri export docx --template and ri synthesis) so CI-G1..CI-G9 pass 9/9 at Wave A exit. Wave B teams do not edit skills/docs (0 collisions), and build_parser(eager=True) auto-discovers Wave B extension modules so CI-G9 stays 9/9 PASS at Wave B & Wave C exit."
+      },
+      {
+        "id": "RT-06",
+        "source_conflict": "Package version bump to 2.1.0 vs workspace SCHEMA_VERSION compatibility",
+        "resolution": "Keep schemas/common.py:SCHEMA_VERSION = '2.0.0' strictly unchanged so all v2.0.0 workspaces remain 100% compatible. Bump pyproject.toml and src/research_intel/__init__.py __version__ to '2.1.0' ONLY in Wave C release gate right before tagging."
+      }
+    ]
+  },
+  "deduplication_summary": {
+    "raw_items_synthesized": {
+      "report_01_verified_findings": 64,
+      "report_01_hypotheses": 2,
+      "report_02_codebase_bugs": 5,
+      "report_02_capabilities": 9,
+      "report_03_live_fuzz_bugs": 15,
+      "report_03_fuzz_targets": 13,
+      "report_03_perf_recs": 7,
+      "report_03_windows_risks": 5,
+      "report_03_xmod_gaps": 10,
+      "report_03_canonical_drifts": 55,
+      "report_03_doc_mismatches": 9,
+      "report_03_handoff_role_path_overlap": 20,
+      "report_03_roadmap_upgrades": 17,
+      "total_raw_records": 231
+    },
+    "deduplicated_canonical_executable_items": 48,
+    "canonical_counts_by_priority": {
+      "P0_CRITICAL": 12,
+      "P1_HIGH": 20,
+      "P2_MEDIUM": 9,
+      "CAPABILITY_P1": 6,
+      "TESTING_P0": 1
+    },
+    "canonical_counts_by_wave": {
+      "wave_a": 40,
+      "wave_b": 8
+    },
+    "explicit_v22_deferrals": 8,
+    "major_cross_report_overlaps_collapsed": [
+      {
+        "canonical_id": "V21-032",
+        "collapsed_sources": ["AUD-025", "AUD-035", "BUG-11", "BUG-V20-02", "BUG-V20-03", "cap-pdf-norm-sections", "cap-pdf-xycut-boilerplate", "cap-anchor-fuzzy-fallback", "XMOD-09"],
+        "topic": "pdf_light.py section_path=None, U+FFFE/U+00AD/2209-A hyphenation, 2-col XY-Cut++, cross-page headers, pdfplumber flush_cache/bbox, Stage-4 fuzzy_match"
+      },
+      {
+        "canonical_id": "V21-006",
+        "collapsed_sources": ["AUD-018", "AUD-064", "BUG-01", "BUG-07", "BUG-08", "BUG-13"],
+        "topic": "export/stats.py holm(NaN)->reject=True, association_test 2x2 zero-row, cohen_kappa confidence, stats_extended NaN/Inf/1e155 overflow, RFC 8259 JSON"
+      },
+      {
+        "canonical_id": "V21-003",
+        "collapsed_sources": ["AUD-006", "AUD-053(obsidian)", "BUG-04", "WIN-05", "HYP-001"],
+        "topic": "resolve_safe_path Windows NTFS ADS (:stream), drive-relative C:foo, CON/NUL/COM/LPT device names, trailing dot/space, Obsidian/url_watch NTFS collisions"
+      },
+      {
+        "canonical_id": "V21-004",
+        "collapsed_sources": ["AUD-013", "AUD-027(privacy)", "BUG-05"],
+        "topic": "sanitize_url #access_token fragment leak, redact_secrets gaps (RI_MCP_AUTH_TOKEN, user:pass@, ?auth=, Basic/JWT/PEM), privacy.py .xlsx/.research/traces/DOCX headers"
+      },
+      {
+        "canonical_id": "V21-005",
+        "collapsed_sources": ["AUD-010", "AUD-006(xlsx_matrix)", "BUG-06"],
+        "topic": "export/xlsx_matrix.py Excel OOXML <f> formula injection + atomic_replace save"
+      },
+      {
+        "canonical_id": "V21-010",
+        "collapsed_sources": ["AUD-017", "UPG-03", "DRIFT-CLI-015", "DOC-02", "PATH-002"],
+        "topic": "ri pack check --stage hardcoded tubitak-2209a choices + ri init pack validation/default_rules/pack_stage"
+      },
+      {
+        "canonical_id": "V21-024",
+        "collapsed_sources": ["AUD-021(io_utils)", "AUD-022", "AUD-041", "AUD-054(yaml)", "WIN-02", "WIN-04", "XMOD-10"],
+        "topic": "Windows os.replace WinError 5/32 retry, sys.stdin UTF-8, SQLite PRAGMA busy_timeout=5000, cosine_similarity(NaN)->0.0"
+      },
+      {
+        "canonical_id": "V21-025",
+        "collapsed_sources": ["AUD-023", "AUD-026", "AUD-027(legacy)", "AUD-036", "AUD-056", "WIN-01", "UPG-06(migrate)", "UPG-16(migrate)"],
+        "topic": "migrate/legacy.py UTF-8 git status, L2 full_text_read=False CG3 fix, pending UYZ human_verified=False, scrubbed trace, rollback orphan .research/, UX"
+      },
+      {
+        "canonical_id": "V21-019",
+        "collapsed_sources": ["AUD-012", "AUD-022(pdf_render)", "WIN-03", "UPG-11(pdf_render)"],
+        "topic": "docx_to_pdf.ps1 AutomationSecurity=3 / safe-fields-only / -LiteralPath + pdf_render atomic_replace + Word COM/soffice tests"
+      },
+      {
+        "canonical_id": "V21-022",
+        "collapsed_sources": ["AUD-016", "AUD-020", "AUD-024", "AUD-037", "AUD-053(catalog)", "AUD-055(crossref)", "BUG-V20-04", "BUG-V20-05", "HYP-002"],
+        "topic": "verify_catalog transient-503 protection, reconcile title cross-check & arXiv, OpenAlex include_pulled=true, retraction_doi/date persistence, Europe PMC hasFullTextXML=='Y'"
+      },
+      {
+        "canonical_id": "V21-007",
+        "collapsed_sources": ["BUG-02", "BUG-09", "BUG-10", "AUD-044", "AUD-059"],
+        "topic": "core/text.py fold_tr NFC/NFD parity, extract_citations prose FP & Turkish org aliases, parse_markdown_sections CommonMark fences & duplicate headings"
+      },
+      {
+        "canonical_id": "V21-008",
+        "collapsed_sources": ["BUG-03", "BUG-12", "AUD-033"],
+        "topic": "mcp/protocol.py invalid UTF-8 -32700, JSON-RPC notifications/boolean id, inputSchema -32602 validation & generic -32603"
+      }
+    ]
+  },
+  "canonical_items": [
+    {
+      "id": "V21-001",
+      "priority": "P0_CRITICAL",
+      "category": "mcp_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Streamable HTTP MCP Origin/Host/Content-Type validation & non-loopback auth enforcement",
+      "source_ids": ["AUD-001"],
+      "owned_files": [
+        "src/research_intel/mcp/transports.py",
+        "src/research_intel/cli/cmd_mcp.py",
+        "tests/test_mcp_server.py"
+      ],
+      "summary": "Validate Host against bound loopback/allowed hostnames (403 + Connection: close), validate Origin when present (403), enforce Content-Type: application/json (415), and require require_auth=True + non-empty token whenever host is non-loopback.",
+      "false_positive_or_safety_guardrails": "Allow requests without Origin header (non-browser CLI/MCP clients) when Host is valid loopback; preserve constant-time hmac.compare_digest Bearer auth.",
+      "acceptance_criteria": "Live probe with Origin: https://evil.example or Host: evil.example:8765 returns 403; Content-Type: text/plain returns 415; ri mcp serve --transport http --host 0.0.0.0 without auth fails closed with exit 2."
+    },
+    {
+      "id": "V21-002",
+      "priority": "P0_CRITICAL",
+      "category": "code_execution_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Enforce strict built-in validator allowlist in packs/registry.py:resolve_entry_point()",
+      "source_ids": ["AUD-002"],
+      "owned_files": [
+        "src/research_intel/packs/registry.py",
+        "src/research_intel/packs/runner.py",
+        "src/research_intel/schemas/pack.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Restrict resolve_entry_point() to an explicit frozenset ALLOWED_VALIDATOR_ENTRY_POINTS of the 6 built-in research_intel.packs.{tubitak_2209a,generic_validators}:* callables; reject unknown modules or underscore-prefixed attributes with ValueError before importlib.import_module.",
+      "false_positive_or_safety_guardrails": "Verify all 5 built-in packs validate cleanly against the fixed allowlist.",
+      "acceptance_criteria": "Pack manifest referencing builtins:print or os:system fails closed with ValueError without importing the module; all 5 official packs pass."
+    },
+    {
+      "id": "V21-003",
+      "priority": "P0_CRITICAL",
+      "category": "windows_path_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": ["v21-sec-mcp", "v21-verify-migrate-export"],
+      "title": "Block Windows NTFS ADS, drive-relative paths, reserved device names, trailing dot/space, and Obsidian/url_watch NTFS collisions",
+      "source_ids": ["AUD-006", "AUD-053", "BUG-04", "WIN-05", "HYP-001"],
+      "owned_files": [
+        "src/research_intel/core/security.py",
+        "src/research_intel/interop/obsidian.py",
+        "src/research_intel/packs/url_watch.py",
+        "tests/test_security_core_hardening_v21.py",
+        "tests/test_interop.py"
+      ],
+      "summary": "In resolve_safe_path(), reject drive-relative paths (^[A-Za-z]:(?![/\\\\])), any ':' in relative parts (NTFS ADS), trailing '.' or whitespace, and Windows reserved device stems (CON, PRN, AUX, NUL, COM1-9, LPT1-9). Harden obsidian._safe_note_stem() & url_watch._safe_cache_filename() (prefix reserved names, cap <=120 chars, case-insensitive collision hash suffix, skip synthesis symlinks, validate zotero_item_key).",
+      "false_positive_or_safety_guardrails": "Keep valid Windows drive roots on root itself; inspect only candidate.relative_to(root_resolved).parts for ':' and reserved names.",
+      "acceptance_criteria": "resolve_safe_path rejects notes.txt:hidden, C:foo, CON, NUL.txt, workspace.json.; Obsidian exports CON and Foo2024/foo2024 without overwrite; 240+ char deep-path test passes."
+    },
+    {
+      "id": "V21-004",
+      "priority": "P0_CRITICAL",
+      "category": "secret_redaction_and_privacy",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Close secret redaction, URL fragment scrubbing, and audit/privacy.py scanning blind spots",
+      "source_ids": ["AUD-013", "AUD-027", "BUG-05"],
+      "owned_files": [
+        "src/research_intel/core/security.py",
+        "src/research_intel/audit/privacy.py",
+        "tests/test_security_core_hardening_v21.py",
+        "tests/test_gates_audit.py"
+      ],
+      "summary": "Add RI_MCP_AUTH_TOKEN, GITHUB_TOKEN, GH_TOKEN, AWS_SECRET_ACCESS_KEY, HF_TOKEN to ENV_SECRET_NAMES; scrub sensitive query & fragment parameters in sanitize_url() and _QUERY_SECRET_RE (?auth=, #access_token=, bearer, refresh_token, client_secret); redact URL user:pass@, Authorization Basic/Token/ApiKey, Zotero-API-Key, Proxy-Authorization, Cookie, case-insensitive Bearer (incl. base64 ==), PEM private keys, JWT, gh[pousr]_. Expand privacy.py to warn on >10MB skipped files and scan .xlsx (post zip-bomb guard), .research/traces/, and DOCX headers/footers/core_properties.",
+      "false_positive_or_safety_guardrails": "Avoid false-redacting normal academic DOIs, SHA-256 hashes, or citation years; verify sanitize_url idempotence.",
+      "acceptance_criteria": "All listed secret vectors are redacted and flagged by detect_provenance_violations(); privacy scan detects secret inside outputs/*.xlsx, DOCX header, and .research/traces/."
+    },
+    {
+      "id": "V21-005",
+      "priority": "P0_CRITICAL",
+      "category": "injection_and_export_safety",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Neutralize Excel/CSV OOXML formula injection & use atomic_replace in export/xlsx_matrix.py",
+      "source_ids": ["AUD-010", "AUD-006", "BUG-06"],
+      "owned_files": [
+        "src/research_intel/export/xlsx_matrix.py",
+        "tests/test_export_hardening_v21.py"
+      ],
+      "summary": "Prefix string cells starting (even after leading whitespace) with '=', '+', '-', '@', '\\t', or '\\r' via _safe_excel_cell() with leading single quote and force data_type='s' across Literature Matrix, Evidence Units, and Metadata sheets; write via temporary sibling file + atomic_replace().",
+      "false_positive_or_safety_guardrails": "Preserve numeric ints/floats as numeric cells; only neutralize string values with formula triggers.",
+      "acceptance_criteria": "Exporting title/quote '=1+1' or '=HYPERLINK(...)' produces zero openpyxl cells with data_type=='f'; atomic temp-replace prevents partial writes and NTFS ADS targets."
+    },
+    {
+      "id": "V21-006",
+      "priority": "P0_CRITICAL",
+      "category": "statistical_correctness",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": ["v21-perf-cli-pkg"],
+      "title": "Fix holm(NaN)->reject=True, association_test 2x2 crash, cohen_kappa bounds, and stats_extended NaN/Inf/overflow",
+      "source_ids": ["AUD-018", "AUD-064", "BUG-01", "BUG-07", "BUG-08", "BUG-13"],
+      "owned_files": [
+        "src/research_intel/export/stats.py",
+        "src/research_intel/export/stats_extended.py",
+        "src/research_intel/cli/cmd_stats.py",
+        "tests/test_index_parse_stats.py"
+      ],
+      "summary": "Validate math.isfinite(p) and 0.0 <= p <= 1.0 in holm(); validate 0 < confidence < 1 and emit confidence + kappa_ci (retaining kappa_ci95 when confidence==0.95) in cohen_kappa(); route degenerate zero-row/col 2x2 tables safely in association_test(); eliminate NaN/±inf/1e155 overflow in t_test_two_sample, mann_whitney_u, anova_oneway, kruskal_wallis, prf1; enforce json.dumps(..., allow_nan=False) in cmd_stats.py (and validate Literal casts).",
+      "false_positive_or_safety_guardrails": "Preserve exact numerical outputs on normal finite inputs; raise explicit ValueError on invalid domains rather than silently returning NaN.",
+      "acceptance_criteria": "holm([float('nan'), 0.01]) and holm([-0.2, 1.5]) raise ValueError; json.dumps(result, allow_nan=False) succeeds for all stats and stats_extended edge cases."
+    },
+    {
+      "id": "V21-007",
+      "priority": "P0_CRITICAL",
+      "category": "turkish_text_and_parsing",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Fix core/text.py fold_tr NFD/NFC parity, extract_citations prose FPs & central Turkish org aliases, and parse_markdown_sections CommonMark fences",
+      "source_ids": ["BUG-02", "BUG-09", "BUG-10", "AUD-044", "AUD-059"],
+      "owned_files": [
+        "src/research_intel/core/text.py",
+        "src/research_intel/audit/consistency.py",
+        "src/research_intel/audit/docx_audit.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Normalize NFD I+\\u0307 via NFC before folding in fold_tr() so NFD 'I\\u0307stanbul' == 'istanbul'; tighten extract_citations() against bare non-parenthetical 'Windows 2025'/'Python 2024' false positives, capture multi-year '(Yilmaz, 2020, 2021)', and integrate Turkish-safe multi-word institution_aliases preprocessing centrally; fix CommonMark code-fence closing (info-string cannot close fence), max_level>=1 guard, and non-destructive duplicate heading merging in parse_markdown_sections().",
+      "false_positive_or_safety_guardrails": "Maintain 100% compatibility with existing narrative citations like 'Yilmaz (2024)' and 'Turkiye Istatistik Kurumu (2024)'.",
+      "acceptance_criteria": "fold_tr(NFC(s)) == fold_tr(NFD(s)); extract_citations('Windows 2025 ve Python 2024') returns empty set while 'Turkiye Istatistik Kurumu (2024)' resolves to ('tüik', '2024'); code-fenced '# comments' never become section keys."
+    },
+    {
+      "id": "V21-008",
+      "priority": "P0_CRITICAL",
+      "category": "mcp_protocol",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Harden McpProtocolDispatcher: invalid UTF-8 (-32700), JSON-RPC notifications/boolean id, inputSchema validation (-32602) & generic -32603",
+      "source_ids": ["BUG-03", "BUG-12", "AUD-033"],
+      "owned_files": [
+        "src/research_intel/mcp/protocol.py",
+        "tests/test_mcp_server.py"
+      ],
+      "summary": "Catch UnicodeDecodeError & RecursionError in handle_raw() returning -32700 Parse Error; return None (no response) for JSON-RPC notifications lacking 'id'; reject boolean id (True/False) with -32600; validate tools/call arguments against inputSchema required/type/enum/min/max and query length <=2000 returning -32602; redact/sanitize unexpected -32603 errors so internal OS paths/tracebacks never leak.",
+      "false_positive_or_safety_guardrails": "Allow integer 0 and string IDs per JSON-RPC 2.0 while rejecting isinstance(req_id, bool).",
+      "acceptance_criteria": "handle_raw(b'\\xff\\xfe') returns -32700; missing-id tools/list returns None; id=True returns -32600; verify_catalog(doi=12345) and query_evidence(limit=10**20) return -32602."
+    },
+    {
+      "id": "V21-009",
+      "priority": "P0_CRITICAL",
+      "category": "skills_cli_api_drift",
+      "wave": "wave_a",
+      "owner_team": "v21-skills-cig9",
+      "secondary_coordinating_teams": [],
+      "title": "Fix 4 Phase 2 Pack SKILL.md + 4 checklists (ri audit gates -> ri check gates --gate) & analyze-and-visualize-data broken Python API",
+      "source_ids": ["UPG-01", "UPG-02", "DRIFT-CLI-001", "DRIFT-CLI-002", "DRIFT-CLI-003", "DRIFT-CLI-004", "DRIFT-CLI-005", "DRIFT-CLI-006", "DRIFT-CLI-007", "DRIFT-CLI-008", "DRIFT-CLI-009", "DRIFT-CLI-010", "DRIFT-CLI-011", "DRIFT-CLI-012", "DRIFT-CLI-013", "DRIFT-CLI-014", "DRIFT-API-001", "DRIFT-API-002", "DRIFT-API-003", "DRIFT-API-004", "DRIFT-API-005"],
+      "owned_files": [
+        "packs/grant-proposal/skills/grant-proposal-prepare-application/SKILL.md",
+        "packs/journal-article/skills/journal-article-prepare-manuscript/SKILL.md",
+        "packs/literature-review/skills/literature-review-run-prisma/SKILL.md",
+        "packs/thesis/skills/thesis-prepare-dissertation/SKILL.md",
+        "packs/grant-proposal/checklists/grant-readiness.md",
+        "packs/journal-article/checklists/submission-checklist.md",
+        "packs/literature-review/checklists/prisma-checklist.md",
+        "packs/thesis/checklists/defense-checklist.md",
+        ".agents/skills/analyze-and-visualize-data/SKILL.md",
+        ".agents/skills/analyze-and-visualize-data/references/stats-and-plots.md",
+        "tests/test_adapters_ci_gates.py"
+      ],
+      "summary": "Replace all 14 canonical (22 mirrored) 'ri audit gates' / '--gates' calls with 'ri check gates --gate'; fix analyze-and-visualize-data to reference real research_intel.export.stats symbols (wilson_ci(successes, n, confidence=0.95), association_test, holm, prf1), DataOrigin 'real_measured', and all 8 'ri stats' subcommands; mirror via sync_adapters and add import/signature smoke test.",
+      "false_positive_or_safety_guardrails": "Preserve <=24 KB Antigravity skill budget and 0-byte mirror parity across .agents/skills, .claude/skills, and packs/*/skills.",
+      "acceptance_criteria": "0 occurrences of 'ri audit gates' or dead export.stats symbols; API signature smoke test and CI-G1..CI-G9 pass."
+    },
+    {
+      "id": "V21-010",
+      "priority": "P0_CRITICAL",
+      "category": "cli_onboarding",
+      "wave": "wave_a",
+      "owner_team": "v21-perf-cli-pkg",
+      "secondary_coordinating_teams": [],
+      "title": "Fix ri init pack validation/default_rules/pack_stage & remove hardcoded tubitak-2209a --stage choices in cmd_pack.py",
+      "source_ids": ["AUD-017", "UPG-03", "DRIFT-CLI-015", "DOC-02", "PATH-002"],
+      "owned_files": [
+        "src/research_intel/core/workspace.py",
+        "src/research_intel/cli/cmd_pack.py",
+        "src/research_intel/cli/cmd_workspace.py",
+        "tests/test_cli_dx_and_perf_v21.py"
+      ],
+      "summary": "Validate pack_id via get_pack(pack_id) during Workspace.init_workspace(), populate manifest.default_rules and initial workflow_stages.stages[0] into pack_stage, localize default Turkish title when --locale tr, generate .gitattributes (pure LF); remove hardcoded 11-item --stage choices from cmd_pack.py so runner.py validates stages dynamically for all 5 packs.",
+      "false_positive_or_safety_guardrails": "Keep --rules-file explicit override working; allow tubitak-2209a hyphen/underscore stage aliases inside runner.py.",
+      "acceptance_criteria": "ri init --pack tubitak-2209 fails cleanly with exit 2; all 5 packs pass ri init -> ri pack check --stage <stage> integration tests."
+    },
+    {
+      "id": "V21-011",
+      "priority": "P0_CRITICAL",
+      "category": "packaging_and_onboarding",
+      "wave": "wave_a",
+      "owner_team": "v21-perf-cli-pkg",
+      "secondary_coordinating_teams": ["v21-sec-core-io", "v21-sec-mcp", "v21-skills-cig9"],
+      "title": "Bundle packs/, .agents/skills/, specs/roles/ in wheel & eliminate broken standalone 'uv run ri' invocations",
+      "source_ids": ["UPG-04", "DOC-03"],
+      "owned_files": [
+        "pyproject.toml",
+        "src/research_intel/core/workspace.py",
+        "tests/test_cli_dx_and_perf_v21.py"
+      ],
+      "summary": "Add Hatchling [tool.hatch.build.targets.wheel.force-include] mapping packs, .agents/skills, and specs/roles into research_intel/_bundled/* (0 new runtime deps); update Workspace._render_agents_md() to use 'ri <cmd> --json' (with _bundled fallbacks in registry.py/sync.py/roles.py, 'ri' stdio default in adapters/mcp_configs.py, and global uv tool install docs in README.md/SETUP.md).",
+      "false_positive_or_safety_guardrails": "Keep editable source-tree priority ahead of _bundled fallback so repo development works identically.",
+      "acceptance_criteria": "Non-editable wheel build contains research_intel/_bundled/{packs,.agents/skills,specs/roles}; ri pack list returns 5 packs and ri install-skills works from an arbitrary isolated directory."
+    },
+    {
+      "id": "V21-012",
+      "priority": "P0_CRITICAL",
+      "category": "performance_and_cli_dx",
+      "wave": "wave_a",
+      "owner_team": "v21-perf-cli-pkg",
+      "secondary_coordinating_teams": [],
+      "title": "Lazy CLI dispatch, PEP 562 lazy barrels (export/ingest), Wave B pluggable router slots & stdlib human table/remediation formatter",
+      "source_ids": ["UPG-05", "UPG-06", "PERF-R4", "PERF-R6", "AUD-018"],
+      "owned_files": [
+        "src/research_intel/cli/app.py",
+        "src/research_intel/export/__init__.py",
+        "src/research_intel/ingest/__init__.py",
+        "src/research_intel/core/cli_envelope.py",
+        "src/research_intel/cli/cmd_audit.py",
+        "tests/test_cli_dx_and_perf_v21.py"
+      ],
+      "summary": "Implement lazy command-module dispatch in cli/app.py (loading only the invoked cmd_* module; build_parser(eager=True) for --help/CI-G9) + read-only parser cache; convert export/__init__.py & ingest/__init__.py to PEP 562 __getattr__ lazy barrels (pre-mapping export.stats_agreement & export.prisma_flow); wire Wave B CLI router slots (COMMAND_MODULES: cmd_screen, cmd_synthesis; cmd_audit CHECK/AUDIT_EXTENSION_MODULES); upgrade cli_envelope.py with stdlib render_table/render_kv, visible remediation lines in human mode, deterministic output stream order, and RFC 8259 allow_nan=False.",
+      "false_positive_or_safety_guardrails": "Zero circular imports across all packages; --json envelope schema remains 100% v2.0.0 compliant.",
+      "acceptance_criteria": "ri --version and ri status boot in <250ms; ri doctor executes safely even when optional/heavy deps are absent; human mode prints remediation lines and readable tables for doctor/init/status/pack list/check gates."
+    },
+    {
+      "id": "V21-013",
+      "priority": "P1_HIGH",
+      "category": "mcp_dos_and_windows",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Fix HTTP/1.1 keep-alive request smuggling, Slowloris/thread exhaustion, chunked handling, RecursionError & Windows stdio UTF-8 in mcp/transports.py",
+      "source_ids": ["AUD-003", "AUD-021", "PERF-R2"],
+      "owned_files": [
+        "src/research_intel/mcp/transports.py",
+        "tests/test_mcp_server.py"
+      ],
+      "summary": "Set handler timeout=15.0 and BoundedSemaphore(32) max concurrent connections; set self.close_connection=True + Connection: close on all 400/401/403/404/411/413/415 rejections; reject Transfer-Encoding (411) and duplicate Content-Length (400); catch RecursionError and remove redundant double json.dumps; enforce stdio line cap and UTF-8 stdio reconfiguration; pass poll_interval=0.01 in test_mcp_server.py (saves 0.50s).",
+      "false_positive_or_safety_guardrails": "Keep normal keep-alive 200 JSON-RPC round-trips fast and compliant with MCP Streamable HTTP.",
+      "acceptance_criteria": "Live keep-alive 413 smuggling probe closes socket immediately without executing second request; Windows stdio handles Turkish UTF-8 JSON-RPC without mojibake."
+    },
+    {
+      "id": "V21-014",
+      "priority": "P1_HIGH",
+      "category": "mcp_confinement",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Confine MCP export_artifact & batch outputs to outputs/ and fix resources/read upward workspace escape",
+      "source_ids": ["AUD-004", "AUD-005", "AUD-006", "AUD-064"],
+      "owned_files": [
+        "src/research_intel/mcp/tools.py",
+        "src/research_intel/mcp/protocol.py",
+        "src/research_intel/mcp/apps_ui.py",
+        "src/research_intel/batch/runner.py",
+        "src/research_intel/adapters/mcp_configs.py",
+        "tests/test_mcp_server.py",
+        "tests/test_mcp_apps_and_configs.py",
+        "tests/test_batch_runner.py"
+      ],
+      "summary": "Confine resolve_confined_output_path() and batch export steps to ws.outputs_dir (plus optional sources/library.bib for format='bib'), explicitly blocking workspace.json, state/, knowledge/, logs/, AGENTS.md, CLAUDE.md, .gitignore, .git/, .research/; switch protocol._handle_resources_read() to _open_confined_workspace() so Workspace.open() cannot climb above allowed_workspace_root; reject Windows reserved run_id in batch; update mcp_configs.py stdio launcher default to 'ri' (with optional uv-run mode).",
+      "false_positive_or_safety_guardrails": "Preserve default output paths for all legitimate export formats and keep existing MCP tool parameter names backward-compatible.",
+      "acceptance_criteria": "export_artifact(out_rel_path='workspace.json'|'AGENTS.md'|'.git/config'|'outputs/a.xlsx:ads') fails closed; resources/read in sandbox dir below parent workspace.json returns boundary error."
+    },
+    {
+      "id": "V21-015",
+      "priority": "P1_HIGH",
+      "category": "ssrf_and_http_resilience",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Eliminate redirect SSRF & harden Retry-After/streaming/TLS across AcademicHttpClient, OAI-PMH, S2, url_watch & Zotero",
+      "source_ids": ["AUD-007", "AUD-031", "AUD-062", "AUD-063"],
+      "owned_files": [
+        "src/research_intel/core/security.py",
+        "src/research_intel/discovery/http_client.py",
+        "src/research_intel/discovery/dergipark_oai.py",
+        "src/research_intel/discovery/yok_hitl.py",
+        "src/research_intel/discovery/semantic_scholar.py",
+        "src/research_intel/packs/url_watch.py",
+        "src/research_intel/interop/zotero.py",
+        "tests/test_security_core_hardening_v21.py",
+        "tests/test_tr_discovery_s2.py",
+        "tests/test_interop.py"
+      ],
+      "summary": "Replace follow_redirects=True in AcademicHttpClient with manual max-5-hop redirect loop validating scheme, no user:pass@, DNS public-IP check (ip.is_global), and optional per-hop url_validator callback (enforcing ADR-010 tez.yok.gov.tr ban and DergiPark public-IP rule across redirects). Cap Retry-After at MAX_RETRY_AFTER_SEC=60.0; cap streaming response bytes (25 MB); set follow_redirects=False on S2 & Zotero; require HTTPS for non-loopback Zotero-API-Key; preserve S2 partial chunk errors as warnings; require unreachable_count==0 for url_watch ok=True.",
+      "false_positive_or_safety_guardrails": "Allow httpx mock transports (respx) in offline tests via injectable DNS/IP validator hook.",
+      "acceptance_criteria": "302 from .edu.tr to 169.254.169.254 or tez.yok.gov.tr is blocked; Retry-After: 86400 sleeps <=60s; Zotero rejects plain http:// remote API keys; url_watch reports ok=False when all URLs are unreachable."
+    },
+    {
+      "id": "V21-016",
+      "priority": "P1_HIGH",
+      "category": "ssrf_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Validate grobid_url (loopback-default SSRF guard), follow_redirects=False & secret redaction in ingest/grobid_adapter.py",
+      "source_ids": ["AUD-008"],
+      "owned_files": [
+        "src/research_intel/ingest/grobid_adapter.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Add validate_grobid_url(url, *, allow_non_loopback=False) rejecting embedded user:pass@, query '?', and fragment '#', restricting default target to loopback (localhost/127.0.0.1/::1), requiring HTTPS + public DNS IP when allow_non_loopback=True, enforcing follow_redirects=False & response size cap, and passing exception messages through redact_secrets().",
+      "false_positive_or_safety_guardrails": "Default local GROBID http://127.0.0.1:8070 continues working seamlessly.",
+      "acceptance_criteria": "parse_pdf_grobid(..., grobid_url='http://169.254.169.254/internal?x=') fails closed before sending PDF bytes; connection errors never leak URL credentials."
+    },
+    {
+      "id": "V21-017",
+      "priority": "P1_HIGH",
+      "category": "zip_bomb_and_xxe",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": ["v21-verify-migrate-export"],
+      "title": "Zero-dep OOXML ZIP-bomb & XML XXE/DTD hardening across all 6 DOCX/XLSX readers, discovery/arxiv.py & ingest/jats.py",
+      "source_ids": ["AUD-009", "AUD-028"],
+      "owned_files": [
+        "src/research_intel/core/security.py",
+        "src/research_intel/audit/privacy.py",
+        "src/research_intel/audit/docx_audit.py",
+        "src/research_intel/ingest/draft.py",
+        "src/research_intel/discovery/tr_dizin.py",
+        "src/research_intel/discovery/arxiv.py",
+        "src/research_intel/ingest/jats.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Implement core/security.py:validate_ooxml_zip(path, *, max_compressed_bytes=50_000_000, max_uncompressed_bytes=100_000_000, max_entries=2000, max_ratio=100.0) performing streaming ZipInfo/actual-byte verification AND rejecting <!DOCTYPE/<!ENTITY inside any XML/rels member (0 new runtime deps!). Wire into privacy.py, docx_audit.py, draft.py, tr_dizin.py (plus docx_writer.py & tubitak_2209a.py via v21-verify-migrate-export). Harden arxiv.py with DTD rejection + lxml XMLParser(resolve_entities=False, no_network=True, load_dtd=False, dtd_validation=False, huge_tree=False) and add explicit load_dtd=False, dtd_validation=False to jats.py.",
+      "false_positive_or_safety_guardrails": "Valid T07 DOCX and TR Dizin XLSX exports pass with wide headroom.",
+      "acceptance_criteria": "Synthetic zip-bomb DOCX/XLSX and DTD-injected XLSX/Atom XML are rejected fail-closed with ValueError; 0 new runtime dependencies added."
+    },
+    {
+      "id": "V21-018",
+      "priority": "P1_HIGH",
+      "category": "docx_security_and_t07",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": ["v21-skills-cig9"],
+      "title": "Harden md_to_docx.py (image confinement + code fences) & docx_writer.py (cursor/widths/SEQ/zip-bomb) + add ri export docx --template (T07)",
+      "source_ids": ["AUD-011", "AUD-047", "AUD-048", "AUD-053", "DRIFT-CLI-016", "PATH-003", "UPG-14", "XMOD-02"],
+      "owned_files": [
+        "src/research_intel/export/md_to_docx.py",
+        "src/research_intel/export/docx_writer.py",
+        "src/research_intel/cli/cmd_export.py",
+        "tests/test_pack_tubitak.py",
+        "tests/test_export_hardening_v21.py"
+      ],
+      "summary": "Confine Markdown figure paths via resolve_safe_path() + workspace root check (reject '..', absolute, UNC, ADS) and bound width_cm to (0, TEXT_WIDTH_CM]; add CommonMark code-fence tracking in md_to_docx.py; call validate_ooxml_zip() before Document() in docx_writer.py; fix SectionWriter.before_signature() null-cursor, col_widths_cm length check, and add_seq_field() kind allowlist; implement --template PATH on ri export docx enabling T07 template-preserving export + end-to-end T07 test chain.",
+      "false_positive_or_safety_guardrails": "Keep default blank-document ri export docx behavior unchanged when --template is omitted.",
+      "acceptance_criteria": "Markdown image '../secret.png' or '\\\\host\\share\\a.png' fails closed; code-fenced '# comment' renders as monospace code, not Heading 1; ri export docx --template <T07.docx> preserves T07 styles/tables and passes docx_audit."
+    },
+    {
+      "id": "V21-019",
+      "priority": "P1_HIGH",
+      "category": "windows_word_com_security",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Harden docx_to_pdf.ps1 (AutomationSecurity=3, safe fields, -LiteralPath) & pdf_render.py (atomic_replace, isolated soffice, unit tests)",
+      "source_ids": ["AUD-012", "AUD-022", "WIN-03", "UPG-11"],
+      "owned_files": [
+        "src/research_intel/export/scripts/docx_to_pdf.ps1",
+        "src/research_intel/export/pdf_render.py",
+        "tests/test_export_hardening_v21.py"
+      ],
+      "summary": "Use Resolve-Path -LiteralPath $Docx, pass named '-Docx' from pdf_render.py, set $word.AutomationSecurity = 3 before Documents.Open, update only safe field types (wdFieldSequence=12, wdFieldTOC=13, wdFieldNumPages=26, wdFieldPage=33) instead of blanket Fields.Update(), pass isolated temporary -env:UserInstallation and '--' to soffice, replace non-atomic pdf.unlink()+produced.rename(pdf) with atomic_replace(), and add mocked Word COM & soffice tests covering spaces/brackets/Turkish paths.",
+      "false_positive_or_safety_guardrails": "Clean up temporary soffice UserInstallation directory in finally block.",
+      "acceptance_criteria": "Filenames containing '[' ']' and Turkish chars work; existing PDF is never lost on failed conversion; pdf_render.py line coverage rises from 53.6% to >=80%."
+    },
+    {
+      "id": "V21-020",
+      "priority": "P1_HIGH",
+      "category": "eval_correctness",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Fix dead FM3_RETRACTED_LEAK in mast_scanner.py, nested gate dicts in parity.py & cmd_eval/inspect_tasks coverage",
+      "source_ids": ["AUD-014", "AUD-052", "AUD-060", "AUD-064", "UPG-11"],
+      "owned_files": [
+        "src/research_intel/evals/mast_scanner.py",
+        "src/research_intel/evals/parity.py",
+        "src/research_intel/evals/inspect_tasks.py",
+        "src/research_intel/cli/cmd_eval.py",
+        "tests/test_eval_harness.py"
+      ],
+      "summary": "Build ev_to_src mapping from knowledge/evidence.jsonl in mast_scanner.py so FM3_RETRACTED_LEAK fires on schema-valid ClaimRecord rows, read leak.get('location') before 'file', and preserve events across multiple trace files sharing trial_id; extract val['status'] from nested gate dicts in parity.py before normalizing; validate estimator Literal in cmd_eval.py and test 5 untested eval CLI flags + inspect_tasks._score.",
+      "false_positive_or_safety_guardrails": "Respect allow_retracted_as_subject=True exemption when checking retracted leaks.",
+      "acceptance_criteria": "PoC workspace with RETRACTED_BLOCKED -> EvidenceUnit -> ClaimRecord emits FM3_RETRACTED_LEAK; 3-host parity passes across differing checked_at timestamps."
+    },
+    {
+      "id": "V21-021",
+      "priority": "P1_HIGH",
+      "category": "evidence_integrity",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Block fake L1_FULLTEXT_SPAN escalation & fix allow_retracted_as_subject in knowledge/store.py + lazy ingest imports",
+      "source_ids": ["AUD-015", "AUD-038", "PERF-R3", "XMOD-08"],
+      "owned_files": [
+        "src/research_intel/knowledge/store.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Enforce _TIER_RANK ceiling matching CG3 at record_evidence() write gate (raising TIER_ESCALATION_BLOCKED ExitCode.GATE_BLOCKED) and require local full-text document + anchor_status in {'exact_match','normalized_match'} for L1_FULLTEXT_SPAN; wrap allow_retracted_as_subject outside all is_retracted OR branches; move ingest.pdf_light/jats imports inside _load_local_document() (PERF-R3); test get_evidence, get_claim, DuplicateRecordError.",
+      "false_positive_or_safety_guardrails": "Keep L2_ABSTRACT_ONLY and L3_METADATA_CITED legitimate recording paths unaffected.",
+      "acceptance_criteria": "Recording L1_FULLTEXT_SPAN on an L3 book without PDF fails closed; meta-research source with allow_retracted_as_subject=True can record evidence; importing knowledge.store does not import pdfplumber/pypdfium2."
+    },
+    {
+      "id": "V21-022",
+      "priority": "P1_HIGH",
+      "category": "verification_and_retraction",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Harden verification & living-watch prep: transient-503 protection, reconcile cross-check + arXiv, OpenAlex include_pulled=true, retraction metadata persistence & EPMC fix",
+      "source_ids": ["AUD-016", "AUD-020", "AUD-024", "AUD-037", "AUD-053", "AUD-055", "BUG-V20-04", "BUG-V20-05", "HYP-002"],
+      "owned_files": [
+        "src/research_intel/schemas/catalog.py",
+        "src/research_intel/verify/service.py",
+        "src/research_intel/verify/reconcile.py",
+        "src/research_intel/verify/retraction.py",
+        "src/research_intel/discovery/openalex.py",
+        "src/research_intel/discovery/europe_pmc.py",
+        "src/research_intel/discovery/crossref.py",
+        "src/research_intel/cli/cmd_verify.py",
+        "tests/test_discovery_verify.py"
+      ],
+      "summary": "Preserve previously VERIFIED catalog records when verify_catalog(recheck=True) hits TRANSIENT_ERROR/NETWORK_UNAVAILABLE; cross-check DOI/year/first-author across title-only reconciliation candidates (returning CONFLICT on mismatch) and add deterministic arXiv lookup when arxiv_id is present; default SourceVerification.status to UNVERIFIED, add optional retraction_doi/retraction_date/retraction_source fields + zotero_item_key pattern, and persist retraction metadata in verify/service.py; pass include_pulled=true in OpenAlex queries; fix Europe PMC hasFullTextXML=='Y' parsing (not bool('N')); strip <jats:title>Abstract</jats:title> in Crossref; add --save-id alias & untested cmd_verify flag tests.",
+      "false_positive_or_safety_guardrails": "Additive schema fields remain optional (default None) preserving 100% v2.0.0 catalog.json backward compatibility.",
+      "acceptance_criteria": "Mocked HTTP 503 during recheck=True leaves VERIFIED catalog tier intact; conflicting title-only DOIs return CONFLICT; OpenAlex queries include include_pulled=true; parse_europe_pmc_item({'hasFullTextXML':'N'}) sets jats_xml_available=False."
+    },
+    {
+      "id": "V21-023",
+      "priority": "P1_HIGH",
+      "category": "citations_and_bibtex",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Fix bib_csl.py Turkish İ alias capitalization, verbatim DOI/URL BibTeX & brace escaping + ri export citations/--include-blocked tests",
+      "source_ids": ["AUD-019", "AUD-049", "BUG-14", "XMOD-01", "XMOD-06"],
+      "owned_files": [
+        "src/research_intel/export/bib_csl.py",
+        "src/research_intel/cli/cmd_export.py",
+        "tests/test_export_hardening_v21.py"
+      ],
+      "summary": "Use Turkish-aware capitalization ('i'->'İ', 'ı'->'I') in _prepare_citation_text(); use _bib_verbatim() for url/doi fields so '&' and '%20' are not escaped; escape unbalanced '{', '}', and TeX specials in _bib_escape(); add full E2E tests for ri export citations (tubitak & apa) and --include-blocked across bib, csl, citations; add EXPORT_EXTENSION_MODULES hook for Wave B prisma-flow.",
+      "false_positive_or_safety_guardrails": "Verify BibTeX round-trip recovers citekey, title, year, and intact URL/DOI.",
+      "acceptance_criteria": "check_citations('İstanbul Teknik Üniversitesi (2024)', aliases={'İTÜ': [...]}) matches cleanly; exported URL retains '&' and '%20'; _bib_escape yields balanced braces."
+    },
+    {
+      "id": "V21-024",
+      "priority": "P1_HIGH",
+      "category": "windows_io_and_sqlite",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Windows atomic_replace retry, UTF-8 sys.stdin, SQLite PRAGMA busy_timeout=5000 & semantic_vec NaN/atomic rebuild fix",
+      "source_ids": ["AUD-021", "AUD-022", "AUD-041", "AUD-054", "WIN-02", "WIN-04", "XMOD-10"],
+      "owned_files": [
+        "src/research_intel/core/io_utils.py",
+        "src/research_intel/index/sqlite_fts.py",
+        "src/research_intel/index/semantic_vec.py",
+        "tests/test_security_core_hardening_v21.py",
+        "tests/test_semantic_vec.py"
+      ],
+      "summary": "Reconfigure sys.stdin in configure_utf8_stdio(); add shared atomic_replace(src, dst) with bounded exponential backoff on Windows WinError 5/32 and 2 MiB YAML size guard in core/io_utils.py; use atomic_replace() + stale -wal/-shm cleanup in sqlite_fts.py; set PRAGMA busy_timeout = 5000 on all 6 sqlite3.connect calls; return 0.0 for non-finite inputs in cosine_similarity() and make rebuild_semantic_vectors() transactional (no DDL auto-commit data loss).",
+      "false_positive_or_safety_guardrails": "Keep backoff short (5 attempts, 20-160ms total <=310ms) and always unlink temp files on final failure.",
+      "acceptance_criteria": "Monkeypatched 2x PermissionError(winerror=5) succeeds cleanly; cosine_similarity([nan,1],[1,1]) == 0.0; concurrent reader+writer SQLite lock test passes."
+    },
+    {
+      "id": "V21-025",
+      "priority": "P1_HIGH",
+      "category": "legacy_migration",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Fix migrate-legacy CG3 full_text_read, pending UYZ human_verified, raw secret trace scrub, UTF-8 git status & rollback orphan .research/",
+      "source_ids": ["AUD-023", "AUD-026", "AUD-027", "AUD-036", "AUD-056", "WIN-01", "UPG-06", "UPG-16"],
+      "owned_files": [
+        "src/research_intel/migrate/legacy.py",
+        "src/research_intel/cli/cmd_migrate.py",
+        "tests/test_migrate_legacy.py"
+      ],
+      "summary": "Add encoding='utf-8', errors='replace' and catch subprocess.TimeoutExpired in _is_git_dirty(); set structured_values['full_text_read']=False on migrated L2/L3 evidence so CG3 passes; detect pending UYZ substrings ('bekliyor', 'kontrol etmeli', 'ad / tarih', 'tbd', 'todo', 'pending', 'unverified') -> human_verified=False; scrub legacy-ai-use-log.md before saving to .research/traces/; capture had_research_dir BEFORE backup_dir.mkdir(); add project.example.json guidance, ^report/ -> outputs/ provenance rewrite, --force guard for existing --out workspace, deduplicated warnings, and next-step guidance.",
+      "false_positive_or_safety_guardrails": "Preserve 100% SHA-256 rollback parity and Turkish UTF-8 fidelity.",
+      "acceptance_criteria": "Migrated tubitak-2209a-kit populated fixture passes CG3 & ri check privacy (exit 0); --rollback leaves zero orphan .research/ dir; --allow-dirty & --force tested."
+    },
+    {
+      "id": "V21-026",
+      "priority": "P1_HIGH",
+      "category": "test_performance",
+      "wave": "wave_a",
+      "owner_team": "v21-perf-cli-pkg",
+      "secondary_coordinating_teams": ["v21-sec-core-io"],
+      "title": "Eliminate test-suite bottlenecks: pure-Python PDF 1.4 fixture, in-process synthesis_graph tests, parallel foundation imports & late-bound sleep_fn=None",
+      "source_ids": ["UPG-08", "PERF-R1", "PERF-R3", "PERF-R5", "PERF-R6"],
+      "owned_files": [
+        "tests/conftest.py",
+        "tests/test_foundation.py",
+        "tests/test_synthesis_graph.py",
+        "tests/test_adversarial_phase1.py",
+        "tests/test_e2e_pipeline.py",
+        "tests/test_ingest_knowledge.py"
+      ],
+      "summary": "Replace matplotlib PdfPages test helpers with a ~35-line pure-Python PDF 1.4 fixture in tests/conftest.py; keep 1 subprocess smoke in test_synthesis_graph.py and run 2 CLI tests in-process; run 3 circular-import subprocess checks in test_foundation.py in parallel via ThreadPoolExecutor with -B; coordinate with v21-sec-core-io converting all 7 early-bound sleep_fn=time.sleep defaults across 5 discovery modules to sleep_fn=None (eliminating 1.50s real sleep in test_adv09).",
+      "false_positive_or_safety_guardrails": "Zero test deletions and zero loss of real PDF/subprocess fidelity.",
+      "acceptance_criteria": "Full serial warm pytest drops from 38.67s to <=21.0s (~2x faster) with 0 failures."
+    },
+    {
+      "id": "V21-027",
+      "priority": "P1_HIGH",
+      "category": "ci_portability_gates",
+      "wave": "wave_a",
+      "owner_team": "v21-skills-cig9",
+      "secondary_coordinating_teams": [],
+      "title": "Implement mechanical CI-G9 (CLI-vs-Skills/Checklists/Docs Grammar Drift Gate) & fix pre-resolve is_symlink() checks",
+      "source_ids": ["UPG-09", "AUD-043"],
+      "owned_files": [
+        "src/research_intel/adapters/ci_gates.py",
+        "src/research_intel/adapters/plugins.py",
+        "tests/test_adapters_ci_gates.py",
+        "tests/test_roles_plugins.py"
+      ],
+      "summary": "Add CI-G9_CLI_AND_DOC_GRAMMAR_DRIFT to run_all_ci_gates(): introspect build_parser(eager=True) and scan all SKILL.md, references/*.md, packs/*/checklists/*.md, packs/*/templates/*.md, specs/roles/prompts/*.md, AGENTS.md, README.md, SETUP.md to fail closed (exit 4) on non-existent 'ri' subcommands/flags or legacy v0.1 'tools/*.py' script references. Fix AUD-043 by calling .is_symlink() BEFORE .resolve() in ci_gates.py and plugins.py.",
+      "false_positive_or_safety_guardrails": "Ignore fenced example code demonstrating intentionally invalid commands (marked or outside command grammar) while strictly verifying all live command invocations.",
+      "acceptance_criteria": "CI-G1..CI-G9 pass 9/9 on repo; negative tests injecting 'ri audit gates', '--gates', or 'tools/check_application.py' fail CI-G9 with exit 4; symlink root test fails CI-G3/build_plugins."
+    },
+    {
+      "id": "V21-028",
+      "priority": "P1_HIGH",
+      "category": "docs_and_pack_hygiene",
+      "wave": "wave_a",
+      "owner_team": "v21-skills-cig9",
+      "secondary_coordinating_teams": [],
+      "title": "Purge 19 dead v0.1 tools/*.py & 13 old skills in packs/tubitak-2209a/ and sync AGENTS.md, README.md, SETUP.md & prisma-2020.md",
+      "source_ids": ["UPG-10", "DOC-01", "DOC-04", "DOC-06", "DOC-07", "DOC-08", "DOC-09", "DRIFT-LEGACY-001", "DRIFT-LEGACY-002", "DRIFT-LEGACY-003", "DRIFT-LEGACY-004", "DRIFT-DOC-001", "DRIFT-SCHEMA-001", "DRIFT-SHORTHAND-001", "DRIFT-SHORTHAND-002", "DRIFT-SHORTHAND-003", "DRIFT-SHORTHAND-004", "DRIFT-INLINE-001", "DRIFT-INLINE-002", "DRIFT-INLINE-003", "DRIFT-INLINE-004", "HANDOFF-006", "PATH-004"],
+      "owned_files": [
+        "packs/tubitak-2209a/checklists/requirements-checklist.md",
+        "packs/tubitak-2209a/checklists/writing-guide.md",
+        "packs/tubitak-2209a/templates/proposal.md",
+        "packs/tubitak-2209a/templates/tybs-application.md",
+        "packs/tubitak-2209a/skills/tubitak-2209a-prepare-final-report/SKILL.md",
+        "packs/literature-review/skills/literature-review-run-prisma/references/prisma-2020.md",
+        ".agents/skills/init-research-workspace/SKILL.md",
+        ".agents/skills/init-research-workspace/references/workspace-layout.md",
+        ".agents/skills/write-and-publish-manuscript/SKILL.md",
+        ".agents/skills/audit-and-review-research/references/reviewer-rubric.md",
+        ".agents/skills/discover-academic-sources/references/search-databases.md",
+        "AGENTS.md",
+        "README.md",
+        "SETUP.md",
+        "tests/test_domain_packs_p2.py"
+      ],
+      "summary": "Replace all 19 dead v0.1 tools/*.py calls, 13 deleted v0.1 skill names, and legacy report/ paths across packs/tubitak-2209a/; update tubitak-2209a-prepare-final-report/SKILL.md to invoke ri export docx --template; wrap prisma-2020.md payload in {'pack_config': {'prisma': ...}}; update AGENTS.md (16 skills, live CI-G7, Phase 2/3 CLI incl. ri synthesis, accurate --strict scope), README.md (global uv tool install, ri synthesis, accurate index --limit default=20), and SETUP.md (uv/pip fallback, migrate-legacy -> ri verify catalog -> ri check gates, role distribution, Windows codepage note); fix 4 inline omitted args.",
+      "false_positive_or_safety_guardrails": "Keep AGENTS.md strictly <=32 KiB (Codex budget) and all SKILL.md strictly <=24 KB (Antigravity budget).",
+      "acceptance_criteria": "0 dead tools/*.py or v0.1 skill references; prisma-2020.md JSON example passes WorkspaceConfig.model_validate; CI-G1..CI-G9 pass 9/9."
+    },
+    {
+      "id": "V21-029",
+      "priority": "P1_HIGH",
+      "category": "three_host_roles_and_skills",
+      "wave": "wave_a",
+      "owner_team": "v21-skills-cig9",
+      "secondary_coordinating_teams": [],
+      "title": "Fix 3-host role/skill handoffs, lit-scout integration, paper-reader worker protocol, install-skills --include-roles/--dry-run & Codex routing matrix",
+      "source_ids": ["UPG-15", "UPG-17", "HANDOFF-001", "HANDOFF-002", "HANDOFF-003", "HANDOFF-004", "HANDOFF-005", "ROLE-ALIGN-001", "ROLE-ALIGN-002", "ROLE-ALIGN-003", "ROLE-ALIGN-004", "PATH-001", "PATH-005", "PATH-006", "OVERLAP-001", "OVERLAP-002", "OVERLAP-003", "OVERLAP-004"],
+      "owned_files": [
+        "src/research_intel/adapters/sync.py",
+        "src/research_intel/adapters/roles.py",
+        "src/research_intel/cli/cmd_adapters.py",
+        "src/research_intel/cli/cmd_roles_plugins.py",
+        ".agents/skills/discover-academic-sources/SKILL.md",
+        ".agents/skills/extract-paper-evidence/SKILL.md",
+        ".agents/skills/extract-paper-evidence/references/rcs-rubric.md",
+        ".agents/skills/verify-academic-sources/SKILL.md",
+        ".agents/skills/design-research-study/SKILL.md",
+        ".agents/skills/synthesize-literature-claims/SKILL.md",
+        "specs/roles/lit-scout.yaml",
+        "specs/roles/prompts/paper-reader.md",
+        "specs/roles/prompts/lit-scout.md",
+        ".agents/agents/lit-scout.md",
+        ".agents/agents/paper-reader.md",
+        ".agents/agents/evidence-verifier.md",
+        ".agents/agents/method-reviewer.md",
+        ".claude/agents/lit-scout.md",
+        ".claude/agents/paper-reader.md",
+        ".claude/agents/evidence-verifier.md",
+        ".claude/agents/method-reviewer.md",
+        ".codex/agents/lit-scout.toml",
+        ".codex/agents/paper-reader.toml",
+        ".codex/agents/evidence-verifier.toml",
+        ".codex/agents/method-reviewer.toml",
+        ".codex/config.toml",
+        "tests/test_adapters_ci_gates.py",
+        "tests/test_roles_plugins.py"
+      ],
+      "summary": "Wire lit-scout into discover-academic-sources and remove unused asymmetric search_web from lit-scout.yaml; unify paper-reader prompt & extract-paper-evidence onto single worker output path (.research/tmp/worker_<source_id>.json) with main-agent commit (eliminating parallel evidence.jsonl race); add explicit core & Phase 2 skill handoffs and unify tables/figures/CSL paths; add --include-roles, --dry-run, _bundled fallback, and 16-skill help text to cmd_adapters.py/sync.py/roles.py; add compact Codex omit_skill_descriptions=true Skill Selection Matrix to AGENTS.md + .codex/config.toml example; recompile all 12 role outputs and sync .agents/skills <-> .claude/skills <-> packs/*/skills to 0 diff.",
+      "false_positive_or_safety_guardrails": "Zero symlinks; CI-G1..CI-G9 all pass after recompilation and mirror sync.",
+      "acceptance_criteria": "lit-scout has >=1 incoming skill handoff; paper-reader & extract-paper-evidence paths match 100%; ri install-skills --include-roles --dry-run works; all 12 role targets pass CI-G7."
+    },
+    {
+      "id": "V21-030",
+      "priority": "P1_HIGH",
+      "category": "cli_contracts_and_doctor",
+      "wave": "wave_a",
+      "owner_team": "v21-perf-cli-pkg",
+      "secondary_coordinating_teams": [],
+      "title": "Harden CLI router (--json argparse envelope, _hoist_global_flags, ri pack/config handlers), ri doctor --fix, ri synthesis & __main__.py",
+      "source_ids": ["AUD-040", "AUD-050", "AUD-051", "AUD-055", "AUD-057", "DOC-05", "UPG-10", "UPG-12", "UPG-13", "UPG-14", "UPG-16", "UPG-17"],
+      "owned_files": [
+        "src/research_intel/__main__.py",
+        "src/research_intel/cli/__init__.py",
+        "src/research_intel/cli/app.py",
+        "src/research_intel/core/cli_helpers.py",
+        "src/research_intel/cli/cmd_workspace.py",
+        "src/research_intel/cli/cmd_pack.py",
+        "src/research_intel/cli/cmd_audit.py",
+        "src/research_intel/cli/cmd_synthesis.py",
+        "src/research_intel/cli/cmd_index.py",
+        "tests/test_foundation.py",
+        "tests/test_synthesis_graph.py",
+        "tests/test_cli_dx_and_perf_v21.py"
+      ],
+      "summary": "Add __main__.py & lazy cli/__init__.py eliminating runpy RuntimeWarning; replace em-dash in app.py:145 with ASCII '-'; add global -V/-q/-v/--no-color; guard _hoist_global_flags against stealing option values; emit CliEnvelope(ARGPARSE_ERROR, exit=2) on argparse errors when --json is set; add MISSING_SUBCOMMAND handlers to ri pack & ri config; stop swallowing FileNotFoundError on explicit --workspace in cmd_audit/cmd_pack (and return exit=2 WORKSPACE_NOT_FOUND in check gates/all); add --locale alias to check writing; guard '.' dotted key in cmd_workspace._deep_merge; add core/cli_helpers.py (WORKSPACE_SCHEMA_ERROR exit=2 & Windows PermissionError remediation); upgrade ri doctor (real Windows OEM codepage check, 10/10 forbidden deps, optional extras + Python 3.14 docling note, Word/soffice/pandoc/git/uv/skills/pack checks) + ri doctor --fix; add first-class ri synthesis validate|render + ri init --with-templates.",
+      "false_positive_or_safety_guardrails": "Keep all existing v2.0.0 CLI flags, exit codes, and JSON envelope fields backward-compatible.",
+      "acceptance_criteria": "ri pack --json & ri config --json emit valid CliEnvelope; python -m research_intel --version emits zero RuntimeWarning; ri doctor --fix repairs missing .research/ subdirs & broken rules_file; ri synthesis validate|render passes E2E."
+    },
+    {
+      "id": "V21-031",
+      "priority": "P1_HIGH",
+      "category": "coverage_and_cli_flags",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": ["v21-sec-mcp", "v21-perf-cli-pkg", "v21-verify-migrate-export"],
+      "title": "Close P0/P1 CLI flag & cross-module test coverage gaps (cmd_discover_tr, cmd_discover, cmd_interop --include-blocked, cmd_knowledge --update, cmd_export help/PermissionError)",
+      "source_ids": ["UPG-11", "UPG-10", "UPG-14", "XMOD-04", "XMOD-05", "XMOD-06"],
+      "owned_files": [
+        "src/research_intel/cli/cmd_discover_tr.py",
+        "src/research_intel/cli/cmd_discover.py",
+        "src/research_intel/cli/cmd_interop.py",
+        "src/research_intel/cli/cmd_knowledge.py",
+        "src/research_intel/cli/cmd_ingest.py",
+        "tests/test_security_core_hardening_v21.py",
+        "tests/test_tr_discovery_s2.py",
+        "tests/test_interop.py"
+      ],
+      "summary": "Harden error handling (WORKSPACE_SCHEMA_ERROR exit=2, Windows PermissionError remediation, lazy imports in cmd_ingest.py) and add targeted tests for untested high-risk flags (--include-blocked on zotero-push, --update on evidence/claim, cmd_discover_tr/cmd_discover flags) while peer Wave A teams close cmd_export 7 missing help texts & --include-blocked x3, cmd_pack handle_pack_watch, cmd_verify --recheck/--url, and mcp_server.py 5 untested methods.",
+      "false_positive_or_safety_guardrails": "All tests remain 100% zero-socket offline deterministic.",
+      "acceptance_criteria": "Overall src/ bytecode line coverage rises from 80.34% to >=87.0%; 4/4 --include-blocked flags and >=25/43 previously untested CLI flags are covered."
+    },
+    {
+      "id": "V21-032",
+      "priority": "P1_HIGH",
+      "category": "pdf_layout_and_anchoring",
+      "wave": "wave_b",
+      "owner_team": "v21-pdf-layout",
+      "secondary_coordinating_teams": [],
+      "title": "Pure-Python PDF Layout Engine: XY-Cut++ multi-column ordering, cross-page boilerplate stripping, selective ligatures/Turkish OT1-NFC/U+FFFE/span_map, IMRaD section_path fix, SourceSpan.bbox, flush_cache() & fail-closed Stage-4 fuzzy_match",
+      "source_ids": ["AUD-025", "AUD-035", "BUG-11", "BUG-V20-02", "BUG-V20-03", "cap-pdf-norm-sections", "cap-pdf-xycut-boilerplate", "cap-anchor-fuzzy-fallback", "XMOD-09"],
+      "owned_files": [
+        "src/research_intel/ingest/pdf_light.py",
+        "src/research_intel/schemas/evidence.py",
+        "tests/test_pdf_layout_v21.py"
+      ],
+      "summary": "Fix AUD-025/AUD-035/BUG-11/BUG-V20-02/BUG-V20-03 and deliver all 3 PDF layout capabilities in one clean pass: (1) selective ligature table (NO blind NFKC!), Turkish NFC + zero-space OT1 repair, (cid:\\d+) warning, context-aware EOL hyphen repair handling U+FFFE/U+00AD/2209-A/in-doc lexicon, exact span_map: list[tuple[int,int]], hybrid numbered + TR/EN IMRaD + typographic heading detection extending char_end across pages so body quotes get real section_path; (2) adaptive pypdfium2 1-col fast-path gate, geometric XY-Cut++ pre-masked 2/3-col ordering, cross-page header/footer/page-no/arXiv-stamp/line-no stripping (audited in metadata), p_page.flush_cache() per page, compact page_line_spans populating SourceSpan.bbox; (3) Stage-4 bounded token-window fuzzy_match (len>=25, >=5 tokens, char_ratio>=0.92, token_overlap>=0.85, 100% numeric & negation parity, STRICTLY anchor_verified=False) + 'fuzzy_match' in schemas/evidence.py AnchorStatus.",
+      "false_positive_or_safety_guardrails": "NEVER apply blind NFKC/NFKD (protects 10^2/p<10^-4); OT1 repair only inside zero-space alphabetic words; Stage-4 fuzzy_match MUST keep anchor_verified=False (fail-closed) and reject any numeric or negation divergence; page-level pypdfium2 fallback on corrupted Type3 fonts.",
+      "acceptance_criteria": "18/18 synthetic academic PDF stress quotes pass (including Turkish diacritics, ligatures, U+FFFE, U+00AD, 2209-A, 2-col interleaved, cross-page header/footer); 9/9 body quotes return accurate section_path & non-null SourceSpan.bbox; fuzzy_match returns anchor_verified=False and rejects 0.81 vs 0.89 or dropped 'not'/'değil'."
+    },
+    {
+      "id": "V21-033",
+      "priority": "P2_MEDIUM",
+      "category": "api_rate_limiting",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Use module-level shared _DEFAULT_PACER in discovery/arxiv.py when pacer=None",
+      "source_ids": ["AUD-029"],
+      "owned_files": [
+        "src/research_intel/discovery/arxiv.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Define module-level _DEFAULT_PACER = ArxivPacer() and use it whenever pacer is None (alongside sleep_fn=None late binding) so consecutive arXiv calls honor the 3-second pacing policy.",
+      "false_positive_or_safety_guardrails": "Explicitly injected pacer instances still override _DEFAULT_PACER for isolated tests.",
+      "acceptance_criteria": "Two back-to-back search_works(pacer=None) calls share state and invoke pacing wait once."
+    },
+    {
+      "id": "V21-034",
+      "priority": "P2_MEDIUM",
+      "category": "batch_integrity",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Harden batch --resume checkpoint integrity (workspace fingerprint, valid provenance SHA, symlink skip, 2 MiB YAML cap)",
+      "source_ids": ["AUD-030", "AUD-054", "XMOD-07"],
+      "owned_files": [
+        "src/research_intel/batch/runner.py",
+        "src/research_intel/batch/spec.py",
+        "src/research_intel/cli/cmd_batch.py",
+        "tests/test_batch_runner.py"
+      ],
+      "summary": "Add workspace_fingerprint_sha256 to BatchRunState so --resume never skips required gate/verification steps after workspace mutation or checkpoint tampering; pre-generate prov_id before single atomic checkpoint write so provenance output_sha256 matches disk; skip symlinks in list_batch_runs(); enforce 2 MiB YAML spec size cap; honor explicit --workspace over spec.workspace_path; add HTTP 429/503 partial-failure batch recovery test.",
+      "false_positive_or_safety_guardrails": "Allow --resume to skip unchanged non-gate compute steps when fingerprint and step spec match.",
+      "acceptance_criteria": "Tampering checkpoint status='passed' or mutating catalog forces re-execution of check_gates; provenance output_sha256 == sha256_file(checkpoint_path)."
+    },
+    {
+      "id": "V21-035",
+      "priority": "P2_MEDIUM",
+      "category": "subprocess_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Add --sandbox, '--' separator, -no-shell-escape & csl_style validation to interop/pandoc.py",
+      "source_ids": ["AUD-032"],
+      "owned_files": [
+        "src/research_intel/interop/pandoc.py",
+        "tests/test_interop.py"
+      ],
+      "summary": "Add --sandbox for docx/html exports, --pdf-engine-opt=-no-shell-escape for PDF, place '--' before positional input Markdown, always validate csl_style against ^[A-Za-z0-9._-]{1,64}$, enforce ws.safe_path() on workspace-bound paths, and reject Windows reserved safe_stem names.",
+      "false_positive_or_safety_guardrails": "Keep --citeproc working inside --sandbox by passing bundled/local CSL & BibTeX paths cleanly.",
+      "acceptance_criteria": "Generated pandoc command includes --sandbox and '--' before input md; invalid csl_style raises ValueError."
+    },
+    {
+      "id": "V21-036",
+      "priority": "P2_MEDIUM",
+      "category": "ui_security",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-mcp",
+      "secondary_coordinating_teams": [],
+      "title": "Harden mcp/apps_ui.py postMessage source check, CSS variable allowlist & CSP directives",
+      "source_ids": ["AUD-034"],
+      "owned_files": [
+        "src/research_intel/mcp/apps_ui.py",
+        "tests/test_mcp_apps_and_configs.py"
+      ],
+      "summary": "Enforce event.source === window.parent in postMessage listener, restrict writable CSS variables to explicit safe theme allowlist (blocking --fail-bg/--fail-fg/--pass-fg overrides and any 'url(' value), and add base-uri 'none'; form-action 'none'; object-src 'none' to meta CSP.",
+      "false_positive_or_safety_guardrails": "Preserve legitimate host light/dark theme font/surface styling.",
+      "acceptance_criteria": "Rendered HTML contains event.source !== window.parent guard, CSS allowlist excluding --fail-bg, url( rejection, and hardened CSP directives."
+    },
+    {
+      "id": "V21-037",
+      "priority": "P2_MEDIUM",
+      "category": "search_parity",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": ["v21-sec-mcp"],
+      "title": "Apply evidence_tier filter BEFORE limit slice in InMemorySearchIndex.search() and MCP query_evidence(mode='mem')",
+      "source_ids": ["AUD-039"],
+      "owned_files": [
+        "src/research_intel/knowledge/search_mem.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Add optional evidence_tier: str | None = None parameter to InMemorySearchIndex.search() applying the filter prior to top-limit slicing, and pass it from mcp/tools.py:query_evidence() (coordinated with v21-sec-mcp).",
+      "false_positive_or_safety_guardrails": "Default evidence_tier=None preserves exact existing signature and behavior.",
+      "acceptance_criteria": "query_evidence(mode='mem', limit=1, evidence_tier='L1_FULLTEXT_SPAN') matches mode='fts' when higher-scoring L2 records exist."
+    },
+    {
+      "id": "V21-038",
+      "priority": "P2_MEDIUM",
+      "category": "domain_pack_correctness",
+      "wave": "wave_a",
+      "owner_team": "v21-verify-migrate-export",
+      "secondary_coordinating_teams": [],
+      "title": "Fix tubitak_2209a.py Toplam double-counting, float budget tolerance, dead strict T07 branch & regex compile guard",
+      "source_ids": ["AUD-042", "AUD-054"],
+      "owned_files": [
+        "src/research_intel/packs/tubitak_2209a.py",
+        "tests/test_pack_tubitak.py"
+      ],
+      "summary": "Skip Toplam/Total/Genel Toplam summary rows in _check_work_plan(); compare budget items with math.isclose(..., abs_tol=0.01) and reject negative items in _check_budget(); simplify validate_workspace_t07() to 'if norm_stage == \"final-report\" or strict:' removing dead else-branch; call validate_ooxml_zip() before Document() and guard config regex compilation with try/except re.error + len<=256.",
+      "false_positive_or_safety_guardrails": "Still fail when genuine work-package rows do not sum to 100%.",
+      "acceptance_criteria": "Table with '| Toplam | 12 | %100 |' sums to 100%; 100.1+200.2==300.3 passes; validate_workspace_t07(ws, strict=True) fails on missing DOCX."
+    },
+    {
+      "id": "V21-039",
+      "priority": "P2_MEDIUM",
+      "category": "ingest_turkish_and_dos",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Fix uppercase Turkish heading detection (fold_tr) in draft.py/docling_adapter.py & cap sparse table OOM in docling_adapter.py",
+      "source_ids": ["AUD-045", "AUD-054"],
+      "owned_files": [
+        "src/research_intel/ingest/draft.py",
+        "src/research_intel/ingest/docling_adapter.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Replace .casefold() with fold_tr(line, ascii_fold=False) so uppercase Turkish 'GİRİŞ' and 'TARTIŞMA' match _COMMON_UNNUMBERED_HEADINGS; enforce sparse table bounds (rows<=2000, cols<=200, cells<=100000) in convert_docling_dict().",
+      "false_positive_or_safety_guardrails": "Keep standard English headings matching identically.",
+      "acceptance_criteria": "'GİRİŞ' and 'TARTIŞMA' parse as headings; sparse 50000x50000 cell table raises ValueError cleanly without OOM."
+    },
+    {
+      "id": "V21-040",
+      "priority": "P2_MEDIUM",
+      "category": "ingest_path_integrity",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": [],
+      "title": "Verify %PDF- magic header in yok_hitl.py & copy/confine external PDF/JATS paths into workspace in yok_hitl.py & cmd_ingest.py",
+      "source_ids": ["AUD-046"],
+      "owned_files": [
+        "src/research_intel/discovery/yok_hitl.py",
+        "src/research_intel/cli/cmd_ingest.py",
+        "tests/test_security_core_hardening_v21.py"
+      ],
+      "summary": "Verify %PDF- header bytes before assigning L1_FULLTEXT_SPAN in import_yok_thesis(); copy external local PDF/JATS files into sources/pdfs/ or sources/jats/ (recording safe relative POSIX path) so knowledge/store.py ws.safe_path() never fails with PathEscapeError.",
+      "false_positive_or_safety_guardrails": "Reject non-PDF files cleanly without downgrading existing verified catalog metadata.",
+      "acceptance_criteria": "import_yok_thesis(..., pdf_path='not_a_pdf.txt') fails closed; valid external PDF is copied into sources/pdfs/ and passes ws.safe_path()."
+    },
+    {
+      "id": "V21-041",
+      "priority": "P2_MEDIUM",
+      "category": "provenance_integrity",
+      "wave": "wave_a",
+      "owner_team": "v21-sec-core-io",
+      "secondary_coordinating_teams": ["v21-verify-migrate-export"],
+      "title": "Add 5 additive Wave B ActivityType literals in schemas/provenance.py & fix cmd_stats.py provenance output_sha256",
+      "source_ids": ["AUD-061", "cap-stats-integrity", "cap-living-watch", "cap-claim-drift", "cap-prisma-dual-screen", "cap-citation-context"],
+      "owned_files": [
+        "src/research_intel/schemas/provenance.py"
+      ],
+      "summary": "Add 5 backward-compatible ActivityType literals ('stats_integrity_audit', 'living_watch_check', 'claim_drift_audit', 'screening_review', 'citation_context_audit') to schemas/provenance.py in Wave A so Wave B teams never collide on schemas/provenance.py; in parallel, v21-verify-migrate-export fixes cmd_stats.py (AUD-061) to compute output_sha256 via sha256_file(out_path) before dict mutation.",
+      "false_positive_or_safety_guardrails": "100% additive literal extension; all existing v2.0.0 provenance.jsonl logs remain valid.",
+      "acceptance_criteria": "All 5 new ActivityType values validate via ProvenanceEvent; cmd_stats --out provenance hash matches sha256_file(out_path)."
+    },
+    {
+      "id": "V21-042",
+      "priority": "CAPABILITY_P1",
+      "category": "stats_integrity",
+      "wave": "wave_b",
+      "owner_team": "v21-stats-integrity",
+      "secondary_coordinating_teams": [],
+      "title": "Clean-room MIT statcheck (TR decimal comma aware) + exact Decimal GRIM/A-GRIMMER + table/N/df audit + dormant CG4 activation (ri check stats-integrity)",
+      "source_ids": ["cap-stats-integrity", "BUG-V20-01", "XMOD-03"],
+      "owned_files": [
+        "src/research_intel/audit/stats_integrity.py",
+        "src/research_intel/cli/ext_check_stats.py",
+        "tests/test_stats_integrity_v21.py"
+      ],
+      "summary": "Build clean-room MIT audit/stats_integrity.py (0 new deps, stdlib Decimal + scipy.stats; NEVER GPL statcheck): parse 6 test families (t, F, chi2, r, z, Q) with structural TR decimal-comma grammar (never global replace), half-ULP Decimal interval recomputation, exact integer GRIM + 3-stage O(1) Allard A-GRIMMER (default rounding='up_or_down', ddof=0 probe), Markdown pipe-table total/pct-count/pct-sum & subgroup/df-vs-N checks; wire --update-claims to set ClaimEntailment.deterministic_numbers_ok=False + ProvenanceEvent(activity_type='stats_integrity_audit') activating dormant CG4_CLAIMS_AUDITED fail-closed gate.",
+      "false_positive_or_safety_guardrails": "3-tier severity policy: ERROR (Exit 4: IMPOSSIBLE_STAT, uncontexted STATCHECK_DECISION_ERROR, TABLE_TOTAL_MISMATCH, TABLE_PCT_COUNT_MISMATCH, CLAIM_NUMBER_CONTRADICTION); WARNING (Exit 0, --strict Exit 4: correction-context Bonferroni/Holm/FDR/GG/exact/one-tailed, GRIM/GRIMMER, PCT_SUM_OUT_OF_TOLERANCE, SUBGROUP_SUM_EXCEEDS_N, DF_EXCEEDS_N_ADVISORY); INFO (SPSS p=.000, GRIM not applicable, subgroup under-N). Exclude multi-select tables and metric % columns (accuracy/precision/recall/F1/AUC).",
+      "acceptance_criteria": "Detects APA EN & TR ('t(48) = 2,45, p = 0,018', 'F(1,52, 42,56)') decision errors; downgrades Bonferroni/GG/one-tailed contexts to WARNING; GRIM & A-GRIMMER match exact integer arithmetic; --update-claims triggers CG4_CLAIMS_AUDITED Exit 4 and apps_ui failure badge."
+    },
+    {
+      "id": "V21-043",
+      "priority": "CAPABILITY_P1",
+      "category": "living_evidence_watch",
+      "wave": "wave_b",
+      "owner_team": "v21-living-drift",
+      "secondary_coordinating_teams": [],
+      "title": "5-Hop Living Retraction/Correction/VoR Impact Tracer & PRISMA-LSR Surveillance Report (ri check living-watch)",
+      "source_ids": ["cap-living-watch"],
+      "owned_files": [
+        "src/research_intel/audit/living_watch.py",
+        "src/research_intel/cli/ext_check_living.py",
+        "tests/test_living_watch_and_claim_drift_v21.py"
+      ],
+      "summary": "Build PII-free state/living_watch_snapshot.json delta tracker leveraging Wave A's OpenAlex include_pulled=true & SourceVerification.retraction_doi/date/source; classify RETRACTED_NEW (CRITICAL, fail-closed Exit 4), EOC_NEW (HIGH, --strict Exit 4), CORRECTION_NEW (MEDIUM), VOR_PUBLISHED (MEDIUM, --strict Exit 4), REINSTATED (INFO); trace 5 deterministic hops: catalog.json -> evidence.jsonl -> claims.jsonl (CLAIM_COLLAPSED / CLAIM_DEGRADED / CLAIM_REVERIFY_NUMBERS) -> synthesis_graph.json (edges/gaps/themes) -> outputs/**/*.md exact section & 1-based line numbers + remediation commands + optional --report-md PRISMA-LSR report.",
+      "false_positive_or_safety_guardrails": "Respect allow_retracted_as_subject=True exemption (no Exit 4 block); keep EoC/Correction/VoR advisory unless --strict.",
+      "acceptance_criteria": "Offline mocked retraction flips source -> marks dependent claim CLAIM_COLLAPSED -> pinpoints exact outputs/drafts/*.md line numbers -> exits 4; allow_retracted_as_subject=True exits 0 with INFO."
+    },
+    {
+      "id": "V21-044",
+      "priority": "CAPABILITY_P1",
+      "category": "claim_provenance_drift",
+      "wave": "wave_b",
+      "owner_team": "v21-living-drift",
+      "secondary_coordinating_teams": [],
+      "title": "Zero-LLM Draft-vs-Claim Provenance Diff Audit (ri check claim-drift)",
+      "source_ids": ["cap-claim-drift"],
+      "owned_files": [
+        "src/research_intel/audit/claim_drift.py",
+        "src/research_intel/cli/ext_check_drift.py",
+        "tests/test_living_watch_and_claim_drift_v21.py"
+      ],
+      "summary": "Extract invisible HTML anchors <!-- clm:id --> and auditable waivers <!-- drift-ok: reason --> before strip_noise(); run 3-tier sentence-to-claim matching (explicit anchor -> citation + 2-sentence anaphora + folded Jaccard/metric -> InMemorySearchIndex BM25); run 3 deterministic detectors: CLAIM_NUMERIC_DRIFT (Exit 4 on tolerance breach/sign flip/tightened p; INFO on valid rounding), CLAIM_MODALITY_ESCALATION (Exit 4) / CLAIM_CAVEAT_DROPPED (WARNING) / TIER_OVERCLAIM_DRIFT (WARNING), and UNANCHORED_QUANTITATIVE_CLAIM (WARNING, --strict Exit 4); optional --prepare-drift-packet writes .research/claim_drift/<batch_id>.json.",
+      "false_positive_or_safety_guardrails": "6 mandatory FP guardrails: (1) half-ULP rounding tolerance (87.34%->87.3% is INFO); (2) section-role whitelist (objectives/timeline/budget/facilities/references); (3) non-empirical number whitelist (alpha=0.05, power=0.80, 2015-2025, Tablo 3, 6698 sayili Kanun); (4) 2-sentence anaphora + ±2-sentence & Limitations caveat inheritance; (5) TR/EN negation & hedging guard ('does not prove', 'ilişkilidir', 'nedensel değildir'); (6) explicit <!-- drift-ok: reason --> waiver.",
+      "acceptance_criteria": "Catches numeric drift (87.3%->92.1%), sign flip, p-value tightening, and causal escalation ('associated'->'causes') with Exit 4; zero false errors on valid rounding, hedged prose, or whitelisted method parameters."
+    },
+    {
+      "id": "V21-045",
+      "priority": "CAPABILITY_P1",
+      "category": "prisma_systematic_review",
+      "wave": "wave_b",
+      "owner_team": "v21-prisma-citations",
+      "secondary_coordinating_teams": [],
+      "title": "PRISMA 2020 Isolated Dual-Screener Ledger (search_log.jsonl + screening.jsonl), PABAK & Gwet's AC1 + BibTeX/RIS parser fix (ri screen ...)",
+      "source_ids": ["cap-prisma-dual-screen", "BUG-15"],
+      "owned_files": [
+        "src/research_intel/schemas/screening.py",
+        "src/research_intel/audit/screening.py",
+        "src/research_intel/export/stats_agreement.py",
+        "src/research_intel/discovery/orchestrator.py",
+        "src/research_intel/cli/cmd_screen.py",
+        "tests/test_prisma_and_citation_context_v21.py"
+      ],
+      "summary": "Define strict Pydantic v2 schemas (SearchLogEntry, ScreeningRecord, ScreenerVote, TieBreakerDecision with resolver_kind='human', 12 PICO/SPIDER ExclusionReasonCode, ScreeningRubric); auto-append raw/dedup counts to sources/search_log.jsonl in discovery/orchestrator.py while fixing BUG-15 (_parse_bibtex unbalanced brace recovery & _parse_ris multiline continuation); implement isolated dual-screener bridge (.research/screening/<batch>-<slot>.json with wrap_untrusted_excerpt() + batch_sha256, slot independence lock rejecting same (batch_id, screener_id) or tamper with Exit 4, human tie-break, catalog lifecycle sync to screened_in/screened_out); implement pure-Python pabak() (with PI/BI) & gwet_ac1() (with SE & 95% CI + automatic KAPPA_PREVALENCE_PARADOX_WARNING) in export/stats_agreement.py; wire ri screen init-rubric|prepare|record|resolve|stats.",
+      "false_positive_or_safety_guardrails": "RAISE 2025 & PRISMA-trAIce 2025 compliant: single-slot or AI-only tie-break fails closed; title_abstract supports --auto-advance-uncertain while full_text blocks CG5 on any unresolved conflict.",
+      "acceptance_criteria": "Slot-A/Slot-B independence lock and SHA tamper return Exit 4; human tie-break updates catalog lifecycle_status; pabak/gwet_ac1 emit KAPPA_PREVALENCE_PARADOX_WARNING at 5% inclusion; BUG-15 BibTeX/RIS fixtures pass."
+    },
+    {
+      "id": "V21-046",
+      "priority": "CAPABILITY_P1",
+      "category": "prisma_flow_export",
+      "wave": "wave_b",
+      "owner_team": "v21-prisma-citations",
+      "secondary_coordinating_teams": [],
+      "title": "Deterministic PRISMA 2020 Flow Diagram Export (HTML-free Mermaid + Pure-SVG) & Dual-Branch Validator + generic_validators hardening (ri export prisma-flow)",
+      "source_ids": ["cap-prisma-flow-export", "AUD-054", "AUD-058"],
+      "owned_files": [
+        "src/research_intel/export/prisma_flow.py",
+        "src/research_intel/packs/generic_validators.py",
+        "src/research_intel/cli/ext_export_prisma.py",
+        "tests/test_prisma_and_citation_context_v21.py"
+      ],
+      "summary": "Aggregate dual-branch PRISMA 2020 counts (database_register + other_methods; studies_included vs reports_of_included_studies) deterministically from search_log.jsonl + screening.jsonl + catalog.json; enforce fail-closed arithmetic invariants and zero pending full_text conflicts; emit HTML-free Mermaid flowchart TD AND pure-Python stdlib XML/SVG (Okabe-Ito palette, html.escape, embedded <desc> counts SHA-256 & timestamp, 0 new deps); upgrade packs/generic_validators.py with dual-branch PRISMA checks, unresolved-conflict CG5 blocking, AUD-058 math.isfinite guard, and AUD-054 regex compile guard; register ri export prisma-flow.",
+      "false_positive_or_safety_guardrails": "Zero HTML tags (<br/>, <b>) in Mermaid output; strict XML well-formedness verified by xml.etree.ElementTree.fromstring.",
+      "acceptance_criteria": "Mermaid output contains zero '<' HTML tags; SVG parses cleanly via stdlib ElementTree; arithmetic mismatch or NaN PRISMA count fails closed cleanly."
+    },
+    {
+      "id": "V21-047",
+      "priority": "CAPABILITY_P1",
+      "category": "citation_context_grounding",
+      "wave": "wave_b",
+      "owner_team": "v21-prisma-citations",
+      "secondary_coordinating_teams": [],
+      "title": "4-Class Isolated Citation Context/Function Grounding (ri audit prepare-citation-context / record-citation-context)",
+      "source_ids": ["cap-citation-context"],
+      "owned_files": [
+        "src/research_intel/schemas/citation_context.py",
+        "src/research_intel/audit/citation_context.py",
+        "src/research_intel/cli/ext_audit_citation_context.py",
+        "tests/test_prisma_and_citation_context_v21.py"
+      ],
+      "summary": "Implement 4-class citation function schema (supporting, contrasting, method_borrowed, background) stored in knowledge/citation_contexts.jsonl; deterministically extract TR/EN abbreviation-safe (±1 sentence) citation windows + SciCite section_role scaffold + evidence_tier/SynthesisEdge summaries wrapped in <untrusted_source_excerpt> into SHA-256 packet .research/citation_context/<batch_id>.json; validate & record isolated host-subagent labels with model_id & ProvenanceEvent(activity_type='citation_context_audit'); emit CITATION_POLARITY_CONFLICT (--strict Exit 4), METHOD_BORROWED_WITHOUT_FULLTEXT (WARNING), and ONE_SIDED_SYNTHESIS (WARNING).",
+      "false_positive_or_safety_guardrails": "Packet SHA tamper fails closed (Exit 4); polarity conflict defaults to WARNING unless --strict to prevent gate fatigue.",
+      "acceptance_criteria": "Round-trip prepare -> record -> deterministic checks catches supporting-on-CONTRADICTS conflict, L2 method_borrowed warning, and one-sided synthesis warning."
+    },
+    {
+      "id": "V21-048",
+      "priority": "TESTING_P0",
+      "category": "property_fuzz_suite",
+      "wave": "wave_b",
+      "owner_team": "v21-pdf-layout",
+      "secondary_coordinating_teams": ["v21-stats-integrity", "v21-living-drift", "v21-prisma-citations"],
+      "title": "13-Target Pure-Pytest Deterministic Seed Fuzz Suite (FUZZ-01..FUZZ-13, 0 new dependencies, <1.5s)",
+      "source_ids": ["UPG-07", "FUZZ-01", "FUZZ-02", "FUZZ-03", "FUZZ-04", "FUZZ-05", "FUZZ-06", "FUZZ-07", "FUZZ-08", "FUZZ-09", "FUZZ-10", "FUZZ-11", "FUZZ-12", "FUZZ-13"],
+      "owned_files": [
+        "tests/test_fuzz_text_and_ingest.py",
+        "tests/test_fuzz_stats_and_exports.py",
+        "tests/test_fuzz_security_and_mcp.py",
+        "tests/test_fuzz_discovery_and_prisma.py"
+      ],
+      "summary": "Ship all 13 deterministic random.Random(seed) pure-pytest fuzz suites partitioned disjointly across the 4 Wave B teams: v21-pdf-layout owns test_fuzz_text_and_ingest.py (FUZZ-01..04, 12; seeds 220901..220904, 220912); v21-stats-integrity owns test_fuzz_stats_and_exports.py (FUZZ-08, 09, 11, 13 + statcheck/GRIM fuzz; seeds 220908, 220909, 220911, 220913); v21-living-drift owns test_fuzz_security_and_mcp.py (FUZZ-05, 06, 07; seeds 220905..220907); v21-prisma-citations owns test_fuzz_discovery_and_prisma.py (FUZZ-10 + PRISMA/screening fuzz; seed 220910). Zero Hypothesis dependency in CI.",
+      "false_positive_or_safety_guardrails": "All 13 suites use fixed integer seeds (100% OS-reproducible), emit zero .hypothesis/ artifacts, and satisfy CI-G8.",
+      "acceptance_criteria": "All 13 fuzz targets pass 100% on Windows 11 Python 3.14.7 in <1.5s total wall time with 0 new dependencies."
+    }
+  ],
+  "new_cli_slots_and_interface_contracts": {
+    "wave_a_cli_router_slots": {
+      "cli_app_command_modules_additions": [
+        {
+          "module": "research_intel.cli.cmd_synthesis",
+          "commands": ["synthesis"],
+          "wired_by": "v21-perf-cli-pkg (Wave A)",
+          "implemented_by": "v21-perf-cli-pkg (Wave A)"
+        },
+        {
+          "module": "research_intel.cli.cmd_screen",
+          "commands": ["screen"],
+          "wired_by": "v21-perf-cli-pkg (Wave A)",
+          "implemented_by": "v21-prisma-citations (Wave B)"
+        }
+      ],
+      "cli_cmd_audit_extension_hooks": {
+        "CHECK_EXTENSION_MODULES": [
+          {
+            "module": "research_intel.cli.ext_check_stats",
+            "subcommands": ["stats-integrity"],
+            "implemented_by": "v21-stats-integrity (Wave B)"
+          },
+          {
+            "module": "research_intel.cli.ext_check_living",
+            "subcommands": ["living-watch"],
+            "implemented_by": "v21-living-drift (Wave B)"
+          },
+          {
+            "module": "research_intel.cli.ext_check_drift",
+            "subcommands": ["claim-drift"],
+            "implemented_by": "v21-living-drift (Wave B)"
+          }
+        ],
+        "AUDIT_EXTENSION_MODULES": [
+          {
+            "module": "research_intel.cli.ext_audit_citation_context",
+            "subcommands": ["prepare-citation-context", "record-citation-context"],
+            "implemented_by": "v21-prisma-citations (Wave B)"
+          }
+        ],
+        "extension_contract": "def register_subcommands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser], global_parent: argparse.ArgumentParser) -> None; silently skipped when importlib.import_module raises ModuleNotFoundError with exc.name == module_name."
+      },
+      "cli_cmd_export_extension_hooks": {
+        "EXPORT_EXTENSION_MODULES": [
+          {
+            "module": "research_intel.cli.ext_export_prisma",
+            "subcommands": ["prisma-flow"],
+            "implemented_by": "v21-prisma-citations (Wave B)"
+          }
+        ],
+        "extension_contract": "def register_subcommands(subparsers: argparse._SubParsersAction[argparse.ArgumentParser], global_parent: argparse.ArgumentParser) -> None; silently skipped when ModuleNotFoundError with exc.name == module_name."
+      }
+    },
+    "new_cli_subcommands_inventory": [
+      {
+        "command": "ri synthesis validate|render",
+        "wave": "wave_a",
+        "owner_team": "v21-perf-cli-pkg",
+        "module": "src/research_intel/cli/cmd_synthesis.py",
+        "key_flags": "--input FILE | --stdin, --out FILE, --locale {bilingual,tr,en}, --json"
+      },
+      {
+        "command": "ri export docx --template PATH",
+        "wave": "wave_a",
+        "owner_team": "v21-verify-migrate-export",
+        "module": "src/research_intel/cli/cmd_export.py",
+        "key_flags": "additive --template PATH flag on existing ri export docx (T07 template-preserving export)"
+      },
+      {
+        "command": "ri check stats-integrity",
+        "wave": "wave_b",
+        "owner_team": "v21-stats-integrity",
+        "module": "src/research_intel/cli/ext_check_stats.py",
+        "key_flags": "--docs FILE..., --claims|--no-claims, --update-claims, --checks ..., --lang tr|en|auto, --alpha 0.05, --rounding up_or_down|half_up|half_even|half_down, --items 1, --strict, --json"
+      },
+      {
+        "command": "ri check living-watch",
+        "wave": "wave_b",
+        "owner_team": "v21-living-drift",
+        "module": "src/research_intel/cli/ext_check_living.py",
+        "key_flags": "--sync-retractions, --online|--offline, --strict, --all-flagged, --report-md PATH, --json"
+      },
+      {
+        "command": "ri check claim-drift",
+        "wave": "wave_b",
+        "owner_team": "v21-living-drift",
+        "module": "src/research_intel/cli/ext_check_drift.py",
+        "key_flags": "--docs FILE..., --strict, --prepare-drift-packet, --json"
+      },
+      {
+        "command": "ri screen init-rubric|prepare|record|resolve|stats",
+        "wave": "wave_b",
+        "owner_team": "v21-prisma-citations",
+        "module": "src/research_intel/cli/cmd_screen.py",
+        "key_flags": "--stage title_abstract|full_text, --slot a|b, --batch-size N, --auto-advance-uncertain, --input FILE|--stdin, --json"
+      },
+      {
+        "command": "ri export prisma-flow",
+        "wave": "wave_b",
+        "owner_team": "v21-prisma-citations",
+        "module": "src/research_intel/cli/ext_export_prisma.py",
+        "key_flags": "--format mermaid|svg|both|json, --out PATH, --strict, --json"
+      },
+      {
+        "command": "ri audit prepare-citation-context",
+        "wave": "wave_b",
+        "owner_team": "v21-prisma-citations",
+        "module": "src/research_intel/cli/ext_audit_citation_context.py",
+        "key_flags": "--docs FILE..., --batch-size N, --json"
+      },
+      {
+        "command": "ri audit record-citation-context",
+        "wave": "wave_b",
+        "owner_team": "v21-prisma-citations",
+        "module": "src/research_intel/cli/ext_audit_citation_context.py",
+        "key_flags": "--input FILE|--stdin, --strict, --json"
+      }
+    ],
+    "shared_function_and_schema_contracts": [
+      {
+        "contract_id": "CONTRACT-01",
+        "provider_team": "v21-sec-core-io",
+        "consumer_teams": ["v21-verify-migrate-export"],
+        "symbol": "research_intel.core.security.validate_ooxml_zip",
+        "signature": "validate_ooxml_zip(path: Path | str, *, max_compressed_bytes: int = 50_000_000, max_uncompressed_bytes: int = 100_000_000, max_entries: int = 2000, max_ratio: float = 100.0) -> None",
+        "behavior": "Raises ValueError on zip-bomb limits or <!DOCTYPE/<!ENTITY inside any XML/rels ZIP member (zero new runtime dependencies)."
+      },
+      {
+        "contract_id": "CONTRACT-02",
+        "provider_team": "v21-sec-core-io",
+        "consumer_teams": ["v21-verify-migrate-export"],
+        "symbol": "research_intel.core.io_utils.atomic_replace",
+        "signature": "atomic_replace(src: Path | str, dst: Path | str, *, max_attempts: int = 5, base_delay_sec: float = 0.02) -> None",
+        "behavior": "Calls os.replace(src, dst) with bounded exponential backoff retry on Windows PermissionError (winerror in {5, 32})."
+      },
+      {
+        "contract_id": "CONTRACT-03",
+        "provider_team": "v21-perf-cli-pkg",
+        "consumer_teams": ["v21-sec-core-io", "v21-skills-cig9"],
+        "symbol": "research_intel/_bundled/{packs,.agents/skills,specs/roles}",
+        "signature": "Hatchling wheel force-include path under Path(research_intel.__file__).resolve().parent / '_bundled'",
+        "behavior": "Fallback asset root when source checkout directories are absent in non-editable wheel installations."
+      },
+      {
+        "contract_id": "CONTRACT-04",
+        "provider_team": "v21-sec-core-io",
+        "consumer_teams": ["v21-stats-integrity", "v21-living-drift", "v21-prisma-citations"],
+        "symbol": "research_intel.schemas.provenance.ActivityType",
+        "signature": "Additive Literal entries: 'stats_integrity_audit', 'living_watch_check', 'claim_drift_audit', 'screening_review', 'citation_context_audit'",
+        "behavior": "Available immediately at Wave B start without editing schemas/provenance.py."
+      },
+      {
+        "contract_id": "CONTRACT-05",
+        "provider_team": "v21-verify-migrate-export",
+        "consumer_teams": ["v21-living-drift"],
+        "symbol": "research_intel.schemas.catalog.SourceVerification",
+        "signature": "Optional additive fields: retraction_doi: str | None = None, retraction_date: str | None = None, retraction_source: str | None = None",
+        "behavior": "Populated by verify/service.py from retraction.py; consumed read-only by audit/living_watch.py."
+      },
+      {
+        "contract_id": "CONTRACT-06",
+        "provider_team": "v21-perf-cli-pkg",
+        "consumer_teams": ["v21-prisma-citations"],
+        "symbol": "research_intel.export.__getattr__",
+        "signature": "Lazy PEP 562 mappings: 'pabak' & 'gwet_ac1' -> research_intel.export.stats_agreement; 'export_prisma_flow' -> research_intel.export.prisma_flow",
+        "behavior": "Exposes Wave B exports cleanly from package barrel with zero Wave B edits to export/__init__.py or export/stats.py."
+      },
+      {
+        "contract_id": "CONTRACT-07",
+        "provider_team": "v21-verify-migrate-export",
+        "consumer_teams": ["v21-skills-cig9"],
+        "symbol": "ri export docx <md> <out_docx> --template <docx_template>",
+        "signature": "Optional --template PATH argument on ri export docx",
+        "behavior": "Matches packs/tubitak-2209a/skills/tubitak-2209a-prepare-final-report/SKILL.md and passes CI-G9."
+      },
+      {
+        "contract_id": "CONTRACT-08",
+        "provider_team": "v21-sec-core-io",
+        "consumer_teams": ["v21-sec-mcp"],
+        "symbol": "research_intel.knowledge.search_mem.InMemorySearchIndex.search",
+        "signature": "search(self, query: str, *, kinds: Sequence[str] | None = None, limit: int = 20, evidence_tier: str | None = None) -> list[SearchHit]",
+        "behavior": "Filters evidence_tier before applying limit slice."
+      },
+      {
+        "contract_id": "CONTRACT-09",
+        "provider_team": "v21-perf-cli-pkg",
+        "consumer_teams": ["v21-skills-cig9"],
+        "symbol": "research_intel.cli.app.build_parser",
+        "signature": "build_parser(*, eager: bool = False) -> argparse.ArgumentParser",
+        "behavior": "CI-G9 calls build_parser(eager=True) to introspect every registered command, subcommand, and flag (including Wave B extensions)."
+      }
+    ]
+  },
+  "execution_waves": {
+    "wave_a": {
+      "objective": "Hardening, Security, Bugs, Performance, CLI/Packaging, 55 Skill Drifts + CI-G9 (5 strictly disjoint parallel teams)",
+      "parallel_coordination_note": "Option 1 (Recommended): Run all 5 teams directly on the shared working tree under strict file-ownership locks (0 file overlap), OR Option 2: Land a 30-second Wave-0 interface stub for CONTRACT-01 (validate_ooxml_zip) & CONTRACT-02 (atomic_replace) if launching isolated share workspaces so v21-verify-migrate-export tests pass pre-merge.",
+      "teams": [
+        {
+          "team_id": "v21-sec-mcp",
+          "mission": "Close MCP P0/P1 security (DNS rebinding/CSRF, keep-alive request smuggling, output confinement, resources/read upward escape, JSON-RPC fuzz defects, apps_ui postMessage/CSP), harden batch --resume integrity, fix dead MAST FM3_RETRACTED_LEAK & parity.py nested gate dicts, and update MCP stdio config launcher to 'ri'.",
+          "assigned_item_ids": ["V21-001", "V21-008", "V21-013", "V21-014", "V21-020", "V21-034", "V21-036"],
+          "owned_existing_files": [
+            "src/research_intel/mcp/transports.py",
+            "src/research_intel/mcp/protocol.py",
+            "src/research_intel/mcp/tools.py",
+            "src/research_intel/mcp/apps_ui.py",
+            "src/research_intel/mcp/mcp_server.py",
+            "src/research_intel/adapters/mcp_configs.py",
+            "src/research_intel/cli/cmd_mcp.py",
+            "src/research_intel/batch/runner.py",
+            "src/research_intel/batch/spec.py",
+            "src/research_intel/cli/cmd_batch.py",
+            "src/research_intel/evals/mast_scanner.py",
+            "src/research_intel/evals/parity.py",
+            "src/research_intel/evals/inspect_tasks.py",
+            "src/research_intel/cli/cmd_eval.py",
+            "tests/test_mcp_server.py",
+            "tests/test_mcp_apps_and_configs.py",
+            "tests/test_batch_runner.py",
+            "tests/test_eval_harness.py"
+          ],
+          "owned_new_files": [],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "pyproject.toml",
+            "src/research_intel/core/*",
+            "src/research_intel/cli/app.py",
+            "src/research_intel/ingest/*",
+            "src/research_intel/export/*",
+            ".agents/**",
+            ".claude/**",
+            "packs/**"
+          ],
+          "exit_checks": [
+            "pytest -q tests/test_mcp_server.py tests/test_mcp_apps_and_configs.py tests/test_batch_runner.py tests/test_eval_harness.py passes with 0 failures",
+            "Live localhost probes verify 403 on evil Origin/Host, 415 on text/plain, socket close after 413, confinement of export_artifact and resources/read",
+            "FM3_RETRACTED_LEAK fires on schema-valid retracted source -> evidence -> claim workspace"
+          ]
+        },
+        {
+          "team_id": "v21-sec-core-io",
+          "mission": "Close pack entry-point RCE allowlist (AUD-002), Windows NTFS ADS/device-name/atomic_replace/UTF-8 stdin/SQLite busy_timeout, secret redaction & privacy scan gaps, zero-dep OOXML zip-bomb & XML XXE hardening, SSRF across HTTP/OAI/GROBID/S2/Zotero/url_watch, core/text.py Turkish NFD/citations/fences, knowledge/store.py L1 forgery & lazy imports, PERF-R1 late-bound sleep_fn=None across 5 discovery files, Wave B ActivityType prep, and CLI flag coverage.",
+          "assigned_item_ids": ["V21-002", "V21-003", "V21-004", "V21-007", "V21-015", "V21-016", "V21-017", "V21-021", "V21-024", "V21-031", "V21-033", "V21-035", "V21-037", "V21-039", "V21-040", "V21-041"],
+          "owned_existing_files": [
+            "src/research_intel/core/security.py",
+            "src/research_intel/core/io_utils.py",
+            "src/research_intel/core/text.py",
+            "src/research_intel/schemas/provenance.py",
+            "src/research_intel/schemas/pack.py",
+            "src/research_intel/packs/registry.py",
+            "src/research_intel/packs/runner.py",
+            "src/research_intel/packs/url_watch.py",
+            "src/research_intel/audit/privacy.py",
+            "src/research_intel/audit/consistency.py",
+            "src/research_intel/audit/docx_audit.py",
+            "src/research_intel/discovery/http_client.py",
+            "src/research_intel/discovery/arxiv.py",
+            "src/research_intel/discovery/dergipark_oai.py",
+            "src/research_intel/discovery/semantic_scholar.py",
+            "src/research_intel/discovery/tr_dizin.py",
+            "src/research_intel/discovery/yok_hitl.py",
+            "src/research_intel/ingest/grobid_adapter.py",
+            "src/research_intel/ingest/draft.py",
+            "src/research_intel/ingest/jats.py",
+            "src/research_intel/ingest/docling_adapter.py",
+            "src/research_intel/interop/obsidian.py",
+            "src/research_intel/interop/pandoc.py",
+            "src/research_intel/interop/zotero.py",
+            "src/research_intel/index/sqlite_fts.py",
+            "src/research_intel/index/semantic_vec.py",
+            "src/research_intel/knowledge/store.py",
+            "src/research_intel/knowledge/search_mem.py",
+            "src/research_intel/cli/cmd_ingest.py",
+            "src/research_intel/cli/cmd_discover_tr.py",
+            "src/research_intel/cli/cmd_discover.py",
+            "src/research_intel/cli/cmd_interop.py",
+            "src/research_intel/cli/cmd_knowledge.py",
+            "tests/test_interop.py",
+            "tests/test_tr_discovery_s2.py",
+            "tests/test_semantic_vec.py",
+            "tests/test_gates_audit.py"
+          ],
+          "owned_new_files": [
+            "tests/test_security_core_hardening_v21.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "pyproject.toml",
+            "src/research_intel/ingest/pdf_light.py",
+            "src/research_intel/discovery/orchestrator.py",
+            "src/research_intel/discovery/openalex.py",
+            "src/research_intel/discovery/europe_pmc.py",
+            "src/research_intel/discovery/crossref.py",
+            "src/research_intel/export/*",
+            "src/research_intel/mcp/*",
+            "src/research_intel/cli/app.py"
+          ],
+          "exit_checks": [
+            "pytest -q tests/test_security_core_hardening_v21.py tests/test_interop.py tests/test_tr_discovery_s2.py tests/test_semantic_vec.py tests/test_gates_audit.py passes",
+            "0 new dependencies added (defusedxml NOT added)",
+            "CONTRACT-01 (validate_ooxml_zip), CONTRACT-02 (atomic_replace), CONTRACT-04 (5 ActivityTypes), and CONTRACT-08 (search_mem evidence_tier) verified"
+          ]
+        },
+        {
+          "team_id": "v21-perf-cli-pkg",
+          "mission": "Deliver <250ms CLI boot via lazy app.py dispatch & PEP 562 export/ingest barrels, bundle wheel data in pyproject.toml, wire all Wave B pluggable CLI router slots, fix ri init/ri pack check --stage/ri doctor --fix/ri synthesis/human remediation tables, and accelerate test harness via pure-Python PDF fixture & parallel foundation tests.",
+          "assigned_item_ids": ["V21-010", "V21-011", "V21-012", "V21-026", "V21-030"],
+          "owned_existing_files": [
+            "pyproject.toml",
+            "src/research_intel/cli/__init__.py",
+            "src/research_intel/cli/app.py",
+            "src/research_intel/core/cli_envelope.py",
+            "src/research_intel/core/workspace.py",
+            "src/research_intel/export/__init__.py",
+            "src/research_intel/ingest/__init__.py",
+            "src/research_intel/cli/cmd_workspace.py",
+            "src/research_intel/cli/cmd_pack.py",
+            "src/research_intel/cli/cmd_audit.py",
+            "src/research_intel/cli/cmd_index.py",
+            "tests/test_foundation.py",
+            "tests/test_synthesis_graph.py",
+            "tests/test_adversarial_phase1.py",
+            "tests/test_e2e_pipeline.py",
+            "tests/test_ingest_knowledge.py"
+          ],
+          "owned_new_files": [
+            "src/research_intel/__main__.py",
+            "src/research_intel/core/cli_helpers.py",
+            "src/research_intel/cli/cmd_synthesis.py",
+            "tests/conftest.py",
+            "tests/test_cli_dx_and_perf_v21.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/cli/cmd_export.py",
+            "src/research_intel/cli/cmd_adapters.py",
+            "src/research_intel/cli/cmd_mcp.py",
+            "src/research_intel/cli/cmd_verify.py",
+            "src/research_intel/cli/cmd_migrate.py",
+            "src/research_intel/cli/cmd_stats.py",
+            "src/research_intel/packs/*",
+            ".agents/**",
+            ".claude/**",
+            "AGENTS.md",
+            "README.md",
+            "SETUP.md"
+          ],
+          "exit_checks": [
+            "ri --version executes in <250ms (measured warm) and python -m research_intel --version emits 0 warnings",
+            "pyproject.toml [project.dependencies] has exact 11 original entries (0 new mandatory deps) and Hatchling wheel force-include packages _bundled/*",
+            "All Wave B router hooks (COMMAND_MODULES: cmd_screen; cmd_audit CHECK/AUDIT_EXTENSION_MODULES; export/__init__ lazy Wave B mappings) pass unit tests",
+            "pytest on owned test files passes with significant wall-time reduction"
+          ]
+        },
+        {
+          "team_id": "v21-verify-migrate-export",
+          "mission": "Harden verification & living-watch backend (transient 503 safety, reconcile conflict + arXiv, OpenAlex include_pulled=true, retraction_doi/date schema, EPMC hasFullTextXML=='Y'), fix all migrate-legacy Windows/CG3/UYZ/privacy/rollback bugs, fix all stats/stats_extended NaN/Inf/overflow bugs, harden xlsx/bib_csl/md_to_docx/docx_writer/docx_to_pdf.ps1/pdf_render & add ri export docx --template (T07) + Wave B export hook, and fix tubitak_2209a.py validator bugs.",
+          "assigned_item_ids": ["V21-005", "V21-006", "V21-018", "V21-019", "V21-022", "V21-023", "V21-025", "V21-038"],
+          "owned_existing_files": [
+            "src/research_intel/schemas/catalog.py",
+            "src/research_intel/verify/service.py",
+            "src/research_intel/verify/reconcile.py",
+            "src/research_intel/verify/retraction.py",
+            "src/research_intel/discovery/openalex.py",
+            "src/research_intel/discovery/europe_pmc.py",
+            "src/research_intel/discovery/crossref.py",
+            "src/research_intel/cli/cmd_verify.py",
+            "src/research_intel/migrate/legacy.py",
+            "src/research_intel/cli/cmd_migrate.py",
+            "src/research_intel/export/stats.py",
+            "src/research_intel/export/stats_extended.py",
+            "src/research_intel/cli/cmd_stats.py",
+            "src/research_intel/export/xlsx_matrix.py",
+            "src/research_intel/export/bib_csl.py",
+            "src/research_intel/export/md_to_docx.py",
+            "src/research_intel/export/docx_writer.py",
+            "src/research_intel/export/pdf_render.py",
+            "src/research_intel/export/scripts/docx_to_pdf.ps1",
+            "src/research_intel/cli/cmd_export.py",
+            "src/research_intel/packs/tubitak_2209a.py",
+            "tests/test_discovery_verify.py",
+            "tests/test_migrate_legacy.py",
+            "tests/test_pack_tubitak.py",
+            "tests/test_index_parse_stats.py"
+          ],
+          "owned_new_files": [
+            "tests/test_export_hardening_v21.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/export/__init__.py",
+            "src/research_intel/core/*",
+            "src/research_intel/cli/app.py",
+            "src/research_intel/packs/generic_validators.py",
+            "src/research_intel/packs/registry.py",
+            "src/research_intel/discovery/orchestrator.py",
+            "src/research_intel/ingest/*"
+          ],
+          "exit_checks": [
+            "pytest -q tests/test_discovery_verify.py tests/test_migrate_legacy.py tests/test_pack_tubitak.py tests/test_index_parse_stats.py tests/test_export_hardening_v21.py passes",
+            "CONTRACT-05 (SourceVerification retraction_doi/date/source) & CONTRACT-07 (ri export docx --template) & cmd_export EXPORT_EXTENSION_MODULES verified",
+            "Excel formula injection neutralized, holm(NaN) raises ValueError, pdf_render coverage >=80%, migrate-legacy passes CG3 & privacy clean"
+          ]
+        },
+        {
+          "team_id": "v21-skills-cig9",
+          "mission": "Eliminate all 55 canonical CLI/API/schema/doc drifts across 16 skills, 21 references, 5 packs, 4 roles, and root docs; implement mechanical CI-G9 grammar drift gate; fix pre-resolve symlink checks; unify lit-scout & paper-reader role protocols; add install-skills --include-roles/--dry-run & Codex Skill Selection Matrix.",
+          "assigned_item_ids": ["V21-009", "V21-027", "V21-028", "V21-029"],
+          "owned_existing_files": [
+            "src/research_intel/adapters/ci_gates.py",
+            "src/research_intel/adapters/sync.py",
+            "src/research_intel/adapters/plugins.py",
+            "src/research_intel/adapters/roles.py",
+            "src/research_intel/cli/cmd_adapters.py",
+            "src/research_intel/cli/cmd_roles_plugins.py",
+            "AGENTS.md",
+            "README.md",
+            "SETUP.md",
+            "tests/test_adapters_ci_gates.py",
+            "tests/test_roles_plugins.py",
+            "tests/test_domain_packs_p2.py"
+          ],
+          "owned_new_files": [
+            ".codex/config.toml"
+          ],
+          "owned_glob_scopes": [
+            ".agents/**",
+            ".claude/**",
+            ".codex/agents/**",
+            "specs/roles/**",
+            "packs/*/skills/**",
+            "packs/*/checklists/**",
+            "packs/*/templates/**"
+          ],
+          "must_not_touch": [
+            "src/research_intel/adapters/mcp_configs.py",
+            "src/research_intel/cli/app.py",
+            "src/research_intel/packs/*.py",
+            "packs/*/pack.json",
+            "packs/*/rules/**",
+            "pyproject.toml"
+          ],
+          "exit_checks": [
+            "ri sync-adapters --check --json passes CI-G1..CI-G9 (9/9 PASS, 0 hard-breaking drifts, 0 symlinks, 0 mirror diff)",
+            "All 16 SKILL.md <=24 KB and AGENTS.md <=32 KiB",
+            "pytest -q tests/test_adapters_ci_gates.py tests/test_roles_plugins.py tests/test_domain_packs_p2.py passes"
+          ]
+        }
+      ]
+    },
+    "wave_b": {
+      "objective": "High-ROI Lean Scientific Capabilities (9 ROI-ranked capabilities, 0 new runtime deps, MIT-clean) + 13-Target Pure-Pytest Deterministic Fuzz Suite (4 strictly disjoint parallel teams)",
+      "prerequisite": "Wave A merged and green (all pluggable CLI router hooks, provenance ActivityTypes, OpenAlex/SourceVerification prep, and security/stats core fixes landed).",
+      "teams": [
+        {
+          "team_id": "v21-pdf-layout",
+          "mission": "Deliver pure-Python PDF layout engine (XY-Cut++ 2/3-col ordering, cross-page header/footer stripping, selective ligatures/Turkish OT1-NFC/U+FFFE/span_map, IMRaD section_path fix, SourceSpan.bbox, flush_cache(), fail-closed Stage-4 fuzzy_match) + Text/Ingest Fuzz Suite (FUZZ-01..04, 12).",
+          "capabilities": ["cap-pdf-norm-sections", "cap-pdf-xycut-boilerplate", "cap-anchor-fuzzy-fallback"],
+          "assigned_item_ids": ["V21-032", "V21-048"],
+          "cli_subcommands": ["ri ingest pdf (enhanced)", "ri evidence add (enhanced anchor_quote + bbox + section_path)"],
+          "new_schemas": ["Additive AnchorStatus literal 'fuzzy_match' in schemas/evidence.py (anchor_verified=False fail-closed)"],
+          "false_positive_guardrails": [
+            "Zero blind NFKC/NFKD normalization (preserves superscripts 10^2, p < 10^-4, fractions)",
+            "OT1 diacritic repair restricted to zero-space alphabetic clusters (never touches math)",
+            "Context-aware EOL hyphen repair preserves uppercase/digit compounds (2209-A, COVID-19) & in-document hyphenated compounds (self-attention)",
+            "Adaptive pypdfium2 1-column fast-path gate + central 20%-80% valley window + page-level fallback on broken Type3 fonts",
+            "Stage-4 fuzzy_match requires len>=25, >=5 tokens, char_ratio>=0.92, token_overlap>=0.85, 100% numeric & negation parity, and ALWAYS sets anchor_verified=False"
+          ],
+          "fuzz_targets": ["FUZZ-01", "FUZZ-02", "FUZZ-03", "FUZZ-04", "FUZZ-12"],
+          "owned_existing_files": [
+            "src/research_intel/ingest/pdf_light.py",
+            "src/research_intel/schemas/evidence.py"
+          ],
+          "owned_new_files": [
+            "tests/test_pdf_layout_v21.py",
+            "tests/test_fuzz_text_and_ingest.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/cli/*",
+            "src/research_intel/audit/*",
+            "src/research_intel/export/*",
+            "src/research_intel/core/*"
+          ],
+          "exit_checks": [
+            "18/18 synthetic academic PDF stress quotes pass with 9/9 non-null section_path & SourceSpan.bbox",
+            "FUZZ-01..04 & FUZZ-12 pass deterministically in <0.5s with 0 new deps",
+            "XMOD-09 (PDF -> store -> xlsx_matrix) end-to-end test passes"
+          ]
+        },
+        {
+          "team_id": "v21-stats-integrity",
+          "mission": "Deliver clean-room MIT statcheck (EN + TR decimal comma) + exact Decimal GRIM & O(1) Allard A-GRIMMER + pipe-table/subgroup/df audits + dormant CG4 activation (ri check stats-integrity) + Stats/Export Fuzz Suite (FUZZ-08, 09, 11, 13).",
+          "capabilities": ["cap-stats-integrity"],
+          "assigned_item_ids": ["V21-042", "V21-048"],
+          "cli_subcommands": ["ri check stats-integrity"],
+          "new_schemas": ["Pydantic/dataclass StatsIntegrityReport & StatsIntegrityFinding inside audit/stats_integrity.py; uses Wave A ActivityType 'stats_integrity_audit'"],
+          "false_positive_guardrails": [
+            "100% clean-room MIT implementation (ZERO GPL statcheck code)",
+            "Structural TR decimal-comma grammar (NEVER global comma-to-dot replacement)",
+            "3-tier severity policy: ERROR (Exit 4) only for impossible stats, uncontexted decision errors, table total/pct mismatches, claim number contradictions",
+            "Downgrade to WARNING when ±300 char context mentions Bonferroni/Holm/FDR/Greenhouse-Geisser/exact/permutation/one-tailed",
+            "GRIM/A-GRIMMER default rounding='up_or_down', probe ddof=0, default WARNING unless --strict or explicit likert_integer",
+            "Exclude multi-select tables and non-composition % metrics (accuracy/precision/recall/F1/AUC)"
+          ],
+          "fuzz_targets": ["FUZZ-08", "FUZZ-09", "FUZZ-11", "FUZZ-13"],
+          "owned_existing_files": [],
+          "owned_new_files": [
+            "src/research_intel/audit/stats_integrity.py",
+            "src/research_intel/cli/ext_check_stats.py",
+            "tests/test_stats_integrity_v21.py",
+            "tests/test_fuzz_stats_and_exports.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/cli/app.py",
+            "src/research_intel/cli/cmd_audit.py",
+            "src/research_intel/export/stats.py",
+            "src/research_intel/export/stats_extended.py",
+            "src/research_intel/audit/capability_gates.py"
+          ],
+          "exit_checks": [
+            "ri check stats-integrity --update-claims sets ClaimEntailment.deterministic_numbers_ok=False and blocks CG4_CLAIMS_AUDITED (Exit 4) + renders in apps_ui (XMOD-03)",
+            "EN & TR APA tests, GRIM/A-GRIMMER boundary ties, pipe-table totals & FP guardrails pass 100%",
+            "FUZZ-08, 09, 11, 13 pass deterministically in <0.5s with allow_nan=False"
+          ]
+        },
+        {
+          "team_id": "v21-living-drift",
+          "mission": "Deliver 5-hop Living Retraction/Correction/VoR Impact Tracer (ri check living-watch) + Zero-LLM Draft-vs-Claim Provenance Diff (ri check claim-drift) + Security/MCP Fuzz Suite (FUZZ-05, 06, 07).",
+          "capabilities": ["cap-living-watch", "cap-claim-drift"],
+          "assigned_item_ids": ["V21-043", "V21-044", "V21-048"],
+          "cli_subcommands": ["ri check living-watch", "ri check claim-drift"],
+          "new_schemas": ["PII-free state/living_watch_snapshot.json model in audit/living_watch.py; ClaimDriftReport & optional .research/claim_drift/<batch>.json packet in audit/claim_drift.py; uses Wave A ActivityTypes 'living_watch_check' & 'claim_drift_audit'"],
+          "false_positive_guardrails": [
+            "living-watch respects allow_retracted_as_subject=True (no Exit 4 block) and keeps EoC/Correction/VoR advisory unless --strict",
+            "claim-drift enforces all 6 FP guardrails: half-ULP rounding tolerance (INFO), section-role whitelist, non-empirical number whitelist, 2-sentence anaphora & ±2-sentence/Limitations caveat inheritance, TR/EN hedging & negation guard, explicit <!-- drift-ok: reason --> waiver"
+          ],
+          "fuzz_targets": ["FUZZ-05", "FUZZ-06", "FUZZ-07"],
+          "owned_existing_files": [],
+          "owned_new_files": [
+            "src/research_intel/audit/living_watch.py",
+            "src/research_intel/audit/claim_drift.py",
+            "src/research_intel/cli/ext_check_living.py",
+            "src/research_intel/cli/ext_check_drift.py",
+            "tests/test_living_watch_and_claim_drift_v21.py",
+            "tests/test_fuzz_security_and_mcp.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/cli/app.py",
+            "src/research_intel/cli/cmd_audit.py",
+            "src/research_intel/schemas/catalog.py",
+            "src/research_intel/verify/*",
+            "src/research_intel/discovery/*"
+          ],
+          "exit_checks": [
+            "5-hop living-watch traces retraction -> evidence -> CLAIM_COLLAPSED -> synthesis_graph -> exact outputs/*.md line numbers & generates PRISMA-LSR Markdown report",
+            "claim-drift catches numeric drift, sign flips, p-value tightening & causal escalation (Exit 4) with 0 false errors across all 6 guardrail fixtures",
+            "FUZZ-05, 06, 07 pass deterministically in <0.4s"
+          ]
+        },
+        {
+          "team_id": "v21-prisma-citations",
+          "mission": "Deliver PRISMA 2020 Isolated Dual-Screener Ledger (search_log.jsonl + screening.jsonl) + PABAK & Gwet's AC1 + HTML-free Mermaid/Pure-SVG PRISMA Flow Export + 4-Class Isolated Citation Context Grounding + BUG-15/AUD-054/AUD-058 fixes + Discovery/PRISMA Fuzz (FUZZ-10).",
+          "capabilities": ["cap-prisma-dual-screen", "cap-prisma-flow-export", "cap-citation-context"],
+          "assigned_item_ids": ["V21-045", "V21-046", "V21-047", "V21-048"],
+          "cli_subcommands": [
+            "ri screen init-rubric|prepare|record|resolve|stats",
+            "ri export prisma-flow",
+            "ri audit prepare-citation-context",
+            "ri audit record-citation-context"
+          ],
+          "new_schemas": [
+            "src/research_intel/schemas/screening.py (SearchLogEntry, ScreeningRecord, ScreenerVote, TieBreakerDecision, 12 ExclusionReasonCode, ScreeningRubric)",
+            "src/research_intel/schemas/citation_context.py (CitationFunction 4-class, CitationContextRecord, CitationContextBatchPacket)"
+          ],
+          "false_positive_guardrails": [
+            "Dual-screener enforces slot independence lock & canonical batch_sha256 (Exit 4 on tamper or same screener across A/B) and mandatory human tie-breaker (RAISE 2025 / PRISMA-trAIce 2025)",
+            "Automatic KAPPA_PREVALENCE_PARADOX_WARNING when inclusion <15% or >85% or |PI|>0.70",
+            "PRISMA flow Mermaid emits ZERO HTML tags; SVG is pure stdlib XML with html.escape & embedded SHA-256",
+            "Citation context polarity conflict defaults to WARNING (--strict Exit 4); packet SHA tamper fails closed (Exit 4)"
+          ],
+          "fuzz_targets": ["FUZZ-10"],
+          "owned_existing_files": [
+            "src/research_intel/discovery/orchestrator.py",
+            "src/research_intel/packs/generic_validators.py"
+          ],
+          "owned_new_files": [
+            "src/research_intel/schemas/screening.py",
+            "src/research_intel/schemas/citation_context.py",
+            "src/research_intel/audit/screening.py",
+            "src/research_intel/audit/citation_context.py",
+            "src/research_intel/export/stats_agreement.py",
+            "src/research_intel/export/prisma_flow.py",
+            "src/research_intel/cli/cmd_screen.py",
+            "src/research_intel/cli/ext_export_prisma.py",
+            "src/research_intel/cli/ext_audit_citation_context.py",
+            "tests/test_prisma_and_citation_context_v21.py",
+            "tests/test_fuzz_discovery_and_prisma.py"
+          ],
+          "owned_glob_scopes": [],
+          "must_not_touch": [
+            "src/research_intel/cli/app.py",
+            "src/research_intel/cli/cmd_audit.py",
+            "src/research_intel/cli/cmd_export.py",
+            "src/research_intel/export/stats.py",
+            "src/research_intel/export/__init__.py",
+            "src/research_intel/schemas/provenance.py"
+          ],
+          "exit_checks": [
+            "End-to-end PRISMA flow (discover -> search_log.jsonl -> screen prepare/record/resolve -> stats pabak/gwet_ac1 -> export prisma-flow mermaid+svg -> generic_validators CG5) passes",
+            "4-class citation context prepare/record & polarity/L2/one-sided checks pass",
+            "FUZZ-10 (_parse_bibtex/_parse_ris) & AUD-058/AUD-054 guards pass in <0.3s"
+          ]
+        }
+      ]
+    },
+    "wave_c": {
+      "team_id": "verifier-v21",
+      "objective": "Independent Release Gate, Live Smoke Verification, Version Bump (2.1.0), Tag & GitHub Push",
+      "quantitative_exit_criteria": [
+        {
+          "gate": "EXIT-01",
+          "metric": "Open P0_CRITICAL and P1_HIGH findings across all 3 Stage 1 audits",
+          "threshold": "0 open (100% of V21-001..V21-048 verified closed with regression tests)"
+        },
+        {
+          "gate": "EXIT-02",
+          "metric": "3-Host Portability & Grammar Drift Gates (CI-G1..CI-G9)",
+          "threshold": "9/9 PASS (ri sync-adapters --check --json exit 0, 0 symlinks, 0 mirror diff, 0 CLI/API/doc grammar drifts)"
+        },
+        {
+          "gate": "EXIT-03",
+          "metric": "CLI startup latency (ri --version warm)",
+          "threshold": "< 250 ms (target 150-250 ms vs v2.0 baseline 3004-3894 ms)"
+        },
+        {
+          "gate": "EXIT-04",
+          "metric": "Full zero-socket pytest suite runtime, pass rate, coverage & fuzz suite",
+          "threshold": "0 failures, warm serial <= 21.0s (~2x faster vs v2.0 38.67s), 13/13 pure-pytest fuzz targets PASS in <1.5s, overall src/ bytecode line coverage >= 87.0%"
+        },
+        {
+          "gate": "EXIT-05",
+          "metric": "Zero-bloat & license cleanliness",
+          "threshold": "0 new mandatory runtime deps (exact 11 deps in pyproject.toml), requires-python >=3.11, Python 3.14.7 clean, 0 GPL code, ruff check src tests = 0 errors"
+        },
+        {
+          "gate": "EXIT-06",
+          "metric": "Isolated %TEMP% live-smoke & wheel-install verification",
+          "threshold": "100% PASS on: (a) non-editable wheel install -> standalone dir ri pack list (5 packs) & ri install-skills; (b) live Crossref/OpenAlex(include_pulled=true)/arXiv (+ EPMC if up) verify; (c) live migrate-legacy on temp copy of tubitak-2209a-kit -> CG3 & privacy exit 0 & clean rollback; (d) 18/18 synthetic academic PDF stress test; (e) live localhost MCP Streamable HTTP Origin/Host/413-smuggling/NTFS-ADS rejection; (f) clean new Wave B commands end-to-end smoke"
+        },
+        {
+          "gate": "EXIT-07",
+          "metric": "Release hygiene & backward compatibility",
+          "threshold": "schemas/common.py SCHEMA_VERSION remains '2.0.0'; pyproject.toml & __init__.py bumped to '2.1.0'; pure LF UTF-8 no BOM; clean git status; signed/annotated tag v2.1.0 pushed to GitHub ONLY after EXIT-01..EXIT-06 are 100% green"
+        }
+      ]
+    }
+  },
+  "file_ownership_collision_verification": {
+    "total_execution_teams": 9,
+    "wave_a_teams": 5,
+    "wave_b_teams": 4,
+    "pairwise_collisions_within_wave_a": 0,
+    "pairwise_collisions_within_wave_b": 0,
+    "pairwise_collisions_across_all_9_teams": 0,
+    "glob_overlap_collisions": 0,
+    "verified_by_script": true
+  },
+  "deferred_to_v22_plus": [
+    {
+      "id": "DEF-01",
+      "priority": "P3_LOW",
+      "source_ids": ["UPG-16"],
+      "title": "Central src/research_intel/core/errors.py unified ResearchIntelError hierarchy sweep across all 18 CLI modules",
+      "rationale": "V21-012 (cli_envelope.py visible remediation) + V21-030 (core/cli_helpers.py workspace/permission remediation) deliver immediate UX value without risky cross-cutting exception refactors across all 18 CLI files."
+    },
+    {
+      "id": "DEF-02",
+      "priority": "P3_LOW",
+      "source_ids": ["UPG-16"],
+      "title": "Interactive stdin wizard (ri init --interactive / ri quickstart)",
+      "rationale": "V21-010 & V21-030 (ri init --with-templates, Turkish defaults, next-2-steps output) eliminate first-5-minute friction without brittle interactive stdin loops on Windows PowerShell 5.1."
+    },
+    {
+      "id": "DEF-03",
+      "priority": "P3_LOW",
+      "source_ids": ["UPG-17", "PERF-R7-OPT"],
+      "title": "Optional pytest-xdist parallel CI runner & optional local Hypothesis shrinking group",
+      "rationale": "Serial pytest already drops ~2x to <=21s and all 13 pure-pytest seed fuzz targets run in <1.5s with 0 new dependencies; keep xdist/hypothesis strictly opt-in for local devs."
+    },
+    {
+      "id": "DEF-04",
+      "priority": "P3_LOW",
+      "source_ids": ["DOC-05", "UPG-14"],
+      "title": "Breaking CLI flag renames (--workspace-root -> --workspace, positional export docx/pdf -> --out, --kind unification)",
+      "rationale": "Preserve 100% v2.0.0 CLI script/skill backward compatibility in v2.1.0; only additive aliases (--locale, --save-id, --template) land in v2.1."
+    },
+    {
+      "id": "DEF-05",
+      "priority": "P3_LOW",
+      "source_ids": ["UPG-11"],
+      "title": "Exhaustive unit tests for remaining ~18 lowest-risk cosmetic/filter CLI flags (--notes, --page, --until-date, --set, --year-to, --thesis-types, --fields, --collection)",
+      "rationale": "All P0/P1 security & correctness flags (--include-blocked x4, --recheck, --host/--port/--url, --stage, --strict, --update, --template, --allow-dirty) ship in v2.1 achieving >=87% coverage."
+    },
+    {
+      "id": "DEF-06",
+      "priority": "P3_LOW",
+      "source_ids": ["AUD-064"],
+      "title": "Mechanical style-lint sweep of 1,424 non-bug extended Ruff warnings (TRY003, RUF001, PLR2004, C901) & non-bug type:ignore comments",
+      "rationale": "High diff churn with zero security or scientific gain; configured pyproject.toml Ruff gate (E, F, I, UP, B, W) remains 0 errors."
+    },
+    {
+      "id": "DEF-07",
+      "priority": "P3_LOW",
+      "source_ids": ["ROLE-ALIGN-001"],
+      "title": "Host-enforced OS/shell sandboxing profiles for read_only_cli agent roles",
+      "rationale": "Depends on host-specific declarative shell allowlists across Claude Code, Codex, and Antigravity; v2.1 fixes prompt/path/concurrency conflicts cleanly."
+    },
+    {
+      "id": "DEF-08",
+      "priority": "P3_LOW",
+      "source_ids": ["cap-stats-integrity", "cap-living-watch", "cap-claim-drift", "cap-prisma-dual-screen", "cap-prisma-flow-export", "cap-citation-context"],
+      "title": "Dedicated skill prompt playbooks & README tutorial walkthroughs for the 7 new Wave B scientific commands",
+      "rationale": "Keeping Wave A v21-skills-cig9 scoped to the 55 v2.0 drifts + CI-G9 ensures 0 Wave A/B file collisions and 9/9 CI-G1..CI-G9 PASS at every wave boundary; add new skill walkthroughs in a clean post-Wave-B addendum or v2.1.1."
+    }
+  ],
+  "preserved_security_invariants": [
+    "mcp/transports.py: constant-time hmac.compare_digest Bearer auth, fail-closed on empty token, suppressed access logs, query-param token rejection (401), CRLF-free headers, 2 MiB body cap (413)",
+    "mcp/apps_ui.py: html.escape(..., quote=True), redact_secrets(), JSON script-tag/U+2028/U+2029 escaping, zero innerHTML/eval",
+    "core/security.py: Path.resolve() + Path.is_relative_to() prefix-collision defense, NUL/UNC/external-symlink rejection",
+    "core/io_utils.py: same-dir tempfile.mkstemp atomic write with error cleanup + yaml.safe_load",
+    "ingest/jats.py, grobid_adapter.py, dergipark_oai.py: lxml XMLParser(resolve_entities=False, no_network=True, huge_tree=False)",
+    "interop/zotero.py: loopback default, URL credential rejection, confirm_write=True requirement",
+    "interop/obsidian.py: yaml.safe_dump frontmatter escaping",
+    "interop/pandoc.py & pdf_render.py: shell=False argument lists with timeout=120s",
+    "index/sqlite_fts.py & knowledge/search_mem.py: parameterized SQL (?) + [a-z0-9]+ tokenization (20/20 adversarial FTS5 queries pass)",
+    "packs/url_watch.py: hop-by-hop follow_redirects=False domain allowlist"
+  ]
+}

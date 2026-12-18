@@ -8,13 +8,24 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import load_structured_input, sha256_bytes, write_json
+from research_intel.core.cli_helpers import emit_permission_error
+from research_intel.core.io_utils import (
+    load_structured_input,
+    sha256_bytes,
+    sha256_file,
+    write_json,
+)
 from research_intel.core.provenance import record_event
 from research_intel.core.workspace import Workspace
 from research_intel.export.stats import cohen_kappa, wilson_ci
 from research_intel.export.stats_extended import (
+    AlternativeTwoSample,
+    MannWhitneyMethod,
+    PowerAlternative,
     anova_oneway,
     cronbach_alpha,
     kruskal_wallis,
@@ -23,6 +34,39 @@ from research_intel.export.stats_extended import (
     t_test_two_sample,
 )
 from research_intel.schemas.common import CliMessage, ExitCode
+
+
+def _parse_two_sample_alt(raw: Any) -> AlternativeTwoSample:
+    val = str(raw)
+    if val == "two-sided":
+        return "two-sided"
+    if val == "less":
+        return "less"
+    if val == "greater":
+        return "greater"
+    raise ValueError(
+        f"Unsupported alternative {raw!r}; expected 'two-sided', 'less', or 'greater'."
+    )
+
+
+def _parse_mw_method(raw: Any) -> MannWhitneyMethod:
+    val = str(raw)
+    if val == "auto":
+        return "auto"
+    if val == "exact":
+        return "exact"
+    if val == "asymptotic":
+        return "asymptotic"
+    raise ValueError(f"Unsupported method {raw!r}; expected 'auto', 'exact', or 'asymptotic'.")
+
+
+def _parse_power_alt(raw: Any) -> PowerAlternative:
+    val = str(raw)
+    if val == "two-sided":
+        return "two-sided"
+    if val == "one-sided":
+        return "one-sided"
+    raise ValueError(f"Unsupported alternative {raw!r}; expected 'two-sided' or 'one-sided'.")
 
 
 def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | None]:
@@ -112,9 +156,24 @@ def _run_stat_command(
     ws_id: str | None = None
     locale = None
     if ws is not None:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
+        try:
+            cfg = ws.load_config()
+            ws_id = cfg.workspace_id
+            locale = cfg.locale
+        except (ValidationError, ValueError) as exc:
+            return emit_result(
+                command,
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                errors=[
+                    CliMessage(
+                        code="WORKSPACE_SCHEMA_ERROR",
+                        message=f"Invalid workspace.json at {ws.config_path}: {exc}",
+                        remediation="Inspect workspace.json or run 'ri doctor --fix'.",
+                    )
+                ],
+            )
 
     try:
         payload = load_structured_input(args.input, bool(args.stdin))
@@ -157,20 +216,56 @@ def _run_stat_command(
             )
         )
 
+    # Enforce strict RFC-8259 finite JSON serialization before writing/provenance (AUD-018)
+    try:
+        canonical_result_json = json.dumps(
+            result, sort_keys=True, ensure_ascii=False, allow_nan=False
+        )
+    except ValueError as exc:
+        return emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            errors=[
+                CliMessage(
+                    code="NON_FINITE_STATS_OUTPUT",
+                    message=f"Statistical output contains non-finite JSON values: {exc}",
+                )
+            ],
+        )
+
+    out_path: Path | None = None
     out_written: str | None = None
     if args.out:
         out_path = Path(args.out).resolve()
-        write_json(out_path, result)
+        try:
+            write_json(out_path, result)
+        except PermissionError as exc:
+            return emit_permission_error(
+                command,
+                exc,
+                path=out_path,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+            )
         out_written = str(out_path)
-        result["output_path"] = out_written
 
     prov_id: str | None = None
     if ws is not None:
         in_sha = sha256_bytes(
-            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False).encode(
+                "utf-8"
+            )
         )
-        out_sha = sha256_bytes(
-            json.dumps(result, sort_keys=True, ensure_ascii=False, allow_nan=True).encode("utf-8")
+        # AUD-061: hash the exact on-disk --out file before mutating in-memory result dict
+        out_sha = (
+            sha256_file(out_path)
+            if out_path is not None
+            else sha256_bytes(canonical_result_json.encode("utf-8"))
         )
         prov = record_event(
             ws,
@@ -181,6 +276,9 @@ def _run_stat_command(
             summary_note=f"Computed deterministic {test_name} statistical test.",
         )
         prov_id = prov.prov_id
+
+    if out_written is not None:
+        result["output_path"] = out_written
 
     return emit_result(
         command,
@@ -209,13 +307,13 @@ def _compute_ttest(payload: Any) -> dict[str, Any]:
     b = _pick_first(obj, "b", "group_b", "y")
     equal_var = bool(obj.get("equal_var", False))
     confidence = float(obj.get("confidence", 0.95))
-    alternative = str(obj.get("alternative", "two-sided"))
+    alternative = _parse_two_sample_alt(obj.get("alternative", "two-sided"))
     return t_test_two_sample(
         a,
         b,
         equal_var=equal_var,
         confidence=confidence,
-        alternative=alternative,  # type: ignore[arg-type]
+        alternative=alternative,
     )
 
 
@@ -223,13 +321,13 @@ def _compute_mannwhitney(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "mannwhitney")
     a = _pick_first(obj, "a", "group_a", "x")
     b = _pick_first(obj, "b", "group_b", "y")
-    alternative = str(obj.get("alternative", "two-sided"))
-    method = str(obj.get("method", "auto"))
+    alternative = _parse_two_sample_alt(obj.get("alternative", "two-sided"))
+    method = _parse_mw_method(obj.get("method", "auto"))
     return mann_whitney_u(
         a,
         b,
-        alternative=alternative,  # type: ignore[arg-type]
-        method=method,  # type: ignore[arg-type]
+        alternative=alternative,
+        method=method,
     )
 
 
@@ -255,6 +353,8 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
     labels_b = _pick_first(obj, "labels_b", "rater_b", "b")
     confidence = float(obj.get("confidence", 0.95))
     res = cohen_kappa(labels_a, labels_b, confidence=confidence)
+    if isinstance(res.get("kappa_ci"), tuple):
+        res["kappa_ci"] = list(res["kappa_ci"])
     if isinstance(res.get("kappa_ci95"), tuple):
         res["kappa_ci95"] = list(res["kappa_ci95"])
     return res
@@ -275,7 +375,7 @@ def _compute_power(payload: Any) -> dict[str, Any]:
     alpha = float(obj.get("alpha", 0.05))
     power = float(obj.get("power", 0.80))
     ratio = float(obj.get("ratio", 1.0))
-    alternative = str(obj.get("alternative", "two-sided"))
+    alternative = _parse_power_alt(obj.get("alternative", "two-sided"))
     raw_n1 = obj.get("n1")
     raw_n2 = obj.get("n2")
     n1 = int(raw_n1) if raw_n1 is not None else None
@@ -285,7 +385,7 @@ def _compute_power(payload: Any) -> dict[str, Any]:
         alpha=alpha,
         power=power,
         ratio=ratio,
-        alternative=alternative,  # type: ignore[arg-type]
+        alternative=alternative,
         n1=n1,
         n2=n2,
     )

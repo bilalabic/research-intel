@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,12 @@ import httpx
 from lxml import etree
 
 from research_intel.core.io_utils import sha256_bytes, sha256_file
-from research_intel.core.security import sanitize_url
+from research_intel.core.security import (
+    is_mocked_httpx_client,
+    redact_secrets,
+    sanitize_url,
+    validate_public_http_url,
+)
 from research_intel.ingest.models import (
     CanonicalDocument,
     DocumentPage,
@@ -21,6 +28,9 @@ from research_intel.ingest.models import (
 _WHITESPACE_RE = re.compile(r"\s+")
 _YEAR_RE = re.compile(r"\b((?:18|19|20)\d{2})\b")
 _LOW_TEXT_MIN_CHARS = 50
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+DEFAULT_MAX_PDF_BYTES: int = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB
 
 
 class GrobidServiceError(RuntimeError):
@@ -436,6 +446,53 @@ def parse_tei_xml(
     )
 
 
+def validate_grobid_url(
+    url: str,
+    *,
+    allow_non_loopback: bool = False,
+    check_dns: bool = True,
+    dns_resolver: Callable[..., Any] | None = None,
+) -> str:
+    """Validate GROBID base URL (loopback-only by default, anti-SSRF, no creds/query/fragment)."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("GROBID URL must not be empty.")
+    parts = urllib.parse.urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(
+            f"Invalid GROBID URL scheme (expected http:// or https://): {sanitize_url(url)!r}"
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("GROBID URL must not contain embedded user credentials.")
+    if parts.query or parts.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError("GROBID base URL must not contain query parameters or fragments.")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("GROBID URL is missing a valid hostname.")
+
+    if not allow_non_loopback:
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Blocked non-loopback GROBID host {host!r} (SSRF protection). "
+                "Use localhost/127.0.0.1/::1 or explicitly set allow_non_loopback=True with HTTPS."
+            )
+    else:
+        if host not in _LOOPBACK_HOSTS:
+            if scheme != "https":
+                raise ValueError(
+                    "Non-loopback GROBID endpoints require HTTPS (allow_non_loopback=True)."
+                )
+            validate_public_http_url(
+                cleaned,
+                allowed_schemes=("https",),
+                check_dns=check_dns,
+                dns_resolver=dns_resolver,
+            )
+
+    return urllib.parse.urlunsplit((scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
 def parse_pdf_grobid(
     pdf_path: Path | str,
     *,
@@ -445,15 +502,37 @@ def parse_pdf_grobid(
     doc_id: str | None = None,
     consolidate_header: bool = False,
     client: httpx.Client | None = None,
+    allow_non_loopback: bool = False,
+    max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    check_dns: bool | None = None,
+    dns_resolver: Callable[..., Any] | None = None,
 ) -> CanonicalDocument:
     """POST a local PDF to GROBID ``/api/processFulltextDocument`` and parse its TEI-XML."""
+    should_check_dns = (
+        check_dns
+        if check_dns is not None
+        else (
+            dns_resolver is not None
+            or client is None
+            or not is_mocked_httpx_client(client)
+        )
+    )
+    base = validate_grobid_url(
+        grobid_url,
+        allow_non_loopback=allow_non_loopback,
+        check_dns=should_check_dns,
+        dns_resolver=dns_resolver,
+    )
+
     target = Path(pdf_path)
     if not target.is_file():
-        raise FileNotFoundError(f"PDF file not found: {target}")
-
-    base = grobid_url.strip().rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        raise ValueError(f"Invalid GROBID URL (expected http:// or https://): {grobid_url!r}")
+        raise FileNotFoundError(f"PDF file not found: {target.name}")
+    pdf_size = target.stat().st_size
+    if pdf_size > max_pdf_bytes:
+        raise ValueError(
+            f"PDF file exceeds maximum upload size for GROBID ({pdf_size} > {max_pdf_bytes} bytes)."
+        )
 
     endpoint = f"{base}/api/processFulltextDocument"
     safe_endpoint = sanitize_url(endpoint)
@@ -467,35 +546,51 @@ def parse_pdf_grobid(
     }
     headers = {"Accept": "application/xml"}
 
+    def _post_bounded(http_client: httpx.Client) -> tuple[int, bytes]:
+        with http_client.stream(
+            "POST",
+            endpoint,
+            files=files,
+            data=form_data,
+            headers=headers,
+            timeout=timeout,
+            follow_redirects=False,
+        ) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > max_response_bytes:
+                    raise GrobidServiceError(
+                        f"GROBID response from {safe_endpoint} exceeded maximum size "
+                        f"({max_response_bytes} bytes)."
+                    )
+                chunks.append(chunk)
+            return resp.status_code, b"".join(chunks)
+
     try:
         if client is not None:
-            response = client.post(
-                endpoint,
-                files=files,
-                data=form_data,
-                headers=headers,
-                timeout=timeout,
-            )
+            status_code, response_bytes = _post_bounded(client)
         else:
-            with httpx.Client(timeout=timeout) as http_client:
-                response = http_client.post(
-                    endpoint,
-                    files=files,
-                    data=form_data,
-                    headers=headers,
-                )
+            with httpx.Client(timeout=timeout, follow_redirects=False) as http_client:
+                status_code, response_bytes = _post_bounded(http_client)
     except httpx.HTTPError as exc:
         raise GrobidServiceError(
-            f"Failed to contact GROBID endpoint {safe_endpoint}: {exc}"
+            redact_secrets(f"Failed to contact GROBID endpoint {safe_endpoint}: {exc}")
         ) from exc
 
-    if response.status_code != 200:
+    if 300 <= status_code < 400:
         raise GrobidServiceError(
-            f"GROBID endpoint {safe_endpoint} returned HTTP {response.status_code}."
+            f"GROBID endpoint {safe_endpoint} returned HTTP {status_code} redirect "
+            "(redirects are disabled for SSRF safety)."
+        )
+    if status_code != 200:
+        raise GrobidServiceError(
+            f"GROBID endpoint {safe_endpoint} returned HTTP {status_code}."
         )
 
     doc = parse_tei_xml(
-        response.content,
+        response_bytes,
         source_id=source_id,
         doc_sha256=digest,
         doc_id=doc_id or f"doc-grobid-{digest[:12]}",

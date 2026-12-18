@@ -22,36 +22,32 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import matplotlib
 import pytest
 import respx
 from docx import Document
-from matplotlib.backends.backend_pdf import PdfPages
 from openpyxl import Workbook, load_workbook
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-
-from research_intel.adapters.ci_gates import (  # noqa: E402
+from research_intel.adapters.ci_gates import (
     CANONICAL_CORE_SKILLS,
     CANONICAL_PACK_SKILLS,
     check_ci_g1_mirror_parity,
     check_ci_g2_zero_symlinks,
 )
-from research_intel.cli.app import main as cli_main  # noqa: E402
-from research_intel.core.io_utils import (  # noqa: E402
+from research_intel.cli.app import main as cli_main
+from research_intel.core.io_utils import (
     read_json,
     sha256_file,
     write_json,
     write_text_utf8,
 )
-from research_intel.core.workspace import Workspace  # noqa: E402
-from research_intel.schemas import (  # noqa: E402
+from research_intel.core.workspace import Workspace
+from research_intel.schemas import (
     CapabilityGateId,
     CliEnvelope,
     EvidenceTier,
     ExitCode,
 )
+from tests.conftest import make_text_pdf
 
 ALL_12_SKILLS = sorted((*CANONICAL_CORE_SKILLS, *CANONICAL_PACK_SKILLS["tubitak-2209a"]))
 ALL_16_SKILLS = sorted(
@@ -104,7 +100,6 @@ def _run_cli_json(
 
 def _make_turkish_pdf(path: Path) -> Path:
     """Create a real vector PDF containing Turkish UTF-8 characters (İstanbul, öğrenme güçlüğü)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         "1. Giris ve Arastirma Baglami",
         "Istanbul ornekleminde ogrenme guclugu tanili 120 ogrenci incelenmistir.",
@@ -112,15 +107,7 @@ def _make_turkish_pdf(path: Path) -> Path:
         "2. Yontem ve Sinirliliklar",
         "Katılımcı örneklem yalnızca tek bir büyükşehir bölgesi ile sınırlıdır ve genellenemez.",
     ]
-    with PdfPages(str(path)) as pdf:
-        fig = plt.figure(figsize=(8.27, 11.69))
-        y = 0.88
-        for line in lines:
-            fig.text(0.08, y, line, fontsize=10, family="DejaVu Sans")
-            y -= 0.06
-        pdf.savefig(fig)
-        plt.close(fig)
-    return path
+    return make_text_pdf(path, [lines], a4=True)
 
 
 def _crossref_item(

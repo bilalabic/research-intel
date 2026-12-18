@@ -1,4 +1,4 @@
-"""Workspace privacy & secret-leak scanner for provenance, outputs, and cache."""
+"""Workspace privacy & secret-leak scanner for provenance, outputs, cache, and traces."""
 
 from __future__ import annotations
 
@@ -16,11 +16,12 @@ from research_intel.core.security import (
     ENV_SECRET_NAMES,
     detect_provenance_violations,
     redact_secrets,
+    validate_ooxml_zip,
 )
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.provenance import ProvenanceEvent
 
-VALID_PRIVACY_SCOPES: tuple[str, ...] = ("provenance", "outputs", "cache")
+VALID_PRIVACY_SCOPES: tuple[str, ...] = ("provenance", "outputs", "cache", "traces")
 
 _TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -122,14 +123,103 @@ def _relative_posix(ws: Workspace, path: Path) -> str:
         return path.as_posix()
 
 
-def _extract_docx_lines(path: Path) -> list[str]:
-    doc = Document(str(path))
+def _extract_xml_paragraph_texts(element: Any) -> list[str]:
     lines: list[str] = []
-    for para in doc.element.body.iter(qn("w:p")):
+    for para in element.iter(qn("w:p")):
         text = "".join(t.text or "" for t in para.iter(qn("w:t")))
         if text.strip():
             lines.append(text)
     return lines
+
+
+def _extract_docx_lines(path: Path) -> list[str]:
+    validate_ooxml_zip(path)
+    doc = Document(str(path))
+    lines: list[str] = []
+    lines.extend(_extract_xml_paragraph_texts(doc.element.body))
+
+    seen_part_ids: set[int] = set()
+    for section in doc.sections:
+        for container in (
+            section.header,
+            section.first_page_header,
+            section.even_page_header,
+            section.footer,
+            section.first_page_footer,
+            section.even_page_footer,
+        ):
+            if container is None:
+                continue
+            el = getattr(container, "_element", None)
+            if el is None or id(el) in seen_part_ids:
+                continue
+            seen_part_ids.add(id(el))
+            lines.extend(_extract_xml_paragraph_texts(el))
+
+    # Inspect comments XML parts if present in the DOCX package
+    for part in getattr(doc.part.package, "parts", ()):
+        partname = str(getattr(part, "partname", "")).lower()
+        if "comment" in partname:
+            el = getattr(part, "element", None)
+            if el is not None:
+                lines.extend(_extract_xml_paragraph_texts(el))
+
+    # Inspect core document metadata properties
+    core = doc.core_properties
+    for attr in (
+        "author",
+        "title",
+        "subject",
+        "keywords",
+        "comments",
+        "last_modified_by",
+        "category",
+        "content_status",
+        "identifier",
+        "version",
+    ):
+        val = getattr(core, attr, None)
+        if isinstance(val, str) and val.strip():
+            lines.append(val)
+
+    return lines
+
+
+def _extract_xlsx_lines(path: Path) -> list[tuple[str, int, str]]:
+    import openpyxl
+
+    validate_ooxml_zip(path)
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    entries: list[tuple[str, int, str]] = []
+    try:
+        props = getattr(wb, "properties", None)
+        if props is not None:
+            for attr in (
+                "creator",
+                "title",
+                "description",
+                "subject",
+                "keywords",
+                "lastModifiedBy",
+                "category",
+            ):
+                val = getattr(props, attr, None)
+                if isinstance(val, str) and val.strip():
+                    entries.append(("metadata", 0, val))
+
+        for sheet_name in wb.sheetnames:
+            sheet = wb[sheet_name]
+            for row_idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+                cells = [
+                    str(cell).strip()
+                    for cell in row
+                    if cell is not None and str(cell).strip()
+                ]
+                if cells:
+                    entries.append((sheet_name, row_idx, " | ".join(cells)))
+    finally:
+        wb.close()
+    return entries
 
 
 def _scan_text_lines(
@@ -142,12 +232,27 @@ def _scan_text_lines(
     findings: list[dict[str, Any]] = []
 
     try:
-        if path.stat().st_size > _MAX_SCAN_BYTES:
-            return findings
+        file_size = path.stat().st_size
     except OSError:
         return findings
 
-    if path.suffix.lower() == ".docx":
+    if file_size > _MAX_SCAN_BYTES:
+        findings.append(
+            _finding(
+                scope=scope,
+                rel_file=rel_file,
+                code="file_too_large_skipped",
+                message=(
+                    f"Skipped {rel_file} ({file_size} bytes > {_MAX_SCAN_BYTES} byte scan cap); "
+                    "manually verify no secrets/PII are present."
+                ),
+                severity="warning",
+            )
+        )
+        return findings
+
+    suffix = path.suffix.lower()
+    if suffix == ".docx":
         try:
             lines = _extract_docx_lines(path)
         except Exception as exc:  # noqa: BLE001
@@ -169,7 +274,37 @@ def _scan_text_lines(
                         rel_file=rel_file,
                         line=idx,
                         code=code,
-                        message=f"Privacy/secret violation ({code}) in {rel_file} paragraph {idx}.",
+                        message=f"Privacy/secret violation ({code}) in {rel_file} item {idx}.",
+                    )
+                )
+        return findings
+
+    if suffix == ".xlsx":
+        try:
+            xlsx_entries = _extract_xlsx_lines(path)
+        except Exception as exc:  # noqa: BLE001
+            findings.append(
+                _finding(
+                    scope=scope,
+                    rel_file=rel_file,
+                    code="unreadable_xlsx",
+                    message=f"Could not inspect XLSX for privacy scan: {type(exc).__name__}",
+                    severity="warning",
+                )
+            )
+            return findings
+        for sheet_name, row_idx, line in xlsx_entries:
+            for code in scan_text_privacy(line):
+                findings.append(
+                    _finding(
+                        scope=scope,
+                        rel_file=rel_file,
+                        line=row_idx if row_idx > 0 else None,
+                        code=code,
+                        message=(
+                            f"Privacy/secret violation ({code}) in {rel_file} "
+                            f"[{sheet_name} row {row_idx}]."
+                        ),
                     )
                 )
         return findings
@@ -296,12 +431,23 @@ def scan_provenance(ws: Workspace) -> dict[str, Any]:
 def _iter_scannable_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
+    dir_resolved = directory.resolve()
     files: list[Path] = []
     for path in sorted(directory.rglob("*")):
+        if path.is_symlink():
+            try:
+                if not path.resolve().is_relative_to(dir_resolved):
+                    continue
+            except OSError:
+                continue
         if not path.is_file():
             continue
         suffix = path.suffix.lower()
-        if suffix in _TEXT_EXTENSIONS or suffix == ".docx" or path.name.startswith(".env"):
+        if (
+            suffix in _TEXT_EXTENSIONS
+            or suffix in {".docx", ".xlsx"}
+            or path.name.startswith(".env")
+        ):
             files.append(path)
     return files
 
@@ -311,7 +457,7 @@ def scan_workspace_privacy(
     *,
     scopes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Scan workspace provenance, outputs, and cache for secrets, tokens, emails, and PII."""
+    """Scan workspace provenance, outputs, cache, and traces for secrets, tokens, emails, PII."""
     selected = tuple(scopes) if scopes is not None else VALID_PRIVACY_SCOPES
     invalid = [s for s in selected if s not in VALID_PRIVACY_SCOPES]
     if invalid:
@@ -334,7 +480,12 @@ def scan_workspace_privacy(
             "findings_count": len(prov_res["findings"]),
         }
 
-    for scope_name, target_dir in (("outputs", ws.outputs_dir), ("cache", ws.cache_dir)):
+    dir_scopes = (
+        ("outputs", ws.outputs_dir),
+        ("cache", ws.cache_dir),
+        ("traces", ws.traces_dir),
+    )
+    for scope_name, target_dir in dir_scopes:
         if scope_name not in selected:
             continue
         files = _iter_scannable_files(target_dir)

@@ -8,7 +8,6 @@ instructions_file: prompts/lit-scout.md
 antigravity_tools:
   - read_file
   - run_command
-  - search_web
   - send_message
 claude_tools:
   - Read

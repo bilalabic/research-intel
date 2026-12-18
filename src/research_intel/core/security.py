@@ -1,13 +1,36 @@
-"""Security, secret redaction, provenance privacy, and path traversal guards."""
+"""Security, secret redaction, provenance privacy, SSRF, OOXML, and path traversal guards."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
+import socket
 import urllib.parse
-from collections.abc import Iterable
+import zipfile
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
+
+
+class PathEscapeError(ValueError):
+    """Raised when a path escapes its root or uses unsafe OS/NTFS constructs."""
+
+
+WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
+_OOXML_XML_SUFFIXES: tuple[str, ...] = (".xml", ".rels", ".vml")
+_FORBIDDEN_XML_TOKENS: tuple[bytes, ...] = (b"<!doctype", b"<!entity")
 
 SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
     {
@@ -16,12 +39,20 @@ SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
         "key",
         "token",
         "access_token",
+        "refresh_token",
+        "id_token",
+        "session_token",
+        "client_secret",
+        "private_key",
         "auth",
+        "bearer",
         "secret",
         "password",
         "passwd",
         "x-api-key",
         "mailto",
+        "signature",
+        "sig",
     }
 )
 
@@ -34,26 +65,54 @@ ENV_SECRET_NAMES: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "CORE_API_KEY",
     "ZOTERO_API_KEY",
+    "RI_MCP_AUTH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+    "HF_TOKEN",
+)
+
+_URL_CRED_RE = re.compile(
+    r"([a-z][a-z0-9+.-]*://)(?!\[REDACTED\]@)([^/\s@:'\"<>]+):([^/\s@'\"<>]+)@",
+    re.IGNORECASE,
 )
 
 _QUERY_SECRET_RE = re.compile(
-    r"([?&](?:api_key|apikey|token|access_token|secret|password|passwd|mailto|x-api-key|key)=)"
-    r"[^&\s'\"<>]+",
+    r"([?&#](?:api_key|apikey|token|access_token|refresh_token|id_token|session_token|"
+    r"client_secret|private_key|auth|bearer|secret|password|passwd|mailto|x-api-key|"
+    r"key|signature|sig)=)(?!\[REDACTED\])[^&#\s'\"<>]+",
     re.IGNORECASE,
 )
 
 _HEADER_SECRET_RE = re.compile(
-    r"((?:authorization\s*:\s*bearer|x-api-key\s*:|api-key\s*:)\s*)[^\s'\"<>]+",
+    r"((?:(?:proxy-)?authorization\s*:\s*(?:bearer|basic|token|api[-_]?key)[ \t]+|"
+    r"(?:zotero-api-key|x-api-key|api-key)\s*:[ \t]*))"
+    r"(?![ \t]*\[REDACTED\])[^\s'\"<>]+",
     re.IGNORECASE,
 )
 
-_BEARER_TOKEN_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}\b")
+_COOKIE_HEADER_RE = re.compile(
+    r"(\bcookie\s*:[ \t]*)(?![ \t]*\[REDACTED\](?:[\r\n'\"<>]|$))[^\r\n'\"<>]+",
+    re.IGNORECASE,
+)
+
+_BEARER_TOKEN_RE = re.compile(
+    r"\b(Bearer[ \t]+)(?![ \t]*\[REDACTED\])[A-Za-z0-9._~+/=-]{12,}(?![A-Za-z0-9._~+/=-])",
+    re.IGNORECASE,
+)
 
 _KNOWN_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----[\s\S]*?"
+        r"-----END\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"
+    ),
+    re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pou]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
 )
@@ -75,6 +134,15 @@ _TCKN_EXPLICIT_RE = re.compile(
 _ELEVEN_DIGITS_RE = re.compile(r"(?<!\d)([1-9]\d{10})(?!\d)")
 
 
+def is_windows_reserved_name(name: str) -> bool:
+    """Return True if ``name`` (or its pre-dot/pre-colon stem) is a Windows reserved device."""
+    cleaned = name.strip().rstrip(". ")
+    if not cleaned:
+        return False
+    stem = cleaned.split(":", 1)[0].split(".", 1)[0].upper()
+    return stem in WINDOWS_RESERVED_DEVICE_NAMES
+
+
 def _active_env_secrets() -> list[str]:
     secrets: list[str] = []
     for name in ENV_SECRET_NAMES:
@@ -93,8 +161,25 @@ def _is_valid_tckn(digits: str) -> bool:
     return nums[9] == d10 and nums[10] == d11
 
 
+def _scrub_fragment(fragment: str, blocked: frozenset[str]) -> str:
+    if not fragment:
+        return ""
+    if "?" in fragment:
+        frag_path, frag_query = fragment.split("?", 1)
+        pairs = urllib.parse.parse_qsl(frag_query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in pairs if k.lower() not in blocked]
+        clean_qs = urllib.parse.urlencode(filtered, doseq=True)
+        return f"{frag_path}?{clean_qs}" if clean_qs else frag_path
+    if "=" in fragment:
+        pairs = urllib.parse.parse_qsl(fragment, keep_blank_values=True)
+        if pairs:
+            filtered = [(k, v) for k, v in pairs if k.lower() not in blocked]
+            return urllib.parse.urlencode(filtered, doseq=True)
+    return fragment
+
+
 def sanitize_url(url: str, *, extra_params: Iterable[str] = ()) -> str:
-    """Strip credentials and sensitive query parameters from a URL for cache/logs."""
+    """Strip credentials and sensitive query/fragment parameters from a URL for cache/logs."""
     parts = urllib.parse.urlsplit(url)
     blocked = SENSITIVE_QUERY_PARAMS | {p.lower() for p in extra_params}
 
@@ -108,13 +193,18 @@ def sanitize_url(url: str, *, extra_params: Iterable[str] = ()) -> str:
         filtered = [(k, v) for k, v in pairs if k.lower() not in blocked]
         clean_query = urllib.parse.urlencode(filtered, doseq=True)
 
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, clean_query, parts.fragment))
+    clean_fragment = _scrub_fragment(parts.fragment, blocked)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, parts.path, clean_query, clean_fragment)
+    )
 
 
 def redact_secrets(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
-    """Mask API keys, bearer tokens, sensitive URL params, and active env secrets."""
-    redacted = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", text)
+    """Mask API keys, bearer/basic/cookie headers, URL creds/params, PEM/JWT, and env secrets."""
+    redacted = _URL_CRED_RE.sub(r"\1[REDACTED]@", text)
+    redacted = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
     for pat in _KNOWN_KEY_PATTERNS:
         redacted = pat.sub("[REDACTED]", redacted)
@@ -136,8 +226,10 @@ def _scan_text_for_violations(text: str, field_path: str, out: list[str]) -> Non
             out.append(entry)
 
     if (
-        _QUERY_SECRET_RE.search(text)
+        _URL_CRED_RE.search(text)
+        or _QUERY_SECRET_RE.search(text)
         or _HEADER_SECRET_RE.search(text)
+        or _COOKIE_HEADER_RE.search(text)
         or _BEARER_TOKEN_RE.search(text)
         or any(pat.search(text) for pat in _KNOWN_KEY_PATTERNS)
         or any(secret in text for secret in _active_env_secrets())
@@ -194,20 +286,298 @@ def assert_clean_provenance(payload: Any) -> None:
         )
 
 
+def _validate_relative_segment(segment: str) -> None:
+    if not segment or segment in {".", ".."}:
+        return
+    if ":" in segment:
+        raise PathEscapeError("Path contains forbidden NTFS stream character ':'")
+    if segment != segment.rstrip(". \t\r\n"):
+        raise PathEscapeError("Path component ends with forbidden trailing dot or whitespace")
+    if is_windows_reserved_name(segment):
+        raise PathEscapeError("Path component uses forbidden Windows reserved device name")
+
+
 def resolve_safe_path(root: Path | str, rel: Path | str) -> Path:
-    """Resolve `rel` strictly inside `root`, rejecting traversal, UNC, and null-byte escapes."""
+    """Resolve ``rel`` strictly inside ``root``, rejecting traversal, UNC, ADS, and Win devices."""
     rel_str = str(rel)
     if "\x00" in rel_str:
-        raise ValueError("Path contains null byte")
+        raise PathEscapeError("Path contains null byte")
     if rel_str.startswith(("\\\\", "//")):
-        raise ValueError(f"UNC or network path is not allowed: {rel!r}")
+        raise PathEscapeError("UNC or network path is not allowed")
+    if _DRIVE_RELATIVE_RE.match(rel_str):
+        raise PathEscapeError("Drive-relative path is not allowed")
 
-    root_resolved = Path(root).resolve()
+    root_path = Path(root)
+    root_resolved = root_path.resolve()
     rel_path = Path(rel)
+
+    # Validate raw lexical path components BEFORE Path.resolve() so Windows does not
+    # silently strip trailing dots/spaces or map reserved names / ADS streams.
+    if not rel_path.is_absolute():
+        for seg in re.split(r"[/\\]+", rel_str):
+            _validate_relative_segment(seg)
+    else:
+        raw_anchor = rel_path.anchor
+        raw_tail = rel_str[len(raw_anchor) :] if raw_anchor else rel_str
+        # Determine portion relative to root (case-insensitive prefix match on Windows)
+        rel_segments: list[str] | None = None
+        for base in (root_resolved, root_path):
+            try:
+                rel_segments = list(rel_path.relative_to(base).parts)
+                break
+            except ValueError:
+                pass
+        if rel_segments is not None:
+            for seg in rel_segments:
+                _validate_relative_segment(seg)
+        else:
+            # Even if lexical prefix differs (e.g. symlinked root), check tail segments
+            tail_parts = [p for p in re.split(r"[/\\]+", raw_tail) if p]
+            if tail_parts:
+                _validate_relative_segment(tail_parts[-1])
+                for seg in tail_parts:
+                    if ":" in seg:
+                        raise PathEscapeError("Path contains forbidden NTFS stream character ':'")
+
     candidate = (
         rel_path.resolve() if rel_path.is_absolute() else (root_resolved / rel_path).resolve()
     )
 
     if not candidate.is_relative_to(root_resolved):
-        raise ValueError(f"Path {rel!r} escapes root {root_resolved}")
+        raise PathEscapeError("Path escapes root directory")
+
+    for part in candidate.relative_to(root_resolved).parts:
+        _validate_relative_segment(part)
+
     return candidate
+
+
+def validate_ooxml_zip(
+    path: Path | str,
+    *,
+    max_compressed_bytes: int = 50_000_000,
+    max_uncompressed_bytes: int = 100_000_000,
+    max_entries: int = 2000,
+    max_ratio: float = 100.0,
+) -> None:
+    """Zero-dependency OOXML ZIP-bomb and XML DTD/ENTITY (XXE) guard for DOCX/XLSX files."""
+    target = Path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"OOXML file not found: {target.name}")
+
+    compressed_size = target.stat().st_size
+    if compressed_size > max_compressed_bytes:
+        raise ValueError(
+            f"OOXML archive exceeds maximum compressed size "
+            f"({compressed_size} > {max_compressed_bytes} bytes)."
+        )
+
+    try:
+        zf = zipfile.ZipFile(target, "r")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Invalid OOXML ZIP archive: {exc}") from exc
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(
+                f"OOXML archive exceeds maximum entry count ({len(infos)} > {max_entries})."
+            )
+
+        declared_total = sum(max(0, info.file_size) for info in infos)
+        if declared_total > max_uncompressed_bytes:
+            raise ValueError(
+                f"OOXML archive declared uncompressed size exceeds limit "
+                f"({declared_total} > {max_uncompressed_bytes} bytes)."
+            )
+
+        actual_total = 0
+        for info in infos:
+            member_parts = Path(info.filename).parts
+            if ".." in member_parts:
+                raise ValueError(
+                    f"OOXML archive contains unsafe member path: {info.filename!r}"
+                )
+            if info.is_dir():
+                continue
+
+            lower_name = info.filename.lower()
+            is_xml_member = lower_name.endswith(_OOXML_XML_SUFFIXES)
+            entry_actual = 0
+            tail = b""
+            sniffed = False
+
+            with zf.open(info, "r") as member_fh:
+                while True:
+                    chunk = member_fh.read(65536)
+                    if not chunk:
+                        break
+                    entry_actual += len(chunk)
+                    actual_total += len(chunk)
+                    if actual_total > max_uncompressed_bytes:
+                        raise ValueError(
+                            f"OOXML archive exceeds maximum uncompressed size "
+                            f"({max_uncompressed_bytes} bytes)."
+                        )
+                    if (
+                        entry_actual >= 4096
+                        and info.compress_size > 0
+                        and (entry_actual / info.compress_size) > max_ratio
+                    ):
+                        raise ValueError(
+                            f"OOXML member {info.filename!r} exceeds maximum decompression "
+                            f"ratio ({max_ratio:.1f}x)."
+                        )
+
+                    if not sniffed:
+                        sniffed = True
+                        if not is_xml_member and chunk.lstrip()[:5].startswith(b"<?xml"):
+                            is_xml_member = True
+
+                    if is_xml_member:
+                        # Strip NUL bytes to catch UTF-16/UTF-32 encoded <!DOCTYPE / <!ENTITY
+                        normalized_chunk = chunk.replace(b"\x00", b"").lower()
+                        window = tail + normalized_chunk
+                        for tok in _FORBIDDEN_XML_TOKENS:
+                            if tok in window:
+                                raise ValueError(
+                                    f"Disallowed XML DTD/ENTITY declaration in OOXML "
+                                    f"member {info.filename!r}."
+                                )
+                        tail = window[-32:]
+
+        if (
+            actual_total >= 4096
+            and compressed_size > 0
+            and (actual_total / compressed_size) > max_ratio
+        ):
+            raise ValueError(
+                f"OOXML archive exceeds maximum overall decompression ratio ({max_ratio:.1f}x)."
+            )
+
+
+def is_public_ip(ip_str: str) -> bool:
+    """Return True iff ``ip_str`` parses as a globally routable public IP address."""
+    cleaned = ip_str.strip().strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _parse_obfuscated_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip().strip("[]").split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    # Catch integer, hex, octal, or shorthand IPv4 literals (e.g. 2130706433, 0x7f000001, 127.1)
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", cleaned):
+        try:
+            packed = socket.inet_aton(cleaned)
+            return ipaddress.IPv4Address(packed)
+        except OSError:
+            pass
+    return None
+
+
+def is_forbidden_host_literal(hostname: str) -> bool:
+    """Return True if ``hostname`` is a local/internal name or non-public IP literal."""
+    lower = hostname.strip().lower().rstrip(".")
+    if not lower:
+        return True
+    if lower in {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}:
+        return True
+    if lower.endswith((".localhost", ".local", ".internal")):
+        return True
+    parsed_ip = _parse_obfuscated_ip(lower)
+    if parsed_ip is not None:
+        return not is_public_ip(str(parsed_ip))
+    return False
+
+
+def validate_public_http_url(
+    url: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+    check_dns: bool = True,
+    dns_resolver: Callable[..., Any] | None = None,
+) -> str:
+    """Validate an outbound HTTP(S) URL against SSRF, embedded credentials, and non-public IPs."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("Outbound URL must not be empty.")
+    parts = urllib.parse.urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    if scheme not in allowed_schemes:
+        raise ValueError(
+            f"Disallowed URL scheme {parts.scheme!r}; expected one of {allowed_schemes}."
+        )
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("Outbound URL must not contain embedded user credentials.")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Outbound URL is missing a valid hostname.")
+    if is_forbidden_host_literal(host):
+        raise ValueError(
+            f"Blocked non-public or local outbound host {host!r} (SSRF protection)."
+        )
+
+    if check_dns:
+        port = parts.port or (443 if scheme == "https" else 80)
+        resolver = dns_resolver or socket.getaddrinfo
+        try:
+            infos = resolver(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(
+                f"DNS resolution failed for outbound host {host!r}: {type(exc).__name__}"
+            ) from exc
+        if not infos:
+            raise ValueError(f"DNS resolution returned no addresses for host {host!r}.")
+        for info in infos:
+            sockaddr = info[4]
+            ip_val = str(sockaddr[0])
+            if not is_public_ip(ip_val):
+                raise ValueError(
+                    f"Blocked outbound host {host!r}: resolved to non-public IP address "
+                    "(SSRF protection)."
+                )
+    return cleaned
+
+
+def is_mocked_httpx_client(client: Any) -> bool:
+    """Return True if an ``httpx.Client`` uses ``MockTransport`` or an active ``respx`` mock."""
+    transport = getattr(client, "_transport", None)
+    if transport is None:
+        return False
+    if type(transport).__name__ == "MockTransport":
+        return True
+    if getattr(type(transport), "__module__", "").startswith("respx"):
+        return True
+    handle_req = getattr(transport, "handle_request", None)
+    if getattr(handle_req, "__module__", "").startswith("respx"):
+        return True
+    pool = getattr(transport, "_pool", None)
+    if pool is not None:
+        pool_handle = getattr(pool, "handle_request", None)
+        if getattr(pool_handle, "__module__", "").startswith("respx"):
+            return True
+    return False
+
+
+def has_xml_dtd_or_entity(payload: str | bytes) -> bool:
+    """Return True if an XML payload declares ``<!DOCTYPE`` or ``<!ENTITY``."""
+    raw = payload.encode("utf-8", errors="ignore") if isinstance(payload, str) else payload
+    normalized = raw.replace(b"\x00", b"").lower()
+    return any(tok in normalized for tok in _FORBIDDEN_XML_TOKENS)

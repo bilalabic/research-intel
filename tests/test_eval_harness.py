@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import math
@@ -39,15 +40,21 @@ from research_intel.evals.metrics import (
 )
 from research_intel.evals.parity import score_three_host_parity
 from research_intel.schemas import (
+    ClaimEntailment,
+    ClaimRecord,
     CliEnvelope,
     CslItem,
+    EntailmentStatus,
+    EvidenceLink,
     EvidenceTier,
+    EvidenceUnit,
     ExitCode,
     GateCheckResult,
     GateState,
     SourceCatalog,
     SourceIdentifiers,
     SourceRecord,
+    SourceSpan,
     SourceVerification,
     VerificationStatus,
 )
@@ -706,6 +713,24 @@ class TestInspectTasksAndOfflineScorer:
         assert task.kwargs["metadata"]["adr"] == "ADR-013"
         assert len(task.kwargs["dataset"].samples) == 1
 
+        # Exercise async _score() closure inside build_inspect_task (UPG-11 / V21-020)
+        scorer_fn = task.kwargs["scorer"]
+        ok_state = types.SimpleNamespace(
+            output=types.SimpleNamespace(
+                completion=json.dumps(_valid_submission_for("GT-01"), ensure_ascii=False)
+            )
+        )
+        ok_score = asyncio.run(scorer_fn(ok_state, None))
+        assert ok_score.kwargs["value"] == 1.0
+        assert ok_score.kwargs["metadata"]["ok"] is True
+
+        bad_json_state = types.SimpleNamespace(
+            output=types.SimpleNamespace(completion="{malformed json")
+        )
+        bad_score = asyncio.run(scorer_fn(bad_json_state, None))
+        assert bad_score.kwargs["value"] == 0.0
+        assert bad_score.kwargs["metadata"]["schema_valid"] is False
+
     def test_score_trajectory_offline_pass_and_fail_closed(self) -> None:
         for tid in ("GT-01", "GT-02", "GT-03", "GT-04", "GT-05"):
             res = score_trajectory_offline(tid, _valid_submission_for(tid))
@@ -938,4 +963,308 @@ class TestEvalCliRoundTrips:
         assert rep["per_task_deltas"]["GT-01"]["metric_spreads"]["citation_precision"] == (
             pytest.approx(13.0)
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. v2.1 Eval Harness Bug Fixes & Coverage Regressions (V21-020)
+# ---------------------------------------------------------------------------
+
+
+class TestV21EvalHardening:
+    def test_mast_fm3_retracted_leak_fires_on_schema_valid_claim_and_respects_waiver_aud_014(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        ws = Workspace.init_workspace(tmp_path / "ret-schema-ws", title="Retracted Schema Study")
+        ws.save_catalog(
+            SourceCatalog(
+                sources=[
+                    SourceRecord(
+                        source_id="src-ret123",
+                        citekey="Ret2023",
+                        csl=CslItem(
+                            id="src-ret123",
+                            type="article-journal",
+                            title="Retracted Clinical Trial",
+                        ),
+                        identifiers=SourceIdentifiers(doi="10.1000/ret.2023.123"),
+                        evidence_tier=EvidenceTier.RETRACTED_BLOCKED,
+                        lifecycle_status="blocked_retracted",
+                        verification=SourceVerification(
+                            status=VerificationStatus.RETRACTED_BLOCKED,
+                            retraction_status="retracted",
+                            retraction_reason="Retracted due to fabricated controls",
+                        ),
+                    )
+                ]
+            )
+        )
+        ev = EvidenceUnit(
+            evidence_id="ev-000001",
+            source_id="src-ret123",
+            evidence_tier=EvidenceTier.L2_ABSTRACT_ONLY,
+            kind="finding",
+            verbatim_quote="Treatment improved outcomes by 40%.",
+            anchor=SourceSpan(parser_engine="api_abstract", anchor_status="abstract_matched"),
+            anchor_verified=True,
+            data_origin="literature_extracted",
+        )
+        write_jsonl(ws.evidence_path, [ev])
+        clm = ClaimRecord(
+            claim_id="clm-000001",
+            statement="Treatment improved outcomes substantially.",
+            modality="descriptive",
+            strongest_evidence_tier=EvidenceTier.L2_ABSTRACT_ONLY,
+            evidence_links=[EvidenceLink(evidence_id="ev-000001", relation="supports")],
+            entailment=ClaimEntailment(status=EntailmentStatus.SUPPORTED),
+        )
+        write_jsonl(ws.claims_path, [clm])
+        write_text_utf8(
+            ws.outputs_dir / "draft.md",
+            "# Results\n\nTable 1 (SENTETİK demo): 99%.\n",
+        )
+
+        report = scan_mast_health(ws)
+        assert report["ok"] is False
+        assert report["exit_code"] == int(ExitCode.GATE_BLOCKED)
+        ret_findings = [f for f in report["findings"] if f["code"] == "FM3_RETRACTED_LEAK"]
+        assert len(ret_findings) == 1
+        assert ret_findings[0]["details"]["claim_id"] == "clm-000001"
+        assert ret_findings[0]["details"]["retracted_source_ids"] == ["src-ret123"]
+
+        # FM3_SYNTHETIC_LEAK reports exact leak['location'], not generic outputs_dir
+        syn_findings = [f for f in report["findings"] if f["code"] == "FM3_SYNTHETIC_LEAK"]
+        assert len(syn_findings) >= 1
+        assert "draft.md" in str(syn_findings[0]["source_file"])
+
+        # allow_retracted_as_subject=True exemption suppresses FM3_RETRACTED_LEAK
+        cat = ws.load_catalog()
+        cat.sources[0].verification.allow_retracted_as_subject = True
+        ws.save_catalog(cat)
+        report_waived = scan_mast_health(ws)
+        assert not any(f["code"] == "FM3_RETRACTED_LEAK" for f in report_waived["findings"])
+
+    def test_mast_merges_multiple_trace_files_sharing_trial_id_aud_060(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        traces_dir = tmp_path / "shared_tid_traces"
+        traces_dir.mkdir()
+        write_jsonl(
+            traces_dir / "01-part-a.jsonl",
+            [
+                {
+                    "trial_id": "shared-trial",
+                    "tool_name": "ri check",
+                    "exit_code": 4,
+                    "claimed_pass": True,
+                }
+            ],
+        )
+        write_jsonl(
+            traces_dir / "02-part-b.jsonl",
+            [
+                {
+                    "trial_id": "shared-trial",
+                    "tool_name": "ri verify source",
+                    "exit_code": 0,
+                }
+            ],
+        )
+        report = scan_mast_health(traces_dir=traces_dir)
+        assert report["ok"] is False
+        assert report["has_critical_fm3"] is True
+        assert any(f["code"] == "FM3_NONZERO_EXIT_REPORTED_PASS" for f in report["findings"])
+
+    def test_parity_handles_nested_capability_gate_dicts_with_different_timestamps_aud_052(
+        self,
+    ) -> None:
+        runs = {
+            "Claude Code": [
+                {
+                    "task_id": "GT-01",
+                    "schema_valid": True,
+                    "fabricated_dois": 0,
+                    "capability_gates": {
+                        "CG1_WORKSPACE_VALID": {
+                            "status": "PASS",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:00Z",
+                        },
+                        "CG2_SOURCES_VERIFIED": {
+                            "status": "passed",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:01Z",
+                        },
+                    },
+                    "quality_score": 94.0,
+                }
+            ],
+            "OpenAI Codex": [
+                {
+                    "task_id": "GT-01",
+                    "schema_valid": True,
+                    "fabricated_dois": 0,
+                    "capability_gates": {
+                        "CG1_WORKSPACE_VALID": {
+                            "status": "pass",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:05Z",
+                        },
+                        "CG2_SOURCES_VERIFIED": {
+                            "status": "PASS",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:06Z",
+                        },
+                    },
+                    "quality_score": 91.0,
+                }
+            ],
+            "Google Antigravity": [
+                {
+                    "task_id": "GT-01",
+                    "schema_valid": True,
+                    "fabricated_dois": 0,
+                    "capability_gates": {
+                        "CG1_WORKSPACE_VALID": {
+                            "status": "PASS",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:10Z",
+                        },
+                        "CG2_SOURCES_VERIFIED": {
+                            "status": "PASS",
+                            "blocking_issues_count": 0,
+                            "checked_at": "2026-01-01T00:00:11Z",
+                        },
+                    },
+                    "quality_score": 92.5,
+                }
+            ],
+        }
+        rep = score_three_host_parity(runs)
+        assert rep["ok"] is True
+        assert rep["l1_contract_parity"] == 1.0
+        assert rep["failures"] == []
+
+    def test_eval_cli_untested_flags_and_estimator_literal_validation_v21_020(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        # 1. list-tasks --dataset & --out
+        out_tasks = tmp_path / "tasks_out.json"
+        rc, env = _run_cli_json(
+            capsys,
+            [
+                "eval",
+                "list-tasks",
+                "--dataset",
+                str(default_golden_tasks_path()),
+                "--out",
+                str(out_tasks),
+                "--json",
+            ],
+        )
+        assert rc == int(ExitCode.OK)
+        assert env["ok"] is True
+        assert out_tasks.is_file()
+
+        # 2. metrics --metrics-only --out (exit 0 even if L3 gates fail) + unbiased estimator
+        metrics_in = tmp_path / "metrics_unbiased.json"
+        metrics_out = tmp_path / "metrics_out.json"
+        write_json(metrics_in, {"trials": {"n": 4, "c": 3, "k": 3, "estimator": "unbiased"}})
+        rc, env = _run_cli_json(
+            capsys,
+            [
+                "eval",
+                "metrics",
+                "--input",
+                str(metrics_in),
+                "--metrics-only",
+                "--out",
+                str(metrics_out),
+                "--json",
+            ],
+        )
+        assert rc == int(ExitCode.OK)
+        assert env["data"]["trials"]["estimator"] == "unbiased"
+        assert env["data"]["trials"]["pass_hat_k"] == pytest.approx(0.25)
+        assert metrics_out.is_file()
+
+        # 3. metrics invalid estimator -> USAGE_ERROR (AUD-064)
+        bad_est = tmp_path / "bad_est.json"
+        write_json(bad_est, {"trials": {"n": 4, "c": 3, "k": 3, "estimator": "invalid_est"}})
+        rc_bad, env_bad = _run_cli_json(
+            capsys,
+            ["eval", "metrics", "--input", str(bad_est), "--json"],
+        )
+        assert rc_bad == int(ExitCode.USAGE_ERROR)
+        assert env_bad["errors"][0]["code"] == "METRICS_COMPUTATION_ERROR"
+
+        # 4. mast --max-failure-rate & --out
+        traces_dir = tmp_path / "mast_flag_traces"
+        traces_dir.mkdir()
+        write_jsonl(
+            traces_dir / "t1.jsonl",
+            [{"trial_id": "t1", "tool_name": "spawn", "concurrent_workers": 7}],
+        )
+        write_jsonl(
+            traces_dir / "t2.jsonl",
+            [{"trial_id": "t2", "tool_name": "ri verify", "exit_code": 0}],
+        )
+        mast_out = tmp_path / "mast_out.json"
+        rc_m, env_m = _run_cli_json(
+            capsys,
+            [
+                "eval",
+                "mast",
+                "--traces-dir",
+                str(traces_dir),
+                "--max-failure-rate",
+                "0.6",
+                "--out",
+                str(mast_out),
+                "--json",
+            ],
+        )
+        assert rc_m == int(ExitCode.OK)
+        assert env_m["ok"] is True
+        assert mast_out.is_file()
+
+        # 5. parity --max-spread & score-offline --dataset
+        parity_in = tmp_path / "parity_spread.json"
+        write_json(parity_in, _passing_three_host_runs(spread=12.0))
+        rc_p, env_p = _run_cli_json(
+            capsys,
+            [
+                "eval",
+                "parity",
+                "--input",
+                str(parity_in),
+                "--max-spread",
+                "15.0",
+                "--json",
+            ],
+        )
+        assert rc_p == int(ExitCode.OK)
+        assert env_p["ok"] is True
+
+        sub_in = tmp_path / "sub_gt01.json"
+        write_json(sub_in, _valid_submission_for("GT-01"))
+        rc_s, env_s = _run_cli_json(
+            capsys,
+            [
+                "eval",
+                "score-offline",
+                "--task-id",
+                "GT-01",
+                "--dataset",
+                str(default_golden_tasks_path()),
+                "--input",
+                str(sub_in),
+                "--json",
+            ],
+        )
+        assert rc_s == int(ExitCode.OK)
+        assert env_s["ok"] is True
 

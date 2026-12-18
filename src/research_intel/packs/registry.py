@@ -14,6 +14,17 @@ from research_intel.core.io_utils import read_json, sha256_file
 from research_intel.core.security import resolve_safe_path
 from research_intel.schemas.pack import PackManifest
 
+ALLOWED_VALIDATOR_ENTRY_POINTS: frozenset[str] = frozenset(
+    {
+        "research_intel.packs.tubitak_2209a:validate_workspace_tybs",
+        "research_intel.packs.tubitak_2209a:validate_workspace_t07",
+        "research_intel.packs.generic_validators:validate_grant_proposal",
+        "research_intel.packs.generic_validators:validate_imrad_article",
+        "research_intel.packs.generic_validators:validate_prisma_review",
+        "research_intel.packs.generic_validators:validate_thesis_workspace",
+    }
+)
+
 
 def default_packs_dir() -> Path:
     """Locate the installed Domain Packs directory (``packs/`` containing ``*/pack.json``)."""
@@ -32,6 +43,17 @@ def default_packs_dir() -> Path:
             return candidate
 
     cwd_candidate = (Path.cwd() / "packs").resolve()
+    if (
+        cwd_candidate.is_dir()
+        and not (cwd_candidate / "__init__.py").exists()
+        and any(cwd_candidate.glob("*/pack.json"))
+    ):
+        return cwd_candidate
+
+    bundled_candidate = here.parents[1] / "_bundled" / "packs"
+    if bundled_candidate.is_dir() and any(bundled_candidate.glob("*/pack.json")):
+        return bundled_candidate
+
     if cwd_candidate.is_dir() and not (cwd_candidate / "__init__.py").exists():
         return cwd_candidate
 
@@ -104,10 +126,21 @@ def load_pack_rules(
 
 
 def resolve_entry_point(entry_point: str) -> Callable[..., Any]:
-    """Import and return a ``module.path:callable_name`` validator entry point."""
-    if ":" not in entry_point:
+    """Import and return a built-in allowlisted ``module.path:callable_name`` validator."""
+    cleaned = entry_point.strip() if isinstance(entry_point, str) else ""
+    if ":" not in cleaned:
         raise ValueError(f"Invalid entry_point format (expected module:callable): {entry_point!r}")
-    mod_name, attr_name = entry_point.split(":", 1)
+    mod_name, attr_name = cleaned.split(":", 1)
+    if (
+        not mod_name.startswith("research_intel.packs.")
+        or not attr_name
+        or attr_name.startswith("_")
+        or cleaned not in ALLOWED_VALIDATOR_ENTRY_POINTS
+    ):
+        raise ValueError(
+            f"Validator entry point {entry_point!r} is not in the built-in allowlist "
+            "(fail-closed security policy)."
+        )
     module = importlib.import_module(mod_name)
     target = getattr(module, attr_name, None)
     if not callable(target):

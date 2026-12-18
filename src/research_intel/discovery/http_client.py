@@ -29,7 +29,12 @@ from pydantic import SecretStr
 
 from research_intel import __version__
 from research_intel.core.io_utils import read_json, write_json
-from research_intel.core.security import redact_secrets, sanitize_url
+from research_intel.core.security import (
+    is_mocked_httpx_client,
+    redact_secrets,
+    sanitize_url,
+    validate_public_http_url,
+)
 from research_intel.core.text import fold_tr, norm_words, normalize_doi
 from research_intel.schemas.catalog import (
     AuthoritySource,
@@ -47,6 +52,12 @@ from research_intel.schemas.catalog import (
 from research_intel.schemas.common import DOI_PATTERN, EvidenceTier, utc_now_iso
 
 DEFAULT_USER_AGENT = f"research-intel/{__version__} (https://research-intel.local)"
+MAX_RETRY_AFTER_SEC: float = 60.0
+MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB streaming cap
+MAX_REDIRECT_HOPS: int = 5
+_SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "api-key", "zotero-api-key", "cookie"}
+)
 _DOI_RE = re.compile(DOI_PATTERN)
 _OPENALEX_ID_RE = re.compile(r"(W[0-9]+)$")
 _PMID_RE = re.compile(r"([0-9]+)$")
@@ -85,7 +96,7 @@ def cache_key_for_url(url: str) -> str:
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
-    """Parse HTTP ``Retry-After`` (seconds or HTTP-date) into delay seconds."""
+    """Parse HTTP ``Retry-After`` (seconds or HTTP-date) into bounded delay seconds."""
     if not header_value:
         return None
     stripped = header_value.strip()
@@ -93,7 +104,9 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         return None
     try:
         delay = float(stripped)
-        return max(0.0, delay)
+        if delay != delay:  # NaN
+            return None
+        return min(max(0.0, delay), MAX_RETRY_AFTER_SEC)
     except ValueError:
         pass
     try:
@@ -101,7 +114,7 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         delta = (dt - datetime.now(UTC)).total_seconds()
-        return max(0.0, delta)
+        return min(max(0.0, delta), MAX_RETRY_AFTER_SEC)
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -190,11 +203,15 @@ class AcademicHttpClient:
         timeout: float = 20.0,
         max_retries: int = 3,
         backoff_base: float = 0.5,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
         user_agent: str = DEFAULT_USER_AGENT,
         client: httpx.Client | None = None,
         use_cache: bool = True,
         emit_stderr_warnings: bool = True,
+        max_redirects: int = MAX_REDIRECT_HOPS,
+        max_response_bytes: int = MAX_RESPONSE_BYTES,
+        check_dns: bool | None = None,
+        dns_resolver: Callable[..., Any] | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.timeout = timeout
@@ -204,16 +221,30 @@ class AcademicHttpClient:
         self.user_agent = user_agent
         self.use_cache = use_cache
         self.emit_stderr_warnings = emit_stderr_warnings
+        self.max_redirects = max(0, int(max_redirects))
+        self.max_response_bytes = max(1024, int(max_response_bytes))
+        self._dns_resolver = dns_resolver
         self._owns_client = client is None
         self._client = client or httpx.Client(
             timeout=timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": user_agent},
         )
+        self._check_dns_override = check_dns
         self.openalex_telemetry = OpenAlexTelemetry(
             key_configured=get_openalex_api_key() is not None
         )
         self.provider_requests: dict[str, int] = {}
+
+    def _should_check_dns(self) -> bool:
+        if self._check_dns_override is not None:
+            return self._check_dns_override
+        if self._dns_resolver is not None:
+            return True
+        return not is_mocked_httpx_client(self._client)
+
+    def _sleep(self, delay: float) -> None:
+        (self.sleep_fn or time.sleep)(min(max(0.0, float(delay)), MAX_RETRY_AFTER_SEC))
 
     def __enter__(self) -> AcademicHttpClient:
         return self
@@ -320,6 +351,82 @@ class AcademicHttpClient:
                         secrets.append(raw[7:].strip())
         return tuple(s for s in secrets if len(s) >= 6)
 
+    def _validate_hop(
+        self,
+        target_url: str,
+        *,
+        url_validator: Callable[[str], Any] | None = None,
+    ) -> None:
+        validate_public_http_url(
+            target_url,
+            allowed_schemes=("http", "https"),
+            check_dns=self._should_check_dns(),
+            dns_resolver=self._dns_resolver,
+        )
+        if url_validator is not None:
+            url_validator(target_url)
+
+    def _get_with_safe_redirects(
+        self,
+        start_url: str,
+        headers: dict[str, str],
+        *,
+        url_validator: Callable[[str], Any] | None = None,
+    ) -> tuple[int, httpx.Headers, bytes]:
+        current_url = start_url
+        current_headers = dict(headers)
+        for _hop in range(self.max_redirects + 1):
+            self._validate_hop(current_url, url_validator=url_validator)
+            with self._client.stream(
+                "GET",
+                current_url,
+                headers=current_headers,
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError(
+                            f"Redirect response ({resp.status_code}) missing Location header."
+                        )
+                    next_url = urllib.parse.urljoin(current_url, location)
+                    cur_parts = urllib.parse.urlsplit(current_url)
+                    nxt_parts = urllib.parse.urlsplit(next_url)
+                    cur_origin = (
+                        cur_parts.scheme.lower(),
+                        (cur_parts.hostname or "").lower(),
+                        cur_parts.port,
+                    )
+                    nxt_origin = (
+                        nxt_parts.scheme.lower(),
+                        (nxt_parts.hostname or "").lower(),
+                        nxt_parts.port,
+                    )
+                    if cur_origin != nxt_origin:
+                        current_headers = {
+                            k: v
+                            for k, v in current_headers.items()
+                            if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                        }
+                    current_url = next_url
+                    continue
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > self.max_response_bytes:
+                        raise ValueError(
+                            f"Response body exceeded maximum allowed size "
+                            f"({self.max_response_bytes} bytes)."
+                        )
+                    chunks.append(chunk)
+                return resp.status_code, resp.headers, b"".join(chunks)
+
+        raise ValueError(
+            f"Exceeded maximum redirects ({self.max_redirects}) for {sanitize_url(start_url)}."
+        )
+
     def fetch(
         self,
         url: str,
@@ -331,8 +438,9 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         bearer_secret: SecretStr | None = None,
+        url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
-        """Execute GET request with keyless caching, retry/Retry-After, and secret redaction."""
+        """Execute GET request with keyless caching, SSRF-safe redirects, retry, and redaction."""
         full_url = self._compose_url(url, params)
         # Strip any accidental secret params from the wire URL too when bearer auth is used
         wire_url = sanitize_url(full_url) if bearer_secret is not None else full_url
@@ -366,7 +474,22 @@ class AcademicHttpClient:
         last_result: FetchResult | None = None
         for attempt in range(self.max_retries):
             try:
-                resp = self._client.get(wire_url, headers=req_headers)
+                status, resp_headers, raw_body = self._get_with_safe_redirects(
+                    wire_url,
+                    req_headers,
+                    url_validator=url_validator,
+                )
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                self._warn(f"{clean_url} -> {safe_err}", extra_secrets=extra_secrets)
+                return FetchResult(
+                    status_code=None,
+                    payload=None,
+                    not_found=False,
+                    transient_error=False,
+                    error_message=safe_err,
+                    url=clean_url,
+                )
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                 safe_err = redact_secrets(
                     f"{type(exc).__name__}: {exc}",
@@ -381,14 +504,13 @@ class AcademicHttpClient:
                     url=clean_url,
                 )
                 if attempt < self.max_retries - 1:
-                    self.sleep_fn(self.backoff_base * (2**attempt))
+                    self._sleep(self.backoff_base * (2**attempt))
                     continue
                 self._warn(f"{clean_url} -> {safe_err}", extra_secrets=extra_secrets)
                 return last_result
 
-            status = resp.status_code
             rl_remaining = _parse_int_header(
-                resp.headers,
+                resp_headers,
                 "x-ratelimit-remaining",
                 "x-openalex-credits-remaining",
                 "ratelimit-remaining",
@@ -412,9 +534,11 @@ class AcademicHttpClient:
                 )
 
             if status == 429 or 500 <= status < 600:
-                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
                 delay = (
-                    retry_after if retry_after is not None else self.backoff_base * (2**attempt)
+                    retry_after
+                    if retry_after is not None
+                    else min(self.backoff_base * (2**attempt), MAX_RETRY_AFTER_SEC)
                 )
                 msg = redact_secrets(
                     f"HTTP {status} (transient) for {clean_url}",
@@ -429,14 +553,15 @@ class AcademicHttpClient:
                     url=clean_url,
                 )
                 if attempt < self.max_retries - 1:
-                    self.sleep_fn(delay)
+                    self._sleep(delay)
                     continue
                 self._warn(msg, extra_secrets=extra_secrets)
                 return last_result
 
+            resp_text = raw_body.decode("utf-8", errors="replace")
             if status < 200 or status >= 300:
                 body_snippet = redact_secrets(
-                    (resp.text or "")[:200],
+                    resp_text[:200],
                     extra_secrets=extra_secrets,
                 )
                 msg = redact_secrets(
@@ -457,7 +582,7 @@ class AcademicHttpClient:
             # 2xx success
             if expect_json:
                 try:
-                    payload = resp.json()
+                    payload = json.loads(resp_text)
                 except (json.JSONDecodeError, ValueError) as exc:
                     safe_err = redact_secrets(
                         f"Invalid JSON from {clean_url}: {exc}",
@@ -473,7 +598,7 @@ class AcademicHttpClient:
                         url=clean_url,
                     )
             else:
-                payload = resp.text
+                payload = resp_text
 
             if effective_cache:
                 self._write_cache(
@@ -486,7 +611,7 @@ class AcademicHttpClient:
 
             safe_headers = {
                 k.lower(): v
-                for k, v in resp.headers.items()
+                for k, v in resp_headers.items()
                 if k.lower() not in {"authorization", "set-cookie", "x-api-key"}
             }
             return FetchResult(
@@ -519,6 +644,7 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         bearer_secret: SecretStr | None = None,
+        url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
         return self.fetch(
             url,
@@ -529,6 +655,7 @@ class AcademicHttpClient:
             cost_tier=cost_tier,
             use_cache=use_cache,
             bearer_secret=bearer_secret,
+            url_validator=url_validator,
         )
 
     def get_text(
@@ -541,6 +668,7 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         bearer_secret: SecretStr | None = None,
+        url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
         return self.fetch(
             url,
@@ -551,6 +679,7 @@ class AcademicHttpClient:
             cost_tier=cost_tier,
             use_cache=use_cache,
             bearer_secret=bearer_secret,
+            url_validator=url_validator,
         )
 
 

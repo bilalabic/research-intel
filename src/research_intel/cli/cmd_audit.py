@@ -1,28 +1,70 @@
-"""CLI commands for capability gates, quality audits, privacy scans, and Layer B entailment."""
+"""CLI commands for capability gates, quality audits, privacy scans, and Layer B entailment.
+
+Exposes Wave B zero-collision extension slots:
+- ``CHECK_EXTENSION_MODULES``: plugged into ``ri check <subcommand>``
+- ``AUDIT_EXTENSION_MODULES``: plugged into ``ri audit <subcommand>``
+"""
 
 from __future__ import annotations
 
 import argparse
+import importlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from research_intel.audit.capability_gates import evaluate_gates
-from research_intel.audit.consistency import check_consistency
-from research_intel.audit.docx_audit import check_docx_report
-from research_intel.audit.entailment import (
-    EntailmentError,
-    prepare_entailment,
-    record_entailment,
-)
-from research_intel.audit.privacy import VALID_PRIVACY_SCOPES, scan_workspace_privacy
-from research_intel.audit.writing_lint import check_writing
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
+from research_intel.core.cli_envelope import (
+    emit_result,
+    render_gates_table,
+    render_kv,
+    render_table,
+)
+from research_intel.core.cli_helpers import (
+    make_missing_subcommand_handler,
+    open_workspace_and_config,
+)
 from research_intel.core.io_utils import load_structured_input
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import CapabilityGateId, CliMessage, ExitCode, Locale
+
+# Avoid eager python-docx import from research_intel.audit.privacy at parser build time.
+_VALID_PRIVACY_SCOPES: tuple[str, ...] = ("provenance", "outputs", "cache")
+
+# Wave B zero-collision pluggable extension hooks (RT-03).
+CHECK_EXTENSION_MODULES: tuple[str, ...] = (
+    "research_intel.cli.ext_check_stats",
+    "research_intel.cli.ext_check_living",
+    "research_intel.cli.ext_check_drift",
+)
+
+AUDIT_EXTENSION_MODULES: tuple[str, ...] = (
+    "research_intel.cli.ext_audit_citation_context",
+)
+
+
+def _load_extension_subcommands(
+    module_names: Sequence[str],
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    global_parent: argparse.ArgumentParser,
+) -> None:
+    """Load optional Wave B extension modules via ``register_subcommands(...)``."""
+    for module_name in module_names:
+        try:
+            mod = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == module_name:
+                continue
+            raise
+        register_fn = getattr(mod, "register_subcommands", None)
+        if not callable(register_fn):
+            raise RuntimeError(
+                f"CLI extension module {module_name!r} must expose callable "
+                "register_subcommands(subparsers, global_parent)"
+            )
+        register_fn(subparsers, global_parent)
 
 
 def _open_workspace_or_error(
@@ -90,16 +132,18 @@ def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[
         code = str(item.get("code") or item.get("id") or default_code)
         msg = str(item.get("message") or code)
         source_id = item.get("source_id")
+        remediation = item.get("remediation")
         details = {
             k: v
             for k, v in item.items()
-            if k not in {"code", "message", "source_id"} and v is not None
+            if k not in {"code", "message", "source_id", "remediation"} and v is not None
         }
         out.append(
             CliMessage(
                 code=code,
                 message=msg,
                 source_id=str(source_id) if source_id is not None else None,
+                remediation=str(remediation) if remediation is not None else None,
                 details=details,
             )
         )
@@ -112,28 +156,13 @@ def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[
 
 
 def handle_check_gates(args: argparse.Namespace) -> int:
+    from research_intel.audit.capability_gates import evaluate_gates
+
     as_json = bool(getattr(args, "json", False))
-    explicit = getattr(args, "workspace", None)
-    if explicit is not None:
-        ws_dir = Path(explicit).resolve()
-        ws = Workspace(ws_dir)
-    else:
-        found = Workspace.find_root()
-        if found is None:
-            return emit_result(
-                "ri check gates",
-                ok=False,
-                exit_code=ExitCode.USAGE_ERROR,
-                as_json=as_json,
-                errors=[
-                    CliMessage(
-                        code="WORKSPACE_NOT_FOUND",
-                        message=f"No workspace.json found at or above {Path.cwd().resolve()}",
-                        remediation="Run 'ri init' or pass '--workspace <dir>'.",
-                    )
-                ],
-            )
-        ws = Workspace(found)
+    quiet = bool(getattr(args, "quiet", False))
+    ws, err_code = _open_workspace_or_error(args, "ri check gates")
+    if err_code is not None or ws is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     try:
         gate_ids = _parse_gate_args(getattr(args, "gate", None))
@@ -159,6 +188,29 @@ def handle_check_gates(args: argparse.Namespace) -> int:
         strict=bool(getattr(args, "strict", False)),
         persist=True,
     )
+
+    human_text: str | None = None
+    if not as_json:
+        status_label = "OK" if rep["ok"] else f"ERROR ({int(rep['exit_code'])})"
+        gate_rows = [
+            [
+                gid,
+                str(ginfo.get("status", "-")).upper(),
+                ginfo.get("blocking_issues_count", 0),
+            ]
+            for gid, ginfo in rep["gates"].items()
+        ]
+        human_text = "\n".join(
+            [
+                f"[{status_label}] ri check gates ({rep['workspace_id'] or ws.root.name})",
+                render_table(
+                    ["Gate", "Status", "Blocking Issues"],
+                    gate_rows,
+                    indent="  ",
+                ),
+            ]
+        )
+
     return emit_result(
         "ri check gates",
         ok=rep["ok"],
@@ -169,6 +221,8 @@ def handle_check_gates(args: argparse.Namespace) -> int:
         capability_gates=rep["capability_gates"],
         warnings=_to_cli_messages(rep["warnings"], default_code="GATE_WARNING"),
         errors=_to_cli_messages(rep["errors"], default_code="GATE_FAILED"),
+        human_text=human_text,
+        quiet=quiet,
         data={
             "evaluated_gates": rep["evaluated_gates"],
             "gates": rep["gates"],
@@ -178,14 +232,15 @@ def handle_check_gates(args: argparse.Namespace) -> int:
 
 
 def handle_check_writing(args: argparse.Namespace) -> int:
+    from research_intel.audit.writing_lint import check_writing
+
     as_json = bool(getattr(args, "json", False))
-    ws: Workspace | None = None
-    explicit_ws = getattr(args, "workspace", None)
-    if explicit_ws is not None:
-        try:
-            ws = Workspace.open(explicit_ws)
-        except FileNotFoundError:
-            ws = None
+    quiet = bool(getattr(args, "quiet", False))
+    ws, _cfg, err_code = open_workspace_and_config(
+        args, "ri check writing", allow_missing=True
+    )
+    if err_code is not None:
+        return err_code
 
     try:
         rep = check_writing(
@@ -200,7 +255,13 @@ def handle_check_writing(args: argparse.Namespace) -> int:
             ok=False,
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
-            errors=[CliMessage(code="WRITING_LINT_ERROR", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="WRITING_LINT_ERROR",
+                    message=str(exc),
+                    remediation="Verify the Markdown file path and '--lang tr|en' option.",
+                )
+            ],
         )
 
     ws_id, _, gates = _ws_meta(ws)
@@ -214,6 +275,9 @@ def handle_check_writing(args: argparse.Namespace) -> int:
                 message=(
                     f"Writing lint failed in --strict mode with "
                     f"{rep['warning_count']} warning(s)."
+                ),
+                remediation=(
+                    "Address the reported writing warnings or omit '--strict' during drafting."
                 ),
             )
         ]
@@ -230,12 +294,16 @@ def handle_check_writing(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=warnings_msgs,
         errors=errors_msgs,
+        quiet=quiet,
         data=rep,
     )
 
 
 def handle_check_consistency(args: argparse.Namespace) -> int:
+    from research_intel.audit.consistency import check_consistency
+
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws, err_code = _open_workspace_or_error(args, "ri check consistency")
     if err_code is not None or ws is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -252,7 +320,13 @@ def handle_check_consistency(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             capability_gates=gates,
-            errors=[CliMessage(code="CONSISTENCY_INPUT_ERROR", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="CONSISTENCY_INPUT_ERROR",
+                    message=str(exc),
+                    remediation="Verify '--docs' paths exist inside the workspace.",
+                )
+            ],
         )
 
     ok = bool(rep["ok"])
@@ -266,18 +340,21 @@ def handle_check_consistency(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=_to_cli_messages(rep["warnings"], default_code="CONSISTENCY_WARNING"),
         errors=_to_cli_messages(rep["problems"], default_code="CONSISTENCY_PROBLEM"),
+        quiet=quiet,
         data=rep,
     )
 
 
 def handle_check_report(args: argparse.Namespace) -> int:
+    from research_intel.audit.docx_audit import check_docx_report
+
     as_json = bool(getattr(args, "json", False))
-    ws: Workspace | None = None
-    explicit_ws = getattr(args, "workspace", None)
-    try:
-        ws = Workspace.open(explicit_ws)
-    except FileNotFoundError:
-        ws = None
+    quiet = bool(getattr(args, "quiet", False))
+    ws, _cfg, err_code = open_workspace_and_config(
+        args, "ri check report", allow_missing=True
+    )
+    if err_code is not None:
+        return err_code
 
     ws_id, locale, gates = _ws_meta(ws)
     try:
@@ -295,7 +372,13 @@ def handle_check_report(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             capability_gates=gates,
-            errors=[CliMessage(code="DOCX_AUDIT_ERROR", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="DOCX_AUDIT_ERROR",
+                    message=str(exc),
+                    remediation="Verify the DOCX file path is valid and readable.",
+                )
+            ],
         )
 
     ok = bool(rep["ok"])
@@ -309,12 +392,16 @@ def handle_check_report(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=_to_cli_messages(rep["warnings"], default_code="DOCX_WARNING"),
         errors=_to_cli_messages(rep["problems"], default_code="DOCX_PROBLEM"),
+        quiet=quiet,
         data=rep,
     )
 
 
 def handle_check_privacy(args: argparse.Namespace) -> int:
+    from research_intel.audit.privacy import scan_workspace_privacy
+
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws, err_code = _open_workspace_or_error(args, "ri check privacy")
     if err_code is not None or ws is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -333,32 +420,22 @@ def handle_check_privacy(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=_to_cli_messages(rep["warnings"], default_code="PRIVACY_WARNING"),
         errors=_to_cli_messages(rep["errors"], default_code="PRIVACY_VIOLATION"),
+        quiet=quiet,
         data=rep,
     )
 
 
 def handle_check_all(args: argparse.Namespace) -> int:
+    from research_intel.audit.capability_gates import evaluate_gates
+    from research_intel.audit.consistency import check_consistency
+    from research_intel.audit.privacy import scan_workspace_privacy
+    from research_intel.audit.writing_lint import check_writing
+
     as_json = bool(getattr(args, "json", False))
-    explicit = getattr(args, "workspace", None)
-    if explicit is not None:
-        ws = Workspace(Path(explicit).resolve())
-    else:
-        found = Workspace.find_root()
-        if found is None:
-            return emit_result(
-                "ri check all",
-                ok=False,
-                exit_code=ExitCode.USAGE_ERROR,
-                as_json=as_json,
-                errors=[
-                    CliMessage(
-                        code="WORKSPACE_NOT_FOUND",
-                        message=f"No workspace.json found at or above {Path.cwd().resolve()}",
-                        remediation="Run 'ri init' or pass '--workspace <dir>'.",
-                    )
-                ],
-            )
-        ws = Workspace(found)
+    quiet = bool(getattr(args, "quiet", False))
+    ws, err_code = _open_workspace_or_error(args, "ri check all")
+    if err_code is not None or ws is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     strict = bool(getattr(args, "strict", False))
     stage = getattr(args, "stage", None)
@@ -405,6 +482,7 @@ def handle_check_all(args: argparse.Namespace) -> int:
                         f"Writing lint failed in --strict mode for '{wrep['file']}' "
                         f"({wrep['warning_count']} warning(s))."
                     ),
+                    remediation="Review and fix writing lint warnings in the draft Markdown file.",
                 )
             )
 
@@ -414,6 +492,39 @@ def handle_check_all(args: argparse.Namespace) -> int:
         and bool(consistency_rep["ok"])
         and writing_ok
     )
+
+    human_text: str | None = None
+    if not as_json:
+        status_label = "OK" if all_ok else f"ERROR ({int(ExitCode.GATE_BLOCKED)})"
+        human_text = "\n".join(
+            [
+                f"[{status_label}] ri check all ({gates_rep['workspace_id'] or ws.root.name})",
+                "  Capability Gates:",
+                render_gates_table(gates_rep["capability_gates"], indent="    "),
+                "  Audit Summary:",
+                render_kv(
+                    [
+                        (
+                            "privacy",
+                            f"{'PASS' if privacy_rep['ok'] else 'FAIL'} "
+                            f"({privacy_rep['scanned_files']} files)",
+                        ),
+                        (
+                            "consistency",
+                            f"{'PASS' if consistency_rep['ok'] else 'FAIL'} "
+                            f"({consistency_rep['docs_checked']} docs, "
+                            f"{len(consistency_rep['synthetic_leaks'])} synthetic leaks)",
+                        ),
+                        (
+                            "writing",
+                            f"{'PASS' if writing_ok else 'FAIL'} ({len(writing_reports)} docs)",
+                        ),
+                    ],
+                    indent="    ",
+                ),
+            ]
+        )
+
     return emit_result(
         "ri check all",
         ok=all_ok,
@@ -424,6 +535,8 @@ def handle_check_all(args: argparse.Namespace) -> int:
         capability_gates=gates_rep["capability_gates"],
         warnings=warnings_list,
         errors=errors_list,
+        human_text=human_text,
+        quiet=quiet,
         data={
             "gates": gates_rep["gates"],
             "counters": gates_rep["counters"],
@@ -449,7 +562,10 @@ def handle_check_all(args: argparse.Namespace) -> int:
 
 
 def handle_audit_prepare_entailment(args: argparse.Namespace) -> int:
+    from research_intel.audit.entailment import EntailmentError, prepare_entailment
+
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws, err_code = _open_workspace_or_error(args, "ri audit prepare-entailment")
     if err_code is not None or ws is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -471,7 +587,14 @@ def handle_audit_prepare_entailment(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             capability_gates=gates,
-            errors=[CliMessage(code=exc.code, message=str(exc), details=exc.details)],
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    remediation="Ensure claims exist in knowledge/claims.jsonl and try again.",
+                    details=exc.details,
+                )
+            ],
         )
     except (ValidationError, ValueError) as exc:
         return emit_result(
@@ -493,6 +616,7 @@ def handle_audit_prepare_entailment(args: argparse.Namespace) -> int:
         workspace_id=ws_id,
         locale=locale,
         capability_gates=gates,
+        quiet=quiet,
         data={
             "batch_id": res["batch_id"],
             "batch_sha256": res["batch_sha256"],
@@ -505,7 +629,10 @@ def handle_audit_prepare_entailment(args: argparse.Namespace) -> int:
 
 
 def handle_audit_record_entailment(args: argparse.Namespace) -> int:
+    from research_intel.audit.entailment import EntailmentError, record_entailment
+
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws, err_code = _open_workspace_or_error(args, "ri audit record-entailment")
     if err_code is not None or ws is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -525,7 +652,13 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             capability_gates=gates,
-            errors=[CliMessage(code="INVALID_INPUT", message=str(exc))],
+            errors=[
+                CliMessage(
+                    code="INVALID_INPUT",
+                    message=str(exc),
+                    remediation="Pass the verdict JSON via '--input <file.json>' or '--stdin'.",
+                )
+            ],
         )
 
     if not isinstance(payload, dict):
@@ -560,6 +693,9 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
                 CliMessage(
                     code="ENTAILMENT_SCHEMA_ERROR",
                     message="EntailmentResultPayload validation failed.",
+                    remediation=(
+                        "Verify batch_id, batch_sha256, verifier_model, and decisions fields."
+                    ),
                     details={"validation_errors": exc.errors(include_url=False)},
                 )
             ],
@@ -573,7 +709,14 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             capability_gates=gates,
-            errors=[CliMessage(code=exc.code, message=str(exc), details=exc.details)],
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    remediation="Re-run 'ri audit prepare-entailment' if the packet changed.",
+                    details=exc.details,
+                )
+            ],
         )
 
     errors_msgs = [
@@ -583,6 +726,7 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
                 f"Claim '{blk['claim_id']}' received blocking verdict '{blk['verdict']}': "
                 f"{blk['rationale']}"
             ),
+            remediation="Revise or weaken the claim statement and re-run entailment verification.",
             details={"claim_id": blk["claim_id"], "overreach_flags": blk["overreach_flags"]},
         )
         for blk in res["blocking_claims"]
@@ -597,6 +741,7 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
         capability_gates=gates,
         provenance_event_id=res["provenance_event_id"],
         errors=errors_msgs,
+        quiet=quiet,
         data={
             "batch_id": res["batch_id"],
             "batch_sha256": res["batch_sha256"],
@@ -609,39 +754,21 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
     )
 
 
-def _missing_subcommand_handler(
-    parser: argparse.ArgumentParser,
-    command_label: str,
-):
-    def _handler(args: argparse.Namespace) -> int:
-        if bool(getattr(args, "json", False)):
-            return emit_result(
-                command_label,
-                ok=False,
-                exit_code=ExitCode.USAGE_ERROR,
-                as_json=True,
-                errors=[
-                    CliMessage(
-                        code="MISSING_SUBCOMMAND",
-                        message=f"Specify a subcommand for '{command_label}'.",
-                    )
-                ],
-            )
-        parser.print_help()
-        return int(ExitCode.USAGE_ERROR)
-
-    return _handler
-
-
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register ``check`` and ``audit`` command groups."""
+    """Register ``check`` and ``audit`` command groups plus Wave B extension hooks."""
     # --- `ri check` ---------------------------------------------------------
     p_check = subparsers.add_parser(
         "check",
         parents=[GLOBAL_PARENT_PARSER],
         help="Run deterministic gates, writing lint, consistency, report, and privacy checks.",
     )
-    p_check.set_defaults(handler=_missing_subcommand_handler(p_check, "ri check"))
+    p_check.set_defaults(
+        handler=make_missing_subcommand_handler(
+            p_check,
+            "ri check",
+            valid_subcommands=("gates", "writing", "consistency", "report", "privacy", "all"),
+        )
+    )
     check_sub = p_check.add_subparsers(dest="check_action", metavar="<subcommand>")
 
     p_gates = check_sub.add_parser(
@@ -669,6 +796,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_writing.add_argument("md", type=Path, help="Path to Markdown manuscript or draft.")
     p_writing.add_argument(
         "--lang",
+        "--locale",
+        dest="lang",
         choices=["tr", "en"],
         default=None,
         help="Override writing lint locale (defaults to workspace.json:locale).",
@@ -715,7 +844,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_privacy.add_argument(
         "--scope",
         action="append",
-        choices=list(VALID_PRIVACY_SCOPES),
+        choices=list(_VALID_PRIVACY_SCOPES),
         default=None,
         help="Optional scope(s) to scan (default: provenance, outputs, cache).",
     )
@@ -730,13 +859,22 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_all.add_argument("--strict", action="store_true", help="Enable strict enforcement.")
     p_all.set_defaults(handler=handle_check_all)
 
+    # Wave B pluggable `ri check` extensions (stats-integrity, living-watch, claim-drift).
+    _load_extension_subcommands(CHECK_EXTENSION_MODULES, check_sub, GLOBAL_PARENT_PARSER)
+
     # --- `ri audit` ---------------------------------------------------------
     p_audit = subparsers.add_parser(
         "audit",
         parents=[GLOBAL_PARENT_PARSER],
         help="Layer B context-isolated entailment bridge (zero LLM calls in Layer 1).",
     )
-    p_audit.set_defaults(handler=_missing_subcommand_handler(p_audit, "ri audit"))
+    p_audit.set_defaults(
+        handler=make_missing_subcommand_handler(
+            p_audit,
+            "ri audit",
+            valid_subcommands=("prepare-entailment", "record-entailment"),
+        )
+    )
     audit_sub = p_audit.add_subparsers(dest="audit_action", metavar="<subcommand>")
 
     p_prep = audit_sub.add_parser(
@@ -777,5 +915,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_rec.set_defaults(handler=handle_audit_record_entailment)
 
+    # Wave B pluggable `ri audit` extensions (prepare-citation-context, record-citation-context).
+    _load_extension_subcommands(AUDIT_EXTENSION_MODULES, audit_sub, GLOBAL_PARENT_PARSER)
 
-__all__ = ["register"]
+
+__all__ = ["AUDIT_EXTENSION_MODULES", "CHECK_EXTENSION_MODULES", "register"]

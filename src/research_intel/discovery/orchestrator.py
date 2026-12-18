@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
-from research_intel.core.io_utils import read_text_utf8, sha256_bytes
+from research_intel.core.io_utils import append_jsonl, read_text_utf8, sha256_bytes
 from research_intel.core.provenance import record_event
 from research_intel.core.security import redact_secrets
 from research_intel.core.text import normalize_doi, text_similarity
@@ -91,6 +93,51 @@ class ImportResult:
     imported: list[SourceRecord] = field(default_factory=list)
     warnings: list[CliMessage] = field(default_factory=list)
     provenance_event_id: str | None = None
+
+
+def _append_search_log_entry(
+    ws: Workspace,
+    *,
+    tool_name: str,
+    branch: Literal["database_register", "other_methods"],
+    source_kind: Literal["api_search", "snowball", "local_import", "manual"],
+    query: str | None,
+    providers: Sequence[str],
+    raw_count: int,
+    dedup_count: int,
+    saved_count: int,
+    saved: bool,
+    per_provider_counts: dict[str, int] | None = None,
+    source_ids: Sequence[str] = (),
+    parameters_sha256: str | None = None,
+    provenance_event_id: str | None = None,
+    notes: str | None = None,
+) -> None:
+    """Append a structured ``SearchLogEntry`` to ``sources/search_log.jsonl``."""
+    from research_intel.schemas.screening import SearchLogEntry
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    safe_raw = max(0, int(raw_count))
+    safe_dedup = min(max(0, int(dedup_count)), safe_raw)
+    safe_saved = min(max(0, int(saved_count)), safe_dedup)
+    entry = SearchLogEntry(
+        search_id=f"srch-{stamp}-{secrets.token_hex(4)}",
+        tool_name=tool_name,
+        branch=branch,
+        source_kind=source_kind,
+        query=redact_secrets(query)[:2000] if query else None,
+        providers=list(providers),
+        raw_count=safe_raw,
+        dedup_count=safe_dedup,
+        saved_count=safe_saved,
+        saved=bool(saved),
+        per_provider_counts={k: max(0, int(v)) for k, v in (per_provider_counts or {}).items()},
+        source_ids=list(source_ids),
+        parameters_sha256=parameters_sha256,
+        provenance_event_id=provenance_event_id,
+        notes=redact_secrets(notes)[:500] if notes else None,
+    )
+    append_jsonl(ws.sources_dir / "search_log.jsonl", entry)
 
 
 def _workspace_mailto(ws: Workspace | None) -> str | None:
@@ -388,6 +435,23 @@ def search_literature(
                 summary_note=safe_note,
             )
             prov_event_id = ev.prov_id
+            _append_search_log_entry(
+                ws,
+                tool_name="ri discover search",
+                branch="database_register",
+                source_kind="api_search",
+                query=cleaned_query,
+                providers=providers_queried,
+                raw_count=len(raw_records),
+                dedup_count=len(candidates),
+                saved_count=saved_count,
+                saved=save,
+                per_provider_counts=provider_hits,
+                source_ids=[c.source_id for c in candidates] if save else [],
+                parameters_sha256=param_hash,
+                provenance_event_id=prov_event_id,
+                notes=safe_note,
+            )
 
         telemetry: dict[str, Any] = {
             "openalex": client.openalex_telemetry.to_dict(),
@@ -574,6 +638,24 @@ def snowball(
                 f"references={len(reference_records)}, saved={saved_count})."
             )[:480],
         )
+        _append_search_log_entry(
+            ws,
+            tool_name="ri discover snowball",
+            branch="other_methods",
+            source_kind="snowball",
+            query=f"snowball:{direction}:{seed.source_id}",
+            providers=["openalex", "crossref"],
+            raw_count=len(combined),
+            dedup_count=len(candidates),
+            saved_count=saved_count,
+            saved=save,
+            per_provider_counts={
+                "cited_by": len(cited_by_records),
+                "references": len(reference_records),
+            },
+            source_ids=[c.source_id for c in candidates] if save else [],
+            provenance_event_id=ev.prov_id,
+        )
 
         return SnowballResult(
             seed_source_id=seed.source_id,
@@ -650,16 +732,32 @@ def _infer_attestation_reason(
     return default_reason
 
 
+_BIB_HEADER_RE = re.compile(r"@([A-Za-z]+)\s*\{\s*([^,\s{}]+)\s*,")
+_BIB_FIELD_KEY_RE = re.compile(r"\s*([A-Za-z0-9_-]+)\s*=\s*")
+_BIB_KNOWN_NEXT_FIELD_RE = re.compile(
+    r"\s*(?:title|author|year|journal|booktitle|school|publisher|volume|number|"
+    r"pages|doi|isbn|url|abstract|month|editor|issn|note|keywords|yok_thesis_no|"
+    r"language|series|address|edition|chapter|howpublished|organization|institution)"
+    r"\s*=\s*(?:[\{\"\d]|[A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+_RIS_LINE_RE = re.compile(r"^([A-Z0-9]{2})\s{1,2}-\s?(.*)$")
+
+
 def _strip_bibtex_braces(val: str) -> str:
     cleaned = val.strip()
     if len(cleaned) >= 2 and (
         (cleaned[0] == "{" and cleaned[-1] == "}") or (cleaned[0] == '"' and cleaned[-1] == '"')
     ):
         cleaned = cleaned[1:-1]
+    elif cleaned.startswith("{") and not cleaned.endswith("}"):
+        cleaned = cleaned[1:]
+    cleaned = cleaned.replace('\\"', '"')
     return re.sub(r"\s+", " ", cleaned.replace("{", "").replace("}", "")).strip()
 
 
 def _parse_bibtex(text: str) -> list[dict[str, Any]]:
+    """Parse BibTeX entries in linear time O(N) with unbalanced-brace recovery (BUG-15)."""
     entries: list[dict[str, Any]] = []
     pos = 0
     length = len(text)
@@ -668,23 +766,52 @@ def _parse_bibtex(text: str) -> list[dict[str, Any]]:
         at = text.find("@", pos)
         if at == -1:
             break
-        header_match = re.match(r"@([A-Za-z]+)\s*\{\s*([^,\s]+)\s*,", text[at:])
+        header_match = _BIB_HEADER_RE.match(text, at)
         if not header_match:
             pos = at + 1
             continue
         entry_type = header_match.group(1).lower()
         citekey = header_match.group(2).strip()
-        cursor = at + header_match.end()
+        cursor = header_match.end()
         depth = 1
+        in_quote = False
         start_body = cursor
+        malformed_braces = False
+
         while cursor < length and depth > 0:
             ch = text[cursor]
+            if in_quote:
+                if ch == "\\" and cursor + 1 < length:
+                    cursor += 2
+                    continue
+                if ch == '"':
+                    in_quote = False
+                cursor += 1
+                continue
+            if ch == '"':
+                in_quote = True
+                cursor += 1
+                continue
+            if (
+                ch == "@"
+                and cursor > start_body
+                and text[cursor - 1] in "\r\n"
+                and _BIB_HEADER_RE.match(text, cursor)
+            ):
+                # Recover cleanly so an unbalanced brace cannot swallow the next entry.
+                malformed_braces = True
+                break
             if ch == "{":
                 depth += 1
             elif ch == "}":
                 depth -= 1
             cursor += 1
-        body = text[start_body : cursor - 1]
+
+        if depth == 0:
+            body = text[start_body : cursor - 1]
+        else:
+            malformed_braces = True
+            body = text[start_body:cursor]
         pos = cursor
         if entry_type in ("comment", "preamble", "string"):
             continue
@@ -693,12 +820,26 @@ def _parse_bibtex(text: str) -> list[dict[str, Any]]:
         idx = 0
         body_len = len(body)
         while idx < body_len:
-            key_match = re.match(r"\s*([A-Za-z0-9_-]+)\s*=\s*", body[idx:])
-            if not key_match:
+            while idx < body_len and body[idx] in " ,\t\r\n}":
                 idx += 1
+            if idx >= body_len:
+                break
+            key_match = _BIB_FIELD_KEY_RE.match(body, idx)
+            if not key_match:
+                # Skip to next comma or newline in O(1) amortized steps.
+                next_comma = body.find(",", idx)
+                next_nl = body.find("\n", idx)
+                if next_comma == -1 and next_nl == -1:
+                    break
+                if next_comma == -1:
+                    idx = next_nl + 1
+                elif next_nl == -1:
+                    idx = next_comma + 1
+                else:
+                    idx = min(next_comma, next_nl) + 1
                 continue
             field_name = key_match.group(1).lower()
-            idx += key_match.end()
+            idx = key_match.end()
             if idx >= body_len:
                 break
             if body[idx] == "{":
@@ -706,24 +847,34 @@ def _parse_bibtex(text: str) -> list[dict[str, Any]]:
                 val_start = idx
                 idx += 1
                 while idx < body_len and b_depth > 0:
-                    if body[idx] == "{":
+                    ch = body[idx]
+                    if ch == "{":
                         b_depth += 1
-                    elif body[idx] == "}":
+                    elif ch == "}":
                         b_depth -= 1
+                    elif ch == "," and _BIB_KNOWN_NEXT_FIELD_RE.match(body, idx + 1):
+                        # BUG-15 recovery: unbalanced brace inside value must not swallow next field
+                        malformed_braces = True
+                        break
                     idx += 1
+                if b_depth != 0:
+                    malformed_braces = True
                 raw_val = body[val_start:idx]
             elif body[idx] == '"':
                 val_start = idx
                 idx += 1
                 while idx < body_len:
-                    if body[idx] == '"' and body[idx - 1] != "\\":
+                    if body[idx] == "\\" and idx + 1 < body_len:
+                        idx += 2
+                        continue
+                    if body[idx] == '"':
                         idx += 1
                         break
                     idx += 1
                 raw_val = body[val_start:idx]
             else:
                 val_start = idx
-                while idx < body_len and body[idx] != ",":
+                while idx < body_len and body[idx] not in ",\r\n}":
                     idx += 1
                 raw_val = body[val_start:idx]
             fields[field_name] = _strip_bibtex_braces(raw_val)
@@ -739,41 +890,44 @@ def _parse_bibtex(text: str) -> list[dict[str, Any]]:
         year_str = fields.get("year", "")
         year = int(year_str[:4]) if len(year_str) >= 4 and year_str[:4].isdigit() else None
         yok_match = re.search(r"\b([0-9]{4,10})\b", fields.get("yok_thesis_no", ""))
-        entries.append(
-            {
-                "citekey": citekey,
-                "type": _BIBTEX_TYPE_MAP.get(entry_type, "article"),
-                "title": fields.get("title", ""),
-                "authors": authors,
-                "year": year,
-                "venue": (
-                    fields.get("journal")
-                    or fields.get("booktitle")
-                    or fields.get("school")
-                    or fields.get("publisher")
-                ),
-                "volume": fields.get("volume"),
-                "issue": fields.get("number"),
-                "page": fields.get("pages"),
-                "doi": fields.get("doi"),
-                "isbn": fields.get("isbn"),
-                "url": fields.get("url"),
-                "abstract": fields.get("abstract"),
-                "yok_thesis_no": yok_match.group(1) if yok_match else None,
-            }
-        )
+        entry_dict: dict[str, Any] = {
+            "citekey": citekey,
+            "type": _BIBTEX_TYPE_MAP.get(entry_type, "article"),
+            "title": fields.get("title", ""),
+            "authors": authors,
+            "year": year,
+            "venue": (
+                fields.get("journal")
+                or fields.get("booktitle")
+                or fields.get("school")
+                or fields.get("publisher")
+            ),
+            "volume": fields.get("volume"),
+            "issue": fields.get("number"),
+            "page": fields.get("pages"),
+            "doi": fields.get("doi"),
+            "isbn": fields.get("isbn"),
+            "url": fields.get("url"),
+            "abstract": fields.get("abstract"),
+            "yok_thesis_no": yok_match.group(1) if yok_match else None,
+        }
+        if malformed_braces:
+            entry_dict["parse_warning"] = "Unbalanced BibTeX braces recovered."
+        entries.append(entry_dict)
     return entries
 
 
 def _parse_ris(text: str) -> list[dict[str, Any]]:
+    """Parse RIS entries with multiline untagged continuation support (BUG-15)."""
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] = {}
     authors: list[CslAuthor] = []
     start_page: str | None = None
     end_page: str | None = None
+    last_tag: str | None = None
 
     def flush() -> None:
-        nonlocal current, authors, start_page, end_page
+        nonlocal current, authors, start_page, end_page, last_tag
         if current.get("title"):
             page = (
                 f"{start_page}-{end_page}"
@@ -788,15 +942,36 @@ def _parse_ris(text: str) -> list[dict[str, Any]]:
         authors = []
         start_page = None
         end_page = None
+        last_tag = None
 
     for line in text.splitlines():
-        m = re.match(r"^([A-Z0-9]{2})\s{1,2}-\s?(.*)$", line)
+        m = _RIS_LINE_RE.match(line)
         if not m:
+            cont = line.strip()
+            if not cont or last_tag is None:
+                continue
+            if last_tag in ("TI", "T1"):
+                prev = current.get("title", "")
+                current["title"] = f"{prev} {cont}".strip()
+            elif last_tag == "AB":
+                prev = current.get("abstract", "")
+                current["abstract"] = f"{prev} {cont}".strip()
+            elif last_tag in ("JO", "JF", "T2", "PB"):
+                prev = current.get("venue", "")
+                current["venue"] = f"{prev} {cont}".strip()
+            elif last_tag == "N1":
+                yok = re.search(
+                    r"yok[_ -]?thesis[_ -]?no\s*[:=]\s*([0-9]{4,10})", cont, re.IGNORECASE
+                )
+                if yok:
+                    current["yok_thesis_no"] = yok.group(1)
             continue
         tag, value = m.group(1), m.group(2).strip()
+        last_tag = tag
         if tag == "TY":
             flush()
             current["type"] = _RIS_TYPE_MAP.get(value.upper(), "article")
+            last_tag = "TY"
         elif tag == "ER":
             flush()
         elif tag in ("TI", "T1"):
@@ -980,6 +1155,13 @@ def import_metadata(
     warnings: list[CliMessage] = []
 
     for item in items:
+        if item.get("parse_warning"):
+            warnings.append(
+                CliMessage(
+                    code="BIBTEX_UNBALANCED_BRACES",
+                    message=f"{item['parse_warning']} (citekey={item.get('citekey')!r})",
+                )
+            )
         title = str(item.get("title") or "").strip()
         if not title:
             warnings.append(
@@ -1092,6 +1274,21 @@ def import_metadata(
         summary_note=(
             f"Imported {len(imported)} local {detected.upper()} source(s) as L3_METADATA_CITED."
         ),
+    )
+    _append_search_log_entry(
+        ws,
+        tool_name="ri discover import",
+        branch="database_register" if detected in ("bibtex", "ris") else "other_methods",
+        source_kind="local_import",
+        query=path_obj.name if path_obj is not None else f"inline:{detected}",
+        providers=[f"import_{detected}"],
+        raw_count=len(items),
+        dedup_count=len(imported),
+        saved_count=len(imported) if save else 0,
+        saved=save,
+        per_provider_counts={f"import_{detected}": len(items)},
+        source_ids=[r.source_id for r in imported] if save else [],
+        provenance_event_id=ev.prov_id,
     )
     return ImportResult(
         detected_format=detected,

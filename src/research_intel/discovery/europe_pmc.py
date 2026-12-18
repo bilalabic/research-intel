@@ -65,14 +65,21 @@ def _check_jats_and_pdf(
     pmcid: str | None,
 ) -> tuple[bool, str | None, str | None]:
     is_oa = str(item.get("isOpenAccess") or "").strip().upper() == "Y"
-    has_xml_flag = bool(item.get("hasFullTextXML")) or (
-        bool(pmcid)
-        and (
-            is_oa
-            or str(item.get("inEPMC") or "").strip().upper() == "Y"
-            and str(item.get("openAccess") or "").strip().upper() in ("Y", "TRUE")
+    raw_has_xml = item.get("hasFullTextXML")
+    if raw_has_xml is not None:
+        has_xml_flag = (
+            raw_has_xml
+            if isinstance(raw_has_xml, bool)
+            else str(raw_has_xml).strip().upper() == "Y"
         )
-    )
+    else:
+        has_xml_flag = bool(pmcid) and (
+            is_oa
+            or (
+                str(item.get("inEPMC") or "").strip().upper() == "Y"
+                and str(item.get("openAccess") or "").strip().upper() in ("Y", "TRUE")
+            )
+        )
     oa_pdf_url: str | None = None
     url_list = (item.get("fullTextUrlList") or {}).get("fullTextUrl")
     if isinstance(url_list, list):

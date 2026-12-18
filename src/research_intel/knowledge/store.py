@@ -9,9 +9,7 @@ from typing import Any
 from research_intel.core.io_utils import append_jsonl, read_json, read_jsonl, write_jsonl
 from research_intel.core.provenance import record_event
 from research_intel.core.workspace import Workspace
-from research_intel.ingest.jats import parse_jats_file
 from research_intel.ingest.models import CanonicalDocument
-from research_intel.ingest.pdf_light import anchor_quote, parse_pdf
 from research_intel.schemas.catalog import SourceRecord
 from research_intel.schemas.claims import ClaimRecord, EntailmentStatus, EvidenceLink
 from research_intel.schemas.common import (
@@ -102,11 +100,8 @@ def _assert_source_usable(source: SourceRecord) -> None:
         source.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
         or source.lifecycle_status == "blocked_retracted"
         or source.verification.status == VerificationStatus.RETRACTED_BLOCKED
-        or (
-            source.verification.retraction_status == "retracted"
-            and not source.verification.allow_retracted_as_subject
-        )
-    )
+        or source.verification.retraction_status == "retracted"
+    ) and not source.verification.allow_retracted_as_subject
     if is_retracted:
         raise SourceBlockedError(
             f"Source {source.source_id!r} is RETRACTED_BLOCKED and cannot support "
@@ -174,8 +169,12 @@ def _load_local_document(
     if suffix == ".json":
         return CanonicalDocument.model_validate(read_json(target))
     if suffix in {".xml", ".nxml", ".jats"}:
+        from research_intel.ingest.jats import parse_jats_file
+
         return parse_jats_file(target, source_id=source.source_id)
     if suffix == ".pdf":
+        from research_intel.ingest.pdf_light import parse_pdf
+
         return parse_pdf(target, source_id=source.source_id, extract_tables=False)
     raise ValueError(f"Unsupported local document format for anchoring: {suffix!r}")
 
@@ -264,10 +263,24 @@ def record_evidence(
         )
     _assert_source_usable(source)
 
+    # Enforce source-tier ceiling matching CG3 (prevent L3/L2 -> L1 tier forgery)
+    if source.evidence_tier in _TIER_RANK and ev.evidence_tier in _TIER_RANK:
+        if _TIER_RANK[ev.evidence_tier] > _TIER_RANK[source.evidence_tier]:
+            raise TierTransparencyError(
+                f"Evidence unit {ev.evidence_id!r} declares tier {ev.evidence_tier.value!r}, "
+                f"exceeding catalog source {source.source_id!r} tier "
+                f"{source.evidence_tier.value!r}.",
+                code="TIER_ESCALATION_BLOCKED",
+                exit_code=ExitCode.GATE_BLOCKED,
+                source_id=ev.source_id,
+            )
+
     # Tier-specific anchoring and transparency guarantees
     if ev.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN:
         doc = _load_local_document(ws, source, document=document, local_file=local_file)
         if doc is not None:
+            from research_intel.ingest.pdf_light import anchor_quote
+
             verified_span = anchor_quote(doc, ev.verbatim_quote)
             if not verified_span.anchor_verified:
                 raise AnchorVerificationError(
@@ -278,14 +291,26 @@ def record_evidence(
                     source_id=ev.source_id,
                 )
             ev = ev.model_copy(update={"anchor": verified_span, "anchor_verified": True})
-        elif not ev.anchor_verified or not ev.anchor.anchor_verified:
-            raise AnchorVerificationError(
-                f"L1_FULLTEXT_SPAN evidence {ev.evidence_id!r} requires anchor_verified=True "
-                "or a local document to verify the quote span.",
-                code="L1_ANCHOR_UNVERIFIED",
-                exit_code=ExitCode.GATE_BLOCKED,
-                source_id=ev.source_id,
+        else:
+            has_fulltext_ref = bool(
+                source.files.local_pdf_path
+                or source.files.jats_xml_path
+                or ev.anchor.doc_sha256
             )
+            if (
+                not ev.anchor_verified
+                or not ev.anchor.anchor_verified
+                or ev.anchor.anchor_status not in {"exact_match", "normalized_match"}
+                or not has_fulltext_ref
+            ):
+                raise AnchorVerificationError(
+                    f"L1_FULLTEXT_SPAN evidence {ev.evidence_id!r} requires a local full-text "
+                    "document and anchor_status in {'exact_match', 'normalized_match'} with "
+                    "anchor_verified=True.",
+                    code="L1_ANCHOR_UNVERIFIED",
+                    exit_code=ExitCode.GATE_BLOCKED,
+                    source_id=ev.source_id,
+                )
     elif ev.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY:
         if ev.structured_values.get("full_text_read") is True:
             raise TierTransparencyError(

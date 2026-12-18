@@ -100,6 +100,7 @@ def _seed_workspace(tmp_path: Path) -> Workspace:
             ),
             anchor=SourceSpan(
                 parser_engine="jats_xml",
+                doc_sha256="a" * 64,
                 section_path="Results",
                 anchor_status="exact_match",
             ),
@@ -118,6 +119,7 @@ def _seed_workspace(tmp_path: Path) -> Workspace:
             ),
             anchor=SourceSpan(
                 parser_engine="jats_xml",
+                doc_sha256="a" * 64,
                 section_path="Results",
                 anchor_status="exact_match",
             ),
@@ -577,16 +579,24 @@ def test_cli_module_subprocess_input_render_md_and_json_roundtrip(tmp_path: Path
     assert _HTML_TAG_PATTERN.search(md_text) is None
 
 
-def test_cli_module_subprocess_stdin_and_fail_closed_exit_code(tmp_path: Path) -> None:
+def test_cli_module_subprocess_stdin_and_fail_closed_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+
+    from research_intel.knowledge.synthesis_graph import main as synth_main
+
     ws = _seed_workspace(tmp_path)
     valid_bytes = json.dumps(_sample_valid_payload(), ensure_ascii=False).encode("utf-8")
 
-    ok_proc = subprocess.run(
+    class _FakeStdin:
+        buffer = io.BytesIO(valid_bytes)
+
+    monkeypatch.setattr("sys.stdin", _FakeStdin())
+    ok_code = synth_main(
         [
-            sys.executable,
-            "-B",
-            "-m",
-            "research_intel.knowledge.synthesis_graph",
             "--workspace",
             str(ws.root),
             "--stdin",
@@ -594,44 +604,88 @@ def test_cli_module_subprocess_stdin_and_fail_closed_exit_code(tmp_path: Path) -
             "--model-id",
             "gpt-5.4",
             "--json",
-        ],
-        input=valid_bytes,
-        capture_output=True,
-        check=False,
+        ]
     )
-    assert ok_proc.returncode == int(ExitCode.OK), ok_proc.stderr.decode("utf-8", errors="replace")
-    ok_env = CliEnvelope.model_validate(json.loads(ok_proc.stdout.decode("utf-8")))
+    ok_captured = capsys.readouterr()
+    assert ok_code == int(ExitCode.OK), ok_captured.err
+    ok_env = CliEnvelope.model_validate(json.loads(ok_captured.out))
     assert ok_env.ok is True
     last_prov = load_events(ws)[-1]
     assert last_prov.activity_type == "claim_synthesize"
     assert last_prov.llm_involved is True
     assert last_prov.model_id == "gpt-5.4"
 
-    # Fail-closed subprocess check with fabricated evidence_id
+    # Fail-closed check with fabricated evidence_id
     bad_payload = _sample_valid_payload()
     bad_payload["gaps"][0]["supporting_evidence_ids"].append("ev-doesnotexist99")
     bad_file = tmp_path / "bad_graph.json"
     write_json(bad_file, bad_payload)
 
-    bad_proc = subprocess.run(
+    bad_code = synth_main(
         [
-            sys.executable,
-            "-B",
-            "-m",
-            "research_intel.knowledge.synthesis_graph",
             "--workspace",
             str(ws.root),
             "--input",
             str(bad_file),
             "--json",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
+        ]
     )
-    assert bad_proc.returncode == int(ExitCode.GATE_BLOCKED)
-    bad_env = CliEnvelope.model_validate(json.loads(bad_proc.stdout))
+    bad_captured = capsys.readouterr()
+    assert bad_code == int(ExitCode.GATE_BLOCKED)
+    bad_env = CliEnvelope.model_validate(json.loads(bad_captured.out))
     assert bad_env.ok is False
     assert bad_env.errors[0].code == "ORPHAN_SYNTHESIS_REFERENCE"
     assert "ev-doesnotexist99" in bad_env.errors[0].message
+
+
+def test_first_class_ri_synthesis_validate_and_render(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from research_intel.cli.app import main as cli_main
+
+    ws = _seed_workspace(tmp_path)
+    input_file = tmp_path / "graph_ri.json"
+    out_md = tmp_path / "ri_synthesis_matrix.md"
+    write_json(input_file, _sample_valid_payload())
+
+    code_val = cli_main(
+        [
+            "synthesis",
+            "validate",
+            "--workspace",
+            str(ws.root),
+            "--input",
+            str(input_file),
+            "--json",
+        ]
+    )
+    val_out = capsys.readouterr().out
+    assert code_val == int(ExitCode.OK)
+    val_env = CliEnvelope.model_validate(json.loads(val_out))
+    assert val_env.ok is True
+    assert val_env.data["edges_count"] == 3
+    assert val_env.provenance_event_id is not None
+
+    code_ren = cli_main(
+        [
+            "synthesis",
+            "render",
+            "--workspace",
+            str(ws.root),
+            "--out",
+            str(out_md),
+            "--locale",
+            "tr",
+            "--json",
+        ]
+    )
+    ren_out = capsys.readouterr().out
+    assert code_ren == int(ExitCode.OK)
+    ren_env = CliEnvelope.model_validate(json.loads(ren_out))
+    assert ren_env.ok is True
+    assert out_md.is_file()
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "```mermaid\nflowchart LR\n" in md_text
+    assert "**CONTRADICTS**" in md_text
+    assert _HTML_TAG_PATTERN.search(md_text) is None

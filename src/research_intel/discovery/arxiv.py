@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 import time
-import xml.etree.ElementTree as ET
 from collections.abc import Callable
 
+from lxml import etree
+
+from research_intel.core.security import has_xml_dtd_or_entity
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
     FetchResult,
@@ -37,14 +39,14 @@ class ArxivPacer:
         min_interval_seconds: float = ARXIV_DEFAULT_PACE_SECONDS,
         *,
         clock: Callable[[], float] = time.monotonic,
-        sleep_fn: Callable[[float], None] = time.sleep,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self.min_interval_seconds = max(0.0, min_interval_seconds)
         self._clock = clock
         self._sleep_fn = sleep_fn
         self._last_request_at: float | None = None
 
-    def wait_if_needed(self) -> float:
+    def wait_if_needed(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         """Sleep only if less than ``min_interval_seconds`` elapsed since the last request."""
         now = self._clock()
         slept = 0.0
@@ -52,11 +54,14 @@ class ArxivPacer:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_seconds - elapsed
             if remaining > 0:
-                self._sleep_fn(remaining)
+                (sleep_fn or self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 now = self._clock()
         self._last_request_at = now
         return slept
+
+
+_DEFAULT_PACER = ArxivPacer()
 
 
 def _collapse_ws(text: str | None) -> str:
@@ -73,12 +78,22 @@ def normalize_arxiv_id(raw: str | None) -> str | None:
 
 
 def parse_arxiv_feed(xml_text: str) -> list[ProviderRecord]:
-    """Parse an arXiv Atom XML feed string into normalized ``ProviderRecord`` objects."""
+    """Parse an arXiv Atom XML feed string using XXE/DTD-hardened ``lxml.etree``."""
     if not xml_text or not xml_text.strip():
         return []
+    if has_xml_dtd_or_entity(xml_text):
+        raise ValueError("Disallowed XML DTD/ENTITY declaration in arXiv Atom feed.")
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        dtd_validation=False,
+        huge_tree=False,
+        remove_comments=True,
+    )
     try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+        root = etree.fromstring(xml_text.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError:
         return []
 
     records: list[ProviderRecord] = []
@@ -149,18 +164,18 @@ def search_works(
     limit: int = 10,
     pacer: ArxivPacer | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
-    """Query arXiv Atom API with polite 3-second pacing (skipped on cache hit)."""
+    """Query arXiv Atom API with shared polite 3-second pacing (skipped on cache hit)."""
     params = {
         "search_query": f"all:{query}",
         "start": 0,
         "max_results": max(1, min(limit, 50)),
     }
     # Check if already cached before invoking pacing delay
-    active_pacer = pacer or ArxivPacer(sleep_fn=http.sleep_fn)
+    active_pacer = pacer if pacer is not None else _DEFAULT_PACER
     full_url = http._compose_url(ARXIV_API_URL, params)
     cache_file = http._cache_file(full_url) if http.use_cache else None
     if cache_file is None or not cache_file.is_file():
-        active_pacer.wait_if_needed()
+        active_pacer.wait_if_needed(sleep_fn=http.sleep_fn if pacer is None else None)
 
     res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
     if not res.ok or not isinstance(res.payload, str):
@@ -179,11 +194,11 @@ def lookup_arxiv_id(
     if not clean_id:
         return None, FetchResult(status_code=None, payload=None, not_found=True)
     params = {"id_list": clean_id}
-    active_pacer = pacer or ArxivPacer(sleep_fn=http.sleep_fn)
+    active_pacer = pacer if pacer is not None else _DEFAULT_PACER
     full_url = http._compose_url(ARXIV_API_URL, params)
     cache_file = http._cache_file(full_url) if http.use_cache else None
     if cache_file is None or not cache_file.is_file():
-        active_pacer.wait_if_needed()
+        active_pacer.wait_if_needed(sleep_fn=http.sleep_fn if pacer is None else None)
 
     res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
     if not res.ok or not isinstance(res.payload, str):

@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from pydantic import ValidationError
+
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
 from research_intel.core.io_utils import load_structured_input
@@ -56,7 +58,21 @@ def _open_workspace(
         cfg = ws.load_config()
         ws_id = cfg.workspace_id
         locale = cfg.locale
-    except (FileNotFoundError, ValueError):
+    except (ValidationError, ValueError) as exc:
+        return (
+            None,
+            None,
+            None,
+            None,
+            CliMessage(
+                code="WORKSPACE_SCHEMA_ERROR",
+                message=f"Invalid workspace.json at {ws.config_path}: {exc}",
+                remediation=(
+                    "Inspect workspace.json for invalid JSON/fields or run 'ri doctor --fix'."
+                ),
+            ),
+        )
+    except FileNotFoundError:
         pass
     try:
         gates = ws.load_state().capability_gates.as_status_dict()
@@ -114,12 +130,13 @@ def handle_verify_source(args: argparse.Namespace) -> int:
     title = args.title or payload.get("title")
     year = args.year if args.year is not None else payload.get("year")
     author = args.author or payload.get("author")
-    save_id = args.save or payload.get("save")
+    arxiv_id = args.arxiv_id or payload.get("arxiv_id")
+    save_id = args.save or payload.get("save") or payload.get("save_id")
     allow_retracted = bool(
         args.allow_retracted_as_subject or payload.get("allow_retracted_as_subject", False)
     )
 
-    if not doi and not title:
+    if not doi and not title and not arxiv_id:
         return emit_result(
             "ri verify source",
             ok=False,
@@ -128,7 +145,10 @@ def handle_verify_source(args: argparse.Namespace) -> int:
             errors=[
                 CliMessage(
                     code="MISSING_QUERY",
-                    message="Provide --doi DOI and/or --title TITLE (or --input/--stdin).",
+                    message=(
+                        "Provide --doi DOI, --title TITLE, and/or --arxiv-id ID "
+                        "(or --input/--stdin)."
+                    ),
                 )
             ],
         )
@@ -152,6 +172,7 @@ def handle_verify_source(args: argparse.Namespace) -> int:
         title=title,
         year=int(year) if year is not None else None,
         author=author,
+        arxiv_id=arxiv_id,
         save_id=save_id,
         allow_retracted_as_subject=allow_retracted,
     )
@@ -314,7 +335,14 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_src.add_argument("--year", type=int, default=None, help="Expected publication year.")
     p_src.add_argument("--author", default=None, help="Expected author surname (Turkish-folded).")
     p_src.add_argument(
+        "--arxiv-id",
+        default=None,
+        help="arXiv identifier for deterministic preprint reconciliation (e.g., 2409.13740v1).",
+    )
+    p_src.add_argument(
         "--save",
+        "--save-id",
+        dest="save",
         metavar="ID",
         default=None,
         help="Save verification result into sources/catalog.json under this source ID.",

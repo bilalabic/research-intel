@@ -178,11 +178,14 @@ class SourceVerification(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: VerificationStatus = VerificationStatus.NOT_FOUND
+    status: VerificationStatus = VerificationStatus.UNVERIFIED
     reconciliation_score: float | None = Field(default=None, ge=0.0, le=1.0)
     retraction_status: RetractionStatus = "unchecked"
     allow_retracted_as_subject: bool = False
     retraction_reason: str | None = None
+    retraction_doi: str | None = None
+    retraction_date: str | None = None
+    retraction_source: str | None = None
     vor_status: VorStatus = "unknown"
     superseded_by_doi: str | None = None
     peer_reviewed: bool | None = None

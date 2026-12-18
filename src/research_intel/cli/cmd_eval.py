@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
@@ -188,9 +188,18 @@ def handle_eval_metrics(args: argparse.Namespace) -> int:
             n = int(trials_obj["n"])
             c = int(trials_obj["c"])
             k = int(trials_obj["k"])
-            estimator = str(trials_obj.get("estimator", "plugin"))
+            raw_estimator = str(trials_obj.get("estimator", "plugin")).strip().lower()
+            if raw_estimator == "plugin":
+                estimator: Literal["plugin", "unbiased"] = "plugin"
+            elif raw_estimator == "unbiased":
+                estimator = "unbiased"
+            else:
+                raise ValueError(
+                    f"Unsupported pass_hat_k estimator {raw_estimator!r}; "
+                    "expected 'plugin' or 'unbiased'."
+                )
             p_at_k = pass_at_k(n, c, k)
-            p_hat_k = pass_hat_k(n, c, k, estimator=estimator)  # type: ignore[arg-type]
+            p_hat_k = pass_hat_k(n, c, k, estimator=estimator)
             data["trials"] = {
                 "n": n,
                 "c": c,

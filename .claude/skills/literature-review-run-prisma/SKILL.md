@@ -32,7 +32,7 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
    - Draft `outputs/drafts/review-protocol.md` from `packs/literature-review/templates/review-protocol.md`.
    - Lock the research question (PICO/SPIDER/PCC), explicit inclusion/exclusion criteria, target databases, search strings, and quality/risk-of-bias instrument before screening begins.
 3. **Stage 2 — Search & Verification (`search`):**
-   - Execute deterministic discovery (`uv run ri discover ... --json`) and verification (`uv run ri verify ... --json`) so `CG2_SOURCES_VERIFIED` passes with zero `UNVERIFIED_BLOCKED` or `RETRACTED_BLOCKED` entries.
+   - Delegate multi-database STORM search execution to `discover-academic-sources` (`uv run ri discover ... --json`) and Layer A verification to `verify-academic-sources` (`uv run ri verify ... --json`) so `CG2_SOURCES_VERIFIED` passes with zero `UNVERIFIED_BLOCKED` or `RETRACTED_BLOCKED` entries.
    - Record exact search dates, query strings, and per-database hit counts in `logs/decisions.md`.
 4. **Stage 3 — Screening & PRISMA Arithmetic (`screen`):**
    - Record deduplication, title/abstract screening exclusions, retrieval failures, and full-text exclusion reasons both in `workspace.json` (`pack_config.prisma`) and in the manuscript PRISMA flow summary table.
@@ -43,13 +43,14 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
      - `reports_assessed - reports_excluded_fulltext == studies_included`
      - `sum(exclusion_reasons) == reports_excluded_fulltext`
 5. **Stage 4–5 — Tiered Extraction & Synthesis (`extract`, `synthesize`):**
-   - Extract `SourceSpan` evidence units (`CG3_EVIDENCE_LINKED`) preserving exact `L1_FULLTEXT_SPAN`, `L2_ABSTRACT_ONLY`, and `L3_METADATA_CITED` tiers without upgrading abstract-only findings.
-   - Draft `outputs/drafts/systematic-review.md` from `packs/literature-review/templates/systematic-review.md` and run isolated Layer B claim entailment (`CG4_CLAIMS_AUDITED`).
+   - Delegate full-text extraction to `extract-paper-evidence` (`CG3_EVIDENCE_LINKED`), preserving exact `L1_FULLTEXT_SPAN`, `L2_ABSTRACT_ONLY`, and `L3_METADATA_CITED` tiers without upgrading abstract-only findings.
+   - Delegate thematic comparison, contradiction mapping, and claim registration to `synthesize-literature-claims`, then draft `outputs/drafts/systematic-review.md` from `packs/literature-review/templates/systematic-review.md` (using `write-and-publish-manuscript` for prose polish and DOCX/PDF export).
+   - Hand off to `audit-and-review-research` for isolated Layer B claim entailment (`CG4_CLAIMS_AUDITED`).
    - Re-enter `search` or `screen` cyclically whenever snowballing or updated searches add newly verified records, updating all PRISMA counts atomically.
 6. **Stage 6 — Fail-Closed PRISMA Audit (`audit`):**
    ```powershell
-   uv run ri pack check --strict --json
-   uv run ri audit gates --strict --json
+   uv run ri pack check --stage audit --strict --json
+   uv run ri check gates --strict --json
    uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
    ```
 

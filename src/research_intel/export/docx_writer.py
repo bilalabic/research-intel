@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from docx.shared import Cm, Pt
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
+from research_intel.core.security import validate_ooxml_zip
 from research_intel.schemas.common import Locale
 
 FONT = "Arial"
@@ -48,6 +50,9 @@ GENERAL_INFO_ROWS: tuple[str, ...] = ("subject", "lead", "advisor", "dates")
 COVER_PLACEHOLDER = "(koyu harflerle yazılacak)"
 
 _INLINE_RE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*)")
+ALLOWED_SEQ_KINDS: frozenset[str] = frozenset(
+    {"Şekil", "Tablo", "Figure", "Table", "Denklem", "Equation"}
+)
 
 
 def tr_upper(text: str) -> str:
@@ -78,6 +83,15 @@ def ensure_styles(doc: Any, *, font: str = FONT) -> None:
         pf.space_after, pf.line_spacing = Pt(6), 1.15
         pf.widow_control = True
 
+    if "Heading 1" not in names:
+        st = styles.add_style("Heading 1", WD_STYLE_TYPE.PARAGRAPH)
+        st.base_style = styles["Normal"]
+        st.font.name, st.font.size, st.font.bold = font, Pt(14), True
+        pf = st.paragraph_format
+        pf.space_before, pf.space_after = Pt(14), Pt(6)
+        pf.keep_with_next = True
+        set_outline_level(st.element.get_or_add_pPr(), 0)
+
     if "Heading 2" not in names:
         st = styles.add_style("Heading 2", WD_STYLE_TYPE.PARAGRAPH)
         st.base_style = styles["Normal"]
@@ -86,6 +100,15 @@ def ensure_styles(doc: Any, *, font: str = FONT) -> None:
         pf.space_before, pf.space_after = Pt(10), Pt(4)
         pf.keep_with_next = True
         set_outline_level(st.element.get_or_add_pPr(), 1)
+
+    if "Heading 3" not in names:
+        st = styles.add_style("Heading 3", WD_STYLE_TYPE.PARAGRAPH)
+        st.base_style = styles["Normal"]
+        st.font.name, st.font.size, st.font.bold = font, Pt(11), True
+        pf = st.paragraph_format
+        pf.space_before, pf.space_after = Pt(8), Pt(4)
+        pf.keep_with_next = True
+        set_outline_level(st.element.get_or_add_pPr(), 2)
 
     if STYLE_CAPTION not in names:
         st = styles.add_style(STYLE_CAPTION, WD_STYLE_TYPE.PARAGRAPH)
@@ -154,6 +177,7 @@ def open_template(
     path = Path(template_path)
     if not path.is_file():
         raise FileNotFoundError(f"Word template not found: {path}")
+    validate_ooxml_zip(path)
     doc = Document(str(path))
     ensure_styles(doc, font=font)
     for para in doc.paragraphs:
@@ -310,9 +334,13 @@ class SectionWriter:
         counters: dict[str, int] | None = None,
         locale: Locale = "tr",
         font: str = FONT,
+        insert_before: Any | None = None,
     ) -> None:
+        if anchor_element is None and insert_before is None:
+            raise ValueError("SectionWriter requires anchor_element or insert_before.")
         self.doc = doc
         self.cursor = anchor_element
+        self._insert_before = insert_before
         self.locale: Locale = locale
         self.font = font
         # Instance-scoped counters (pass shared dict explicitly if combining multiple writers)
@@ -352,11 +380,20 @@ class SectionWriter:
         prev = tbl.getprevious()
         while prev is not None and prev.tag == qn("w:p") and not "".join(prev.itertext()).strip():
             prev = prev.getprevious()
+        if prev is None:
+            return cls(doc, None, insert_before=tbl, counters=counters, locale=locale)
         return cls(doc, prev, counters=counters, locale=locale)
 
     def _place(self, element: Any) -> None:
-        self.cursor.addnext(element)
-        self.cursor = element
+        if self.cursor is None:
+            if self._insert_before is None:
+                raise RuntimeError("SectionWriter has neither cursor nor insert_before anchor.")
+            self._insert_before.addprevious(element)
+            self.cursor = element
+            self._insert_before = None
+        else:
+            self.cursor.addnext(element)
+            self.cursor = element
 
     def _para(self, style: str) -> Paragraph:
         p = OxmlElement("w:p")
@@ -420,18 +457,28 @@ class SectionWriter:
         caption_kind = kind or ("Tablo" if self.locale == "tr" else "Table")
         sep = decimal_sep if decimal_sep is not None else ("," if self.locale == "tr" else ".")
 
-        self.caption(caption_kind, caption)
         cols = len(headers)
-        tbl = self.doc.add_table(rows=len(rows) + 1, cols=cols)
-        self._place(tbl._tbl)
-        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        apply_table_borders(tbl)
+        if col_widths_cm is not None:
+            widths = [float(w) for w in col_widths_cm]
+            if len(widths) != cols:
+                raise ValueError(
+                    f"col_widths_cm length ({len(widths)}) must match column count ({cols})."
+                )
+            if any(not math.isfinite(w) or w <= 0.0 for w in widths):
+                raise ValueError("col_widths_cm values must be finite positive numbers.")
+        else:
+            widths = [TEXT_WIDTH_CM / cols] * cols
 
-        widths = list(col_widths_cm) if col_widths_cm is not None else [TEXT_WIDTH_CM / cols] * cols
         if sum(widths) > TEXT_WIDTH_CM + 0.01:
             raise ValueError(
                 f"Table width {sum(widths):.2f} cm exceeds {TEXT_WIDTH_CM:.1f} cm text width."
             )
+
+        self.caption(caption_kind, caption)
+        tbl = self.doc.add_table(rows=len(rows) + 1, cols=cols)
+        self._place(tbl._tbl)
+        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        apply_table_borders(tbl)
 
         for j, name in enumerate(headers):
             _cell_text(
@@ -478,9 +525,9 @@ class SectionWriter:
         width_cm: float = 14.0,
         kind: str | None = None,
     ) -> None:
-        if width_cm > TEXT_WIDTH_CM:
+        if not math.isfinite(width_cm) or width_cm <= 0.0 or width_cm > TEXT_WIDTH_CM:
             raise ValueError(
-                f"Figure width {width_cm:.2f} cm exceeds {TEXT_WIDTH_CM:.1f} cm text width."
+                f"Figure width {width_cm} cm must be finite and within (0, {TEXT_WIDTH_CM:.1f}] cm."
             )
         caption_kind = kind or ("Şekil" if self.locale == "tr" else "Figure")
         para = self._para(STYLE_CAPTION)
@@ -513,7 +560,11 @@ def add_inline_runs(paragraph: Paragraph, text: str) -> None:
 
 
 def add_seq_field(para: Paragraph, kind: str, cached: int) -> None:
-    """Insert an OOXML ``w:fldSimple`` SEQ field with bold cached number."""
+    """Insert an OOXML ``w:fldSimple`` SEQ field with bold cached number (allowlisted kind)."""
+    if kind not in ALLOWED_SEQ_KINDS:
+        raise ValueError(
+            f"Disallowed SEQ field kind {kind!r}; expected one of {sorted(ALLOWED_SEQ_KINDS)}."
+        )
     fld = OxmlElement("w:fldSimple")
     fld.set(qn("w:instr"), f" SEQ {kind} \\* ARABIC ")
     r = OxmlElement("w:r")

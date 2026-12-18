@@ -28,6 +28,11 @@ ActivityType = Literal[
     "export_artifact",
     "human_review",
     "legacy_migration",
+    "stats_integrity_audit",
+    "living_watch_check",
+    "claim_drift_audit",
+    "screening_review",
+    "citation_context_audit",
 ]
 
 AgentKind = Literal["human", "deterministic_tool", "llm_model"]

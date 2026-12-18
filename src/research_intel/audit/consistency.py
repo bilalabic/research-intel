@@ -387,16 +387,15 @@ def _source_citation_keys(
     if m_ck:
         author_tokens.add(fold_tr(m_ck.group(1), ascii_fold=True))
 
-    # Expand institution aliases bidirectionally
+    # Expand institution aliases bidirectionally (match exact canonical/alias forms)
     if institution_aliases:
         expanded: set[str] = set(author_tokens)
         for canonical, aliases in institution_aliases.items():
             c_fold = fold_tr(canonical, ascii_fold=True)
             a_folds = {fold_tr(a, ascii_fold=True) for a in aliases}
-            a_firsts = {af.split()[0] for af in a_folds if af.split()}
-            all_forms = {c_fold} | a_folds | a_firsts
-            if author_tokens & all_forms:
-                expanded.update(all_forms)
+            exact_forms = {c_fold} | a_folds
+            if author_tokens & exact_forms:
+                expanded.update(exact_forms)
         author_tokens = expanded
 
     return {(tok, yr) for tok in author_tokens if tok for yr in years}

@@ -7,8 +7,9 @@ Domain Pack can monitor official call/policy documents safely and offline-testab
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -17,11 +18,21 @@ import httpx
 
 from research_intel import __version__
 from research_intel.core.io_utils import sha256_bytes
-from research_intel.core.security import redact_secrets, resolve_safe_path, sanitize_url
+from research_intel.core.security import (
+    is_forbidden_host_literal,
+    is_mocked_httpx_client,
+    is_windows_reserved_name,
+    redact_secrets,
+    resolve_safe_path,
+    sanitize_url,
+    validate_public_http_url,
+)
 
 DEFAULT_USER_AGENT = f"research-intel/{__version__} (allowlisted-url-watch)"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_REDIRECTS = 5
+DEFAULT_MAX_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB
+_MAX_CACHE_STEM_LEN = 120
 
 
 class RedirectBlockedError(RuntimeError):
@@ -36,13 +47,19 @@ def _normalize_domain(domain: str) -> str:
     return domain.strip().lower().lstrip(".").rstrip(".")
 
 
+def _is_mock_client(client: httpx.Client) -> bool:
+    return is_mocked_httpx_client(client)
+
+
 def is_domain_allowed(url: str, allowed_domains: Iterable[str]) -> bool:
-    """Return True iff ``url`` uses HTTP(S) and targets an exact or subdomain allowlisted host."""
+    """Return True iff ``url`` uses HTTP(S), has no credentials, and targets an allowlisted host."""
     parsed = urlparse(url)
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
+    if not host or is_forbidden_host_literal(host):
         return False
     allowed = [_normalize_domain(d) for d in allowed_domains if _normalize_domain(d)]
     return any(host == dom or host.endswith("." + dom) for dom in allowed)
@@ -53,6 +70,23 @@ def sha256_prefix16(data: bytes) -> str:
     return sha256_bytes(data)[:16].upper()
 
 
+def _validate_hop_ssrf(
+    url: str,
+    *,
+    check_dns: bool,
+    dns_resolver: Callable[..., Any] | None,
+) -> None:
+    try:
+        validate_public_http_url(
+            url,
+            allowed_schemes=("http", "https"),
+            check_dns=check_dns,
+            dns_resolver=dns_resolver,
+        )
+    except ValueError as exc:
+        raise RedirectBlockedError(str(exc)) from exc
+
+
 def fetch_allowlisted(
     url: str,
     *,
@@ -61,8 +95,11 @@ def fetch_allowlisted(
     timeout: float = DEFAULT_TIMEOUT,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     user_agent: str = DEFAULT_USER_AGENT,
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    check_dns: bool | None = None,
+    dns_resolver: Callable[..., Any] | None = None,
 ) -> tuple[bytes, str]:
-    """Fetch ``url`` strictly enforcing ``allowed_domains`` on initial request and every 3xx hop."""
+    """Fetch ``url`` strictly enforcing ``allowed_domains``, public-IP SSRF, and size bounds."""
     domains = tuple(_normalize_domain(d) for d in allowed_domains if _normalize_domain(d))
     if not domains:
         raise ValueError("allowed_domains must contain at least one domain")
@@ -78,37 +115,65 @@ def fetch_allowlisted(
         timeout=timeout,
         headers={"User-Agent": user_agent},
     )
+    should_check_dns = (
+        check_dns
+        if check_dns is not None
+        else (dns_resolver is not None or not _is_mock_client(active_client))
+    )
 
     try:
         current_url = url
         for _hop in range(max_redirects + 1):
-            response = active_client.get(
+            _validate_hop_ssrf(
+                current_url,
+                check_dns=should_check_dns,
+                dns_resolver=dns_resolver,
+            )
+            with active_client.stream(
+                "GET",
                 current_url,
                 headers={"User-Agent": user_agent},
                 follow_redirects=False,
-            )
-            if response.is_redirect:
-                location = response.headers.get("location")
-                if not location:
-                    raise RedirectBlockedError(
-                        f"Redirect response ({response.status_code}) missing Location header"
-                    )
-                next_url = urljoin(current_url, location)
-                if not is_domain_allowed(next_url, domains):
-                    raise RedirectBlockedError(
-                        f"Redirect to non-allowlisted domain blocked "
-                        f"({', '.join(domains)}): {sanitize_url(next_url)}"
-                    )
-                current_url = next_url
-                continue
+            ) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise RedirectBlockedError(
+                            f"Redirect response ({response.status_code}) missing Location header"
+                        )
+                    next_url = urljoin(current_url, location)
+                    if (
+                        urlparse(current_url).scheme.lower() == "https"
+                        and urlparse(next_url).scheme.lower() == "http"
+                    ):
+                        raise RedirectBlockedError(
+                            f"HTTPS-to-HTTP downgrade redirect blocked: {sanitize_url(next_url)}"
+                        )
+                    if not is_domain_allowed(next_url, domains):
+                        raise RedirectBlockedError(
+                            f"Redirect to non-allowlisted domain blocked "
+                            f"({', '.join(domains)}): {sanitize_url(next_url)}"
+                        )
+                    current_url = next_url
+                    continue
 
-            response.raise_for_status()
-            final_url = str(response.url) if getattr(response, "url", None) else current_url
-            if not is_domain_allowed(final_url, domains):
-                raise RedirectBlockedError(
-                    f"Final URL outside allowlisted domains: {sanitize_url(final_url)}"
-                )
-            return response.content, final_url
+                response.raise_for_status()
+                final_url = str(response.url) if getattr(response, "url", None) else current_url
+                if not is_domain_allowed(final_url, domains):
+                    raise RedirectBlockedError(
+                        f"Final URL outside allowlisted domains: {sanitize_url(final_url)}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > max_response_bytes:
+                        raise ValueError(
+                            f"Response body from {sanitize_url(final_url)} exceeds "
+                            f"max_response_bytes ({max_response_bytes})."
+                        )
+                    chunks.append(chunk)
+                return b"".join(chunks), final_url
 
         raise RedirectBlockedError(
             f"Exceeded max_redirects ({max_redirects}) while fetching {sanitize_url(url)}"
@@ -118,10 +183,36 @@ def fetch_allowlisted(
             active_client.close()
 
 
-def _safe_cache_filename(url: str, fallback_id: str) -> str:
+def _safe_cache_filename(
+    url: str,
+    fallback_id: str,
+    *,
+    seen_lower: set[str] | None = None,
+) -> str:
     raw_name = Path(urlparse(url).path).name or f"{fallback_id}.bin"
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._")
-    return cleaned or f"{fallback_id}.bin"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._ ")
+    if not cleaned:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback_id).strip("._ ") or "cached"
+        cleaned = f"{cleaned}.bin"
+
+    stem = Path(cleaned).stem.strip("._ ")
+    suffix = Path(cleaned).suffix.rstrip(". ")
+    if not stem:
+        stem = "cached"
+    if is_windows_reserved_name(stem):
+        stem = f"doc_{stem}"
+
+    digest = hashlib.sha256(f"{fallback_id}|{url}".encode()).hexdigest()[:8]
+    if len(stem) > _MAX_CACHE_STEM_LEN:
+        stem = f"{stem[: _MAX_CACHE_STEM_LEN - 9].rstrip('._ ')}_{digest}"
+
+    candidate = f"{stem}{suffix}" if suffix else stem
+    if seen_lower is not None:
+        if candidate.lower() in seen_lower:
+            base_stem = stem[: max(1, _MAX_CACHE_STEM_LEN - 9)].rstrip("._ ")
+            candidate = f"{base_stem}_{digest}{suffix}"
+        seen_lower.add(candidate.lower())
+    return candidate
 
 
 def watch_sources(
@@ -135,6 +226,7 @@ def watch_sources(
     """Download allowlisted sources and compare SHA-256 digests against recorded hashes."""
     domains = tuple(_normalize_domain(d) for d in allowed_domains if _normalize_domain(d))
     results: list[dict[str, Any]] = []
+    seen_cache_names: set[str] = set()
 
     for idx, src in enumerate(sources):
         src_id = str(src.get("id") or f"src-{idx + 1}")
@@ -182,7 +274,8 @@ def watch_sources(
 
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            cache_path = resolve_safe_path(cache_dir, _safe_cache_filename(url, src_id))
+            fname = _safe_cache_filename(url, src_id, seen_lower=seen_cache_names)
+            cache_path = resolve_safe_path(cache_dir, fname)
             cache_path.write_bytes(data)
             row["cached_path"] = str(cache_path)
 
@@ -204,7 +297,7 @@ def watch_sources(
     unreachable_count = sum(1 for r in results if r["status"] == "UNREACHABLE")
 
     return {
-        "ok": changed_count == 0 and blocked_count == 0,
+        "ok": changed_count == 0 and blocked_count == 0 and unreachable_count == 0,
         "allowed_domains": list(domains),
         "results": results,
         "changed_count": changed_count,

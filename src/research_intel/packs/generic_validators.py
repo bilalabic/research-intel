@@ -252,6 +252,28 @@ def _parse_number(raw: str) -> float | None:
         return None
 
 
+_MAX_CONFIG_REGEX_LEN = 256
+
+
+def _compile_safe_config_regex(
+    pattern: Any, errors: list[str], *, label: str
+) -> re.Pattern[str] | None:
+    """Safely compile a config regex with length bound and ``re.error`` guard (AUD-054)."""
+    if not isinstance(pattern, str) or not pattern:
+        errors.append(f"Invalid {label} regex pattern (expected non-empty string): {pattern!r}")
+        return None
+    if len(pattern) > _MAX_CONFIG_REGEX_LEN:
+        errors.append(
+            f"{label} regex pattern exceeds maximum length ({_MAX_CONFIG_REGEX_LEN} chars)."
+        )
+        return None
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        errors.append(f"Invalid {label} regex pattern {pattern!r}: {exc}")
+        return None
+
+
 def _check_placeholders(
     md_text: str,
     rules: dict[str, Any],
@@ -261,7 +283,10 @@ def _check_placeholders(
     patterns = tuple(rules.get("placeholders") or DEFAULT_PLACEHOLDER_PATTERNS)
     found: list[str] = []
     for pat in patterns:
-        for match in re.finditer(pat, cleaned):
+        compiled = _compile_safe_config_regex(pat, errors, label="placeholder")
+        if compiled is None:
+            continue
+        for match in compiled.finditer(cleaned):
             snippet = cleaned[max(0, match.start() - 12) : match.end() + 12].replace("\n", " ")
             found.append(snippet.strip())
             errors.append(f"Unresolved placeholder detected: '{snippet.strip()}'")
@@ -770,7 +795,12 @@ def _validate_prisma_counts(
     for k in int_keys:
         if k in counts and counts[k] is not None:
             val = counts[k]
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val:
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or int(val) != val
+            ):
                 errors.append(
                     f"PRISMA ({source_label}) field {k!r} must be an integer, got {val!r}"
                 )
@@ -855,7 +885,13 @@ def _validate_prisma_counts(
     if isinstance(reasons, dict) and "reports_excluded_fulltext" in parsed:
         reason_sum = 0
         for rname, rcount in reasons.items():
-            if isinstance(rcount, bool) or not isinstance(rcount, (int, float)) or rcount < 0:
+            if (
+                isinstance(rcount, bool)
+                or not isinstance(rcount, (int, float))
+                or not math.isfinite(rcount)
+                or int(rcount) != rcount
+                or rcount < 0
+            ):
                 errors.append(
                     f"PRISMA ({source_label}) invalid exclusion reason count "
                     f"for {rname!r}: {rcount!r}"
@@ -892,8 +928,50 @@ def validate_prisma_review(
     prisma_cfg = cfg.pack_config.get("prisma")
     cfg_counts: dict[str, int] | None = None
     if isinstance(prisma_cfg, dict):
-        cfg_counts = _validate_prisma_counts(prisma_cfg, errors, source_label="pack_config")
-        checks["prisma_config"] = cfg_counts
+        if "database_register" in prisma_cfg or "other_methods" in prisma_cfg:
+            from research_intel.export.prisma_flow import validate_prisma_flow_counts
+
+            db_errs, db_warns = validate_prisma_flow_counts(prisma_cfg, strict=False)
+            errors.extend(db_errs)
+            warnings.extend(db_warns)
+            checks["prisma_dual_branch_config"] = prisma_cfg
+        else:
+            cfg_counts = _validate_prisma_counts(prisma_cfg, errors, source_label="pack_config")
+            checks["prisma_config"] = cfg_counts
+
+    # 1b. Dual-screener ledger (sources/screening.jsonl): CG5 fail-closed on unresolved FT conflicts
+    screening_path = ws.sources_dir / "screening.jsonl"
+    if screening_path.is_file():
+        from research_intel.audit.screening import summarize_screening
+        from research_intel.export.prisma_flow import (
+            compute_prisma_counts,
+            validate_prisma_flow_counts,
+        )
+
+        scr_summary = summarize_screening(ws)
+        checks["screening_ledger"] = scr_summary
+        ft_info = scr_summary["stages"]["full_text"]
+        if ft_info["conflicts_pending"] > 0:
+            errors.append(
+                f"PRISMA CG5 blocked: {ft_info['conflicts_pending']} unresolved full-text "
+                f"screening conflict(s) ({ft_info['conflicts_pending_ids']}); resolve via "
+                "'ri screen resolve'."
+            )
+        ta_info = scr_summary["stages"]["title_abstract"]
+        if ta_info["conflicts_pending"] > 0 and not scr_summary["auto_advance_uncertain"]:
+            warnings.append(
+                f"PRISMA screening: {ta_info['conflicts_pending']} unresolved title/abstract "
+                f"conflict(s) ({ta_info['conflicts_pending_ids']})."
+            )
+        ledger_counts = compute_prisma_counts(ws)
+        l_errs, l_warns = validate_prisma_flow_counts(ledger_counts, strict=False)
+        for le in l_errs:
+            if le not in errors:
+                errors.append(le)
+        for lw in l_warns:
+            if lw not in warnings:
+                warnings.append(lw)
+        checks["prisma_dual_branch"] = ledger_counts
 
     # 2. Locate protocol or systematic review deliverable
     is_protocol = norm_stage == "protocol"

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +35,7 @@ RETRACTION_WATCH_ATTRIBUTION = (
 RETRACTION_CACHE_FILENAME = "retraction_watch.csv"
 
 _INVALID_DOI_MARKERS: frozenset[str] = frozenset({"", "unavailable", "n/a", "na", "none", "null"})
+_EMBEDDED_DOI_RE = re.compile(r"\b(10\.[0-9]{4,9}/[^\s),;]+)")
 
 
 @dataclass
@@ -57,6 +59,8 @@ class RetractionCheckResult:
     status: RetractionStatus = "unchecked"
     reason: str | None = None
     retraction_doi: str | None = None
+    retraction_date: str | None = None
+    retraction_source: str | None = None
     matched_record: RetractionRecord | None = None
     sources_consulted: list[AuthoritySource] = field(default_factory=list)
     signals: list[str] = field(default_factory=list)
@@ -308,6 +312,8 @@ def check_retraction(
     sources_consulted: list[AuthoritySource] = []
     matched_record: RetractionRecord | None = None
     retraction_doi: str | None = None
+    retraction_date: str | None = None
+    retraction_source: str | None = None
 
     if rw_index is not None:
         sources_consulted.append("retraction_watch_offline")
@@ -315,8 +321,11 @@ def check_retraction(
         if rw_match is not None:
             matched_record = rw_match
             retraction_doi = rw_match.retraction_doi
+            retraction_date = rw_match.retraction_date
             if _status_rank(rw_match.status) > _status_rank(status):
                 status = rw_match.status
+            if rw_match.status in ("retracted", "expression_of_concern", "corrected_notice"):
+                retraction_source = "retraction_watch_offline"
             detail = (
                 f"Retraction Watch ({rw_match.retraction_nature}): "
                 f"{rw_match.reason or 'unspecified reason'}"
@@ -330,9 +339,17 @@ def check_retraction(
         if rec.provider not in sources_consulted:
             sources_consulted.append(rec.provider)
         if rec.retraction_status != "unchecked":
-            if _status_rank(rec.retraction_status) > _status_rank(status):
+            prev_rank = _status_rank(status)
+            new_rank = _status_rank(rec.retraction_status)
+            if new_rank > prev_rank:
                 status = rec.retraction_status
             if rec.retraction_status in ("retracted", "expression_of_concern", "corrected_notice"):
+                if retraction_source is None or new_rank > prev_rank:
+                    retraction_source = rec.provider
+                if retraction_doi is None and rec.retraction_reason:
+                    m_doi = _EMBEDDED_DOI_RE.search(rec.retraction_reason)
+                    if m_doi:
+                        retraction_doi = normalize_doi(m_doi.group(1))
                 detail = rec.retraction_reason or f"{rec.provider}: {rec.retraction_status}"
                 reasons.append(detail)
                 signals.append(detail)
@@ -341,6 +358,8 @@ def check_retraction(
         status=status,
         reason="; ".join(dict.fromkeys(reasons)) if reasons else None,
         retraction_doi=retraction_doi,
+        retraction_date=retraction_date,
+        retraction_source=retraction_source,
         matched_record=matched_record,
         sources_consulted=sources_consulted,
         signals=signals,

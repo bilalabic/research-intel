@@ -23,6 +23,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from research_intel.adapters.ci_gates import parse_frontmatter
+from research_intel.core.cli_helpers import bundled_assets_root
 from research_intel.core.io_utils import read_text_utf8, sha256_bytes, write_text_utf8
 from research_intel.schemas.common import KEBAB_ID_PATTERN, SCHEMA_VERSION, ExitCode
 
@@ -664,11 +665,43 @@ def _compute_targets_manifest_sha256(targets: list[CompiledRoleTarget]) -> str:
     return sha256_bytes(raw)
 
 
+def find_roles_root(hint: Path | str | None = None) -> Path:
+    """Locate a root directory containing ``specs/roles/`` (source checkout or wheel _bundled)."""
+    candidates: list[Path] = []
+    if hint is not None:
+        candidates.append(Path(hint).resolve())
+
+    here = Path(__file__).resolve()
+    candidates.extend(here.parents)
+
+    cwd = Path.cwd().resolve()
+    candidates.append(cwd)
+    candidates.extend(cwd.parents)
+
+    bundled = bundled_assets_root()
+    if bundled is not None:
+        candidates.append(bundled)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if (cand / "specs" / "roles").is_dir():
+            return cand
+
+    raise FileNotFoundError(
+        "Could not locate Research Intelligence role specs directory ('specs/roles/')."
+    )
+
+
 def discover_role_specs(repo_root: Path | str) -> list[Path]:
     """Return sorted ``specs/roles/*.yaml`` / ``*.yml`` paths under ``repo_root``."""
-    root = Path(repo_root).resolve()
+    raw_root = Path(repo_root)
+    _assert_not_symlink(raw_root, label="repo_root")
+    root = raw_root.resolve()
     roles_dir = root / "specs" / "roles"
-    if not roles_dir.exists():
+    if not roles_dir.exists() and not roles_dir.is_symlink():
         return []
     _assert_not_symlink(roles_dir, label="specs/roles")
     if not roles_dir.is_dir():
@@ -688,6 +721,7 @@ def compile_roles(
     *,
     out_root: Path | str | None = None,
     check: bool = False,
+    dry_run: bool = False,
 ) -> RoleCompileReport:
     """Compile all ``specs/roles/*.yaml`` specs deterministically into 3 host targets.
 
@@ -696,13 +730,22 @@ def compile_roles(
         out_root: Optional output root directory (defaults to ``repo_root``).
         check: If ``True``, perform zero writes and verify byte-for-byte freshness
             and zero-symlink compliance for every generated target.
+        dry_run: If ``True``, perform zero writes and return planned creation/update
+            actions in ``changes`` without failing on missing targets.
 
     Raises:
         RoleCompilationError: On invalid YAML/schema, unknown/typo Antigravity tools,
             profile violations, path traversal, or forbidden symlinks (exit code 4).
     """
-    root = Path(repo_root).resolve()
-    target_root = Path(out_root).resolve() if out_root is not None else root
+    raw_root = Path(repo_root)
+    _assert_not_symlink(raw_root, label="repo_root")
+    root = raw_root.resolve()
+    if out_root is not None:
+        raw_out = Path(out_root)
+        _assert_not_symlink(raw_out, label="out_root")
+        target_root = raw_out.resolve()
+    else:
+        target_root = root
 
     spec_paths = discover_role_specs(root)
     if not spec_paths:
@@ -710,7 +753,7 @@ def compile_roles(
             ok=True,
             repo_root=root,
             out_root=target_root,
-            check_only=check,
+            check_only=check or dry_run,
             roles=[],
             targets=[],
             changes=[],
@@ -730,9 +773,9 @@ def compile_roles(
         Path(".codex") / "agents",
     ):
         cand_dir = target_root / rel_dir
-        if cand_dir.parent.exists():
+        if cand_dir.parent.exists() or cand_dir.parent.is_symlink():
             _assert_not_symlink(cand_dir.parent, label=rel_dir.parent.as_posix())
-        if cand_dir.exists():
+        if cand_dir.exists() or cand_dir.is_symlink():
             _assert_not_symlink(cand_dir, label=rel_dir.as_posix())
 
     for spec_path in spec_paths:
@@ -770,7 +813,15 @@ def compile_roles(
                     details={"path": rel_posix},
                 )
 
-            if check:
+            if dry_run:
+                existed = dst_path.is_file()
+                if existed and dst_path.read_bytes() == expected_bytes:
+                    status = "unchanged"
+                else:
+                    action = "would-update" if existed else "would-create"
+                    changes.append(f"{action}:{rel_posix}")
+                    status = action
+            elif check:
                 if not dst_path.is_file():
                     violations.append(f"Missing compiled role target: {rel_posix}")
                     status = "missing"
@@ -809,7 +860,7 @@ def compile_roles(
         ok=len(violations) == 0,
         repo_root=root,
         out_root=target_root,
-        check_only=check,
+        check_only=check or dry_run,
         roles=roles,
         targets=targets,
         changes=changes,
@@ -829,6 +880,7 @@ __all__ = [
     "VERIFIED_CLAUDE_TOOLS",
     "compile_roles",
     "discover_role_specs",
+    "find_roles_root",
     "load_role_spec",
     "render_antigravity_agent",
     "render_claude_agent",

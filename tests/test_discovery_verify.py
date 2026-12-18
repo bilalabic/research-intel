@@ -1213,3 +1213,328 @@ def test_cli_snowball_json_import_title_verify_and_has_preprint_vor(
     assert ver_title_env["data"]["evidence_tier"] == "L3_METADATA_CITED"
     assert ver_title_env["data"]["span_verified"] is False
 
+
+# ---------------------------------------------------------------------------
+# 8. V21-022 & CONTRACT-05 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v21_022_catalog_default_status_retraction_fields_and_epmc_crossref_openalex(
+    tmp_path: Path,
+) -> None:
+    from research_intel.discovery.crossref import parse_crossref_item
+    from research_intel.discovery.europe_pmc import parse_europe_pmc_item
+
+    # 1. SourceVerification default status is UNVERIFIED + optional retraction_doi/date/source
+    default_ver = SourceVerification()
+    assert default_ver.status == VerificationStatus.UNVERIFIED
+    assert default_ver.retraction_doi is None
+    assert default_ver.retraction_date is None
+    assert default_ver.retraction_source is None
+
+    # 2. Europe PMC hasFullTextXML='N' MUST NOT evaluate as truthy (AUD-020)
+    epmc_no_xml = parse_europe_pmc_item(
+        {
+            "title": "Non-OA PMC Paper",
+            "pmcid": "PMC999999",
+            "hasFullTextXML": "N",
+            "pubYear": "2024",
+        }
+    )
+    assert epmc_no_xml is not None
+    assert epmc_no_xml.jats_xml_available is False
+    assert epmc_no_xml.jats_xml_url is None
+
+    epmc_yes_xml = parse_europe_pmc_item(
+        {
+            "title": "OA PMC Paper",
+            "pmcid": "PMC888888",
+            "hasFullTextXML": "Y",
+            "pubYear": "2024",
+        }
+    )
+    assert epmc_yes_xml is not None
+    assert epmc_yes_xml.jats_xml_available is True
+    assert epmc_yes_xml.jats_xml_url == (
+        "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC888888/fullTextXML"
+    )
+
+    # 3. Crossref strips <jats:title>Abstract</jats:title> heading (AUD-055)
+    cr_item = parse_crossref_item(
+        {
+            "DOI": "10.1038/s41586-020-2649-2",
+            "type": "journal-article",
+            "title": ["Array programming with NumPy"],
+            "abstract": (
+                "<jats:title>Abstract</jats:title>"
+                "<jats:p>Array programming provides...</jats:p>"
+            ),
+        }
+    )
+    assert cr_item is not None
+    assert cr_item.abstract == "Array programming provides..."
+
+    # 4. OpenAlex passes include_pulled=true across search, cited_by, works_by_ids & lookups
+    with respx.mock(assert_all_mocked=True) as mock:
+        r_search = mock.get("https://api.openalex.org/works").mock(
+            return_value=httpx.Response(
+                200, json={"results": [_openalex_work_payload(is_retracted=True)]}
+            )
+        )
+        r_doi = mock.get("https://api.openalex.org/works/doi:10.1177/001316446002000104").mock(
+            return_value=httpx.Response(200, json=_openalex_work_payload(is_retracted=True))
+        )
+        with AcademicHttpClient(
+            cache_dir=tmp_path / "oa-cache", use_cache=False, sleep_fn=lambda _: None
+        ) as client:
+            recs_s, _ = openalex.search_works(client, "pulled test", limit=5)
+            recs_c, _ = openalex.get_cited_by(client, "W2100000001", limit=5)
+            recs_b, _ = openalex.get_works_by_ids(client, ["W2100000001"], limit=5)
+            rec_d, _ = openalex.lookup_doi(client, "10.1177/001316446002000104")
+        assert len(recs_s) == 1 and recs_s[0].retraction_status == "retracted"
+        assert len(recs_c) == 1 and len(recs_b) == 1 and rec_d is not None
+        assert r_search.call_count == 3
+        for call in r_search.calls:
+            assert call.request.url.params.get("include_pulled") == "true"
+        assert r_doi.calls[0].request.url.params.get("include_pulled") == "true"
+
+
+def test_v21_022_recheck_503_preserves_verified_and_persists_retraction_metadata(
+    tmp_path: Path,
+) -> None:
+    ws = _make_workspace(tmp_path, "recheck-503-ws")
+    cat = ws.load_catalog()
+    good_doi = "10.1177/001316446002000104"
+    cat.upsert(
+        SourceRecord(
+            source_id="src-good01",
+            citekey="Cohen1960",
+            csl=CslItem(
+                id="Cohen1960",
+                type="article-journal",
+                title="A Coefficient of Agreement for Nominal Scales",
+                author=[CslAuthor(family="Cohen", given="Jacob")],
+                issued=CslIssued(date_parts=[[1960]]),
+                DOI=good_doi,
+                abstract="Defines kappa.",
+            ),
+            identifiers=SourceIdentifiers(doi=good_doi),
+            evidence_tier=EvidenceTier.L2_ABSTRACT_ONLY,
+            lifecycle_status="verified",
+            verification=SourceVerification(
+                status=VerificationStatus.VERIFIED,
+                reconciliation_score=1.0,
+                retraction_status="clean",
+                vor_status="vor",
+                sources_consulted=["crossref", "openalex"],
+            ),
+        )
+    )
+    ws.save_catalog(cat)
+
+    # Recheck during HTTP 503 outage -> exit 3, but VERIFIED catalog tier & status stay INTACT!
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get(f"https://api.crossref.org/works/{good_doi}").mock(return_value=httpx.Response(503))
+        mock.get(f"https://api.openalex.org/works/doi:{good_doi}").mock(
+            return_value=httpx.Response(503)
+        )
+        mock.get("https://www.ebi.ac.uk/europepmc/webservices/rest/search").mock(
+            return_value=httpx.Response(503)
+        )
+        mock.get(f"https://doi.org/api/handles/{good_doi}").mock(return_value=httpx.Response(503))
+        with AcademicHttpClient(
+            cache_dir=ws.cache_dir, use_cache=False, max_retries=1, sleep_fn=lambda _: None
+        ) as client:
+            res = verify_catalog(ws, recheck=True, http=client)
+
+    assert res.ok is False
+    assert res.exit_code == ExitCode.TRANSIENT_ERROR
+    assert "src-good01" in res.transient_error_source_ids
+    assert res.blocked_source_ids == []
+    assert any(w.code == "RECHECK_TRANSIENT_PRESERVED" for w in res.warnings)
+
+    reloaded = ws.load_catalog().get_by_id("src-good01")
+    assert reloaded is not None
+    assert reloaded.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY
+    assert reloaded.verification.status == VerificationStatus.VERIFIED
+    assert reloaded.lifecycle_status == "verified"
+
+    # Retraction metadata (retraction_doi/date/source) persisted (BUG-V20-05)
+    local_csv = tmp_path / "rw.csv"
+    write_text_utf8(local_csv, SAMPLE_RETRACTION_CSV)
+    sync_retraction_watch(ws, csv_path=local_csv)
+    ret_doi = "10.1000/retracted-paper-1"
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get(f"https://api.crossref.org/works/{ret_doi}").mock(
+            return_value=httpx.Response(
+                200,
+                json=_crossref_work_payload(
+                    doi=ret_doi, title="Fabricated Clinical Biomarker Study", year=2023
+                ),
+            )
+        )
+        mock.get(f"https://api.openalex.org/works/doi:{ret_doi}").mock(
+            return_value=httpx.Response(
+                200,
+                json=_openalex_work_payload(
+                    doi=f"https://doi.org/{ret_doi}",
+                    title="Fabricated Clinical Biomarker Study",
+                    year=2023,
+                    is_retracted=True,
+                ),
+            )
+        )
+        mock.get(f"https://doi.org/api/handles/{ret_doi}").mock(
+            return_value=httpx.Response(200, json={"responseCode": 1})
+        )
+        with AcademicHttpClient(cache_dir=ws.cache_dir, sleep_fn=lambda _: None) as client:
+            ret_res = verify_source(ws, doi=ret_doi, save_id="ret-meta", http=client)
+
+    assert ret_res.record.verification.retraction_doi == "10.1000/ret-notice-1"
+    assert ret_res.record.verification.retraction_date == "2025-01-15"
+    assert ret_res.record.verification.retraction_source == "retraction_watch_offline"
+    saved_ret = ws.load_catalog().get_by_id("src-ret-meta")
+    assert saved_ret is not None
+    assert saved_ret.verification.retraction_doi == "10.1000/ret-notice-1"
+    assert saved_ret.verification.retraction_date == "2025-01-15"
+    assert saved_ret.verification.retraction_source == "retraction_watch_offline"
+
+
+def test_v21_022_reconcile_title_conflict_arxiv_fallback_and_cmd_verify_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from research_intel.verify.reconcile import reconcile_source
+
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+
+    # 1. Title-only reconciliation with distinct papers (DOI/year/author conflict) -> CONFLICT
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get("https://api.crossref.org/works").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "items": [
+                            _crossref_work_payload(
+                                doi="10.1000/paper-a",
+                                title="Deep Learning Survey",
+                                year=2018,
+                                family="Smith",
+                                given="Alice",
+                            )["message"]
+                        ]
+                    }
+                },
+            )
+        )
+        mock.get("https://www.ebi.ac.uk/europepmc/webservices/rest/search").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "resultList": {
+                        "result": [
+                            {
+                                "id": "90001",
+                                "source": "MED",
+                                "doi": "10.1000/paper-b",
+                                "title": "Deep Learning Survey",
+                                "pubYear": "2024",
+                                "authorList": {
+                                    "author": [{"lastName": "Jones", "firstName": "Bob"}]
+                                },
+                            }
+                        ]
+                    }
+                },
+            )
+        )
+        mock.get("https://doi.org/api/handles/10.1000/paper-a").mock(
+            return_value=httpx.Response(200, json={"responseCode": 1})
+        )
+        mock.get("https://doi.org/api/handles/10.1000/paper-b").mock(
+            return_value=httpx.Response(200, json={"responseCode": 1})
+        )
+        with AcademicHttpClient(
+            cache_dir=tmp_path / "c1", use_cache=False, sleep_fn=lambda _: None
+        ) as client:
+            recon = reconcile_source(client, title="Deep Learning Survey", include_europe_pmc=True)
+
+    assert recon.status == VerificationStatus.CONFLICT
+    assert any("DOI conflict" in issue for issue in recon.issues)
+    assert any("year conflict" in issue for issue in recon.issues)
+    assert any("author conflict" in issue for issue in recon.issues)
+    assert recon.reconciliation_score is not None and recon.reconciliation_score < 0.5
+
+    # 2. Deterministic arXiv reconciliation verifies arXiv preprint even when Europe PMC 503s
+    ws = _make_workspace(tmp_path, "arxiv-verify-ws")
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get("https://api.crossref.org/works").mock(
+            return_value=httpx.Response(200, json={"message": {"items": []}})
+        )
+        mock.get("https://www.ebi.ac.uk/europepmc/webservices/rest/search").mock(
+            return_value=httpx.Response(503)
+        )
+        mock.get("https://export.arxiv.org/api/query").mock(
+            return_value=httpx.Response(200, text=ARXIV_ATOM_XML)
+        )
+        with AcademicHttpClient(
+            cache_dir=ws.cache_dir, use_cache=False, max_retries=1, sleep_fn=lambda _: None
+        ) as client:
+            arx_res = verify_source(
+                ws,
+                title=(
+                    "PaperQA2: Language Agents Achieve Superhuman Synthesis of "
+                    "Scientific Knowledge"
+                ),
+                arxiv_id="2409.13740v1",
+                save_id="paperqa2",
+                http=client,
+            )
+    assert arx_res.ok is True
+    assert arx_res.record.verification.status == VerificationStatus.PARTIAL
+    assert "arxiv" in arx_res.record.verification.sources_consulted
+    assert arx_res.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY
+
+    # 3. CLI --save-id alias, --recheck, and retractions --url flags
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get("https://api.crossref.org/works/10.1177/001316446002000104").mock(
+            return_value=httpx.Response(200, json=_crossref_work_payload())
+        )
+        mock.get("https://api.openalex.org/works/doi:10.1177/001316446002000104").mock(
+            return_value=httpx.Response(200, json=_openalex_work_payload())
+        )
+        mock.get("https://doi.org/api/handles/10.1177/001316446002000104").mock(
+            return_value=httpx.Response(200, json={"responseCode": 1})
+        )
+        code, env, _ = _run_cli_json(
+            capsys,
+            [
+                "verify",
+                "source",
+                "--workspace",
+                str(ws.root),
+                "--doi",
+                "10.1177/001316446002000104",
+                "--save-id",
+                "cohen-alias",
+                "--json",
+            ],
+        )
+    assert code == int(ExitCode.OK), env
+    assert env["data"]["source_id"] == "src-cohen-alias"
+    assert env["data"]["saved"] is True
+
+    # Test retractions --url custom URL
+    custom_url = "https://example.org/custom-retractions.csv"
+    with respx.mock(assert_all_mocked=True) as mock:
+        mock.get(custom_url).mock(return_value=httpx.Response(200, text=SAMPLE_RETRACTION_CSV))
+        code_r, env_r, _ = _run_cli_json(
+            capsys,
+            ["verify", "retractions", "--workspace", str(ws.root), "--url", custom_url, "--json"],
+        )
+    assert code_r == int(ExitCode.OK), env_r
+    assert env_r["data"]["source_origin"] == custom_url
+
+

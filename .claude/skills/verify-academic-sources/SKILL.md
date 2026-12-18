@@ -41,12 +41,12 @@ Verify every candidate citation deterministically against multi-source registrie
    - `L1_FULLTEXT_SPAN`: Verified + full text ingested (JATS XML or local PDF) with anchor-verified spans.
    - `L2_ABSTRACT_ONLY`: Verified + abstract available (`full_text_read=False`); never cite deep methodological/numeric claims not stated in the abstract.
    - `L3_METADATA_CITED`: Verified real bibliographic source (paywalled article, printed book, legislation, pending YÖK thesis) with explicit user attestation (`span_verified=False`); never present as read full text.
-4. **Verify Full Catalog & Gate `CG2_SOURCES_VERIFIED`:**
+4. **Verify Full Catalog, Gate `CG2_SOURCES_VERIFIED` & Hand Off:**
    ```powershell
    uv run ri verify catalog --strict --json
    uv run ri check gates --gate CG2_SOURCES_VERIFIED --json
    ```
-   Also export formatted bibliography only after `CG2` passes (`ri export bib --json`, `ri export csl --json`).
+   Export formatted bibliography only after `CG2` passes (`ri export bib --json`, `ri export csl --json`), and hand verified sources off to **`extract-paper-evidence`** for full-text ingestion and PaperQA2 RCS extraction.
 
 ## Fail-Closed Guardrails
 

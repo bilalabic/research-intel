@@ -7,10 +7,10 @@ Before querying, build 3–5 complementary query angles so literature discovery 
 | Lens | Core Question | Typical Query Modifiers (EN / TR) | Target CLI |
 | :--- | :--- | :--- | :--- |
 | **1. Domain Specialist** | What are the canonical definitions, mechanisms, and state-of-the-art studies? | Exact construct, benchmark, MeSH/subject heading, review/meta-analysis | `ri discover search`, `ri tr-discover trdizin` |
-| **2. Methodology Skeptic** | How is the construct validly measured, controlled, and statistically tested? | `"validity"`, `"reliability"`, `"confounding"`, `"power analysis"`, `"baseline"` / `"geçerlik"`, `"güvenirlik"`, `"kontrol grubu"`, `"ölçek uyarlama"` | `ri discover search`, `ri discover snowball --direction references` |
-| **3. Counter-Evidence Hunter** | Where did this intervention/model fail, show null effects, or introduce bias? | `"null"`, `"no significant"`, `"replication failure"`, `"bias"`, `"limitations"`, `"adverse"` / `"anlamlı fark bulunmamış"`, `"sınırlılık"`, `"yanlılık"`, `"eleştiri"` | `ri discover search`, `ri discover snowball --direction cited_by` |
-| **4. TR / Local Context** | What Turkish populations, scales, theses, or local regulations exist? | Turkish idioms (not word-for-word translations), `"Türkiye"`, local scale names | `ri tr-discover trdizin`, `dergipark-oai`, `yok-plan`, `harman-oai` |
-| **5. Adjacent / Transfer *(opt.)*** | How does a neighboring discipline solve the same structural bottleneck? | Cross-domain analog terms, transfer/deployment constraints | `ri discover search --providers openalex,crossref` |
+| **2. Methodology Skeptic** | How is the construct validly measured, controlled, and statistically tested? | `"validity"`, `"reliability"`, `"confounding"`, `"power analysis"`, `"baseline"` / `"geçerlik"`, `"güvenirlik"`, `"kontrol grubu"`, `"ölçek uyarlama"` | `ri discover search`, `ri discover snowball <source_id> --direction references` |
+| **3. Counter-Evidence Hunter** | Where did this intervention/model fail, show null effects, or introduce bias? | `"null"`, `"no significant"`, `"replication failure"`, `"bias"`, `"limitations"`, `"adverse"` / `"anlamlı fark bulunmamış"`, `"sınırlılık"`, `"yanlılık"`, `"eleştiri"` | `ri discover search`, `ri discover snowball <source_id> --direction cited_by` |
+| **4. TR / Local Context** | What Turkish populations, scales, theses, or local regulations exist? | Turkish idioms (not word-for-word translations), `"Türkiye"`, local scale names | `ri tr-discover trdizin`, `ri tr-discover dergipark-oai`, `ri tr-discover yok-plan`, `ri tr-discover harman-oai` |
+| **5. Adjacent / Transfer *(opt.)*** | How does a neighboring discipline solve the same structural bottleneck? | Cross-domain analog terms, transfer/deployment constraints | `ri discover search "<query>" --providers openalex,crossref` |
 
 ## 2. Bilingual TR↔EN Synonym & Term-Mapping Table
 
@@ -30,7 +30,7 @@ Turkish academic literature frequently uses standardized idioms rather than lite
 After Round 1 discovery + `ri verify catalog --json`, inspect the verified titles/abstracts and execute a focused Round 2 search whenever ANY gap below is detected:
 
 1. **Counter-Evidence Gap:** Fewer than 2 studies report null, mixed, or unfavorable findings -> run Lens 3 queries and forward-snowball critiques of the top anchor paper.
-2. **Temporal Gap:** No peer-reviewed works from the last 2–3 years -> run `ri discover snowball <anchor_id> --direction cited_by --save --json` and date-bounded `dergipark-oai --from-date`.
+2. **Temporal Gap:** No peer-reviewed works from the last 2–3 years -> run `ri discover snowball <anchor_id> --direction cited_by --save --json` and date-bounded `ri tr-discover dergipark-oai --base-url <url> --from-date <YYYY-MM-DD> --save --json`.
 3. **Methodological Anchor Gap:** Core statistical test, instrument, or dataset lacks a primary validation citation -> run `ri discover snowball <anchor_id> --direction references --save --json`.
 4. **Regional / Bilingual Gap (`locale: "tr"`):** International works are covered but Turkish adaptation/baseline studies are absent -> run `ri tr-discover trdizin`, `yok-plan`, and `harman-oai`.
 5. **Preprint VoR Gap:** Verified catalog flags `VOR_AVAILABLE` on an arXiv preprint -> reconcile and cite the peer-reviewed Version of Record before extraction.

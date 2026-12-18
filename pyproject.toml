@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "research-intel"
-version = "2.0.0"
+version = "2.1.0"
 description = "Deterministic Research Intelligence Kit — evidence-grounded academic research OS"
 readme = "README.md"
 license = "MIT"
@@ -43,6 +43,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/research_intel"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"packs" = "research_intel/_bundled/packs"
+".agents/skills" = "research_intel/_bundled/.agents/skills"
+"specs/roles" = "research_intel/_bundled/specs/roles"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

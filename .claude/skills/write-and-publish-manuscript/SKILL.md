@@ -17,8 +17,9 @@ Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF
 
 - Importing an existing manuscript or proposal draft (`.docx`, `.pdf`, `.md`) for structured, voice-preserving revision (`ri ingest draft`).
 - Running the 2-tier writing quality pass: fast mechanical regex floor (`ri check writing`) PLUS deep Host-Agent **Semantic Manuscript Critique**.
-- Exporting verified bibliographies (`ri export bib`, `ri export csl`) and editable OOXML tables/documents (`ri export docx`).
+- Exporting verified bibliographies (`ri export bib`, `ri export csl`, `ri export citations`) and editable OOXML tables/documents (`ri export docx`).
 - Rendering PDF (`ri export pdf`) via single-pass Word COM or LibreOffice fallback and auditing layout integrity (`ri check report`).
+- Acts as the shared drafting/export engine delegated by domain pack skills (`journal-article-prepare-manuscript`, `thesis-prepare-dissertation`, `tubitak-2209a-prepare-proposal`, `tubitak-2209a-prepare-final-report`, `grant-proposal-prepare-application`, `literature-review-run-prisma`) for prose polish and DOCX/PDF production.
 
 ## Step-by-Step Procedure
 
@@ -54,12 +55,12 @@ Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF
      3. **Method-to-Result Gap:** Reporting metrics, subgroups, or statistical tests in Results that were never defined in Methods — or promising research questions/objectives in Introduction/Methods that disappear in Results/Discussion.
      4. **Missing or Buried Limitations:** Omitting sample bias, power/sample-size constraints, confounding threats, `L2`/`L3` source limits, or negative/null outcomes instead of presenting them plainly.
      5. **Journal / Jury Tone Calibration:** Matching register, precision, and tense discipline to the exact decision-maker (e.g., TÜBİTAK 2209-A panelist clarity vs. peer-reviewed IMRaD journal conciseness) without promotional fluff or defensive hedging.
-     Log material semantic edits and re-run `ri check writing --strict --json` after every revision.
+     Log material semantic edits and re-run `ri check writing <manuscript.md> --strict --json` after every revision.
 
 5. **Export Verified Bibliography, Editable DOCX & PDF, and Visually Inspect:**
    ```powershell
    uv run ri export bib --out sources/library.bib --json
-   uv run ri export csl --out sources/catalog.csl.json --json
+   uv run ri export csl --out outputs/references.csl.json --json
    uv run ri export docx <manuscript.md> outputs/final/<manuscript>.docx --json
    uv run ri export pdf outputs/final/<manuscript>.docx outputs/final/<manuscript>.pdf --json
    uv run ri check report outputs/final/<manuscript>.docx --json

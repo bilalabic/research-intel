@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from research_intel.core.io_utils import read_jsonl, sha256_bytes, sha256_file
+from research_intel.core.io_utils import atomic_replace, read_jsonl, sha256_bytes, sha256_file
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.knowledge.search_mem import SearchHit, SearchKind, tokenize_tr
@@ -39,6 +39,13 @@ _VALID_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
 # Column weights for docs_fts:
 # (kind, record_id, source_id, title, title_folded, body, body_folded)
 _BM25_WEIGHTS = (0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 1.0)
+SQLITE_BUSY_TIMEOUT_MS = 5000
+
+
+def _connect_sqlite(db_path: Path | str) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
+    return conn
 
 
 class IndexBuildStats(BaseModel):
@@ -478,7 +485,7 @@ def rebuild_index(ws: Workspace) -> IndexBuildStats:
     tmp_path = Path(tmp_name)
 
     try:
-        with contextlib.closing(sqlite3.connect(str(tmp_path))) as conn:
+        with contextlib.closing(_connect_sqlite(tmp_path)) as conn:
             conn.execute("PRAGMA journal_mode = DELETE;")
             conn.execute("PRAGMA synchronous = OFF;")
             _init_schema(conn)
@@ -524,7 +531,10 @@ def rebuild_index(ws: Workspace) -> IndexBuildStats:
             conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('optimize');")
             conn.commit()
 
-        os.replace(tmp_path, target)
+        # Remove stale WAL/SHM sidecars of the target DB before atomic swap
+        for sidecar_suffix in ("-wal", "-shm"):
+            Path(f"{target}{sidecar_suffix}").unlink(missing_ok=True)
+        atomic_replace(tmp_path, target)
     except BaseException:
         _cleanup_sqlite_sidecars(tmp_path)
         raise
@@ -706,7 +716,7 @@ def query_fts(
     sql += " ORDER BY rank ASC, d.record_id ASC LIMIT ?"
     params.append(int(limit))
 
-    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+    with contextlib.closing(_connect_sqlite(db_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
 
     hits: list[SearchHit] = []
@@ -786,7 +796,7 @@ def index_status(ws: Workspace) -> IndexStatus:
     stale_reasons: list[str] = []
 
     try:
-        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        with contextlib.closing(_connect_sqlite(db_path)) as conn:
             rows = conn.execute("SELECT key, value FROM index_meta").fetchall()
             meta = {str(k): str(v) for k, v in rows}
     except sqlite3.DatabaseError as exc:

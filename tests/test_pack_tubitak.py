@@ -593,3 +593,80 @@ def test_tybs_institution_alias_and_t07_empty_section_and_final_stage(
     )
     assert code == int(ExitCode.OK), fin_res
     assert fin_res["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. V21-038: Toplam Summary Skip, Float Budget Tolerance, Strict T07 & Regex Guard
+# ---------------------------------------------------------------------------
+
+
+def test_v21_038_tubitak_toplam_float_budget_strict_t07_regex_and_ooxml_guard(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    from research_intel.packs.tubitak_2209a import validate_workspace_t07
+
+    catalog = _cohen_catalog()
+
+    # 1. Summary 'Toplam' row is NOT double-counted in work plan contribution sum
+    wp_with_toplam = (
+        "| 1-4 | İP1: Tasarım ve veri hazırlığı | Yürütücü | 60 kayıt — %40 |\n"
+        "| 5-10 | İP2: Analiz ve doğrulama | Yürütücü, Ortak | F1 ≥ %90 — %60 |\n"
+        "| **Toplam** | Genel Toplam | — | **%100** |"
+    )
+    res_toplam = validate_tybs_application(
+        md_text=_make_valid_tybs_md(work_plan_rows=wp_with_toplam),
+        catalog=catalog,
+        budget={"total_tl": 300.3, "items": {"Sarf Malzemesi": 100.1, "Hizmet Alımı": 200.2}},
+        tybs_mode=True,
+    )
+    assert res_toplam["ok"] is True, res_toplam["errors"]
+
+    # 2. Negative budget item rejected cleanly
+    res_neg = validate_tybs_application(
+        md_text=_make_valid_tybs_md(),
+        catalog=catalog,
+        budget={"total_tl": 500.0, "items": {"Sarf Malzemesi": 600.0, "İndirim": -100.0}},
+        tybs_mode=True,
+    )
+    assert res_neg["ok"] is False
+    assert any("negatif" in e.lower() for e in res_neg["errors"])
+
+    # 3. Invalid or oversized config regex in internal_id_patterns fails cleanly (no re.error crash)
+    res_regex = validate_tybs_application(
+        md_text=_make_valid_tybs_md(),
+        catalog=catalog,
+        internal_id_patterns=["[unclosed_regex(", "a" * 300],
+        tybs_mode=True,
+    )
+    assert res_regex["ok"] is False
+    assert any("Geçersiz yapılandırma regex" in e for e in res_regex["errors"])
+    assert any("çok uzun" in e for e in res_regex["errors"])
+
+    # 4. validate_workspace_t07(ws, strict=True) fails when final DOCX is missing (dead branch fix)
+    ws_empty = Workspace.init_workspace(
+        tmp_path / "t07-strict-ws",
+        pack_id=TUBITAK_2209A_PACK_ID,
+        locale="tr",
+        title="Strict T07 Testi",
+    )
+    res_nonstrict = validate_workspace_t07(ws_empty, stage=None, strict=False)
+    assert res_nonstrict["ok"] is True
+    assert res_nonstrict["warnings"]
+
+    res_strict = validate_workspace_t07(ws_empty, stage=None, strict=True)
+    assert res_strict["ok"] is False
+    assert any("bulunamadı" in e for e in res_strict["errors"])
+
+    # 5. validate_t07_report rejects XXE DTD-injected OOXML DOCX before Document() (V21-017)
+    xxe_docx = tmp_path / "xxe_report.docx"
+    with zipfile.ZipFile(xxe_docx, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            "<w:document/>",
+        )
+    with pytest.raises(ValueError, match="DTD|ENTITY"):
+        validate_t07_report(xxe_docx, check_template_sha256=False)
+

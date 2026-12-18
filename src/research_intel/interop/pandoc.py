@@ -24,7 +24,11 @@ from typing import Any, Literal
 
 from research_intel.core.io_utils import read_text_utf8, sha256_file, write_json, write_text_utf8
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.security import (
+    is_windows_reserved_name,
+    redact_secrets,
+    resolve_safe_path,
+)
 from research_intel.core.text import extract_citations
 from research_intel.core.workspace import Workspace
 from research_intel.export.bib_csl import (
@@ -41,6 +45,7 @@ OutputFormat = Literal["docx", "pdf", "html"]
 
 SUPPORTED_CSL_STYLES: tuple[str, ...] = ("apa", "ieee", "vancouver", "tubitak")
 SUPPORTED_OUTPUT_FORMATS: tuple[str, ...] = ("docx", "pdf", "html")
+_CSL_STYLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+[^`]*?`+)")
@@ -318,19 +323,22 @@ def _build_pandoc_command(
     csl_style: str,
     csl_file: Path | None,
 ) -> list[str]:
-    cmd: list[str] = [
-        "pandoc",
-        str(normalized_md),
-        "--from",
-        "markdown+citations",
-        "--citeproc",
-        "--bibliography",
-        str(bibliography),
-        "--metadata",
-        f"lang={locale}",
-        "--metadata",
-        f"csl-style={csl_style}",
-    ]
+    cmd: list[str] = ["pandoc"]
+    if output_format in {"docx", "html"}:
+        cmd.append("--sandbox")
+    cmd.extend(
+        [
+            "--from",
+            "markdown+citations",
+            "--citeproc",
+            "--bibliography",
+            str(bibliography),
+            "--metadata",
+            f"lang={locale}",
+            "--metadata",
+            f"csl-style={csl_style}",
+        ]
+    )
     if csl_file is not None:
         cmd.extend(["--csl", str(csl_file)])
 
@@ -339,9 +347,22 @@ def _build_pandoc_command(
     elif output_format == "html":
         cmd.extend(["--to", "html5", "--standalone", "-o", str(output_path)])
     else:
-        # PDF output is inferred from the .pdf output filename
-        cmd.extend(["-o", str(output_path)])
+        # PDF output uses -no-shell-escape to block TeX \write18 command execution
+        cmd.extend(["--pdf-engine-opt=-no-shell-escape", "-o", str(output_path)])
+
+    cmd.extend(["--", str(normalized_md)])
     return cmd
+
+
+def _resolve_pandoc_path(ws: Workspace, raw_path: Path | str) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute():
+        resolved = p.resolve()
+        if resolved.is_relative_to(ws.root):
+            return ws.safe_path(resolved)
+        # Validate parent + filename safely against ADS, reserved names, null bytes, UNC
+        return resolve_safe_path(resolved.parent, resolved.name)
+    return ws.safe_path(p)
 
 
 def export_pandoc_bundle(
@@ -354,25 +375,36 @@ def export_pandoc_bundle(
     csl_file: Path | str | None = None,
 ) -> PandocBundle:
     """Create a reproducible Pandoc ``--citeproc`` bundle + canonical CSL-JSON bibliography."""
-    src_md = Path(markdown_path).resolve()
+    src_md = _resolve_pandoc_path(ws, markdown_path)
     if not src_md.is_file():
         raise FileNotFoundError(f"Input Markdown file not found: {src_md}")
 
     resolved_csl_file: Path | None = None
+    effective_csl_style = csl_style
     if csl_file is not None:
-        csl_candidate = Path(csl_file).resolve()
+        if not _CSL_STYLE_NAME_RE.fullmatch(csl_style):
+            raise ValueError(
+                f"Invalid csl_style {csl_style!r}; expected pattern ^[A-Za-z0-9._-]{{1,64}}$."
+            )
+        csl_candidate = _resolve_pandoc_path(ws, csl_file)
         if not csl_candidate.is_file():
             raise FileNotFoundError(f"CSL style file not found: {csl_candidate}")
         resolved_csl_file = csl_candidate
     elif csl_style not in SUPPORTED_CSL_STYLES:
         maybe_path = Path(csl_style)
         if maybe_path.is_file() and maybe_path.suffix.lower() == ".csl":
-            resolved_csl_file = maybe_path.resolve()
+            resolved_csl_file = _resolve_pandoc_path(ws, maybe_path)
+            stem_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved_csl_file.stem)[:64] or "custom"
+            effective_csl_style = stem_clean
         else:
             raise ValueError(
                 f"Unsupported csl_style {csl_style!r}; expected one of "
                 f"{SUPPORTED_CSL_STYLES} or an existing .csl file path."
             )
+    elif not _CSL_STYLE_NAME_RE.fullmatch(effective_csl_style):
+        raise ValueError(
+            f"Invalid csl_style {csl_style!r}; expected pattern ^[A-Za-z0-9._-]{{1,64}}$."
+        )
 
     if output_format not in SUPPORTED_OUTPUT_FORMATS:
         raise ValueError(
@@ -380,7 +412,7 @@ def export_pandoc_bundle(
             f"{SUPPORTED_OUTPUT_FORMATS}."
         )
 
-    target_dir = Path(out_dir).resolve()
+    target_dir = _resolve_pandoc_path(ws, out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = ws.load_config()
@@ -402,6 +434,9 @@ def export_pandoc_bundle(
     ) = normalize_pandoc_citations(raw_md, catalog)
 
     safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", src_md.stem).strip(" .") or "document"
+    if is_windows_reserved_name(safe_stem):
+        safe_stem = f"doc_{safe_stem}"
+    safe_stem = safe_stem[:100].rstrip(" .") or "document"
     normalized_md_path = resolve_safe_path(target_dir, f"{safe_stem}.pandoc.md")
     write_text_utf8(normalized_md_path, normalized_md_text)
 
@@ -412,7 +447,7 @@ def export_pandoc_bundle(
         output_path=output_path,
         output_format=output_format,
         locale=cfg.locale,
-        csl_style=csl_style,
+        csl_style=effective_csl_style,
         csl_file=resolved_csl_file,
     )
     command_str = shlex.join(command)

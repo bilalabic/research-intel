@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,8 @@ from typing import Any
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from research_intel.core.io_utils import atomic_replace
+from research_intel.core.security import PathEscapeError, is_windows_reserved_name
 from research_intel.core.workspace import Workspace
 from research_intel.export.bib_csl import extract_year, sort_key
 from research_intel.knowledge.store import load_claims, load_evidence
@@ -22,6 +26,39 @@ _HEADER_FONT = Font(bold=True, color="FFFFFF", name="Arial", size=10)
 _BODY_FONT = Font(name="Arial", size=9)
 _WARN_FILL = PatternFill("solid", fgColor="FFF2CC")
 _BLOCKED_FILL = PatternFill("solid", fgColor="F8CBAD")
+
+_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_TRIGGER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
+
+
+def _safe_excel_cell(value: Any) -> Any:
+    """Neutralize Excel/CSV OOXML formula injection (CWE-1236) on untrusted strings."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in _FORMULA_PREFIXES or value.lstrip(" \t\r\n").startswith(_FORMULA_TRIGGER_CHARS):
+        return "'" + value
+    return value
+
+
+def _validate_target_filename(target: Path) -> None:
+    raw_str = str(target)
+    if "\x00" in raw_str:
+        raise PathEscapeError("Output path contains null byte")
+    name = target.name
+    if ":" in name:
+        raise PathEscapeError("Output filename contains forbidden NTFS stream character ':'")
+    if name != name.rstrip(". \t\r\n"):
+        raise PathEscapeError("Output filename ends with forbidden trailing dot or whitespace")
+    if is_windows_reserved_name(name):
+        raise PathEscapeError("Output filename uses forbidden Windows reserved device name")
+
+
+def _write_safe_row(ws: Any, row_idx: int, values: list[Any]) -> None:
+    for col_idx, raw_val in enumerate(values, start=1):
+        safe_val = _safe_excel_cell(raw_val)
+        cell = ws.cell(row=row_idx, column=col_idx, value=safe_val)
+        if isinstance(safe_val, str):
+            cell.data_type = "s"
 
 _MATRIX_COLUMNS: list[tuple[str, int]] = [
     ("Source ID", 18),
@@ -105,6 +142,7 @@ def export_matrix_xlsx(
 ) -> dict[str, Any]:
     """Generate a one-way derived Excel literature matrix workbook (non-canonical view)."""
     target = Path(out_path)
+    _validate_target_filename(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     claims_list = list(claims or [])
 
@@ -170,7 +208,7 @@ def export_matrix_xlsx(
             limitations,
             linked_claims,
         ]
-        ws_matrix.append(row_values)
+        _write_safe_row(ws_matrix, row_idx, row_values)
 
         row_fill = None
         if rec.evidence_tier in {EvidenceTier.RETRACTED_BLOCKED, EvidenceTier.UNVERIFIED_BLOCKED}:
@@ -192,7 +230,9 @@ def export_matrix_xlsx(
         span_str = (
             f"{unit.anchor.char_start}:{unit.anchor.char_end}" if unit.anchor.charspan else ""
         )
-        ws_ev.append(
+        _write_safe_row(
+            ws_ev,
+            row_idx,
             [
                 unit.evidence_id,
                 unit.source_id,
@@ -206,7 +246,7 @@ def export_matrix_xlsx(
                 bool(unit.anchor_verified),
                 unit.data_origin,
                 unit.created_at,
-            ]
+            ],
         )
         for col_idx in range(1, len(_EVIDENCE_COLUMNS) + 1):
             cell = ws_ev.cell(row=row_idx, column=col_idx)
@@ -233,14 +273,31 @@ def export_matrix_xlsx(
         ("Claims Linked", len(claims_list)),
     ]
     for r_i, (k, v) in enumerate(meta_rows, start=1):
-        c1 = ws_meta.cell(row=r_i, column=1, value=k)
-        c2 = ws_meta.cell(row=r_i, column=2, value=v)
+        safe_k = _safe_excel_cell(k)
+        safe_v = _safe_excel_cell(v)
+        c1 = ws_meta.cell(row=r_i, column=1, value=safe_k)
+        c2 = ws_meta.cell(row=r_i, column=2, value=safe_v)
+        if isinstance(safe_k, str):
+            c1.data_type = "s"
+        if isinstance(safe_v, str):
+            c2.data_type = "s"
         c1.font = Font(bold=True, name="Arial", size=10)
         c2.font = _BODY_FONT
     ws_meta.column_dimensions["A"].width = 24
     ws_meta.column_dimensions["B"].width = 92
 
-    wb.save(str(target))
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".xlsx", dir=str(target.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        wb.save(str(tmp_path))
+        atomic_replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    finally:
+        wb.close()
+
     return {
         "output_path": str(target.resolve()),
         "sources_count": len(sorted_sources),

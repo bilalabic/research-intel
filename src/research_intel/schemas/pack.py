@@ -93,7 +93,10 @@ class PackValidatorSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: KebabId
-    entry_point: str = Field(..., pattern=r"^[a-zA-Z0-9_.]+:[a-zA-Z0-9_]+$")
+    entry_point: str = Field(
+        ...,
+        pattern=r"^research_intel\.packs\.[a-zA-Z0-9_.]+:[a-zA-Z][a-zA-Z0-9_]*$",
+    )
     gate: CapabilityGateId
     fail_closed: bool
 

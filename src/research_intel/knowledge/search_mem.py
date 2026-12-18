@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -242,14 +243,24 @@ class InMemorySearchIndex:
         self,
         query: str,
         *,
-        kinds: set[SearchKind] | None = None,
+        kinds: Sequence[str] | set[SearchKind] | None = None,
         limit: int = 20,
         prefix_fallback: bool = True,
+        evidence_tier: str | None = None,
     ) -> list[SearchHit]:
         """Score and rank matching documents using Turkish-folded BM25."""
         query_terms = list(dict.fromkeys(tokenize_tr(query)))
         if not query_terms or not self._docs or limit <= 0:
             return []
+
+        kinds_filter = set(kinds) if kinds is not None else None
+        tier_filter = (
+            getattr(evidence_tier, "value", evidence_tier)
+            if evidence_tier is not None
+            else None
+        )
+        if isinstance(tier_filter, str):
+            tier_filter = tier_filter.strip() or None
 
         scores: dict[int, float] = defaultdict(float)
         matched_map: dict[int, set[str]] = defaultdict(set)
@@ -263,7 +274,9 @@ class InMemorySearchIndex:
                 idf = self._idf[qterm]
                 for doc_idx, tf in exact_postings:
                     doc = self._docs[doc_idx]
-                    if kinds is not None and doc.kind not in kinds:
+                    if kinds_filter is not None and doc.kind not in kinds_filter:
+                        continue
+                    if tier_filter is not None and doc.evidence_tier != tier_filter:
                         continue
                     denom = tf + k1 * (1.0 - b + b * (doc.length / avgdl))
                     scores[doc_idx] += idf * (tf * (k1 + 1.0) / denom)
@@ -277,7 +290,9 @@ class InMemorySearchIndex:
                     idf = self._idf[vocab_term] * 0.65
                     for doc_idx, tf in plist:
                         doc = self._docs[doc_idx]
-                        if kinds is not None and doc.kind not in kinds:
+                        if kinds_filter is not None and doc.kind not in kinds_filter:
+                            continue
+                        if tier_filter is not None and doc.evidence_tier != tier_filter:
                             continue
                         denom = tf + k1 * (1.0 - b + b * (doc.length / avgdl))
                         scores[doc_idx] += idf * (tf * (k1 + 1.0) / denom)
@@ -310,15 +325,22 @@ def search_workspace(
     ws: Workspace,
     query: str,
     *,
-    kinds: set[SearchKind] | None = None,
+    kinds: Sequence[str] | set[SearchKind] | None = None,
     limit: int = 20,
+    evidence_tier: str | None = None,
 ) -> list[SearchHit]:
     """Run a unified Turkish-folded BM25 search across a workspace."""
     index = InMemorySearchIndex.from_workspace(ws)
-    return index.search(query, kinds=kinds, limit=limit)
+    return index.search(query, kinds=kinds, limit=limit, evidence_tier=evidence_tier)
 
 
-def query_evidence(ws: Workspace, query: str, *, limit: int = 20) -> list[SearchHit]:
+def query_evidence(
+    ws: Workspace,
+    query: str,
+    *,
+    limit: int = 20,
+    evidence_tier: str | None = None,
+) -> list[SearchHit]:
     """Run a Turkish-folded BM25 search restricted to ``knowledge/evidence.jsonl``."""
     index = InMemorySearchIndex(evidence=load_evidence(ws))
-    return index.search(query, kinds={"evidence"}, limit=limit)
+    return index.search(query, kinds={"evidence"}, limit=limit, evidence_tier=evidence_tier)

@@ -787,16 +787,23 @@ def test_provenance_jsonld_and_all_four_ai_disclosure_formats(tmp_path: Path) ->
 def test_zero_circular_imports_from_any_entry_package() -> None:
     import subprocess
     import sys
+    from concurrent.futures import ThreadPoolExecutor
 
-    for module in (
+    modules = (
         "research_intel.schemas",
         "research_intel.core",
         "research_intel.cli.app",
-    ):
+    )
+
+    def _check_import(module: str) -> tuple[str, subprocess.CompletedProcess[str]]:
         proc = subprocess.run(
-            [sys.executable, "-c", f"import {module}"],
+            [sys.executable, "-B", "-c", f"import {module}"],
             capture_output=True,
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"Importing {module} failed: {proc.stderr}"
+        return module, proc
+
+    with ThreadPoolExecutor(max_workers=len(modules)) as pool:
+        for module, proc in pool.map(_check_import, modules):
+            assert proc.returncode == 0, f"Importing {module} failed: {proc.stderr}"

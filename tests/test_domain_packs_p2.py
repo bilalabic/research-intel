@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from research_intel.schemas import (
     SourceRecord,
     SourceVerification,
     VerificationStatus,
+    WorkspaceConfig,
 )
 
 ALL_FIVE_PACKS: tuple[str, ...] = (
@@ -907,3 +909,44 @@ def test_pack_switching_via_cli_zero_core_edits(
         assert state.pack_stage is not None
         assert state.pack_stage.pack_id == pack_id
         assert state.pack_stage.current_stage == first_stage
+
+
+def test_prisma_reference_json_example_validates_against_workspace_config(
+    tmp_path: Path,
+) -> None:
+    """DRIFT-SCHEMA-001: prisma-2020.md JSON example must wrap pack_config for WorkspaceConfig."""
+    ref_path = (
+        pack_root("literature-review")
+        / "skills"
+        / "literature-review-run-prisma"
+        / "references"
+        / "prisma-2020.md"
+    )
+    text = ref_path.read_text(encoding="utf-8")
+    match = re.search(r"```json\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    assert match is not None
+    patch = json.loads(match.group(1))
+    assert "pack_config" in patch and "prisma" in patch["pack_config"]
+
+    ws = Workspace.init_workspace(
+        tmp_path / "prisma-schema-check",
+        pack_id="literature-review",
+        locale="en",
+        title="PRISMA Config Validation",
+    )
+    merged = ws.load_config().model_dump(mode="json")
+    merged["pack_config"] = patch["pack_config"]
+    validated = WorkspaceConfig.model_validate(merged)
+    assert validated.pack_config["prisma"]["studies_included"] == 18
+
+
+def test_all_five_packs_zero_dead_v01_scripts_or_audit_gates_drifts() -> None:
+    """V21-009 & V21-028: Zero legacy tools/*.py or broken 'ri audit gates' across all 5 packs."""
+    legacy_re = re.compile(r"\btools/[A-Za-z0-9_-]+\.py\b")
+    for pid in ALL_FIVE_PACKS:
+        p_root = pack_root(pid)
+        for md_path in sorted(p_root.rglob("*.md")):
+            text = md_path.read_text(encoding="utf-8")
+            assert legacy_re.search(text) is None, f"Dead v0.1 script ref in {md_path}"
+            assert "ri audit gates" not in text, f"Broken 'ri audit gates' in {md_path}"
+            assert "--gates " not in text, f"Broken '--gates' flag in {md_path}"

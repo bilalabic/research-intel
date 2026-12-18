@@ -21,6 +21,10 @@ from research_intel.schemas.catalog import CslAuthor, CslType, RetractionStatus,
 CROSSREF_API_BASE = "https://api.crossref.org"
 
 _TAG_RE = re.compile(r"<[^>]+>")
+_JATS_ABSTRACT_TITLE_RE = re.compile(
+    r"<\s*(?:[A-Za-z0-9_-]+:)?title\b[^>]*>\s*(?:abstract|summary|özet)\s*:?\s*</\s*(?:[A-Za-z0-9_-]+:)?title\s*>",
+    re.IGNORECASE,
+)
 
 _CROSSREF_TYPE_MAP: dict[str, CslType] = {
     "journal-article": "article-journal",
@@ -59,7 +63,8 @@ def _polite_headers(mailto: str | None) -> dict[str, str]:
 def _strip_jats_tags(raw: str | None) -> str | None:
     if not raw:
         return None
-    cleaned = _TAG_RE.sub(" ", raw)
+    without_heading = _JATS_ABSTRACT_TITLE_RE.sub(" ", raw)
+    cleaned = _TAG_RE.sub(" ", without_heading)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned or None
 

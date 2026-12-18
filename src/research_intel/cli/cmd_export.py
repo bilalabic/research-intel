@@ -1,62 +1,54 @@
-"""CLI commands for academic & provenance exports: ``ri export ...``."""
+"""CLI commands for academic & provenance exports: ``ri export ...``.
+
+Exposes the Wave B zero-collision extension slot:
+- ``EXPORT_EXTENSION_MODULES``: plugged into ``ri export <subcommand>``
+"""
 
 from __future__ import annotations
 
 import argparse
+import importlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
+from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
 from research_intel.core.io_utils import sha256_file, write_json, write_text_utf8
 from research_intel.core.provenance import (
     export_ai_disclosure,
     export_prov_jsonld,
     record_event,
 )
-from research_intel.core.workspace import Workspace
-from research_intel.export.bib_csl import (
-    export_bibtex,
-    export_csl_json,
-    format_citations,
-)
-from research_intel.export.md_to_docx import build_docx
-from research_intel.export.pdf_render import render_docx_to_pdf
-from research_intel.export.xlsx_matrix import export_workspace_matrix_xlsx
 from research_intel.schemas.common import CliMessage, ExitCode
 
-
-def _open_ws_or_error(
-    args: argparse.Namespace, command: str
-) -> tuple[Workspace | None, int | None]:
-    as_json = bool(getattr(args, "json", False))
-    try:
-        return Workspace.open(getattr(args, "workspace", None)), None
-    except FileNotFoundError as exc:
-        code = emit_result(
-            command,
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[
-                CliMessage(
-                    code="WORKSPACE_NOT_FOUND",
-                    message=str(exc),
-                    remediation="Run 'ri init' or pass '--workspace <dir>'.",
-                )
-            ],
-        )
-        return None, code
+# Wave B zero-collision pluggable extension hook (RT-03).
+EXPORT_EXTENSION_MODULES: tuple[str, ...] = (
+    "research_intel.cli.ext_export_prisma",
+)
 
 
-def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | None]:
-    if explicit is not None:
+def _load_extension_subcommands(
+    module_names: Sequence[str],
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+    global_parent: argparse.ArgumentParser,
+) -> None:
+    """Load optional Wave B export extension modules via ``register_subcommands(...)``."""
+    for module_name in module_names:
         try:
-            return Workspace.open(explicit), None
-        except FileNotFoundError as exc:
-            return None, str(exc)
-    root = Workspace.find_root()
-    return (Workspace(root), None) if root is not None else (None, None)
+            mod = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == module_name:
+                continue
+            raise
+        register_fn = getattr(mod, "register_subcommands", None)
+        if not callable(register_fn):
+            raise RuntimeError(
+                f"CLI export extension module {module_name!r} must expose callable "
+                "register_subcommands(subparsers, global_parent)"
+            )
+        register_fn(subparsers, global_parent)
 
 
 def _missing_subcommand(args: argparse.Namespace) -> int:
@@ -78,27 +70,55 @@ def _missing_subcommand(args: argparse.Namespace) -> int:
 
 
 def handle_export_bib(args: argparse.Namespace) -> int:
+    from research_intel.export.bib_csl import export_bibtex, is_source_blocked
+
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export bib")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export bib")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     catalog = ws.load_catalog()
     include_blocked = bool(args.include_blocked)
+    blocked_count = sum(1 for rec in catalog.sources if is_source_blocked(rec))
     content = export_bibtex(catalog, include_blocked=include_blocked)
 
     out_path = Path(args.out).resolve() if args.out else ws.library_bib_path
-    write_text_utf8(out_path, content)
+    try:
+        write_text_utf8(out_path, content)
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export bib",
+            exc,
+            path=out_path,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+        )
     digest = sha256_file(out_path)
     entry_count = content.count("\n@") + (1 if content.lstrip().startswith("@") else 0)
+
+    warnings: list[CliMessage] = []
+    if include_blocked and blocked_count > 0:
+        warnings.append(
+            CliMessage(
+                code="BLOCKED_SOURCES_INCLUDED",
+                message=(
+                    f"Exported BibTeX includes {blocked_count} blocked "
+                    "(retracted/unverified) source(s) via --include-blocked."
+                ),
+                remediation="Do not cite blocked sources in submission deliverables.",
+            )
+        )
 
     prov = record_event(
         ws,
         activity_type="export_artifact",
         tool_name="ri export bib",
         output_sha256=digest,
-        summary_note=f"Exported {entry_count} BibTeX entries to {out_path.name}.",
+        summary_note=(
+            f"Exported {entry_count} BibTeX entries to {out_path.name}"
+            f"{' (include_blocked=True)' if include_blocked else ''}."
+        ),
     )
     return emit_result(
         "ri export bib",
@@ -108,38 +128,69 @@ def handle_export_bib(args: argparse.Namespace) -> int:
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
         provenance_event_id=prov.prov_id,
+        warnings=warnings,
         data={
             "output_path": str(out_path),
             "entries_count": entry_count,
+            "include_blocked": include_blocked,
             "sha256": digest,
         },
     )
 
 
 def handle_export_csl(args: argparse.Namespace) -> int:
+    from research_intel.export.bib_csl import export_csl_json, is_source_blocked
+
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export csl")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export csl")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     catalog = ws.load_catalog()
-    items = export_csl_json(catalog, include_blocked=bool(args.include_blocked))
+    include_blocked = bool(args.include_blocked)
+    blocked_count = sum(1 for rec in catalog.sources if is_source_blocked(rec))
+    items = export_csl_json(catalog, include_blocked=include_blocked)
 
     out_path = (
         Path(args.out).resolve()
         if args.out
         else (ws.outputs_dir / "references.csl.json").resolve()
     )
-    write_json(out_path, items)
+    try:
+        write_json(out_path, items)
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export csl",
+            exc,
+            path=out_path,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+        )
     digest = sha256_file(out_path)
+
+    warnings: list[CliMessage] = []
+    if include_blocked and blocked_count > 0:
+        warnings.append(
+            CliMessage(
+                code="BLOCKED_SOURCES_INCLUDED",
+                message=(
+                    f"Exported CSL-JSON includes {blocked_count} blocked "
+                    "(retracted/unverified) source(s) via --include-blocked."
+                ),
+                remediation="Do not cite blocked sources in submission deliverables.",
+            )
+        )
 
     prov = record_event(
         ws,
         activity_type="export_artifact",
         tool_name="ri export csl",
         output_sha256=digest,
-        summary_note=f"Exported {len(items)} CSL-JSON items to {out_path.name}.",
+        summary_note=(
+            f"Exported {len(items)} CSL-JSON items to {out_path.name}"
+            f"{' (include_blocked=True)' if include_blocked else ''}."
+        ),
     )
     return emit_result(
         "ri export csl",
@@ -149,33 +200,73 @@ def handle_export_csl(args: argparse.Namespace) -> int:
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
         provenance_event_id=prov.prov_id,
+        warnings=warnings,
         data={
             "output_path": str(out_path),
             "entries_count": len(items),
+            "include_blocked": include_blocked,
             "sha256": digest,
         },
     )
 
 
 def handle_export_citations(args: argparse.Namespace) -> int:
+    from research_intel.export.bib_csl import format_citations, is_source_blocked
+
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export citations")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export citations")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     catalog = ws.load_catalog()
+    include_blocked = bool(args.include_blocked)
+    blocked_count = sum(1 for rec in catalog.sources if is_source_blocked(rec))
     entries = format_citations(
         catalog,
         style=args.style,
         locale=cfg.locale,
-        include_blocked=bool(args.include_blocked),
+        include_blocked=include_blocked,
     )
     out_written: str | None = None
+    prov_id: str | None = None
     if args.out:
         out_path = Path(args.out).resolve()
-        write_text_utf8(out_path, "\n".join(entries) + ("\n" if entries else ""))
+        try:
+            write_text_utf8(out_path, "\n".join(entries) + ("\n" if entries else ""))
+        except PermissionError as exc:
+            return emit_permission_error(
+                "ri export citations",
+                exc,
+                path=out_path,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+            )
         out_written = str(out_path)
+        prov = record_event(
+            ws,
+            activity_type="export_artifact",
+            tool_name="ri export citations",
+            output_sha256=sha256_file(out_path),
+            summary_note=(
+                f"Exported {len(entries)} formatted {args.style} citations to {out_path.name}"
+                f"{' (include_blocked=True)' if include_blocked else ''}."
+            ),
+        )
+        prov_id = prov.prov_id
+
+    warnings: list[CliMessage] = []
+    if include_blocked and blocked_count > 0:
+        warnings.append(
+            CliMessage(
+                code="BLOCKED_SOURCES_INCLUDED",
+                message=(
+                    f"Formatted citations include {blocked_count} blocked "
+                    "(retracted/unverified) source(s) via --include-blocked."
+                ),
+                remediation="Do not cite blocked sources in submission deliverables.",
+            )
+        )
 
     return emit_result(
         "ri export citations",
@@ -184,23 +275,27 @@ def handle_export_citations(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
+        provenance_event_id=prov_id,
+        warnings=warnings,
         human_text="\n".join(entries) if not as_json else None,
         data={
             "style": args.style,
             "count": len(entries),
             "entries": entries,
+            "include_blocked": include_blocked,
             "output_path": out_written,
         },
     )
 
 
 def handle_export_table(args: argparse.Namespace) -> int:
+    from research_intel.export.xlsx_matrix import export_workspace_matrix_xlsx
+
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export table")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export table")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     if args.format != "xlsx":
         return emit_result(
             "ri export table",
@@ -217,7 +312,27 @@ def handle_export_table(args: argparse.Namespace) -> int:
             ],
         )
 
-    info = export_workspace_matrix_xlsx(ws, out_path=args.out)
+    try:
+        info = export_workspace_matrix_xlsx(ws, out_path=args.out)
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export table",
+            exc,
+            path=args.out,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+        )
+    except ValueError as exc:
+        return emit_result(
+            "ri export table",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+            errors=[CliMessage(code="EXPORT_TABLE_ERROR", message=str(exc))],
+        )
     digest = sha256_file(info["output_path"])
     prov = record_event(
         ws,
@@ -243,16 +358,12 @@ def handle_export_table(args: argparse.Namespace) -> int:
 
 
 def handle_export_docx(args: argparse.Namespace) -> int:
+    from research_intel.export.md_to_docx import build_docx
+
     as_json = bool(getattr(args, "json", False))
-    ws, ws_err = _try_open_workspace(getattr(args, "workspace", None))
-    if ws_err is not None:
-        return emit_result(
-            "ri export docx",
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
-        )
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export docx", allow_missing=True)
+    if err_code is not None:
+        return err_code
 
     try:
         info = build_docx(
@@ -261,6 +372,16 @@ def handle_export_docx(args: argparse.Namespace) -> int:
             workspace=ws,
             citation_style=args.style,
             locale=args.locale,
+            template_path=getattr(args, "template", None),
+        )
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export docx",
+            exc,
+            path=args.out_docx,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id if cfg else None,
+            locale=cfg.locale if cfg else None,
         )
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(
@@ -268,19 +389,23 @@ def handle_export_docx(args: argparse.Namespace) -> int:
             ok=False,
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
+            workspace_id=cfg.workspace_id if cfg else None,
+            locale=cfg.locale if cfg else None,
             errors=[CliMessage(code="EXPORT_DOCX_ERROR", message=str(exc))],
         )
 
-    ws_id: str | None = None
-    locale = None
+    ws_id: str | None = cfg.workspace_id if cfg else None
+    locale = cfg.locale if cfg else None
     prov_id: str | None = None
     digest = sha256_file(info["output_docx"])
     info["sha256"] = digest
 
     if ws is not None:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
+        tpl_suffix = (
+            f", template={Path(info['template_path']).name}"
+            if info.get("template_path")
+            else ""
+        )
         prov = record_event(
             ws,
             activity_type="export_artifact",
@@ -288,7 +413,7 @@ def handle_export_docx(args: argparse.Namespace) -> int:
             output_sha256=digest,
             summary_note=(
                 f"Built DOCX ({info['tables_count']} tables, {info['figures_count']} figures, "
-                f"{info['references_count']} references)."
+                f"{info['references_count']} references{tpl_suffix})."
             ),
         )
         prov_id = prov.prov_id
@@ -307,36 +432,40 @@ def handle_export_docx(args: argparse.Namespace) -> int:
 
 
 def handle_export_pdf(args: argparse.Namespace) -> int:
+    from research_intel.export.pdf_render import render_docx_to_pdf
+
     as_json = bool(getattr(args, "json", False))
-    ws, ws_err = _try_open_workspace(getattr(args, "workspace", None))
-    if ws_err is not None:
-        return emit_result(
-            "ri export pdf",
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
-        )
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export pdf", allow_missing=True)
+    if err_code is not None:
+        return err_code
 
     try:
         result = render_docx_to_pdf(args.docx, args.pdf)
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export pdf",
+            exc,
+            path=args.pdf or args.docx,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id if cfg else None,
+            locale=cfg.locale if cfg else None,
+        )
     except (FileNotFoundError, RuntimeError) as exc:
         return emit_result(
             "ri export pdf",
             ok=False,
             exit_code=ExitCode.USAGE_ERROR,
             as_json=as_json,
+            workspace_id=cfg.workspace_id if cfg else None,
+            locale=cfg.locale if cfg else None,
             errors=[CliMessage(code="EXPORT_PDF_ERROR", message=str(exc))],
         )
 
     digest = sha256_file(result.pdf_path)
-    ws_id: str | None = None
-    locale = None
+    ws_id: str | None = cfg.workspace_id if cfg else None
+    locale = cfg.locale if cfg else None
     prov_id: str | None = None
     if ws is not None:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
         prov = record_event(
             ws,
             activity_type="export_artifact",
@@ -371,11 +500,10 @@ def handle_export_pdf(args: argparse.Namespace) -> int:
 
 def handle_export_ai_disclosure(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export ai-disclosure")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export ai-disclosure")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     try:
         text = export_ai_disclosure(ws, fmt=args.format)
     except ValueError as exc:
@@ -392,7 +520,17 @@ def handle_export_ai_disclosure(args: argparse.Namespace) -> int:
     out_written: str | None = None
     if args.out:
         out_path = Path(args.out).resolve()
-        write_text_utf8(out_path, text)
+        try:
+            write_text_utf8(out_path, text)
+        except PermissionError as exc:
+            return emit_permission_error(
+                "ri export ai-disclosure",
+                exc,
+                path=out_path,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+            )
         out_written = str(out_path)
 
     return emit_result(
@@ -413,17 +551,26 @@ def handle_export_ai_disclosure(args: argparse.Namespace) -> int:
 
 def handle_export_prov_jsonld(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
-    ws, err_code = _open_ws_or_error(args, "ri export prov-jsonld")
-    if ws is None:
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export prov-jsonld")
+    if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    cfg = ws.load_config()
     graph_doc: dict[str, Any] = export_prov_jsonld(ws)
 
     out_written: str | None = None
     if args.out:
         out_path = Path(args.out).resolve()
-        write_json(out_path, graph_doc)
+        try:
+            write_json(out_path, graph_doc)
+        except PermissionError as exc:
+            return emit_permission_error(
+                "ri export prov-jsonld",
+                exc,
+                path=out_path,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+            )
         out_written = str(out_path)
 
     return emit_result(
@@ -473,7 +620,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Export sources/catalog.json to standard CSL-JSON.",
     )
     p_csl.add_argument("--out", default=None, help="Output .csl.json path.")
-    p_csl.add_argument("--include-blocked", action="store_true")
+    p_csl.add_argument(
+        "--include-blocked",
+        action="store_true",
+        help="Include blocked sources in CSL-JSON export (default: skip blocked).",
+    )
     p_csl.set_defaults(handler=handle_export_csl)
 
     p_cites = sub.add_parser(
@@ -481,9 +632,18 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Export formatted citation entries in TÜBİTAK or APA 7 style.",
     )
-    p_cites.add_argument("--style", choices=["tubitak", "apa"], default="tubitak")
+    p_cites.add_argument(
+        "--style",
+        choices=["tubitak", "apa"],
+        default="tubitak",
+        help="Reference formatting style ('tubitak' or 'apa').",
+    )
     p_cites.add_argument("--out", default=None, help="Optional output text file.")
-    p_cites.add_argument("--include-blocked", action="store_true")
+    p_cites.add_argument(
+        "--include-blocked",
+        action="store_true",
+        help="Include blocked sources in formatted citations (default: skip blocked).",
+    )
     p_cites.set_defaults(handler=handle_export_citations)
 
     p_tbl = sub.add_parser(
@@ -491,19 +651,39 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Export one-way derived literature matrix spreadsheet (--format xlsx).",
     )
-    p_tbl.add_argument("--format", choices=["xlsx"], default="xlsx")
+    p_tbl.add_argument(
+        "--format",
+        choices=["xlsx"],
+        default="xlsx",
+        help="Spreadsheet export format ('xlsx').",
+    )
     p_tbl.add_argument("--out", default=None, help="Output .xlsx path.")
     p_tbl.set_defaults(handler=handle_export_table)
 
     p_docx = sub.add_parser(
         "docx",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Build academic Word DOCX from Markdown (neutral RI styles).",
+        help="Build academic Word DOCX from Markdown (neutral RI styles or --template DOCX).",
     )
     p_docx.add_argument("md", help="Input Markdown file.")
     p_docx.add_argument("out_docx", help="Output DOCX file.")
-    p_docx.add_argument("--style", choices=["tubitak", "apa"], default="tubitak")
-    p_docx.add_argument("--locale", choices=["tr", "en"], default=None)
+    p_docx.add_argument(
+        "--template",
+        default=None,
+        help="Optional Word DOCX template path (e.g., official TÜBİTAK T07 template).",
+    )
+    p_docx.add_argument(
+        "--style",
+        choices=["tubitak", "apa"],
+        default="tubitak",
+        help="Citation formatting style for [[KAYNAKCA]]/[[REFERENCES]] ('tubitak' or 'apa').",
+    )
+    p_docx.add_argument(
+        "--locale",
+        choices=["tr", "en"],
+        default=None,
+        help="Document locale override ('tr' or 'en').",
+    )
     p_docx.set_defaults(handler=handle_export_docx)
 
     p_pdf = sub.add_parser(
@@ -524,6 +704,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--format",
         choices=["tubitak-uyz", "ieee", "elsevier", "generic"],
         default="tubitak-uyz",
+        help="AI disclosure statement format ('tubitak-uyz', 'ieee', 'elsevier', or 'generic').",
     )
     p_ai.add_argument("--out", default=None, help="Optional output Markdown path.")
     p_ai.set_defaults(handler=handle_export_ai_disclosure)
@@ -535,3 +716,5 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_prov.add_argument("--out", default=None, help="Optional output JSON-LD path.")
     p_prov.set_defaults(handler=handle_export_prov_jsonld)
+
+    _load_extension_subcommands(EXPORT_EXTENSION_MODULES, sub, GLOBAL_PARENT_PARSER)

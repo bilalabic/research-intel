@@ -27,7 +27,7 @@ Produce a complete, honest, advisor-ready TÜBİTAK 2209-A Final Report grounded
    uv run ri status --json
    uv run ri check gates --strict --json
    ```
-   Confirm that NO synthetic/demo numbers (`SENTETİK`, `mock-data.json`, `synthetic_demo`) exist anywhere in real Results tables, prose, or figures.
+   Confirm that NO synthetic/demo numbers (`SENTETİK`, `mock-data.json`, `synthetic_demo`) exist anywhere in real Results tables, prose, or figures. Delegate missing analyses/figures to `analyze-and-visualize-data` and Turkish academic prose revision to `write-and-publish-manuscript`.
 2. **Build the Objective-to-Outcome Traceability Table:**
    - Pull every objective and WP success criterion from the approved proposal.
    - Pair each item with: planned threshold, actual measured outcome (with exact `N`, 95% CI / test statistics from `analysis/`), achievement status (`Reached` / `Partially Reached` / `Not Reached — Plan B Applied`), and honest explanation of deviations or limitations.
@@ -38,9 +38,9 @@ Produce a complete, honest, advisor-ready TÜBİTAK 2209-A Final Report grounded
    - **3. Sonuç:** Clear evaluation of achieved outcomes against every objective, explicit limitations, and future work — never hiding null or negative findings.
    - **4. Çıktılar:** Concrete outputs (code repositories, datasets, papers/conference submissions, prototypes) explicitly verifying **TÜBİTAK support acknowledgement and logo usage** (`T02 §6.6`).
    - **5. Harcama Kalemleri:** Exact planned vs. realized spending by the 4 budget categories, verifying official named invoices (`T02 §6.2`) and flagging mandatory **Üniversite Demirbaş Envanter Kayıt Belgesi** if any durable equipment was purchased (`T02 §6.8`).
-4. **Generate Official DOCX, PDF, and AI Disclosure:**
+4. **Generate Official T07 DOCX, PDF, and AI Disclosure:**
    ```powershell
-   uv run ri export docx outputs/drafts/final-report.md outputs/final/2209a-final-report.docx --json
+   uv run ri export docx outputs/drafts/final-report.md outputs/final/2209a-final-report.docx --template packs/tubitak-2209a/templates/official-report-template.docx --style tubitak --locale tr --json
    uv run ri export pdf outputs/final/2209a-final-report.docx outputs/final/2209a-final-report.pdf --json
    uv run ri export ai-disclosure --format tubitak-uyz --out outputs/final/uyz-beyani.md --json
    ```
@@ -50,7 +50,7 @@ Produce a complete, honest, advisor-ready TÜBİTAK 2209-A Final Report grounded
    uv run ri pack check --stage final_report --strict --json
    uv run ri check privacy --json
    ```
-   Confirm T07 template SHA-256 verification (`8401F2AE6E0E8D08` on base template), zero empty required sections, zero placeholders, intact `SEQ` numbering, and visually inspect the rendered PDF page by page before submitting to the academic advisor for BİDEB upload and approval.
+   Hand off to `audit-and-review-research` for final Layer B entailment and advisor-readiness review. Confirm T07 template SHA-256 verification (`8401F2AE6E0E8D08` on base template), zero empty required sections, zero placeholders, intact `SEQ` numbering, and visually inspect the rendered PDF page by page before submitting to the academic advisor for BİDEB upload and approval.
 
 ## Fail-Closed Guardrails
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from research_intel.adapters import roles as roles_mod
 from research_intel.adapters.ci_gates import (
     ANTIGRAVITY_ALLOWED_TOOLS,
     CANONICAL_CORE_SKILLS,
@@ -660,3 +661,79 @@ def test_build_plugins_pack_filtering_and_error_handling(
         build_plugins(REPO_ROOT, tmp_path / "symlink_fail", pack_ids=[])
     assert exc_sym.value.code == "SYMLINK_FORBIDDEN"
     assert exc_sym.value.exit_code == ExitCode.GATE_BLOCKED
+
+
+def test_build_plugins_and_compile_roles_reject_symlink_out_dir_before_resolve_aud043(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_out = tmp_path / "real_out"
+    real_out.mkdir()
+    symlink_out = tmp_path / "symlink_out"
+
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self == symlink_out:
+            return True
+        return orig_is_symlink(self)
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == symlink_out:
+            return orig_resolve(real_out, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    with pytest.raises(PluginBuildError) as exc_plug:
+        build_plugins(REPO_ROOT, symlink_out, pack_ids=[])
+    assert exc_plug.value.code == "SYMLINK_FORBIDDEN"
+
+    with pytest.raises(RoleCompilationError) as exc_role:
+        compile_roles(REPO_ROOT, out_root=symlink_out)
+    assert exc_role.value.code == "SYMLINK_FORBIDDEN"
+
+
+def test_role_alignment_lit_scout_and_paper_reader_worker_protocol_v21() -> None:
+    # ROLE-ALIGN-002 & HANDOFF-001: lit-scout drops unused search_web and is referenced by skill
+    lit_ag = (REPO_ROOT / ".agents" / "agents" / "lit-scout.md").read_text(encoding="utf-8")
+    meta, _, err = parse_frontmatter(lit_ag)
+    assert err is None and meta is not None
+    assert "search_web" not in meta["tools"]
+    discover_skill = (
+        REPO_ROOT / ".agents" / "skills" / "discover-academic-sources" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "lit-scout" in discover_skill
+
+    # ROLE-ALIGN-003 & HANDOFF-005: paper-reader & extract-paper-evidence unify worker path
+    pr_prompt = (REPO_ROOT / "specs" / "roles" / "prompts" / "paper-reader.md").read_text(
+        encoding="utf-8"
+    )
+    extract_skill = (
+        REPO_ROOT / ".agents" / "skills" / "extract-paper-evidence" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert ".research/tmp/worker_<source_id>.json" in pr_prompt
+    assert ".research/tmp/<source_id>.evidence.json" not in pr_prompt
+    assert ".research/tmp/worker_<source_id>.json" in extract_skill
+    assert ".research/tmp/evidence_<source_id>.json" not in extract_skill
+
+
+def test_find_roles_root_uses_bundled_wheel_fallback_contract03(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bundled = tmp_path / "_bundled"
+    (fake_bundled / "specs" / "roles").mkdir(parents=True)
+    isolated_cwd = tmp_path / "isolated_cwd"
+    isolated_cwd.mkdir()
+    fake_file = tmp_path / "site_packages" / "research_intel" / "adapters" / "roles.py"
+    fake_file.parent.mkdir(parents=True)
+    fake_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(roles_mod, "__file__", str(fake_file))
+    monkeypatch.setattr(roles_mod, "bundled_assets_root", lambda: fake_bundled)
+    monkeypatch.chdir(isolated_cwd)
+
+    assert roles_mod.find_roles_root() == fake_bundled.resolve()
