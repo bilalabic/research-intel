@@ -4,6 +4,7 @@ description: >-
   Multi-perspective STORM bilingual (TR/EN) academic literature discovery and
   citation snowballing scout backed by deterministic Layer A verification.
 capability_profile: read_only_cli
+model_tier: balanced
 instructions_file: prompts/lit-scout.md
 antigravity_tools:
   - read_file

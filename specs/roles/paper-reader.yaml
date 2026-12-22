@@ -4,6 +4,7 @@ description: >-
   Full-text PaperQA2 RCS contextual summarizer and deterministic SourceSpan
   extractor for verified PDF and JATS XML sources.
 capability_profile: read_only_cli
+model_tier: fast
 instructions_file: prompts/paper-reader.md
 antigravity_tools:
   - read_file

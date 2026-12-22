@@ -17,9 +17,12 @@ project_doc_max_bytes = 32768
 omit_skill_descriptions = false
 
 [agents]
-# Compiled deterministically via `ri compile-roles --json` (CI-G7 verified):
-# - .codex/agents/lit-scout.toml
-# - .codex/agents/paper-reader.toml
-# - .codex/agents/evidence-verifier.toml
-# - .codex/agents/method-reviewer.toml
+# Compiled deterministically via `ri compile-roles --json` (6 roles -> CI-G7 verified).
+# Provider-agnostic `model_tier` -> `model_reasoning_effort` mapping (`fast`="low", `balanced`="medium", `deep`="high"):
+# - .codex/agents/prisma-screener.toml   (model_tier: fast     -> model_reasoning_effort = "low")
+# - .codex/agents/paper-reader.toml      (model_tier: fast     -> model_reasoning_effort = "low")
+# - .codex/agents/evidence-verifier.toml (model_tier: fast     -> model_reasoning_effort = "low")
+# - .codex/agents/semantic-auditor.toml  (model_tier: fast     -> model_reasoning_effort = "low")
+# - .codex/agents/lit-scout.toml         (model_tier: balanced -> model_reasoning_effort = "medium")
+# - .codex/agents/method-reviewer.toml   (model_tier: deep     -> model_reasoning_effort = "high")
 dir = ".codex/agents"

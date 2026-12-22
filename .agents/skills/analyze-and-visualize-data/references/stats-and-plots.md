@@ -1,6 +1,6 @@
-# Statistical Reporting and Publication Figure Reference
+# Statistical Reporting, Integrity Audit, and Publication Figure Reference
 
-## Reproducible Statistical Primitives (`research_intel.export.stats` & `ri stats`)
+## Reproducible Statistical Primitives (`research_intel.export` & `ri stats`)
 
 | Analysis Need | Python Primitive / CLI | Reporting Checklist |
 | :--- | :--- | :--- |
@@ -8,9 +8,19 @@
 | Independent 2x2 or RxC frequencies | `association_test(table)` | Report test statistic, df (if chi2), exact p-value, and cell counts |
 | Paired binary comparison (same items) | `mcnemar_test(both_yes, only_a, only_b, both_no)` | Report discordant pairs (`b`, `c`) and exact/continuity-corrected p-value |
 | Multiple comparisons | `holm(pvalues, alpha=0.05)` | Report both raw `p` and adjusted `p_holm` |
-| Inter-rater agreement | `cohen_kappa(labels_a, labels_b, confidence=0.95)` / `ri stats kappa` | Report `kappa`, 95% CI, raw agreement %, and category prevalence |
+| Inter-rater agreement (balanced) | `cohen_kappa(labels_a, labels_b, confidence=0.95)` / `ri stats kappa` | Report `kappa`, 95% CI, raw agreement %, and category prevalence |
+| Inter-rater agreement (skewed prevalence) | `pabak(table, ratings_a=..., ratings_b=...)` & `gwet_ac1(table, ratings_a=..., ratings_b=..., confidence=0.95)` | Report `PABAK` (with `PI` & `BI`) and `Gwet's AC1` (with 95% CI) alongside `cohen_kappa` whenever `KAPPA_PREVALENCE_PARADOX_WARNING` triggers |
 | Classifier evaluation | `prf1(tp, fp, fn)` | Report confusion matrix counts (`TP/FP/FN/TN`) + Wilson CIs |
 | Group comparisons & reliability/power | `ri stats ttest`, `ri stats mannwhitney`, `ri stats anova`, `ri stats kruskal`, `ri stats alpha`, `ri stats power` | Report test statistic, effect size, exact p-value, sample `N`, and assumptions |
+
+## Clean-Room MIT Statistical Consistency Audit (`ri check stats-integrity`)
+
+Run `uv run ri check stats-integrity --strict --json` (and `--items <k> --rounding up_or_down|half_up|half_even|half_down` when auditing Likert/integer item scales):
+
+1. **Bilingual `statcheck` P-Value Recalculation (`t`, `F`, `chi2`, `r`, `z`, `Q`):** Parses both English APA (`t(48) = 2.41, p = .020`) and structural Turkish decimal-comma (`F(2; 57) = 4,18, p = 0,020`) syntax without destructive global comma replacement, applying half-ULP `Decimal` rounding intervals to separate genuine `STATCHECK_DECISION_ERROR` / `STATCHECK_INCONSISTENCY` defects from legitimate rounding (`STATCHECK_ROUNDING_TOLERANCE`).
+2. **Exact `Decimal` GRIM & 3-Stage A-GRIMMER:** Tests whether reported means (`GRIM_INCONSISTENT`) and standard deviations (`GRIMMER_INCONSISTENT`, plus `ddof=0` `GRIMMER_POPULATION_SD_SUSPECTED` detection) are algebraically possible for sample size `n` and scale item count `--items 1` (or `k`).
+3. **Markdown Pipe-Table & Degrees-of-Freedom Checks:** Audits row/column `Total`/`Toplam` sums (`TABLE_TOTAL_MISMATCH`), `n (%)` cell consistency (`TABLE_PCT_COUNT_MISMATCH`), mutually exclusive percentage column closure (`PCT_SUM_OUT_OF_TOLERANCE`, automatically excluding multi-select and ML `Accuracy`/`F1`/`AUC` columns), subgroup `n` sums, and `df <= N - 1` (`DF_EXCEEDS_N_ADVISORY`).
+4. **Claim-vs-Evidence Numeric Reconciliation:** Passing `--update-claims` persists `deterministic_numbers_ok=False` on contradicting `ClaimRecord` entries (`CLAIM_NUMBER_CONTRADICTION`), blocking `CG4_CLAIMS_AUDITED` fail-closed (`exit_code=4`).
 
 ## Publication Figure Standards (`research_intel.export.figstyle`)
 

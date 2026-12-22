@@ -54,21 +54,21 @@ All heavy or specialized dependencies stay strictly opt-in so core `research-int
 
 ### Recommended Default: Global Skill & Role Installation (`--global --include-roles`)
 
-Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into BOTH user-global roots (zero symlinks) and, with `--include-roles` (alias `--with-roles`), compiles all **4 roles** (`lit-scout`, `paper-reader`, `evidence-verifier`, `method-reviewer`) into the user-global agent roots while keeping research project repositories clean:
+Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into BOTH user-global roots (zero symlinks) and, with `--include-roles` (alias `--with-roles`), compiles all **6 roles** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer` -> **18 compiled targets**) into the user-global agent roots while keeping research project repositories clean:
 
 ```bash
 # Preview exact file changes without writing to disk
 ri install-skills --global --include-roles --dry-run --json
 
-# Install all 16 skills + 4 compiled 3-host roles globally (zero symlinks)
+# Install all 16 skills + 6 compiled 3-host roles (18 targets) globally (zero symlinks)
 ri install-skills --global --include-roles --json
 ```
 
-| Platform | Skills Root Read Automatically | Compiled Role Agents (`CI-G7`) | Instructions Bridge |
-| :--- | :--- | :--- | :--- |
-| **Google Antigravity** | `~/.agents/skills/<name>/SKILL.md` | `~/.agents/agents/<role>.md` *(or `<ws>/.agents/agents/`)* | `AGENTS.md` |
-| **OpenAI Codex** | `$HOME/.agents/skills/<name>/SKILL.md` | `~/.codex/agents/<role>.toml` *(or `<ws>/.codex/agents/`)* | `AGENTS.md` + `.codex/config.toml` |
-| **Claude Code** | `~/.claude/skills/<name>/SKILL.md` *(physical mirror)* | `~/.claude/agents/<role>.md` *(or `<ws>/.claude/agents/`)* | `CLAUDE.md` (`@AGENTS.md`) |
+| Platform | Skills Root Read Automatically | Compiled Role Agents (`CI-G7`, 6 Roles -> 18 Targets) | `model_tier` (`fast` / `balanced` / `deep`) | Instructions Bridge |
+| :--- | :--- | :--- | :--- | :--- |
+| **Google Antigravity** | `~/.agents/skills/<name>/SKILL.md` | `~/.agents/agents/<role>.md` *(or `<ws>/.agents/agents/`)* | `model: flash` / `inherit` / `pro` | `AGENTS.md` |
+| **OpenAI Codex** | `$HOME/.agents/skills/<name>/SKILL.md` | `~/.codex/agents/<role>.toml` *(or `<ws>/.codex/agents/`)* | `model_reasoning_effort = "low"` / `"medium"` / `"high"` | `AGENTS.md` + `.codex/config.toml` |
+| **Claude Code** | `~/.claude/skills/<name>/SKILL.md` *(physical mirror)* | `~/.claude/agents/<role>.md` *(or `<ws>/.claude/agents/`)* | `model: haiku` / `sonnet` / `opus` | `CLAUDE.md` (`@AGENTS.md`) |
 
 - Verify an existing global installation without writing:
   ```bash
@@ -86,7 +86,7 @@ ri install-skills --global --include-roles --json
 ri install-skills --local --include-roles --workspace /path/to/my-study --json
 ri sync-adapters --check --workspace /path/to/my-study --json
 
-# Or compile 4 neutral role specs (specs/roles/*.yaml) into any target root directly
+# Or compile 6 neutral role specs (specs/roles/*.yaml -> 18 targets) into any target root directly
 ri compile-roles --out-root /path/to/my-study --json
 ri compile-roles --out-root /path/to/my-study --check --json
 
@@ -96,7 +96,7 @@ ri build-plugins --out ./dist/plugins --json
 
 ## 4. MCP `2026-07-28` Server & Offline Evidence Explorer (`ui://`)
 
-`research-intel` ships a **Thin Dual-Surface MCP `2026-07-28` Server** wrapping the exact same Layer 1 kernel (5 coarse-grained tools: `discover_sources`, `verify_catalog`, `query_evidence`, `audit_workspace`, `export_artifact`; zero legacy `2024-11-05` SSE) plus a 100% offline Antigravity MCP Apps UI resource (`ui://research-intel/evidence-explorer`, strict `default-src 'none'` CSP, zero external CDNs).
+`research-intel` ships a **Thin Dual-Surface MCP `2026-07-28` Server** wrapping the exact same Layer 0 kernel (5 coarse-grained tools: `discover_sources`, `verify_catalog`, `query_evidence`, `audit_workspace`, `export_artifact`; zero legacy `2024-11-05` SSE) plus a 100% offline Antigravity MCP Apps UI resource (`ui://research-intel/evidence-explorer`, strict `default-src 'none'` CSP, zero external CDNs).
 
 ```bash
 # Inspect MCP 2026-07-28 server/discover manifest (tools, capabilities, ui:// resource)
@@ -116,9 +116,9 @@ ri mcp serve --transport stdio --workspace-root ./my-study
 ri mcp serve --transport http --host 127.0.0.1 --port 8765 --require-auth --workspace-root ./my-study
 ```
 
-## 5. Optional Headless Layer 1 Batch Runner (`ri batch`)
+## 5. Optional Headless Layer 0 Batch Runner (`ri batch`)
 
-Run unattended, deterministic Layer 1 verification/indexing/export pipelines (`verify_catalog`, `rebuild_index`, `check_gates`, `check_privacy`, `mast_scan`, `export_disclosure`, `export_bib`) with zero LLM calls and SHA-256 checkpointed `--resume` under `.research/batch-runs/`:
+Run unattended, deterministic Layer 0 verification/indexing/export pipelines (`verify_catalog`, `rebuild_index`, `check_gates`, `check_privacy`, `mast_scan`, `export_disclosure`, `export_bib`) with zero LLM calls and SHA-256 checkpointed `--resume` under `.research/batch-runs/`:
 
 ```bash
 # Validate a declarative YAML/JSON batch pipeline spec
@@ -163,6 +163,29 @@ ri verify catalog --workspace ./migrated-study --json
 ri check gates --workspace ./migrated-study --json
 ```
 
+### PRISMA 2020 Dual-Screening & Pre-Submission Scientific Integrity Audits
+
+Run isolated dual-screener PRISMA 2020 workflows (`prisma-screener` slots `a` & `b` + mandatory human conflict resolution) and pre-submission statistical, living-watch, claim-drift, and 4-class citation-context audits:
+
+```bash
+# PRISMA 2020 isolated dual-screening, human tie-break, agreement stats (kappa/PABAK/AC1) & flow export
+ri screen init-rubric --input ./rubric.json --workspace ./my-prisma --json
+ri screen prepare --stage title_abstract --slot a --batch-size 25 --workspace ./my-prisma --json
+ri screen prepare --stage title_abstract --slot b --batch-size 25 --workspace ./my-prisma --json
+ri screen record --input ./.research/screening/batch-a.votes.json --workspace ./my-prisma --json
+ri screen record --input ./.research/screening/batch-b.votes.json --workspace ./my-prisma --json
+ri screen resolve --input ./human-resolutions.json --workspace ./my-prisma --json
+ri screen stats --stage title_abstract --workspace ./my-prisma --json
+ri export prisma-flow --format both --strict --workspace ./my-prisma --json
+
+# Pre-submission statcheck/GRIM/A-GRIMMER, 5-hop living-watch, claim-drift & 4-class citation-context audits
+ri check stats-integrity --strict --workspace ./my-paper --json
+ri check living-watch --sync-retractions --strict --workspace ./my-paper --json
+ri check claim-drift --prepare-drift-packet --strict --workspace ./my-paper --json
+ri audit prepare-citation-context --batch-size 25 --workspace ./my-paper --json
+ri audit record-citation-context --input ./.research/citation_context/labels.json --strict --workspace ./my-paper --json
+```
+
 ## 7. Optional Environment Variables (Zero-Key Day-1 Ready)
 
 `research-intel` runs out of the box with **zero API keys** via Crossref Polite, Europe PMC, arXiv, TR Dizin JSON, DergiPark OAI-PMH, and graceful OpenAlex fallback. Optional environment variables (never committed to Git or logged in `.research/cache/` or `logs/provenance.jsonl`):
@@ -182,7 +205,7 @@ $env:OPENALEX_API_KEY = "your-key-here"
 ## 8. Windows 11 & Agent Sandbox Notes
 
 1. **PowerShell 5.1 Structured Input:** Always pass JSON payloads through `--input <file.json>` or `--stdin` (UTF-8) instead of inline shell JSON arguments.
-2. **Codex MXC & Antigravity AppContainer Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), entailment packets, batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored).
+2. **Codex MXC & Antigravity AppContainer Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored).
 3. **Engine Contributors:** Edit Core skills only under `.agents/skills/`, Pack skills only under `packs/<id>/skills/`, and role specs only under `specs/roles/`, then run:
    ```bash
    uv run ri compile-roles --json

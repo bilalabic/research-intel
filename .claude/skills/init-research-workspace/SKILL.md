@@ -32,7 +32,7 @@ Establish a clean, schema-validated Research Intelligence workspace (zero copied
    uv run ri install-skills --global --dry-run --json
    uv run ri install-skills --global --include-roles --json
    ```
-   - Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into `~/.agents/skills/` (Antigravity + Codex) and `~/.claude/skills/` (Claude Code), and when `--include-roles` (alias `--with-roles`) is passed, compiles all 4 roles (`lit-scout`, `paper-reader`, `evidence-verifier`, `method-reviewer`) into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/`.
+   - Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into `~/.agents/skills/` (Antigravity + Codex) and `~/.claude/skills/` (Claude Code), and when `--include-roles` (alias `--with-roles`) is passed, compiles all **6 roles (18 targets)** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer`) into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/`.
    - For self-contained offline/team repos only, opt in with `uv run ri install-skills --local --include-roles --json` (or `uv run ri sync-adapters --local --json` + `uv run ri compile-roles --out-root <dir> --json`).
 3. **Create or inspect the workspace:**
    - **New project:** Ask the researcher for project title, `locale` (`tr` or `en`), `project_type`, and Domain Pack (list available packs with `uv run ri pack list --json`; e.g., `tubitak-2209a`, `literature-review`, `journal-article`, `thesis`, `grant-proposal`). Then run:

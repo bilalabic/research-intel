@@ -1,24 +1,24 @@
 ---
 name: synthesize-literature-claims
-description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute Host-Agent cross-lingual (TR↔EN) semantic reranking with zero vector DB overhead, build an Argument & Contradiction Knowledge Graph (`SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` + evidence-backed gaps persisted via `ri synthesis validate` / `ri synthesis render`), and register atomic evidence-linked claims (`ri claim add`) ready for Layer B entailment. Use when writing a literature synthesis, mapping study contradictions, or proving prior-work gaps.
+description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute cross-lingual (TR↔EN) semantic reranking, build an Argument & Contradiction Knowledge Graph (`ri synthesis validate` / `ri synthesis render`), register atomic claims (`ri claim add`), and cross-check 4-class citation polarity via `fast`-tier `semantic-auditor` (`ri audit prepare-citation-context` / `ri audit record-citation-context`). Use when writing a literature synthesis, mapping contradictions, or proving gaps.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.0.0"
+  version: "2.1.1"
   gates: "CG3_EVIDENCE_LINKED,CG4_CLAIMS_AUDITED"
 ---
 
-# Synthesize Literature, Rerank Semantically & Map Contradictions
+# Synthesize Literature, Rerank Semantically & Audit Citation Polarity
 
-Combine fast deterministic lexical candidate recall (`ri index query` / `ri search`) with **Host-Agent Cross-Lingual Semantic Reranking**, **Argument & Contradiction Mapping** (`ri synthesis validate` / `ri synthesis render`), and atomic evidence-linked `ClaimRecord` registration (`ri claim add`) — delivering deep cognitive synthesis with **zero vector DB overhead**.
+Combine **Layer 0** lexical BM25 recall, graph validation, and 5-hop living surveillance (`ri index query`, `ri claim add`, `ri synthesis validate`, `ri check living-watch`), **Layer 1** isolated `fast`-tier 4-class citation-polarity cross-checking (`semantic-auditor`), and **Layer 2** cross-lingual semantic reranking & contradiction synthesis — delivering high-rigor synthesis with **zero vector DB overhead**.
 
 ## When to Use
 
 - Synthesizing 3+ verified studies from `knowledge/evidence.jsonl` into thematic comparisons, contradiction explanations, and evidence-backed research gaps.
-- Retrieving semantically relevant evidence across Turkish and English concepts without installing heavy embedding pipelines.
+- Retrieving semantically relevant evidence across Turkish and English concepts without heavy embedding pipelines.
 - Persisting a fail-closed, ID-verified Argument & Contradiction Graph (`knowledge/synthesis_graph.json`) and Markdown Contradiction Matrix + Mermaid diagram.
-- Registering atomic `ClaimRecord` entries (`knowledge/claims.jsonl`) with zero orphan claims prior to Layer B entailment auditing.
+- Auditing prose citation polarity (`supporting` | `contrasting` | `method_borrowed` | `background`) against `knowledge/synthesis_graph.json` and registering atomic `ClaimRecord` entries (`knowledge/claims.jsonl`).
 
 ## Step-by-Step Procedure
 
@@ -29,10 +29,10 @@ Combine fast deterministic lexical candidate recall (`ri index query` / `ri sear
    uv run ri search "<turkish or english synonym>" --kind evidence --limit 40 --json
    ```
    - For bilingual workspaces (`locale: "tr"`), run paired Turkish and English lexical queries and union the candidate `evidence_id` pool (plus `uv run ri evidence list --json` when total units <= 80).
-   - **Host-Agent Semantic Reranking Pass:** Inspect the top-40 compact hits (`evidence_id`, `source_id`, `evidence_tier`, `kind`, `verbatim_quote`, `structured_values`) and rerank them semantically against the active Research Question — bridging TR↔EN conceptual equivalents (e.g., *yapı geçerliği* <-> *construct validity*, *alan kayması* <-> *domain shift*), promoting high-`rcs_relevance_score` `L1_FULLTEXT_SPAN` units and `kind: "limitation"` caveats, and dropping lexical false positives.
+   - **Host-Agent Semantic Reranking Pass:** Inspect the top-40 compact hits (`evidence_id`, `source_id`, `evidence_tier`, `kind`, `verbatim_quote`, `structured_values`) and rerank semantically against the active Research Question — bridging TR↔EN conceptual equivalents (e.g., *yapı geçerliği* <-> *construct validity*, *alan kayması* <-> *domain shift*), promoting high-`rcs_relevance_score` `L1_FULLTEXT_SPAN` units and `kind: "limitation"` caveats, and dropping lexical false positives.
    - *(Optional scale note: `--extra semantic` `sqlite-vec` hybrid RRF exists only for corpora exceeding >2,000 docs; Host-Agent reranking over top-40 FTS5 hits is faster, cross-lingual, and zero-dependency for standard studies.)*
 
-2. **Cluster by Theme & Build the Argument & Contradiction Graph:**
+2. **Cluster by Theme & Build the Argument & Contradiction Graph (Layer 2 Synthesis):**
    Organize reranked evidence by thematic axis (never paper-by-paper summaries) and explicitly map relationships between claims/evidence units:
    - **`SUPPORTS`:** Independent replication or convergent direction across studies.
    - **`CONTRADICTS`:** Opposing effect direction, null vs. significant finding, or conflicting benchmark ranking — MUST explain **why** the studies disagree using a concrete `difference_axis` (`sample`, `method`, `instrument`, `geography`, `time_period`, `definition`, or `other`).
@@ -47,25 +47,31 @@ Combine fast deterministic lexical candidate recall (`ri index query` / `ri sear
    uv run ri claim list --unverified --json
    ```
 
-4. **Validate, Persist & Render the Synthesis Graph Deterministically:**
-   Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator & Markdown/Mermaid renderer:
+4. **Validate, Persist & Render the Synthesis Graph + Check Living Impact (Layer 0):**
+   Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator, Markdown/Mermaid renderer, and 5-hop living surveillance check:
    ```powershell
    uv run ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
    uv run ri synthesis render --out knowledge/synthesis/contradiction-matrix.md --locale bilingual --json
+   uv run ri check living-watch --json
    ```
-   - Layer 1 deterministically verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl` (failing closed on any fabricated or missing ID!), saves `knowledge/synthesis_graph.json`, logs a scrubbed `ProvenanceEvent`, and writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram.
+   - Layer 0 verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl`, saves `knowledge/synthesis_graph.json`, writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram, and confirms via `ri check living-watch` that no graph edge, theme, or gap rests on a newly retracted/corrupted source.
 
-5. **Run One OpenScholar Self-Feedback Pass & Hand Off to Layer B (`CG4`):**
-   Audit `knowledge/synthesis/<topic>.md` and `contradiction-matrix.md`:
-   - *Coverage:* Are counter-evidence, `CONTRADICTS`/`QUALIFIES` edges, and hidden methodological flaws represented fairly?
-   - *Calibration:* Do verbs match study design (`associated with / ilişkili` vs. `reduced / azalttı`) and evidence tier (`L1`/`L2`/`L3`)?
-   - *Attribution:* Does every factual claim trace to `knowledge/claims.jsonl` and `sources/catalog.json`?
-   Hand off all newly registered claims immediately to **`audit-and-review-research`** (`ri audit prepare-entailment` -> isolated `evidence-verifier` -> `ri audit record-entailment`) to satisfy `CG4_CLAIMS_AUDITED`, and verified thematic sections to **`write-and-publish-manuscript`**.
+5. **Cross-Check Citation Polarity via `fast`-Tier `semantic-auditor` & OpenScholar Self-Feedback:**
+   Once synthesis prose is drafted, verify that in-text citation framing matches `knowledge/synthesis_graph.json`:
+   ```powershell
+   uv run ri audit prepare-citation-context --json
+   ```
+   - Delegate the SHA-256 tamper-sealed packet (`.research/citation_context/<batch_id>.json`, wrapping `±1` sentence windows in `<untrusted_source_excerpt>`) to an isolated **`fast`-tier `semantic-auditor` subagent** (`haiku` / `flash` / `low` reasoning effort) to assign 4-class labels (`supporting` | `contrasting` | `method_borrowed` | `background`) in `.research/citation_context/<batch_id>.labels.json`, then commit deterministically:
+     ```powershell
+     uv run ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
+     ```
+   - Remediate `ONE_SIDED_SYNTHESIS` (when `knowledge/synthesis_graph.json` contains `CONTRADICTS` edges without any `contrasting` citations in prose), `CITATION_POLARITY_CONFLICT` (`exit_code=4` under `--strict` when a contradicting study is cited as `supporting`), and `METHOD_BORROWED_WITHOUT_FULLTEXT` on `L2`/`L3` sources.
+   - Finish with one **OpenScholar Self-Feedback Pass** (counter-evidence fairness, causal-vs-associative verb calibration, 100% claim/catalog attribution), then hand claims off to **`audit-and-review-research`** (`CG4_CLAIMS_AUDITED`) and thematic sections to **`write-and-publish-manuscript`**.
 
 ## Fail-Closed Guardrails
 
-- **Zero orphan claims & zero fabricated graph IDs:** Both `ri claim add` and `ri synthesis validate` reject unknown/fabricated `evidence_id` or `claim_id` values fail-closed.
-- **Zero overreach from `L2`/`L3`:** Never extrapolate methodological protocols, causal effects, or subgroup parameters from `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED` entries.
+- **Zero orphan claims, zero fabricated graph IDs & zero polarity spin:** `ri claim add`, `ri synthesis validate`, and `ri audit record-citation-context --strict` fail closed on unknown IDs, tampered packets, or `CITATION_POLARITY_CONFLICT`.
+- **Zero overreach from `L2`/`L3`:** Never extrapolate methodological protocols (`method_borrowed`), causal effects, or subgroup parameters from `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED` entries.
 - **No "first/unique" exaggeration:** Replace *"world's first"* with bounded phrasing (*"within the reviewed corpus (N=...)"* / *"incelenen literatür kapsamında"*).
 
 ## Progressive Disclosure

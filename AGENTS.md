@@ -3,13 +3,15 @@
 > **TR / EN:** Bu dosya Claude Code (`CLAUDE.md` -> `@AGENTS.md`), OpenAI Codex ve Google Antigravity için tek kanonik kök talimat dosyasıdır (<= 200 satır, <= 16 KB, sıfır symlink).
 > Single canonical root instruction file across Claude Code, OpenAI Codex, and Google Antigravity (`ADR-004`, `CI-G5`, `CI-G6`).
 
-## 1. Two-Layer Hybrid Architecture (İki Katmanlı Hibrit Mimari)
+## 1. Three-Tier Hybrid Architecture (Üç Katmanlı Hibrit Mimari)
 
-1. **Layer 1 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):**
-   - **Zero LLM API calls inside Python.** Discovery, TR connectors, Layer A verification/retractions/VoR, MIT-clean JATS/PDF ingestion (`pypdfium2` + `pdfplumber`), Turkish-folded & SQLite FTS5 search, synthesis graph validation, extended statistics, Capability Gates (`CG1`..`CG5`), 5 Domain Packs, interop, MCP `2026-07-28`, headless batch, evals, and exports run deterministically via `ri <cmd> --json` (or `uv run ri <cmd> --json` inside the engine checkout).
+1. **Layer 0 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):**
+   - **Zero LLM API calls inside Python.** Discovery, TR connectors, Layer A verification/retractions/VoR, MIT-clean XY-Cut++ PDF/JATS ingestion (`pypdfium2` + `pdfplumber`), Turkish-folded & SQLite FTS5 search, synthesis graph validation, extended statistics, MIT `statcheck`/GRIM/A-GRIMMER (`ri check stats-integrity`), 5-hop `living-watch` (`ri check living-watch`), zero-LLM `claim-drift` (`ri check claim-drift`), SHA-256 tamper-sealed review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), Capability Gates (`CG1`..`CG5`), 5 Domain Packs, interop, MCP `2026-07-28`, headless batch, evals, and exports (`ri export prisma-flow`, DOCX/PDF/BibTeX/CSL) run deterministically via `ri <cmd> --json` (or `uv run ri <cmd> --json` inside the engine checkout).
    - **Standard Exit Codes:** `0` OK · `1` Unexpected Error · `2` Schema/Usage/Pack Rule Error · `3` Transient Network/429 Error (never misclassified as conflict) · `4` Fail-Closed Scientific Integrity or CI Gate Block.
-2. **Layer 2 — Portable Host-Native Agent Layer (16 Consolidated Skills + 4 Compiled 3-Host Roles):**
-   - STORM multi-perspective discovery (`lit-scout`), PaperQA2 RCS extraction (`paper-reader`), OpenScholar synthesis & semantic reranking, context-isolated Layer B entailment (`evidence-verifier`), Semantic Manuscript Critique, and 3-Persona adversarial peer review (`method-reviewer`) run inside the host agent using portable 5-field `SKILL.md` + `references/*.md` + compiled roles (`specs/roles/*.yaml`).
+2. **Layer 1 — Parallel `fast` / `balanced` Host Subagents (16 Consolidated Skills + Compiled Roles):**
+   - High-volume isolated PRISMA dual-screening (`prisma-screener`, `fast`), PDF/JATS PaperQA2 RCS extraction (`paper-reader`, `fast`), Layer B claim entailment (`evidence-verifier`, `fast`), 4-class citation context & `claim-drift` semantic cross-check (`semantic-auditor`, `fast`), and STORM TR/EN multi-perspective discovery (`lit-scout`, `balanced`) execute inside host subagents via portable 5-field `SKILL.md` + `references/*.md` + compiled roles (`specs/roles/*.yaml`).
+3. **Layer 2 — High-Reasoning `deep` Referee & Lead Synthesis:**
+   - Split-verdict/ambiguity escalation (low-density/multi-table PDFs, split screening/entailment verdicts, ambiguous drift), OpenScholar cross-study synthesis & TR↔EN semantic reranking, 5-axis Semantic Manuscript Critique, 3-Persona adversarial peer review (`method-reviewer`, `deep`), and mandatory human tie-breaks (`ri screen resolve`).
 
 ## 2. Scientific Integrity & Fail-Closed Rules (Bilimsel Bütünlük Kuralları)
 
@@ -26,10 +28,10 @@
 
 - **PowerShell 5.1 UTF-8 Safety:** Always pass structured JSON/YAML payloads via `--input <file.json>` or `--stdin` (never raw inline JSON CLI arguments). Never embed raw shell HTTP scrapers in skills.
 - **Secret & PII Hygiene:** `OPENALEX_API_KEY` (`Authorization: Bearer`), `S2_API_KEY` (`x-api-key`), `ZOTERO_API_KEY`, and `RI_MCP_AUTH_TOKEN` stay strictly in env/headers — never in URLs, `.research/cache/`, `stderr`, or `logs/provenance.jsonl`.
-- **Disposable Sandbox Boundary:** Write caches, FTS5 index, entailment packets, batch checkpoints, and worker payloads strictly under `.research/` (git-ignored).
+- **Disposable Sandbox Boundary:** Write caches, FTS5 index, SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch checkpoints, and worker payloads strictly under `.research/` (git-ignored).
 - **MIT/Apache/BSD Hygiene (`CI-G8`):** Never add AGPL/GPL or framework bloat (`pymupdf`, `fitz`, `mineru`, `magic-pdf`, `marker-pdf`, `langgraph`, `crewai`, `langchain`, `autogen`, `pyautogen`).
 
-## 4. Sixteen Canonical Consolidated Skills & Four Compiled Roles (`ADR-005`, `ADR-007`)
+## 4. Sixteen Canonical Consolidated Skills & Six Compiled Roles (`ADR-005`, `ADR-007`)
 
 - **9 Core Skills (`.agents/skills/<name>/`):**
   `init-research-workspace`, `design-research-study`, `discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, `synthesize-literature-claims`, `analyze-and-visualize-data`, `write-and-publish-manuscript`, `audit-and-review-research`.
@@ -39,8 +41,8 @@
   - `journal-article`: `journal-article-prepare-manuscript`.
   - `thesis`: `thesis-prepare-dissertation`.
   - `grant-proposal`: `grant-proposal-prepare-application`.
-- **4 Compiled 3-Host Roles (`specs/roles/*.yaml` -> 12 targets under `.claude/agents/`, `.agents/agents/`, `.codex/agents/`):**
-  `lit-scout`, `paper-reader`, `evidence-verifier`, `method-reviewer`.
+- **6 Compiled 3-Host Roles (`specs/roles/*.yaml` -> 18 targets under `.claude/agents/`, `.agents/agents/`, `.codex/agents/`):**
+  `prisma-screener` (`fast`), `paper-reader` (`fast`), `evidence-verifier` (`fast`), `semantic-auditor` (`fast`), `lit-scout` (`balanced`), `method-reviewer` (`deep`) — `model_tier` maps `fast` -> `haiku`/`flash`/`low` · `balanced` -> `sonnet`/`inherit`/`medium` · `deep` -> `opus`/`pro`/`high`.
 
 ### Codex Skill Selection Matrix (Disambiguation When `omit_skill_descriptions = true`)
 
@@ -56,7 +58,7 @@
 
 ## 5. Skill Authoring & Repository Maintenance (`CI-G1`..`CI-G9`)
 
-- **Default User Install:** `ri install-skills --global --include-roles --json` (preview with `--dry-run`) copies all **16 flat skills** into `~/.agents/skills/` and `~/.claude/skills/` and compiles all **4 roles** into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/` with zero symlinks.
+- **Default User Install:** `ri install-skills --global --include-roles --json` (preview with `--dry-run`) copies all **16 flat skills** into `~/.agents/skills/` and `~/.claude/skills/` and compiles all **6 roles** (18 targets) into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/` with zero symlinks.
 - **Engine Repo Editing Rule:** Edit Core skills ONLY under `.agents/skills/`, Pack skills ONLY under `packs/<pack_id>/skills/`, and Role specs ONLY under `specs/roles/`. NEVER hand-edit `.claude/skills/` or compiled agent files! After edits, run:
   ```powershell
   uv run ri compile-roles --json
@@ -70,7 +72,7 @@
 | Area | Commands |
 | :--- | :--- |
 | Workspace & Adapters | `ri doctor [--fix]` · `ri init --pack <id> --locale tr\|en` · `ri quickstart` · `ri status` · `ri config show` · `ri config set --input <f>` · `ri install-skills --global [--include-roles] [--dry-run]` · `ri sync-adapters --check` |
-| Discovery & Verify | `ri discover search\|snowball\|import` · `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` · `ri verify source\|catalog\|retractions` |
+| Discovery, Verify & Screen | `ri discover search\|snowball\|import` · `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` · `ri verify source\|catalog\|retractions` · `ri screen init-rubric\|prepare\|record\|resolve\|stats` |
 | Ingest, Index & Graph | `ri ingest jats\|pdf\|draft` · `ri evidence add\|list\|query` · `ri claim add\|list` · `ri search <q>` · `ri index rebuild` · `ri index status` · `ri index query <q> [--limit 20] [--semantic]` · `ri synthesis validate\|render` |
-| Stats, Audit & Export | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power` · `ri check gates --strict` · `ri check writing <md> --strict` · `ri check all --strict` · `ri check consistency` · `ri check report <docx>` · `ri check privacy` · `ri audit prepare-entailment\|record-entailment` · `ri export bib\|csl\|citations\|table\|docx\|pdf\|ai-disclosure\|prov-jsonld` |
+| Stats, Audit & Export | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power` · `ri check gates --strict` · `ri check writing <md> --strict` · `ri check stats-integrity [--strict]` · `ri check living-watch [--strict]` · `ri check claim-drift [--prepare-drift-packet] [--strict]` · `ri check all --strict` · `ri check consistency` · `ri check report <docx>` · `ri check privacy` · `ri audit prepare-entailment\|record-entailment` · `ri audit prepare-citation-context\|record-citation-context` · `ri export bib\|csl\|citations\|table\|docx\|pdf\|ai-disclosure\|prov-jsonld\|prisma-flow` |
 | Packs, Interop & Ops | `ri pack list\|validate\|enable\|check\|watch` · `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` · `ri mcp serve\|discover\|call\|generate-configs` · `ri batch validate\|run\|status` · `ri compile-roles [--check]` · `ri build-plugins --out <dir>` · `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` · `ri migrate-legacy <dir> --out <new> [--dry-run]` |

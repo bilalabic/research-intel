@@ -29,6 +29,32 @@ from research_intel.schemas.common import KEBAB_ID_PATTERN, SCHEMA_VERSION, Exit
 
 CapabilityProfile = Literal["read_only", "read_only_cli", "workspace_write"]
 TargetPlatform = Literal["claude_code", "antigravity", "codex"]
+ModelTier = Literal["fast", "balanced", "deep"]
+CodexReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+
+VERIFIED_MODEL_TIERS: frozenset[str] = frozenset({"fast", "balanced", "deep"})
+VERIFIED_CODEX_REASONING_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh"})
+VERIFIED_ANTIGRAVITY_MODELS: frozenset[str] = frozenset({"flash_lite", "flash", "inherit", "pro"})
+VERIFIED_CLAUDE_MODEL_ALIASES: frozenset[str] = frozenset({"haiku", "sonnet", "opus", "inherit"})
+
+_CLAUDE_MODEL_ID_RE: re.Pattern[str] = re.compile(r"^claude-[a-z0-9][a-z0-9.-]{1,63}\Z")
+_CODEX_MODEL_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}\Z")
+
+_TIER_TO_CLAUDE_MODEL: dict[str, str] = {
+    "fast": "haiku",
+    "balanced": "sonnet",
+    "deep": "opus",
+}
+_TIER_TO_ANTIGRAVITY_MODEL: dict[str, str] = {
+    "fast": "flash",
+    "balanced": "inherit",
+    "deep": "pro",
+}
+_TIER_TO_CODEX_EFFORT: dict[str, str] = {
+    "fast": "low",
+    "balanced": "medium",
+    "deep": "high",
+}
 
 # Verified Google Antigravity native tool allowlist (fail-closed — ADR-007 / CI-G7).
 VERIFIED_ANTIGRAVITY_TOOLS: frozenset[str] = frozenset(
@@ -132,10 +158,103 @@ class RoleSpec(BaseModel):
     description: str = Field(..., min_length=1, max_length=1000)
     capability_profile: CapabilityProfile
     instructions_file: str = Field(..., min_length=1, max_length=256)
+    model_tier: str = "balanced"
+    claude_model: str | None = None
+    antigravity_model: str | None = None
+    codex_model: str | None = None
+    codex_reasoning_effort: str | None = None
     antigravity_tools: list[str] | None = None
     claude_tools: list[str] | None = None
     claude_disallowed_tools: list[str] | None = None
     sandbox_note: str | None = None
+
+    @field_validator("model_tier", mode="before")
+    @classmethod
+    def _validate_model_tier(cls, value: Any) -> str:
+        if not isinstance(value, str) or value not in VERIFIED_MODEL_TIERS:
+            raise RoleCompilationError(
+                f"Invalid model_tier {value!r}; allowed tiers are strictly "
+                f"{sorted(VERIFIED_MODEL_TIERS)}.",
+                code="INVALID_MODEL_TIER",
+                exit_code=ExitCode.GATE_BLOCKED,
+                details={
+                    "model_tier": value,
+                    "allowed_tiers": sorted(VERIFIED_MODEL_TIERS),
+                },
+            )
+        return value
+
+    @field_validator("claude_model", mode="before")
+    @classmethod
+    def _validate_claude_model(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or (
+            value not in VERIFIED_CLAUDE_MODEL_ALIASES and not _CLAUDE_MODEL_ID_RE.match(value)
+        ):
+            raise RoleCompilationError(
+                f"Invalid claude_model {value!r}; expected one of "
+                f"{sorted(VERIFIED_CLAUDE_MODEL_ALIASES)} or explicit Claude ID matching "
+                r"'^claude-[a-z0-9][a-z0-9.-]{1,63}$'.",
+                code="INVALID_MODEL_CONFIG",
+                exit_code=ExitCode.GATE_BLOCKED,
+                details={
+                    "claude_model": value,
+                    "allowed_aliases": sorted(VERIFIED_CLAUDE_MODEL_ALIASES),
+                },
+            )
+        return value
+
+    @field_validator("antigravity_model", mode="before")
+    @classmethod
+    def _validate_antigravity_model(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in VERIFIED_ANTIGRAVITY_MODELS:
+            raise RoleCompilationError(
+                f"Invalid antigravity_model {value!r}; allowed models are strictly "
+                f"{sorted(VERIFIED_ANTIGRAVITY_MODELS)}.",
+                code="INVALID_MODEL_CONFIG",
+                exit_code=ExitCode.GATE_BLOCKED,
+                details={
+                    "antigravity_model": value,
+                    "allowed_models": sorted(VERIFIED_ANTIGRAVITY_MODELS),
+                },
+            )
+        return value
+
+    @field_validator("codex_model", mode="before")
+    @classmethod
+    def _validate_codex_model(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not _CODEX_MODEL_ID_RE.match(value):
+            raise RoleCompilationError(
+                f"Invalid codex_model {value!r}; must match "
+                r"'^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$'.",
+                code="INVALID_MODEL_CONFIG",
+                exit_code=ExitCode.GATE_BLOCKED,
+                details={"codex_model": value},
+            )
+        return value
+
+    @field_validator("codex_reasoning_effort", mode="before")
+    @classmethod
+    def _validate_codex_reasoning_effort(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in VERIFIED_CODEX_REASONING_EFFORTS:
+            raise RoleCompilationError(
+                f"Invalid codex_reasoning_effort {value!r}; allowed values are strictly "
+                f"{sorted(VERIFIED_CODEX_REASONING_EFFORTS)}.",
+                code="INVALID_MODEL_CONFIG",
+                exit_code=ExitCode.GATE_BLOCKED,
+                details={
+                    "codex_reasoning_effort": value,
+                    "allowed_efforts": sorted(VERIFIED_CODEX_REASONING_EFFORTS),
+                },
+            )
+        return value
 
     @field_validator("name")
     @classmethod
@@ -308,6 +427,28 @@ class RoleSpec(BaseModel):
         disallowed = _dedupe_preserve_order([*required_disallowed, *extra_disallowed])
         return tools, disallowed
 
+    def resolved_claude_model(self) -> str:
+        """Return deterministic Claude Code model alias or explicit ID for this role."""
+        if self.claude_model is not None:
+            return self.claude_model
+        return _TIER_TO_CLAUDE_MODEL[self.model_tier]
+
+    def resolved_antigravity_model(self) -> str:
+        """Return deterministic Google Antigravity model selector for this role."""
+        if self.antigravity_model is not None:
+            return self.antigravity_model
+        return _TIER_TO_ANTIGRAVITY_MODEL[self.model_tier]
+
+    def resolved_codex_reasoning_effort(self) -> str:
+        """Return deterministic OpenAI Codex ``model_reasoning_effort`` for this role."""
+        if self.codex_reasoning_effort is not None:
+            return self.codex_reasoning_effort
+        return _TIER_TO_CODEX_EFFORT[self.model_tier]
+
+    def resolved_codex_model(self) -> str | None:
+        """Return explicit OpenAI Codex ``model`` override, or ``None`` (provider-agnostic)."""
+        return self.codex_model
+
 
 @dataclass(frozen=True)
 class CompiledRoleTarget:
@@ -319,6 +460,7 @@ class CompiledRoleTarget:
     relative_path: str
     sha256: str
     status: str
+    model_tier: str = "balanced"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -328,6 +470,7 @@ class CompiledRoleTarget:
             "relative_path": self.relative_path,
             "sha256": self.sha256,
             "status": self.status,
+            "model_tier": self.model_tier,
         }
 
 
@@ -517,9 +660,13 @@ def _toml_multiline_basic(value: str) -> str:
 
 def _codex_sandbox_guard(spec: RoleSpec) -> str:
     """Build explicit Codex sandbox-inheritance guard banner for ``developer_instructions``."""
+    header = (
+        f"[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: {spec.capability_profile} "
+        f"| MODEL TIER: {spec.model_tier}]"
+    )
     if spec.capability_profile == "read_only":
         guard = (
-            "[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: read_only]\n"
+            f"{header}\n"
             "OpenAI Codex TOML subagents inherit the parent session's sandbox_mode, "
             "approval_policy, and mcp_servers and CANNOT downgrade them declaratively. "
             "You MUST strictly self-enforce read-only discipline: NEVER run mutating shell "
@@ -527,7 +674,7 @@ def _codex_sandbox_guard(spec: RoleSpec) -> str:
         )
     elif spec.capability_profile == "read_only_cli":
         guard = (
-            "[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: read_only_cli]\n"
+            f"{header}\n"
             "OpenAI Codex TOML subagents inherit the parent session's sandbox_mode, "
             "approval_policy, and mcp_servers and CANNOT downgrade them declaratively. "
             "You MUST strictly self-enforce read-only workspace discipline: NEVER edit, "
@@ -538,7 +685,7 @@ def _codex_sandbox_guard(spec: RoleSpec) -> str:
         )
     else:
         guard = (
-            "[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: workspace_write]\n"
+            f"{header}\n"
             "OpenAI Codex TOML subagents inherit the parent session's sandbox_mode, "
             "approval_policy, and mcp_servers. Restrict writes strictly to authorized "
             "workspace files and `.research/` temporary artifacts; never mutate `.git/`, "
@@ -552,10 +699,12 @@ def _codex_sandbox_guard(spec: RoleSpec) -> str:
 def render_claude_agent(spec: RoleSpec, instructions: str) -> str:
     """Render deterministic Claude Code subagent Markdown (``.claude/agents/<role>.md``)."""
     tools, disallowed = spec.resolved_claude_tools()
+    claude_model = spec.resolved_claude_model()
     lines = [
         "---",
         f"name: {spec.name}",
         f"description: {_yaml_quoted(spec.description)}",
+        f"model: {claude_model}",
         f"tools: {', '.join(tools)}",
     ]
     if disallowed:
@@ -566,7 +715,7 @@ def render_claude_agent(spec: RoleSpec, instructions: str) -> str:
             "",
             (
                 f"<!-- Generated by `ri compile-roles` from specs/roles/{spec.name}.yaml "
-                "(do not hand-edit). -->"
+                f"(model_tier={spec.model_tier}; do not hand-edit). -->"
             ),
             "",
             instructions.strip(),
@@ -575,7 +724,12 @@ def render_claude_agent(spec: RoleSpec, instructions: str) -> str:
     )
     rendered = "\n".join(lines)
     meta, _body, err = parse_frontmatter(rendered)
-    if err is not None or meta is None or meta.get("name") != spec.name:
+    if (
+        err is not None
+        or meta is None
+        or meta.get("name") != spec.name
+        or meta.get("model") != claude_model
+    ):
         raise RoleCompilationError(
             f"Compiled Claude Code agent for '{spec.name}' produced invalid frontmatter: {err}",
             code="RENDER_VALIDATION_ERROR",
@@ -587,10 +741,12 @@ def render_claude_agent(spec: RoleSpec, instructions: str) -> str:
 def render_antigravity_agent(spec: RoleSpec, instructions: str) -> str:
     """Render deterministic Google Antigravity subagent Markdown (``.agents/agents/<role>.md``)."""
     ag_tools = spec.resolved_antigravity_tools()
+    ag_model = spec.resolved_antigravity_model()
     lines = [
         "---",
         f"name: {spec.name}",
         f"description: {_yaml_quoted(spec.description)}",
+        f"model: {ag_model}",
         "subagent: true",
         "mainAgent: false",
         "tools:",
@@ -599,7 +755,7 @@ def render_antigravity_agent(spec: RoleSpec, instructions: str) -> str:
         "",
         (
             f"<!-- Generated by `ri compile-roles` from specs/roles/{spec.name}.yaml "
-            "(do not hand-edit). -->"
+            f"(model_tier={spec.model_tier}; do not hand-edit). -->"
         ),
         "",
         instructions.strip(),
@@ -615,7 +771,10 @@ def render_antigravity_agent(spec: RoleSpec, instructions: str) -> str:
         )
     parsed_tools = meta.get("tools")
     if (
-        meta.get("subagent") is not True
+        meta.get("name") != spec.name
+        or meta.get("model") != ag_model
+        or meta.get("model") not in VERIFIED_ANTIGRAVITY_MODELS
+        or meta.get("subagent") is not True
         or meta.get("mainAgent") is not False
         or not isinstance(parsed_tools, list)
         or any(t not in VERIFIED_ANTIGRAVITY_TOOLS for t in parsed_tools)
@@ -630,14 +789,22 @@ def render_antigravity_agent(spec: RoleSpec, instructions: str) -> str:
 
 def render_codex_agent(spec: RoleSpec, instructions: str) -> str:
     """Render deterministic OpenAI Codex subagent TOML (``.codex/agents/<role>.toml``)."""
+    effort = spec.resolved_codex_reasoning_effort()
+    codex_model = spec.resolved_codex_model()
     full_instructions = f"{_codex_sandbox_guard(spec)}\n\n{instructions.strip()}\n"
-    rendered = (
-        f"# Generated by 'ri compile-roles' from specs/roles/{spec.name}.yaml "
-        "(do not hand-edit).\n"
-        f"name = {_toml_basic_string(spec.name)}\n"
-        f"description = {_toml_basic_string(spec.description)}\n"
-        f"developer_instructions = {_toml_multiline_basic(full_instructions)}\n"
-    )
+    toml_lines = [
+        (
+            f"# Generated by 'ri compile-roles' from specs/roles/{spec.name}.yaml "
+            f"(model_tier={spec.model_tier}; do not hand-edit)."
+        ),
+        f"name = {_toml_basic_string(spec.name)}",
+        f"description = {_toml_basic_string(spec.description)}",
+    ]
+    if codex_model is not None:
+        toml_lines.append(f"model = {_toml_basic_string(codex_model)}")
+    toml_lines.append(f"model_reasoning_effort = {_toml_basic_string(effort)}")
+    toml_lines.append(f"developer_instructions = {_toml_multiline_basic(full_instructions)}")
+    rendered = "\n".join(toml_lines) + "\n"
     try:
         parsed = tomllib.loads(rendered)
     except tomllib.TOMLDecodeError as exc:
@@ -646,9 +813,14 @@ def render_codex_agent(spec: RoleSpec, instructions: str) -> str:
             code="INVALID_CODEX_TOML",
             role_name=spec.name,
         ) from exc
+    expected_model_ok = (
+        parsed.get("model") == codex_model if codex_model is not None else "model" not in parsed
+    )
     if (
         parsed.get("name") != spec.name
         or parsed.get("description") != spec.description
+        or parsed.get("model_reasoning_effort") != effort
+        or not expected_model_ok
         or parsed.get("developer_instructions") != full_instructions
     ):
         raise RoleCompilationError(
@@ -852,6 +1024,7 @@ def compile_roles(
                     relative_path=rel_posix,
                     sha256=expected_sha,
                     status=status,
+                    model_tier=spec.model_tier,
                 )
             )
 
@@ -871,13 +1044,19 @@ def compile_roles(
 
 __all__ = [
     "CapabilityProfile",
+    "CodexReasoningEffort",
     "CompiledRoleTarget",
+    "ModelTier",
     "RoleCompilationError",
     "RoleCompileReport",
     "RoleSpec",
     "TargetPlatform",
+    "VERIFIED_ANTIGRAVITY_MODELS",
     "VERIFIED_ANTIGRAVITY_TOOLS",
+    "VERIFIED_CLAUDE_MODEL_ALIASES",
     "VERIFIED_CLAUDE_TOOLS",
+    "VERIFIED_CODEX_REASONING_EFFORTS",
+    "VERIFIED_MODEL_TIERS",
     "compile_roles",
     "discover_role_specs",
     "find_roles_root",

@@ -11,7 +11,7 @@ metadata:
 
 # Discover Academic Sources
 
-Combine **Host-Agent STORM Multi-Perspective Query Expansion** and **OpenScholar Iterative Gap Search** with the deterministic Layer 1 `ri discover` and `ri tr-discover` CLIs (Zero-Key Day-1 compatible — zero raw shell HTTP scrapers, zero LLM-invented citations).
+Combine **Host-Agent STORM Multi-Perspective Query Expansion** and **OpenScholar Iterative Gap Search** with the deterministic Layer 0 `ri discover` and `ri tr-discover` CLIs (Zero-Key Day-1 compatible — zero raw shell HTTP scrapers, zero LLM-invented citations).
 
 ## When to Use
 

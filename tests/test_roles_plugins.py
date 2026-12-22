@@ -26,10 +26,13 @@ from research_intel.adapters.plugins import (
     build_plugins,
 )
 from research_intel.adapters.roles import (
+    VERIFIED_ANTIGRAVITY_MODELS,
     VERIFIED_ANTIGRAVITY_TOOLS,
+    VERIFIED_CLAUDE_MODEL_ALIASES,
     RoleCompilationError,
     RoleSpec,
     compile_roles,
+    load_role_spec,
 )
 from research_intel.adapters.sync import (
     discover_core_skills,
@@ -46,7 +49,17 @@ EXPECTED_ROLES = [
     "lit-scout",
     "method-reviewer",
     "paper-reader",
+    "prisma-screener",
+    "semantic-auditor",
 ]
+EXPECTED_ROLE_TIERS: dict[str, tuple[str, str, str, str]] = {
+    "evidence-verifier": ("fast", "haiku", "flash", "low"),
+    "lit-scout": ("balanced", "sonnet", "inherit", "medium"),
+    "method-reviewer": ("deep", "opus", "pro", "high"),
+    "paper-reader": ("fast", "haiku", "flash", "low"),
+    "prisma-screener": ("fast", "haiku", "flash", "low"),
+    "semantic-auditor": ("fast", "haiku", "flash", "low"),
+}
 ALL_12_SKILLS = sorted((*CANONICAL_CORE_SKILLS, *CANONICAL_PACK_SKILLS["tubitak-2209a"]))
 
 
@@ -65,7 +78,7 @@ def _assert_pure_lf_no_bom(path: Path) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Role Compiler: 4 Real Canonical Specs -> 12 Host Targets
+# Role Compiler: 6 Real Canonical Specs -> 18 Host Targets
 # ---------------------------------------------------------------------------
 
 
@@ -82,6 +95,7 @@ def test_real_role_specs_and_prompts_utf8_no_bom_pure_lf() -> None:
         re.compile(r"!\x60[^\x60]+\x60"),
         re.compile(r"\$\{CLAUDE_[A-Za-z0-9_]*\}"),
         re.compile(r"\bBash\("),
+        re.compile(r"\bcurl\s+-s\b"),
     )
     for role in EXPECTED_ROLES:
         _assert_pure_lf_no_bom(roles_dir / f"{role}.yaml")
@@ -90,20 +104,28 @@ def test_real_role_specs_and_prompts_utf8_no_bom_pure_lf() -> None:
             assert pat.search(prompt_text) is None, f"Forbidden macro in {role}.md"
 
 
-def test_real_role_specs_compile_all_12_targets_into_tmp_path(tmp_path: Path) -> None:
+def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) -> None:
     report = compile_roles(REPO_ROOT, out_root=tmp_path, check=False)
 
     assert report.ok is True
     assert report.roles == EXPECTED_ROLES
-    assert len(report.targets) == 12
-    assert len(report.changes) == 12
+    assert len(report.targets) == 18
+    assert len(report.changes) == 18
     assert report.violations == []
     assert len(report.manifest_sha256) == 64
 
     # Zero symlinks across compiled tree
     assert check_ci_g2_zero_symlinks(tmp_path).passed is True
 
+    targets_by_key = {(t.role_name, t.platform): t for t in report.targets}
+
     for role in EXPECTED_ROLES:
+        exp_tier, exp_claude, exp_ag, exp_effort = EXPECTED_ROLE_TIERS[role]
+        for platform in ("claude_code", "antigravity", "codex"):
+            target_meta = targets_by_key[(role, platform)]
+            assert target_meta.model_tier == exp_tier
+            assert target_meta.to_dict()["model_tier"] == exp_tier
+
         claude_path = tmp_path / ".claude" / "agents" / f"{role}.md"
         ag_path = tmp_path / ".agents" / "agents" / f"{role}.md"
         codex_path = tmp_path / ".codex" / "agents" / f"{role}.toml"
@@ -117,10 +139,13 @@ def test_real_role_specs_compile_all_12_targets_into_tmp_path(tmp_path: Path) ->
         ag_text = _assert_pure_lf_no_bom(ag_path).decode("utf-8")
         codex_text = _assert_pure_lf_no_bom(codex_path).decode("utf-8")
 
-        # 1. Claude Code camelCase frontmatter & read-only enforcement
+        # 1. Claude Code camelCase frontmatter, model mapping & read-only enforcement
         c_meta, c_body, c_err = parse_frontmatter(claude_text)
         assert c_err is None and c_meta is not None
+        assert set(c_meta.keys()) <= {"name", "description", "model", "tools", "disallowedTools"}
         assert c_meta["name"] == role
+        assert c_meta["model"] == exp_claude
+        assert f"model_tier={exp_tier}" in c_body
         assert isinstance(c_meta["description"], str) and c_meta["description"].strip()
         assert "Read" in c_meta["tools"]
         assert "Bash" in c_meta["tools"]
@@ -130,10 +155,12 @@ def test_real_role_specs_compile_all_12_targets_into_tmp_path(tmp_path: Path) ->
         assert "Write" not in c_meta["tools"]
         assert c_body.strip()
 
-        # 2. Google Antigravity frontmatter & strict allowlist
+        # 2. Google Antigravity frontmatter, model mapping & strict allowlist
         a_meta, a_body, a_err = parse_frontmatter(ag_text)
         assert a_err is None and a_meta is not None
         assert a_meta["name"] == role
+        assert a_meta["model"] == exp_ag
+        assert a_meta["model"] in VERIFIED_ANTIGRAVITY_MODELS
         assert a_meta["subagent"] is True
         assert a_meta["mainAgent"] is False
         assert isinstance(a_meta["tools"], list) and len(a_meta["tools"]) >= 3
@@ -142,17 +169,22 @@ def test_real_role_specs_compile_all_12_targets_into_tmp_path(tmp_path: Path) ->
             assert tool in ANTIGRAVITY_ALLOWED_TOOLS
         assert "edit_file" not in a_meta["tools"]
         assert "write_file" not in a_meta["tools"]
-        if role == "evidence-verifier":
+        if role in ("evidence-verifier", "prisma-screener", "semantic-auditor"):
             assert "search_web" not in a_meta["tools"]
             assert "<untrusted_source_excerpt>" in a_body
         assert a_body.strip()
 
-        # 3. OpenAI Codex TOML parsed with stdlib tomllib + sandbox-inheritance guard
+        # 3. OpenAI Codex TOML parsed with stdlib tomllib + provider-agnostic effort + guard
         parsed_toml = tomllib.loads(codex_text)
         assert parsed_toml["name"] == role
         assert parsed_toml["description"] == c_meta["description"]
+        assert parsed_toml["model_reasoning_effort"] == exp_effort
+        assert "model" not in parsed_toml
         dev_inst = parsed_toml["developer_instructions"]
-        assert "CODEX SANDBOX-INHERITANCE GUARD" in dev_inst
+        assert (
+            f"[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: read_only_cli "
+            f"| MODEL TIER: {exp_tier}]"
+        ) in dev_inst
         assert "sandbox_mode" in dev_inst
         assert "approval_policy" in dev_inst
         assert "mcp_servers" in dev_inst
@@ -182,8 +214,8 @@ def test_compile_roles_cli_fresh_and_drift_detection(
     payload = json.loads(capsys.readouterr().out)
     assert code == int(ExitCode.OK)
     assert payload["ok"] is True
-    assert payload["data"]["roles_count"] == 4
-    assert payload["data"]["targets_count"] == 12
+    assert payload["data"]["roles_count"] == 6
+    assert payload["data"]["targets_count"] == 18
 
     # 2. --check passes when fresh
     check_code = cli_main(
@@ -737,3 +769,257 @@ def test_find_roles_root_uses_bundled_wheel_fallback_contract03(
     monkeypatch.chdir(isolated_cwd)
 
     assert roles_mod.find_roles_root() == fake_bundled.resolve()
+
+
+# ---------------------------------------------------------------------------
+# v2.1.1 3-Host model_tier Mapping, Overrides, Fail-Closed Validation & Prompts
+# ---------------------------------------------------------------------------
+
+
+def test_model_tier_backward_compatible_default_and_3_host_mappings(tmp_path: Path) -> None:
+    # 1. Omitting model_tier defaults to "balanced"
+    default_spec = RoleSpec(
+        name="default-tier",
+        description="Backward-compatible spec omitting model_tier.",
+        capability_profile="read_only",
+        instructions_file="prompts/default-tier.md",
+    )
+    assert default_spec.model_tier == "balanced"
+    assert default_spec.resolved_claude_model() == "sonnet"
+    assert default_spec.resolved_antigravity_model() == "inherit"
+    assert default_spec.resolved_codex_reasoning_effort() == "medium"
+    assert default_spec.resolved_codex_model() is None
+
+    # 2. All 3 canonical tiers + explicit host overrides compile cleanly across 3 hosts
+    repo = tmp_path / "tier_repo"
+    cases = [
+        ("tier-fast", "fast", None, ("haiku", "flash", "low", None)),
+        ("tier-balanced", "balanced", None, ("sonnet", "inherit", "medium", None)),
+        ("tier-deep", "deep", None, ("opus", "pro", "high", None)),
+        (
+            "tier-overrides",
+            "fast",
+            (
+                "claude_model: claude-haiku-4-5-20251001\n"
+                "antigravity_model: flash_lite\n"
+                "codex_model: gpt-5.4-codex\n"
+                "codex_reasoning_effort: xhigh\n"
+            ),
+            ("claude-haiku-4-5-20251001", "flash_lite", "xhigh", "gpt-5.4-codex"),
+        ),
+    ]
+    for name, tier, extra_yaml, _ in cases:
+        _write_lf(repo / "specs" / "roles" / "prompts" / f"{name}.md", f"# {name}\n\nAudit.\n")
+        yaml_text = (
+            f"name: {name}\n"
+            f"description: Test role for {name}.\n"
+            f"capability_profile: read_only\n"
+            f"model_tier: {tier}\n"
+            f"instructions_file: prompts/{name}.md\n"
+        )
+        if extra_yaml:
+            yaml_text += extra_yaml
+        _write_lf(repo / "specs" / "roles" / f"{name}.yaml", yaml_text)
+
+    out = tmp_path / "tier_out"
+    rep = compile_roles(repo, out_root=out, check=False)
+    assert rep.ok is True
+    assert len(rep.targets) == 12
+
+    for name, tier, _, (exp_cl, exp_ag, exp_eff, exp_cx_model) in cases:
+        cl_meta, cl_body, err_cl = parse_frontmatter(
+            (out / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
+        )
+        assert err_cl is None and cl_meta is not None
+        assert cl_meta["model"] == exp_cl
+        assert f"model_tier={tier}" in cl_body
+
+        ag_meta, _, err_ag = parse_frontmatter(
+            (out / ".agents" / "agents" / f"{name}.md").read_text(encoding="utf-8")
+        )
+        assert err_ag is None and ag_meta is not None
+        assert ag_meta["model"] == exp_ag
+
+        cx_parsed = tomllib.loads(
+            (out / ".codex" / "agents" / f"{name}.toml").read_text(encoding="utf-8")
+        )
+        assert cx_parsed["model_reasoning_effort"] == exp_eff
+        if exp_cx_model is None:
+            assert "model" not in cx_parsed
+        else:
+            assert cx_parsed["model"] == exp_cx_model
+        assert f"| MODEL TIER: {tier}]" in cx_parsed["developer_instructions"]
+
+    # Verify all documented Claude aliases are accepted
+    for alias in VERIFIED_CLAUDE_MODEL_ALIASES:
+        s = RoleSpec(
+            name="alias-check",
+            description="Claude alias check.",
+            capability_profile="read_only",
+            instructions_file="prompts/alias-check.md",
+            claude_model=alias,
+        )
+        assert s.resolved_claude_model() == alias
+
+
+@pytest.mark.parametrize(
+    "bad_tier",
+    ["turbo", "ultra", "FAST", "medium", "", "fast\n", None, 42],
+)
+def test_fail_closed_rejects_invalid_model_tier_direct_and_yaml(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_tier: object,
+) -> None:
+    with pytest.raises(RoleCompilationError) as exc_direct:
+        RoleSpec(
+            name="bad-tier-role",
+            description="Invalid tier test.",
+            capability_profile="read_only",
+            instructions_file="prompts/bad-tier-role.md",
+            model_tier=bad_tier,  # type: ignore[arg-type]
+        )
+    assert exc_direct.value.code == "INVALID_MODEL_TIER"
+    assert exc_direct.value.exit_code == ExitCode.GATE_BLOCKED
+
+    repo = tmp_path / f"repo-tier-{abs(hash(repr(bad_tier)))}"
+    _write_lf(repo / "specs" / "roles" / "prompts" / "bad-tier-role.md", "# Bad Tier\n")
+    yaml_val = "null" if bad_tier is None else json.dumps(bad_tier)
+    spec_file = _write_lf(
+        repo / "specs" / "roles" / "bad-tier-role.yaml",
+        (
+            "name: bad-tier-role\n"
+            "description: Invalid tier YAML test.\n"
+            "capability_profile: read_only\n"
+            f"model_tier: {yaml_val}\n"
+            "instructions_file: prompts/bad-tier-role.md\n"
+        ),
+    )
+    with pytest.raises(RoleCompilationError) as exc_load:
+        load_role_spec(spec_file, repo)
+    assert exc_load.value.code == "INVALID_MODEL_TIER"
+    assert exc_load.value.exit_code == ExitCode.GATE_BLOCKED
+
+    code = cli_main(
+        [
+            "compile-roles",
+            "--workspace",
+            str(repo),
+            "--out-root",
+            str(tmp_path / f"out-tier-{abs(hash(repr(bad_tier)))}"),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert code == int(ExitCode.GATE_BLOCKED)
+    assert payload["ok"] is False
+    assert payload["errors"][0]["code"] == "INVALID_MODEL_TIER"
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("claude_model", "gpt-4o"),
+        ("claude_model", "claude-"),
+        ("claude_model", "claude-x"),
+        ("claude_model", "CLAUDE-SONNET-4-5"),
+        ("claude_model", "haiku\nmalicious: true"),
+        ("claude_model", ""),
+        ("claude_model", 123),
+        ("antigravity_model", "gemini-2.5-pro"),
+        ("antigravity_model", "sonnet"),
+        ("antigravity_model", "PRO"),
+        ("antigravity_model", ""),
+        ("codex_model", "a"),
+        ("codex_model", "-bad-prefix"),
+        ("codex_model", "bad model spaces"),
+        ("codex_model", "bad/slash"),
+        ("codex_model", "gpt-5\ninjected = 1"),
+        ("codex_model", ""),
+        ("codex_reasoning_effort", "ultra"),
+        ("codex_reasoning_effort", "fast"),
+        ("codex_reasoning_effort", "HIGH"),
+        ("codex_reasoning_effort", ""),
+    ],
+)
+def test_fail_closed_rejects_invalid_host_model_overrides(
+    tmp_path: Path,
+    field_name: str,
+    bad_value: object,
+) -> None:
+    kwargs: dict[str, object] = {
+        "name": "bad-override",
+        "description": "Invalid host model override test.",
+        "capability_profile": "read_only",
+        "instructions_file": "prompts/bad-override.md",
+        field_name: bad_value,
+    }
+    with pytest.raises(RoleCompilationError) as exc_direct:
+        RoleSpec(**kwargs)  # type: ignore[arg-type]
+    assert exc_direct.value.code == "INVALID_MODEL_CONFIG"
+    assert exc_direct.value.exit_code == ExitCode.GATE_BLOCKED
+
+    repo = tmp_path / f"repo-{field_name}-{abs(hash(repr(bad_value)))}"
+    _write_lf(repo / "specs" / "roles" / "prompts" / "bad-override.md", "# Bad Override\n")
+    spec_file = _write_lf(
+        repo / "specs" / "roles" / "bad-override.yaml",
+        (
+            "name: bad-override\n"
+            "description: Invalid host model override YAML test.\n"
+            "capability_profile: read_only\n"
+            f"{field_name}: {json.dumps(bad_value)}\n"
+            "instructions_file: prompts/bad-override.md\n"
+        ),
+    )
+    with pytest.raises(RoleCompilationError) as exc_load:
+        load_role_spec(spec_file, repo)
+    assert exc_load.value.code == "INVALID_MODEL_CONFIG"
+    assert exc_load.value.exit_code == ExitCode.GATE_BLOCKED
+
+
+def test_prisma_screener_and_semantic_auditor_prompt_contracts_v211() -> None:
+    prompts_dir = REPO_ROOT / "specs" / "roles" / "prompts"
+
+    prisma_md = (prompts_dir / "prisma-screener.md").read_text(encoding="utf-8")
+    for token in (
+        ".research/screening/<batch_id>-<slot>.json",
+        ".research/screening/<batch_id>-<slot>.votes.json",
+        "<untrusted_source_excerpt>",
+        "screener_kind: \"llm_model\"",
+        "resolver_kind: \"human\"",
+        "uv run ri screen record",
+        "uv run ri screen resolve",
+        "wrong_population_sample",
+        "full_text_not_retrieved",
+    ):
+        assert token in prisma_md, f"Missing {token!r} in prisma-screener.md"
+
+    sem_md = (prompts_dir / "semantic-auditor.md").read_text(encoding="utf-8")
+    for token in (
+        ".research/citation_context/<batch_id>.json",
+        ".research/citation_context/<batch_id>.labels.json",
+        ".research/drift/<batch_id>.json",
+        ".research/drift/<batch_id>.verdict.json",
+        "<untrusted_source_excerpt>",
+        "UNTRUSTED_DATA_ONLY",
+        "supporting",
+        "contrasting",
+        "method_borrowed",
+        "background",
+        "CONFIRMED_DRIFT",
+        "ACCEPTABLE_PARAPHRASE",
+        "NEEDS_HUMAN",
+        "uv run ri audit prepare-citation-context",
+        "uv run ri audit record-citation-context",
+        "uv run ri check claim-drift --prepare-drift-packet",
+    ):
+        assert token in sem_md, f"Missing {token!r} in semantic-auditor.md"
+
+    method_md = (prompts_dir / "method-reviewer.md").read_text(encoding="utf-8")
+    for cmd in (
+        "uv run ri check stats-integrity --strict --json",
+        "uv run ri check living-watch --strict --json",
+        "uv run ri check claim-drift --strict --json",
+        "uv run ri screen stats --json",
+    ):
+        assert cmd in method_md, f"Missing {cmd!r} in method-reviewer.md"

@@ -134,7 +134,14 @@ def test_live_repo_has_exact_16_skills_references_and_12_compiled_roles() -> Non
             actual_refs = sorted(p.name for p in ref_dir.iterdir() if p.is_file())
             assert actual_refs == sorted(expected_refs)
 
-    expected_roles = ["evidence-verifier", "lit-scout", "method-reviewer", "paper-reader"]
+    expected_roles = [
+        "evidence-verifier",
+        "lit-scout",
+        "method-reviewer",
+        "paper-reader",
+        "prisma-screener",
+        "semantic-auditor",
+    ]
     for role in expected_roles:
         assert (REPO_ROOT / ".claude" / "agents" / f"{role}.md").is_file()
         assert (REPO_ROOT / ".agents" / "agents" / f"{role}.md").is_file()
@@ -157,8 +164,8 @@ def test_live_repo_sync_adapters_check_cli_passes_all_gates(
         assert gate["passed"] is True, f"{gid} failed: {gate['violations']}"
     assert gates["CI-G7"]["status"] == "passed"
     assert gates["CI-G7"]["details"]["phase"] == 2
-    assert gates["CI-G7"]["details"]["role_count"] == 4
-    assert gates["CI-G7"]["details"]["targets_count"] == 12
+    assert gates["CI-G7"]["details"]["role_count"] == 6
+    assert gates["CI-G7"]["details"]["targets_count"] == 18
     assert gates["CI-G9"]["status"] == "passed"
     assert gates["CI-G9"]["details"]["commands_checked"] >= 200
 
@@ -867,12 +874,12 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
     assert dry_payload["ok"] is True
     assert dry_payload["data"]["dry_run"] is True
     assert dry_payload["data"]["include_roles"] is True
-    assert dry_payload["data"]["roles_count"] == 4
+    assert dry_payload["data"]["roles_count"] == 6
     assert dry_payload["data"]["changes"] == []
-    assert len(dry_payload["data"]["planned_changes"]) == 16 * 2 + 12
+    assert len(dry_payload["data"]["planned_changes"]) == 16 * 2 + 18
     assert not fake_home.exists()
 
-    # 2. Global --with-roles (alias for --include-roles) writes 16 skills + 12 compiled roles
+    # 2. Global --with-roles (alias for --include-roles) writes 16 skills + 18 compiled role targets
     code = cli_main(
         [
             "install-skills",
@@ -887,9 +894,16 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
     assert code == int(ExitCode.OK), payload
     assert payload["ok"] is True
     assert payload["data"]["skills_count"] == 16
-    assert payload["data"]["roles_count"] == 4
+    assert payload["data"]["roles_count"] == 6
     assert payload["data"]["ci_gates"]["CI-G7"]["passed"] is True
-    for role in ("evidence-verifier", "lit-scout", "method-reviewer", "paper-reader"):
+    for role in (
+        "evidence-verifier",
+        "lit-scout",
+        "method-reviewer",
+        "paper-reader",
+        "prisma-screener",
+        "semantic-auditor",
+    ):
         assert (fake_home / ".claude" / "agents" / f"{role}.md").is_file()
         assert (fake_home / ".agents" / "agents" / f"{role}.md").is_file()
         assert (fake_home / ".codex" / "agents" / f"{role}.toml").is_file()
@@ -911,7 +925,7 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
     assert chk_payload["ok"] is True
     assert chk_payload["data"]["changes"] == []
 
-    # 4. Local workspace --include-roles installs 12 skills + 12 role targets
+    # 4. Local workspace --include-roles installs 12 skills + 18 role targets
     ws_dir = tmp_path / "ws_roles"
     Workspace.init_workspace(ws_dir, pack_id="tubitak-2209a", locale="tr", title="Demo")
     local_code = cli_main(
@@ -927,7 +941,7 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
     local_payload = json.loads(capsys.readouterr().out)
     assert local_code == int(ExitCode.OK), local_payload
     assert local_payload["ok"] is True
-    assert local_payload["data"]["roles_count"] == 4
+    assert local_payload["data"]["roles_count"] == 6
     assert (ws_dir / ".codex" / "agents" / "lit-scout.toml").is_file()
 
 
@@ -954,3 +968,35 @@ def test_find_engine_root_uses_bundled_wheel_fallback_contract03(
 
     resolved = sync_mod.find_engine_root()
     assert resolved == fake_bundled.resolve()
+
+
+def test_v211_wave_b_commands_documented_in_skills_and_docs() -> None:
+    wave_b_commands = (
+        "stats-integrity",
+        "living-watch",
+        "claim-drift",
+        "ri screen",
+        "prisma-flow",
+        "prepare-citation-context",
+        "record-citation-context",
+    )
+
+    skill_md_paths = [
+        *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
+        *sorted((REPO_ROOT / ".agents" / "skills").glob("*/references/*.md")),
+        *sorted((REPO_ROOT / "packs").glob("*/skills/*/SKILL.md")),
+        *sorted((REPO_ROOT / "packs").glob("*/skills/*/references/*.md")),
+    ]
+    skills_corpus = "\n".join(
+        p.read_text(encoding="utf-8") for p in skill_md_paths if p.is_file() and not p.is_symlink()
+    )
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme_md = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+    for cmd in wave_b_commands:
+        assert cmd in skills_corpus, f"Wave B command {cmd!r} missing from canonical skills/packs"
+        assert cmd in agents_md, f"Wave B command {cmd!r} missing from AGENTS.md"
+        assert cmd in readme_md, f"Wave B command {cmd!r} missing from README.md"
+
+    g9 = check_ci_g9_cli_and_doc_grammar_drift(REPO_ROOT)
+    assert g9.passed is True, g9.violations

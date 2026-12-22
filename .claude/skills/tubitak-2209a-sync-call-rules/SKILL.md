@@ -22,7 +22,7 @@ Verify official TÜBİTAK 2209-A documents (`T01`–`T07`) deterministically whe
 
 ## Step-by-Step Procedure
 
-1. **Run Allowlisted Official Source Watcher (Layer 1 — Redirect-Safe):**
+1. **Run Allowlisted Official Source Watcher (Layer 0 — Redirect-Safe):**
    ```powershell
    uv run ri pack watch tubitak-2209a --json
    ```
