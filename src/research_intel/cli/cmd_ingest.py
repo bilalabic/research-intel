@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import atomic_replace, write_json
+from research_intel.core.io_utils import atomic_replace, workspace_file_lock, write_json
 from research_intel.core.provenance import record_event
 from research_intel.core.security import is_windows_reserved_name, resolve_safe_path
 from research_intel.core.workspace import Workspace
@@ -223,26 +223,64 @@ def handle_ingest_pdf(args: argparse.Namespace) -> int:
             return cfg_err or int(ExitCode.USAGE_ERROR)
         ws_id = cfg.workspace_id
         locale = cfg.locale
-        if args.source_id:
-            catalog = ws.load_catalog()
-            rec = catalog.get_by_id(args.source_id)
-            if rec is not None:
-                rec.files.local_pdf_path = _confine_source_file(
-                    ws,
-                    src_path,
-                    subdir=ws.pdfs_dir,
-                    default_ext=".pdf",
-                    source_id=args.source_id,
+        if args.source_id and not bool(getattr(args, "no_catalog_update", False)):
+            try:
+                with workspace_file_lock(ws.catalog_path):
+                    catalog = ws.load_catalog()
+                    rec = catalog.get_by_id(args.source_id)
+                    if rec is not None:
+                        rec.files.local_pdf_path = _confine_source_file(
+                            ws,
+                            src_path,
+                            subdir=ws.pdfs_dir,
+                            default_ext=".pdf",
+                            source_id=args.source_id,
+                        )
+                        rec.files.pdf_sha256 = doc.doc_sha256
+                        if rec.files.ingest_method in {"metadata_only", "abstract_only"}:
+                            rec.files.ingest_method = "manual_hitl_upload"
+                        tier_promoted = _promote_verified_source_to_l1(
+                            rec, has_text=bool(doc.full_text.strip())
+                        )
+                        catalog.upsert(rec)
+                        ws.save_catalog(catalog)
+                        catalog_updated = True
+            except (ValidationError, ValueError) as exc:
+                return emit_result(
+                    "ri ingest pdf",
+                    ok=False,
+                    exit_code=ExitCode.USAGE_ERROR,
+                    as_json=as_json,
+                    workspace_id=ws_id,
+                    locale=locale,
+                    errors=[
+                        CliMessage(
+                            code="CATALOG_SCHEMA_ERROR",
+                            message=f"Invalid sources/catalog.json: {exc}",
+                            source_id=args.source_id,
+                            remediation="Run 'ri doctor' or repair sources/catalog.json schema.",
+                        )
+                    ],
                 )
-                rec.files.pdf_sha256 = doc.doc_sha256
-                if rec.files.ingest_method in {"metadata_only", "abstract_only"}:
-                    rec.files.ingest_method = "manual_hitl_upload"
-                tier_promoted = _promote_verified_source_to_l1(
-                    rec, has_text=bool(doc.full_text.strip())
+            except TimeoutError as exc:
+                return emit_result(
+                    "ri ingest pdf",
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    as_json=as_json,
+                    workspace_id=ws_id,
+                    locale=locale,
+                    errors=[
+                        CliMessage(
+                            code="FILE_LOCK_TIMEOUT",
+                            message=str(exc),
+                            source_id=args.source_id,
+                            remediation=(
+                                "Retry or pass --no-catalog-update for parallel read-only workers."
+                            ),
+                        )
+                    ],
                 )
-                catalog.upsert(rec)
-                ws.save_catalog(catalog)
-                catalog_updated = True
         prov = record_event(
             ws,
             activity_type="document_parse",
@@ -342,25 +380,63 @@ def handle_ingest_jats(args: argparse.Namespace) -> int:
             return cfg_err or int(ExitCode.USAGE_ERROR)
         ws_id = cfg.workspace_id
         locale = cfg.locale
-        if args.source_id:
-            catalog = ws.load_catalog()
-            rec = catalog.get_by_id(args.source_id)
-            if rec is not None:
-                rec.files.jats_xml_path = _confine_source_file(
-                    ws,
-                    src_path,
-                    subdir=ws.sources_dir / "jats",
-                    default_ext=".xml",
-                    source_id=args.source_id,
+        if args.source_id and not bool(getattr(args, "no_catalog_update", False)):
+            try:
+                with workspace_file_lock(ws.catalog_path):
+                    catalog = ws.load_catalog()
+                    rec = catalog.get_by_id(args.source_id)
+                    if rec is not None:
+                        rec.files.jats_xml_path = _confine_source_file(
+                            ws,
+                            src_path,
+                            subdir=ws.sources_dir / "jats",
+                            default_ext=".xml",
+                            source_id=args.source_id,
+                        )
+                        rec.files.jats_sha256 = doc.doc_sha256
+                        rec.files.ingest_method = "jats_xml"
+                        tier_promoted = _promote_verified_source_to_l1(
+                            rec, has_text=bool(doc.full_text.strip())
+                        )
+                        catalog.upsert(rec)
+                        ws.save_catalog(catalog)
+                        catalog_updated = True
+            except (ValidationError, ValueError) as exc:
+                return emit_result(
+                    "ri ingest jats",
+                    ok=False,
+                    exit_code=ExitCode.USAGE_ERROR,
+                    as_json=as_json,
+                    workspace_id=ws_id,
+                    locale=locale,
+                    errors=[
+                        CliMessage(
+                            code="CATALOG_SCHEMA_ERROR",
+                            message=f"Invalid sources/catalog.json: {exc}",
+                            source_id=args.source_id,
+                            remediation="Run 'ri doctor' or repair sources/catalog.json schema.",
+                        )
+                    ],
                 )
-                rec.files.jats_sha256 = doc.doc_sha256
-                rec.files.ingest_method = "jats_xml"
-                tier_promoted = _promote_verified_source_to_l1(
-                    rec, has_text=bool(doc.full_text.strip())
+            except TimeoutError as exc:
+                return emit_result(
+                    "ri ingest jats",
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    as_json=as_json,
+                    workspace_id=ws_id,
+                    locale=locale,
+                    errors=[
+                        CliMessage(
+                            code="FILE_LOCK_TIMEOUT",
+                            message=str(exc),
+                            source_id=args.source_id,
+                            remediation=(
+                                "Retry or pass --no-catalog-update for parallel read-only workers."
+                            ),
+                        )
+                    ],
                 )
-                catalog.upsert(rec)
-                ws.save_catalog(catalog)
-                catalog_updated = True
         prov = record_event(
             ws,
             activity_type="document_parse",
@@ -504,6 +580,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_pdf.add_argument("file", help="Path to local PDF file.")
     p_pdf.add_argument("--source-id", default=None, help="Catalog source_id to associate.")
     p_pdf.add_argument("--out", default=None, help="Write CanonicalDocument JSON to this path.")
+    p_pdf.add_argument(
+        "--no-catalog-update",
+        action="store_true",
+        help="Skip mutating sources/catalog.json (safe for parallel read-only workers).",
+    )
     p_pdf.set_defaults(handler=handle_ingest_pdf)
 
     p_jats = sub.add_parser(
@@ -514,6 +595,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_jats.add_argument("file", help="Path to local JATS XML file.")
     p_jats.add_argument("--source-id", default=None, help="Catalog source_id to associate.")
     p_jats.add_argument("--out", default=None, help="Write CanonicalDocument JSON to this path.")
+    p_jats.add_argument(
+        "--no-catalog-update",
+        action="store_true",
+        help="Skip mutating sources/catalog.json (safe for parallel read-only workers).",
+    )
     p_jats.set_defaults(handler=handle_ingest_jats)
 
     p_draft = sub.add_parser(

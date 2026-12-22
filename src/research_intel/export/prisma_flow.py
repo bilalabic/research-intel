@@ -70,10 +70,11 @@ OKABE_ITO: dict[str, str] = {
 }
 
 VALID_FORMATS: tuple[str, ...] = ("mermaid", "svg", "both", "json")
+VALID_LOCALES: tuple[str, ...] = ("auto", "tr", "en")
 
 _BLOCKED_LIFECYCLES = frozenset({"blocked_retracted", "blocked_unverified"})
 _XML_INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-_MERMAID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9 _.,:()=/+\-]")
+_MERMAID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşüÂÎÛâîû _.,:()=/+\-]")
 _STUDY_TAG_PREFIX = "study:"
 
 
@@ -115,12 +116,16 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
     catalog_ids = {rec.source_id for rec in catalog.sources}
 
     branches = {name: _empty_branch() for name in BRANCHES}
+    truncated_by_branch: Counter[str] = Counter()
     branch_of: dict[str, str] = {}
     for entry in entries:
         if not entry.saved:
             continue
         b = branches[entry.branch]
         b["records_identified"] += entry.raw_count
+        trunc = getattr(entry, "limit_truncated_count", 0) or 0
+        if isinstance(trunc, int) and not isinstance(trunc, bool) and trunc > 0:
+            truncated_by_branch[entry.branch] += trunc
         for prov, n in sorted(entry.per_provider_counts.items()):
             b["per_provider_identified"][prov] = b["per_provider_identified"].get(prov, 0) + n
         for sid in entry.source_ids:
@@ -189,10 +194,14 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
         included_studies.add(study_key.get(sid, sid))
 
     for bname, b in branches.items():
-        b["duplicates_removed"] = max(0, b["records_identified"] - unique.get(bname, 0))
         # Unique sources can exceed raw identified counts only for corrupted logs; surface it.
         if b["records_identified"] < unique.get(bname, 0):
             b["records_identified"] = unique.get(bname, 0)
+        pre_catalog_removed = max(0, b["records_identified"] - unique.get(bname, 0))
+        limit_truncated = min(truncated_by_branch.get(bname, 0), pre_catalog_removed)
+        if limit_truncated > 0:
+            b["other_removed_before_screening"] += limit_truncated
+        b["duplicates_removed"] = max(0, pre_catalog_removed - limit_truncated)
         b["exclusion_reasons"] = dict(sorted(b["exclusion_reasons"].items()))
         b["per_provider_identified"] = dict(sorted(b["per_provider_identified"].items()))
 
@@ -360,13 +369,76 @@ def compute_counts_sha256(counts: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_locale(locale: str, source: Any = None) -> str:
+    loc = (locale or "auto").strip().lower()
+    if loc not in VALID_LOCALES:
+        raise ValueError(f"Unsupported PRISMA flow locale {locale!r}; expected {VALID_LOCALES}.")
+    if loc in ("tr", "en"):
+        return loc
+    if source is not None and not isinstance(source, Mapping) and hasattr(source, "load_config"):
+        try:
+            cfg = source.load_config()
+            if getattr(cfg, "locale", None) == "tr":
+                return "tr"
+        except Exception:  # noqa: BLE001
+            pass
+    return "en"
+
+
+def _branch_titles(locale: str = "en") -> dict[str, str]:
+    if locale == "tr":
+        return {
+            "database_register": (
+                "Veri tabanları ve kayıt dizinleri yoluyla çalışmaların belirlenmesi"
+            ),
+            "other_methods": "Diğer yöntemlerle çalışmaların belirlenmesi",
+        }
+    return {
+        "database_register": "Identification of studies via databases and registers",
+        "other_methods": "Identification of studies via other methods",
+    }
+
+
 def _reason_label(code: str) -> str:
     return _MERMAID_UNSAFE_RE.sub("_", str(code))[:80] or "unspecified"
 
 
-def _box_texts(counts: Mapping[str, Any], bname: str) -> dict[str, str]:
+def _box_texts(counts: Mapping[str, Any], bname: str, *, locale: str = "en") -> dict[str, str]:
     b = counts[bname]
     is_db = bname == "database_register"
+    reasons = b.get("exclusion_reasons") or {}
+    if locale == "tr":
+        source_txt = (
+            "veri tabanları ve kayıt dizinlerinden"
+            if is_db
+            else "diğer yöntemlerle (atıf taraması vb.)"
+        )
+        removed = (
+            "Tarama öncesi çıkarılan kayıtlar: "
+            f"yinelenen kayıtlar (n = {b['duplicates_removed']}), "
+            f"diğer nedenler (n = {b['other_removed_before_screening']})"
+        )
+        if b["records_awaiting_screening"]:
+            removed += f", tarama bekleyen (n = {b['records_awaiting_screening']})"
+        not_retrieved = f"Erişilemeyen raporlar (n = {b['reports_not_retrieved']})"
+        if b["reports_awaiting_assessment"]:
+            not_retrieved += f", değerlendirme bekleyen (n = {b['reports_awaiting_assessment']})"
+        excluded = f"Dışlanan raporlar (n = {b['reports_excluded_fulltext']})"
+        if reasons:
+            excluded += ": " + ", ".join(
+                f"{_reason_label(k)} (n = {int(v)})" for k, v in sorted(reasons.items())
+            )
+        return {
+            "identified": f"Belirlenen kayıtlar ({source_txt}) (n = {b['records_identified']})",
+            "removed": removed,
+            "screened": f"Taranan kayıtlar (n = {b['records_screened']})",
+            "excluded_ta": f"Dışlanan kayıtlar (n = {b['records_excluded_title_abstract']})",
+            "sought": f"Tam metni aranan raporlar (n = {b['reports_sought']})",
+            "not_retrieved": not_retrieved,
+            "assessed": f"Uygunluk için değerlendirilen raporlar (n = {b['reports_assessed']})",
+            "excluded_ft": excluded,
+        }
+
     source_txt = "databases and registers" if is_db else "other methods (citation searching etc.)"
     removed = (
         f"Records removed before screening: duplicates (n = {b['duplicates_removed']}), "
@@ -377,7 +449,6 @@ def _box_texts(counts: Mapping[str, Any], bname: str) -> dict[str, str]:
     not_retrieved = f"Reports not retrieved (n = {b['reports_not_retrieved']})"
     if b["reports_awaiting_assessment"]:
         not_retrieved += f", awaiting assessment (n = {b['reports_awaiting_assessment']})"
-    reasons = b.get("exclusion_reasons") or {}
     excluded = f"Reports excluded (n = {b['reports_excluded_fulltext']})"
     if reasons:
         excluded += ": " + ", ".join(
@@ -395,7 +466,14 @@ def _box_texts(counts: Mapping[str, Any], bname: str) -> dict[str, str]:
     }
 
 
-def _included_text(counts: Mapping[str, Any]) -> str:
+def _included_text(counts: Mapping[str, Any], *, locale: str = "en") -> str:
+    if locale == "tr":
+        studies_n = int(counts["studies_included"])
+        reports_n = int(counts["reports_of_included_studies"])
+        return (
+            f"Derlemeye dahil edilen çalışmalar (n = {studies_n}), "
+            f"dahil edilen çalışmaların raporları (n = {reports_n})"
+        )
     return (
         f"Studies included in review (n = {int(counts['studies_included'])}), "
         f"reports of included studies (n = {int(counts['reports_of_included_studies'])})"
@@ -406,19 +484,22 @@ def _mermaid_label(text: str) -> str:
     return _MERMAID_UNSAFE_RE.sub(" ", text.replace('"', "'")).strip()
 
 
-def render_mermaid(counts: Mapping[str, Any], *, counts_sha256: str | None = None) -> str:
+def render_mermaid(
+    counts: Mapping[str, Any],
+    *,
+    counts_sha256: str | None = None,
+    locale: str = "en",
+) -> str:
     """Render HTML-free Mermaid ``flowchart TD`` (zero ``<`` characters, quoted labels)."""
+    loc = _resolve_locale(locale)
     digest = counts_sha256 or compute_counts_sha256(counts)
     lines = [
         "flowchart TD",
         f"  %% PRISMA 2020 flow diagram, counts_sha256 {digest}",
     ]
-    titles = {
-        "database_register": "Identification of studies via databases and registers",
-        "other_methods": "Identification of studies via other methods",
-    }
+    titles = _branch_titles(loc)
     for bname, prefix in (("database_register", "db"), ("other_methods", "om")):
-        t = _box_texts(counts, bname)
+        t = _box_texts(counts, bname, locale=loc)
         lines.append(f'  subgraph {prefix}_branch["{_mermaid_label(titles[bname])}"]')
         lines.append("    direction TB")
         for key in (
@@ -433,7 +514,7 @@ def render_mermaid(counts: Mapping[str, Any], *, counts_sha256: str | None = Non
         ):
             lines.append(f'    {prefix}_{key}["{_mermaid_label(t[key])}"]')
         lines.append("  end")
-    lines.append(f'  included["{_mermaid_label(_included_text(counts))}"]')
+    lines.append(f'  included["{_mermaid_label(_included_text(counts, locale=loc))}"]')
     for prefix in ("db", "om"):
         lines.extend(
             [
@@ -499,11 +580,14 @@ def render_svg(
     *,
     counts_sha256: str | None = None,
     generated_at: str | None = None,
+    locale: str = "en",
 ) -> str:
     """Render a standalone well-formed PRISMA 2020 SVG (stdlib only, Okabe-Ito palette)."""
+    loc = _resolve_locale(locale)
     digest = counts_sha256 or compute_counts_sha256(counts)
     stamp = generated_at or utc_now_iso()
-    texts = {b: _box_texts(counts, b) for b in BRANCHES}
+    texts = {b: _box_texts(counts, b, locale=loc) for b in BRANCHES}
+    titles = _branch_titles(loc)
     rows = [
         ("identified", "removed"),
         ("screened", "excluded_ta"),
@@ -542,7 +626,7 @@ def render_svg(
                 f'stroke="{OKABE_ITO["black"]}" stroke-width="1.5" marker-end="url(#arrow)"/>'
             )
 
-    inc_lines = textwrap.wrap(_included_text(counts), width=_WRAP * 2) or [""]
+    inc_lines = textwrap.wrap(_included_text(counts, locale=loc), width=_WRAP * 2) or [""]
     inc_h = 16 + _LINE_H * len(inc_lines)
     inc_x, inc_w = 355, 610
     inc_mid = y + inc_h // 2
@@ -565,6 +649,7 @@ def render_svg(
         )
     height = y + inc_h + 30
 
+    svg_title = "PRISMA 2020 akış diyagramı" if loc == "tr" else "PRISMA 2020 flow diagram"
     desc_payload = json.dumps(counts, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     header = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -572,7 +657,7 @@ def render_svg(
         f'height="{height}" viewBox="0 0 {_SVG_W} {height}" role="img" '
         'aria-labelledby="prisma-title prisma-desc" font-family="Arial, Helvetica, sans-serif" '
         'font-size="12">',
-        '<title id="prisma-title">PRISMA 2020 flow diagram</title>',
+        f'<title id="prisma-title">{_xml_text(svg_title)}</title>',
         f'<desc id="prisma-desc">PRISMA 2020 dual-branch flow diagram generated by research-intel. '
         f"counts_sha256={_xml_text(digest)}; generated_at={_xml_text(stamp)}; "
         f"counts={_xml_text(desc_payload)}</desc>",
@@ -586,11 +671,11 @@ def render_svg(
         f'<rect x="20" y="20" width="600" height="40" rx="6" ry="6" '
         f'fill="{OKABE_ITO["sky_blue"]}"/>',
         '<text x="320" y="45" text-anchor="middle" font-weight="bold">'
-        "Identification of studies via databases and registers</text>",
+        f"{_xml_text(titles['database_register'])}</text>",
         f'<rect x="700" y="20" width="600" height="40" rx="6" ry="6" '
         f'fill="{OKABE_ITO["orange"]}"/>',
         '<text x="1000" y="45" text-anchor="middle" font-weight="bold">'
-        "Identification of studies via other methods</text>",
+        f"{_xml_text(titles['other_methods'])}</text>",
     ]
     svg = "\n".join([*header, *body, "</svg>"]) + "\n"
     # Self-check: strict XML well-formedness via stdlib ElementTree (raises ParseError).
@@ -607,6 +692,7 @@ def export_prisma_flow(
     source: Any,
     *,
     fmt: str = "both",
+    locale: str = "auto",
     strict: bool = False,
     generated_at: str | None = None,
     auto_advance_uncertain: bool | None = None,
@@ -619,6 +705,7 @@ def export_prisma_flow(
     """
     if fmt not in VALID_FORMATS:
         raise ValueError(f"Unsupported PRISMA flow format {fmt!r}; expected {VALID_FORMATS}.")
+    resolved_locale = _resolve_locale(locale, source)
     if isinstance(source, Mapping):
         counts: Any = json.loads(json.dumps(source, default=str))
         if not isinstance(counts, dict):
@@ -631,6 +718,7 @@ def export_prisma_flow(
     result: dict[str, Any] = {
         "ok": not errors,
         "format": fmt,
+        "locale": resolved_locale,
         "counts": counts,
         "counts_sha256": None,
         "generated_at": stamp,
@@ -645,13 +733,19 @@ def export_prisma_flow(
     digest = compute_counts_sha256(counts)
     result["counts_sha256"] = digest
     if fmt in ("mermaid", "both"):
-        result["mermaid"] = render_mermaid(counts, counts_sha256=digest)
+        result["mermaid"] = render_mermaid(counts, counts_sha256=digest, locale=resolved_locale)
     if fmt in ("svg", "both"):
-        result["svg"] = render_svg(counts, counts_sha256=digest, generated_at=stamp)
+        result["svg"] = render_svg(
+            counts,
+            counts_sha256=digest,
+            generated_at=stamp,
+            locale=resolved_locale,
+        )
     result["json"] = (
         json.dumps(
             {
                 "schema_version": SCHEMA_VERSION,
+                "locale": resolved_locale,
                 "counts": counts,
                 "counts_sha256": digest,
                 "generated_at": stamp,
@@ -671,6 +765,7 @@ __all__ = [
     "BRANCH_INT_FIELDS",
     "OKABE_ITO",
     "VALID_FORMATS",
+    "VALID_LOCALES",
     "PrismaFlowError",
     "compute_counts_sha256",
     "compute_prisma_counts",

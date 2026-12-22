@@ -1,11 +1,11 @@
 ---
 name: analyze-and-visualize-data
-description: Run reproducible statistical analyses via `ri stats` (`wilson`, `ttest`, `mannwhitney`, `anova`, `kruskal`, `kappa`, `alpha`, `power`) and `research_intel.export` (`wilson_ci`, `association_test`, `mcnemar_test`, `holm`, `cohen_kappa`, `pabak`, `gwet_ac1`, `prf1`), audit statistical consistency via `ri check stats-integrity` (`statcheck`, GRIM/A-GRIMMER, table sums, `df <= N-1`), and generate colorblind-safe figures (`figstyle`) with strict `SENTETİK` / `synthetic_demo` isolation.
+description: Run reproducible statistical analyses via `ri stats` (`wilson`, `ttest`, `mannwhitney`, `anova`, `kruskal`, `kappa`, `alpha`, `power`, `holm`, `mcnemar`) and `research_intel.export` (`wilson_ci`, `association_test`, `mcnemar_test`, `holm`, `cohen_kappa`, `pabak`, `gwet_ac1`, `prf1`), audit statistical consistency via `ri check stats-integrity` (`statcheck`, GRIM/A-GRIMMER, table sums, `df <= N-1`), and generate colorblind-safe figures (`figstyle`) with strict `SENTETİK` / `synthetic_demo` isolation.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.1.1"
+  version: "2.2.0"
   gates: "CG4_CLAIMS_AUDITED"
 ---
 
@@ -38,6 +38,8 @@ Produce fully reproducible, script-driven statistical analyses, run clean-room M
      uv run ri stats kappa --input .research/tmp/kappa.json --out analysis/kappa.json --json
      uv run ri stats alpha --input .research/tmp/alpha.json --out analysis/alpha.json --json
      uv run ri stats power --input .research/tmp/power.json --out analysis/power.json --json
+     uv run ri stats holm --input .research/tmp/holm.json --out analysis/holm.json --json
+     uv run ri stats mcnemar --input .research/tmp/mcnemar.json --out analysis/mcnemar.json --json
      ```
    - For multi-step pipelines, save a clean Python script in `analysis/<study_analysis>.py` with fixed random seeds and deterministic sorting using validated primitives from `research_intel.export` (`research_intel.export.stats` and `research_intel.export.stats_agreement`):
      - `wilson_ci(successes, n, confidence=0.95)` for proportions and classification rates.

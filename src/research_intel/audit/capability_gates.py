@@ -14,9 +14,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from research_intel.audit.consistency import check_consistency, detect_synthetic_leaks
+from research_intel.audit.consistency import (
+    _source_citation_keys,
+    check_consistency,
+    detect_synthetic_leaks,
+)
 from research_intel.audit.privacy import scan_provenance, scan_workspace_privacy
 from research_intel.core.io_utils import read_jsonl, read_text_utf8
+from research_intel.core.text import extract_citations, fold_tr, normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceCatalog, SourceRecord
 from research_intel.schemas.claims import ClaimRecord, EntailmentStatus
@@ -166,6 +171,73 @@ def _eval_cg1(ws: Workspace) -> tuple[dict[str, Any], WorkspaceConfig | None, Wo
     return report, config, state
 
 
+def _load_prisma_pre_screening_context(
+    ws: Workspace,
+) -> tuple[bool, set[str], set[str], list[str], set[tuple[str, str]]]:
+    """Collect evidence/screening/output refs for PRISMA pre-screening exclusions.
+
+    Returns ``(eligible, evidenced_ids, included_screening_ids, md_texts, cited_author_years)``.
+    If ``sources/screening.jsonl`` does not exist or cannot be parsed safely, ``eligible`` is
+    ``False`` so CG2 remains strictly fail-closed.
+    """
+    screening_path = ws.sources_dir / "screening.jsonl"
+    if not screening_path.is_file():
+        return False, set(), set(), [], set()
+
+    included_ids: set[str] = set()
+    try:
+        for row in read_jsonl(screening_path):
+            if row.get("decision") == "include" and row.get("source_id"):
+                included_ids.add(str(row["source_id"]))
+    except ValueError:
+        return False, set(), set(), [], set()
+
+    evidenced_ids: set[str] = set()
+    try:
+        for row in read_jsonl(ws.evidence_path):
+            if row.get("source_id"):
+                evidenced_ids.add(str(row["source_id"]))
+    except ValueError:
+        return False, set(), set(), [], set()
+
+    md_texts: list[str] = []
+    cited_author_years: set[tuple[str, str]] = set()
+    if ws.outputs_dir.is_dir():
+        for md_path in sorted(ws.outputs_dir.rglob("*.md")):
+            if not md_path.is_file():
+                continue
+            try:
+                text = read_text_utf8(md_path)
+            except OSError:
+                continue
+            md_texts.append(text)
+            for auth, yr in extract_citations(text):
+                cited_author_years.add((fold_tr(auth, ascii_fold=True), yr))
+
+    return True, evidenced_ids, included_ids, md_texts, cited_author_years
+
+
+def _is_source_cited_in_outputs(
+    src: SourceRecord,
+    md_texts: Sequence[str],
+    cited_author_years: set[tuple[str, str]],
+) -> bool:
+    if not md_texts:
+        return False
+    if _source_citation_keys(src) & cited_author_years:
+        return True
+    src_doi = normalize_doi(src.identifiers.doi or src.csl.DOI)
+    ck_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(src.citekey)}(?![A-Za-z0-9_-])")
+    for text in md_texts:
+        if src.source_id in text:
+            return True
+        if ck_pat.search(text):
+            return True
+        if src_doi and src_doi in text.lower():
+            return True
+    return False
+
+
 def _eval_cg2(
     ws: Workspace,
     *,
@@ -179,6 +251,7 @@ def _eval_cg2(
         "l2_abstract_sources": 0,
         "l3_metadata_sources": 0,
         "blocked_sources": 0,
+        "pre_screening_excluded": 0,
     }
 
     if not ws.catalog_path.is_file():
@@ -219,7 +292,34 @@ def _eval_cg2(
     counts["total_sources"] = len(active_sources)
     verified_count = 0
 
+    (
+        has_screening_ctx,
+        evidenced_ids,
+        included_screening_ids,
+        output_md_texts,
+        cited_author_years,
+    ) = _load_prisma_pre_screening_context(ws)
+
     for src in active_sources:
+        if (
+            has_screening_ctx
+            and src.lifecycle_status in {"blocked_unverified", "blocked_retracted"}
+            and not (_is_retracted(src) and src.verification.allow_retracted_as_subject)
+            and src.source_id not in evidenced_ids
+            and src.source_id not in included_screening_ids
+            and not _is_source_cited_in_outputs(src, output_md_texts, cited_author_years)
+        ):
+            counts["pre_screening_excluded"] += 1
+            warnings.append(
+                _issue(
+                    "PRE_SCREENING_BLOCKED_EXCLUDED",
+                    f"Blocked source '{src.source_id}' ({src.lifecycle_status}) excluded "
+                    "before PRISMA screening (not evidenced, not cited, no include vote).",
+                    source_id=src.source_id,
+                )
+            )
+            continue
+
         if src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED:
             counts["blocked_sources"] += 1
             errors.append(
@@ -757,7 +857,9 @@ def evaluate_gates(
     if CapabilityGateId.CG2_SOURCES_VERIFIED in requested:
         cg2_rep, catalog, src_counts = _eval_cg2(ws, strict=strict)
         gate_reports[CapabilityGateId.CG2_SOURCES_VERIFIED.value] = cg2_rep
-        counters_update.update(src_counts)
+        counters_update.update(
+            {k: v for k, v in src_counts.items() if k in WorkflowCounters.model_fields}
+        )
 
     if CapabilityGateId.CG3_EVIDENCE_LINKED in requested:
         cg3_rep, evidence_units = _eval_cg3(ws, catalog)

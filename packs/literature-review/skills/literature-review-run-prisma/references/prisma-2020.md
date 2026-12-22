@@ -113,7 +113,7 @@ Every `"exclude"` vote or tie-break in `sources/screening.jsonl` MUST specify ex
 }
 ```
 
-### 4.3 Mandatory Human Tie-Break (`.research/tmp/resolutions.json` -> `ri screen resolve`)
+### 4.3 Mandatory Human Tie-Break & `agreed_exclude` Spot-Checks (`.research/tmp/resolutions.json` -> `ri screen resolve`)
 
 `resolver_kind` MUST be `"human"` (RAISE 2025 / PRISMA-trAIce 2025; non-human tie-breaks fail closed with `exit_code=4`):
 
@@ -131,6 +131,12 @@ Every `"exclude"` vote or tie-break in `sources/screening.jsonl` MUST specify ex
   ]
 }
 ```
+
+### 4.4 Full-Text Pre-Ingestion, `agreed_exclude` Spot-Checks & Localized Flow Export
+
+- **Ingest OA Full Texts Before Full-Text Screening:** Download and ingest open-access PDFs/JATS XML (`ri ingest pdf` / `ri ingest jats`) for all records advancing from `title_abstract` BEFORE invoking `ri screen prepare --stage full_text --slot a` and `--slot b` so full-text screeners see verified `full_text_available: true` status and real full-text documents.
+- **Human Spot-Check on `agreed_exclude` Records:** Audit a random sample of unanimous dual-screener exclusions (`human_verification_sample_rate`, typically 5–10%); if any study was falsely excluded, override it transparently via `ri screen resolve` with `resolver_kind: "human"` and explicit rationale.
+- **Localized PRISMA 2020 Flow Labels (`--locale auto|tr|en`):** Pass `--locale auto` (default: uses `workspace.json` `locale`), `--locale tr`, or `--locale en` to `ri export prisma-flow` to generate clean Turkish or English box labels in both HTML-free Mermaid and Okabe-Ito SVG.
 
 ## 5. Bilingual Section Mapping (`en` / `tr`)
 

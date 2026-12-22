@@ -40,6 +40,7 @@ AnchorStatus = Literal[
     "legacy_unanchored",
     "fuzzy_match",
     "mismatch",
+    "unverified",
 ]
 
 EvidenceKind = Literal[
@@ -63,7 +64,9 @@ _VERIFIED_ANCHOR_STATUSES: frozenset[str] = frozenset(
 
 # Statuses that can NEVER back ``anchor_verified=True`` (fail-closed). ``fuzzy_match`` is a
 # Stage-4 approximate locator: it offers correction coordinates only, never L1 verification.
-_NEVER_VERIFIED_ANCHOR_STATUSES: frozenset[str] = frozenset({"mismatch", "fuzzy_match"})
+_NEVER_VERIFIED_ANCHOR_STATUSES: frozenset[str] = frozenset(
+    {"mismatch", "fuzzy_match", "unverified"}
+)
 
 # v2.1 strictly-optional additive SourceSpan fields. They are omitted from serialized output
 # while ``None`` so v2.0.0 evidence rows stay byte-identical (``SCHEMA_VERSION`` unchanged).
@@ -82,7 +85,7 @@ class SourceSpan(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    parser_engine: ParserEngine
+    parser_engine: ParserEngine = "pypdfium2"
     doc_sha256: Sha256Hex | None = None
     page_no: int | None = Field(default=None, ge=1)
     bbox: tuple[float, float, float, float] | None = None
@@ -90,7 +93,7 @@ class SourceSpan(BaseModel):
     char_end: int | None = Field(default=None, ge=0)
     section_path: str | None = None
     xpath: str | None = None
-    anchor_status: AnchorStatus
+    anchor_status: AnchorStatus = "unverified"
     # --- v2.1 optional additive fields (backward compatible; dropped from dumps when None) ---
     page_end: int | None = Field(default=None, ge=1)
     page_end_char: int | None = Field(default=None, ge=0)
@@ -146,6 +149,10 @@ class SourceSpan(BaseModel):
         return self.anchor_status in _VERIFIED_ANCHOR_STATUSES
 
 
+def _default_unverified_anchor() -> SourceSpan:
+    return SourceSpan(parser_engine="pypdfium2", anchor_status="unverified")
+
+
 class EvidenceUnit(BaseModel):
     """Single evidence line in ``knowledge/evidence.jsonl`` matching ``evidence.schema.json``."""
 
@@ -159,8 +166,8 @@ class EvidenceUnit(BaseModel):
     verbatim_quote: str = Field(..., min_length=1, max_length=4000)
     surrounding_context: str | None = Field(default=None, max_length=6000)
     structured_values: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
-    anchor: SourceSpan
-    anchor_verified: bool
+    anchor: SourceSpan = Field(default_factory=_default_unverified_anchor)
+    anchor_verified: bool = False
     data_origin: DataOrigin = "literature_extracted"
     created_at: IsoDatetime = Field(default_factory=utc_now_iso)
 

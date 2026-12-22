@@ -174,3 +174,53 @@ def make_text_pdf(
 def make_pdf() -> Callable[..., Path]:
     """Fixture returning the fast pure-Python PDF 1.4 generator ``make_text_pdf``."""
     return make_text_pdf
+
+
+def make_truetype_turkish_pdf(
+    path: Path,
+    pages_items: Sequence[Sequence[tuple[float, float, float, str]]],
+    *,
+    a4: bool = True,
+) -> Path:
+    """Write a real Matplotlib Type-42 TrueType (``DejaVu Sans``) PDF with Turkish diacritics.
+
+    Unlike Type-1 Helvetica helpers, embeds genuine TrueType glyph outlines for ``ğ, ı, ş, İ``
+    whose tight glyph bounding boxes differ vertically by 0.2-1.8 pt (reproducing PDF-01).
+    Coordinates in ``pages_items`` are ``(x_frac, y_frac, font_size, text)`` in ``[0, 1]`` axes
+    fractions (top-left ``(0.08, 0.94)`` to bottom-right ``(0.92, 0.04)``).
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    figsize = (8.27, 11.69) if a4 else (6.0, 6.0)
+    with plt.rc_context({"pdf.fonttype": 42, "font.family": "DejaVu Sans"}):
+        with PdfPages(path) as pdf:
+            for page_items in pages_items:
+                fig = plt.figure(figsize=figsize)
+                ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+                ax.set_axis_off()
+                ax.set_xlim(0.0, 1.0)
+                ax.set_ylim(0.0, 1.0)
+                for x_frac, y_frac, size, text in page_items:
+                    ax.text(
+                        x_frac,
+                        y_frac,
+                        text,
+                        fontsize=size,
+                        fontfamily="DejaVu Sans",
+                        va="top",
+                        ha="left",
+                    )
+                pdf.savefig(fig)
+                plt.close(fig)
+    return path
+
+
+@pytest.fixture
+def make_truetype_pdf() -> Callable[..., Path]:
+    """Fixture returning the Matplotlib Type-42 DejaVuSans Turkish PDF generator."""
+    return make_truetype_turkish_pdf

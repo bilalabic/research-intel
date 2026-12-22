@@ -65,6 +65,7 @@ class DiscoverySearchResult:
     providers_queried: list[str] = field(default_factory=list)
     providers_succeeded: list[str] = field(default_factory=list)
     saved_count: int = 0
+    limit_truncated_count: int = 0
     warnings: list[CliMessage] = field(default_factory=list)
     telemetry: dict[str, Any] = field(default_factory=dict)
     provenance_event_id: str | None = None
@@ -80,6 +81,7 @@ class SnowballResult:
     cited_by_count: int = 0
     references_count: int = 0
     saved_count: int = 0
+    limit_truncated_count: int = 0
     warnings: list[CliMessage] = field(default_factory=list)
     telemetry: dict[str, Any] = field(default_factory=dict)
     provenance_event_id: str | None = None
@@ -107,6 +109,7 @@ def _append_search_log_entry(
     dedup_count: int,
     saved_count: int,
     saved: bool,
+    limit_truncated_count: int = 0,
     per_provider_counts: dict[str, int] | None = None,
     source_ids: Sequence[str] = (),
     parameters_sha256: str | None = None,
@@ -120,6 +123,7 @@ def _append_search_log_entry(
     safe_raw = max(0, int(raw_count))
     safe_dedup = min(max(0, int(dedup_count)), safe_raw)
     safe_saved = min(max(0, int(saved_count)), safe_dedup)
+    safe_trunc = max(0, int(limit_truncated_count))
     entry = SearchLogEntry(
         search_id=f"srch-{stamp}-{secrets.token_hex(4)}",
         tool_name=tool_name,
@@ -130,6 +134,7 @@ def _append_search_log_entry(
         raw_count=safe_raw,
         dedup_count=safe_dedup,
         saved_count=safe_saved,
+        limit_truncated_count=safe_trunc,
         saved=bool(saved),
         per_provider_counts={k: max(0, int(v)) for k, v in (per_provider_counts or {}).items()},
         source_ids=list(source_ids),
@@ -206,17 +211,30 @@ def _merge_provider_records(primary: ProviderRecord, secondary: ProviderRecord) 
     return primary
 
 
-def deduplicate_provider_records(
+def _interleave_provider_records(
+    provider_lists: Sequence[list[ProviderRecord]],
+) -> list[ProviderRecord]:
+    """Round-robin interleave ranked hits across providers before ``--limit`` slicing."""
+    interleaved: list[ProviderRecord] = []
+    max_len = max((len(lst) for lst in provider_lists), default=0)
+    for rank in range(max_len):
+        for lst in provider_lists:
+            if rank < len(lst):
+                interleaved.append(lst[rank])
+    return interleaved
+
+
+def _deduplicate_provider_records_with_hits(
     records: list[ProviderRecord],
     *,
     existing_citekeys: set[str] | None = None,
-) -> list[SourceRecord]:
-    """Deduplicate multi-provider candidates by DOI, arXiv ID, or high title+year similarity."""
-    merged: list[tuple[ProviderRecord, list[AuthoritySource]]] = []
+) -> list[tuple[SourceRecord, list[AuthoritySource]]]:
+    """Deduplicate multi-provider candidates while preserving raw hit provenance per unique item."""
+    merged: list[tuple[ProviderRecord, list[AuthoritySource], list[AuthoritySource]]] = []
 
     for rec in records:
         matched_idx: int | None = None
-        for idx, (existing, _) in enumerate(merged):
+        for idx, (existing, _, _) in enumerate(merged):
             if rec.doi and existing.doi and rec.doi == existing.doi:
                 matched_idx = idx
                 break
@@ -240,17 +258,18 @@ def deduplicate_provider_records(
                 break
 
         if matched_idx is not None:
-            existing, providers_seen = merged[matched_idx]
+            existing, providers_seen, raw_hits = merged[matched_idx]
             _merge_provider_records(existing, rec)
+            raw_hits.append(rec.provider)
             if rec.provider not in providers_seen:
                 providers_seen.append(rec.provider)
         else:
-            merged.append((rec, [rec.provider]))
+            merged.append((rec, [rec.provider], [rec.provider]))
 
     citekeys = set(existing_citekeys or set())
-    source_records: list[SourceRecord] = []
+    result: list[tuple[SourceRecord, list[AuthoritySource]]] = []
     seen_ids: set[str] = set()
-    for rec, providers_seen in merged:
+    for rec, providers_seen, raw_hits in merged:
         sr = provider_record_to_source_record(rec, existing_citekeys=citekeys)
         if sr.source_id in seen_ids:
             sr.source_id = make_source_id(
@@ -258,8 +277,23 @@ def deduplicate_provider_records(
             )
         seen_ids.add(sr.source_id)
         sr.verification.sources_consulted = providers_seen
-        source_records.append(sr)
-    return source_records
+        result.append((sr, raw_hits))
+    return result
+
+
+def deduplicate_provider_records(
+    records: list[ProviderRecord],
+    *,
+    existing_citekeys: set[str] | None = None,
+) -> list[SourceRecord]:
+    """Deduplicate multi-provider candidates by DOI, arXiv ID, or high title+year similarity."""
+    return [
+        sr
+        for sr, _ in _deduplicate_provider_records_with_hits(
+            records,
+            existing_citekeys=existing_citekeys,
+        )
+    ]
 
 
 def _normalize_providers(providers: Sequence[str] | None) -> tuple[list[str], list[CliMessage]]:
@@ -321,7 +355,7 @@ def search_literature(
     own_http = http is None
     client = http or AcademicHttpClient(cache_dir=cache_dir)
 
-    raw_records: list[ProviderRecord] = []
+    provider_record_lists: list[list[ProviderRecord]] = []
     providers_queried: list[str] = []
     providers_succeeded: list[str] = []
     provider_hits: dict[str, int] = {}
@@ -344,7 +378,7 @@ def search_literature(
         if res.ok:
             providers_succeeded.append(prov)
             provider_hits[prov] = len(recs)
-            raw_records.extend(recs)
+            provider_record_lists.append(list(recs))
             return True
 
         warnings.append(
@@ -389,10 +423,16 @@ def search_literature(
             catalog = ws.load_catalog()
             existing_citekeys = {s.citekey for s in catalog.sources}
 
-        candidates = deduplicate_provider_records(
-            raw_records,
+        interleaved_records = _interleave_provider_records(provider_record_lists)
+        deduped_with_hits = _deduplicate_provider_records_with_hits(
+            interleaved_records,
             existing_citekeys=existing_citekeys,
-        )[:limit]
+        )
+        kept_pairs = deduped_with_hits[:limit]
+        candidates = [sr for sr, _ in kept_pairs]
+        limit_truncated_count = max(0, len(deduped_with_hits) - len(kept_pairs))
+        raw_fetched_count = len(interleaved_records)
+        true_duplicates_count = max(0, raw_fetched_count - len(deduped_with_hits))
 
         saved_count = 0
         if save and ws is not None and catalog is not None:
@@ -421,7 +461,8 @@ def search_literature(
             )
             safe_note = redact_secrets(
                 f"Discovery search '{cleaned_query[:80]}' across {','.join(providers_queried)}: "
-                f"{len(candidates)} unique candidates (saved={saved_count})."
+                f"{len(candidates)} unique candidates (saved={saved_count}, "
+                f"truncated={limit_truncated_count})."
             )[:480]
             ev = record_event(
                 ws,
@@ -442,9 +483,10 @@ def search_literature(
                 source_kind="api_search",
                 query=cleaned_query,
                 providers=providers_queried,
-                raw_count=len(raw_records),
+                raw_count=raw_fetched_count,
                 dedup_count=len(candidates),
                 saved_count=saved_count,
+                limit_truncated_count=limit_truncated_count,
                 saved=save,
                 per_provider_counts=provider_hits,
                 source_ids=[c.source_id for c in candidates] if save else [],
@@ -456,6 +498,10 @@ def search_literature(
         telemetry: dict[str, Any] = {
             "openalex": client.openalex_telemetry.to_dict(),
             "provider_hits": provider_hits,
+            "raw_fetched_count": raw_fetched_count,
+            "unique_pre_limit_count": len(deduped_with_hits),
+            "true_duplicates_count": true_duplicates_count,
+            "limit_truncated_count": limit_truncated_count,
             "providers_queried": providers_queried,
             "providers_succeeded": providers_succeeded,
         }
@@ -465,6 +511,7 @@ def search_literature(
             providers_queried=providers_queried,
             providers_succeeded=providers_succeeded,
             saved_count=saved_count,
+            limit_truncated_count=limit_truncated_count,
             warnings=warnings,
             telemetry=telemetry,
             provenance_event_id=prov_event_id,
@@ -595,19 +642,24 @@ def snowball(
 
         combined = cited_by_records + reference_records
         existing_citekeys = {s.citekey for s in catalog.sources}
-        deduped = deduplicate_provider_records(combined, existing_citekeys=existing_citekeys)
+        deduped_pairs = _deduplicate_provider_records_with_hits(
+            combined, existing_citekeys=existing_citekeys
+        )
 
         # Exclude the seed source itself from snowballed candidates
-        filtered: list[SourceRecord] = []
-        for cand in deduped:
+        filtered_pairs: list[tuple[SourceRecord, list[AuthoritySource]]] = []
+        for cand, hits in deduped_pairs:
             if cand.source_id == seed.source_id:
                 continue
             if seed_doi and cand.identifiers.doi and cand.identifiers.doi == seed_doi:
                 continue
             if oa_id and cand.identifiers.openalex_id and cand.identifiers.openalex_id == oa_id:
                 continue
-            filtered.append(cand)
-        candidates = filtered[:limit]
+            filtered_pairs.append((cand, hits))
+        kept_pairs = filtered_pairs[:limit]
+        candidates = [sr for sr, _ in kept_pairs]
+        limit_truncated_count = max(0, len(filtered_pairs) - len(kept_pairs))
+        non_seed_raw_count = sum(len(hits) for _, hits in filtered_pairs)
 
         saved_count = 0
         if save:
@@ -635,7 +687,8 @@ def snowball(
             summary_note=(
                 f"Snowball ({direction}) from {seed.source_id}: "
                 f"{len(candidates)} candidates (cited_by={len(cited_by_records)}, "
-                f"references={len(reference_records)}, saved={saved_count})."
+                f"references={len(reference_records)}, saved={saved_count}, "
+                f"truncated={limit_truncated_count})."
             )[:480],
         )
         _append_search_log_entry(
@@ -645,9 +698,10 @@ def snowball(
             source_kind="snowball",
             query=f"snowball:{direction}:{seed.source_id}",
             providers=["openalex", "crossref"],
-            raw_count=len(combined),
+            raw_count=non_seed_raw_count,
             dedup_count=len(candidates),
             saved_count=saved_count,
+            limit_truncated_count=limit_truncated_count,
             saved=save,
             per_provider_counts={
                 "cited_by": len(cited_by_records),
@@ -664,6 +718,7 @@ def snowball(
             cited_by_count=len(cited_by_records),
             references_count=len(reference_records),
             saved_count=saved_count,
+            limit_truncated_count=limit_truncated_count,
             warnings=warnings,
             telemetry={"openalex": client.openalex_telemetry.to_dict()},
             provenance_event_id=ev.prov_id,

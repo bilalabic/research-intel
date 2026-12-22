@@ -17,13 +17,14 @@ v2.1 Pure-Python PDF Layout Engine:
 from __future__ import annotations
 
 import difflib
+import math
 import re
 import statistics
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pdfplumber
 import pypdfium2 as pdfium
@@ -76,7 +77,15 @@ _OT1_SUFFIX_MAP: dict[tuple[str, str], str] = {
 _OT1_ACCENTS: frozenset[str] = frozenset({"\u00a8", "\u00b8", "\u02d8", "\u02d9"})
 _MATH_NEIGHBORS: frozenset[str] = frozenset("=+-*/<>^_~|")
 _HYPHEN_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011"})
+_ALL_HYPHEN_DASH_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011", "\u2013", "\u2014"})
+_NARROW_PUNCT_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011", "\u2013", "\u2014", ","})
 _SOFT_EOL_MARKERS: frozenset[str] = frozenset({"\ufffe", "\x02"})
+_TR_COMPOUND_PREFIXES: frozenset[str] = frozenset(
+    {"öz", "ön", "son", "yarı", "sosyo", "psiko", "üst", "eş", "çok", "tek"}
+)
+_FLOATING_HYPHEN_LINE_RE = re.compile(
+    r"\r?\n[ \t]*[-\u2010\u2011\u2013\u2014][ \t\-\u2010\u2011\u2013\u2014]*\r?\n[ \t]*"
+)
 
 _CID_ARTIFACT_RE = re.compile(r"\(cid:\d+\)")
 _IN_DOC_COMPOUND_RE = re.compile(
@@ -289,6 +298,10 @@ def _should_preserve_eol_hyphen(
         if candidate in compound_lexicon:
             return True
 
+    # 3. Common Turkish academic prefix compounds (e.g. yarı-deneysel, öz-düzenleme, ön-test)
+    if fold_tr(left_tok, ascii_fold=False) in _TR_COMPOUND_PREFIXES and len(right_tok) >= 2:
+        return True
+
     return False
 
 
@@ -310,6 +323,8 @@ def normalize_pdf_text(
     collapse_whitespace: bool = True,
     preserve_hyphens: bool | None = None,
     compound_lexicon: frozenset[str] | None = None,
+    strip_floating_hyphens: bool = False,
+    hyphen_mode: Literal["default", "space", "remove"] = "default",
 ) -> tuple[str, list[tuple[int, int]]]:
     """Normalize PDF text with selective ligatures, Turkish NFC/OT1, and exact ``span_map``.
 
@@ -331,6 +346,22 @@ def normalize_pdf_text(
     while i < n:
         ch = text[i]
 
+        # 0. Standalone floating hyphen/dash line ("\n-\n" / "\n- -\n" from Word/DergiPark PDFs)
+        if strip_floating_hyphens and ch in "\r\n":
+            fm = _FLOATING_HYPHEN_LINE_RE.match(text, i)
+            if fm is not None:
+                if hyphen_mode == "default":
+                    if out_chars and out_chars[-1] == " ":
+                        out_chars.pop()
+                        span_map.pop()
+                    emit("-", i, fm.end())
+                else:
+                    if out_chars and out_chars[-1] != " ":
+                        out_chars.append(" ")
+                        span_map.append((i, fm.end()))
+                i = fm.end()
+                continue
+
         # 1. Soft hyphen (U+00AD): always remove (along with optional EOL whitespace)
         if ch == "\u00ad":
             j = i + 1
@@ -345,11 +376,19 @@ def normalize_pdf_text(
             j = i + 1
             while j < n and text[j] in "\r\n \t":
                 j += 1
-            keep = (
-                preserve_hyphens
-                if preserve_hyphens is not None
-                else _should_preserve_eol_hyphen(text, i, j, compound_lexicon)
-            )
+            if hyphen_mode == "remove":
+                keep = False
+            elif hyphen_mode == "space":
+                keep = False
+                if out_chars and out_chars[-1] != " ":
+                    out_chars.append(" ")
+                    span_map.append((i, j))
+            else:
+                keep = (
+                    preserve_hyphens
+                    if preserve_hyphens is not None
+                    else _should_preserve_eol_hyphen(text, i, j, compound_lexicon)
+                )
             if keep:
                 emit("-", i, i + 1)
             i = j
@@ -365,15 +404,35 @@ def normalize_pdf_text(
                 while j < n and text[j] in "\r\n \t":
                     j += 1
                 if j < n and text[j].isalnum():
-                    keep = (
-                        preserve_hyphens
-                        if preserve_hyphens is not None
-                        else _should_preserve_eol_hyphen(text, i, j, compound_lexicon)
-                    )
+                    if hyphen_mode == "remove":
+                        keep = False
+                    elif hyphen_mode == "space":
+                        keep = False
+                        if out_chars and out_chars[-1] != " ":
+                            out_chars.append(" ")
+                            span_map.append((i, j))
+                    else:
+                        keep = (
+                            preserve_hyphens
+                            if preserve_hyphens is not None
+                            else _should_preserve_eol_hyphen(text, i, j, compound_lexicon)
+                        )
                     if keep:
                         emit("-", i, i + 1)
                     i = j
                     continue
+
+        # 3b. Inline alphabetic compound hyphen tolerance ("yarı-deneysel" <-> "yarıdeneysel")
+        #     Strictly requires letters on both sides so numeric signs/ranges stay untouched.
+        if hyphen_mode in {"space", "remove"} and ch in _ALL_HYPHEN_DASH_CHARS:
+            prev_ch = text[i - 1] if i > 0 else ""
+            next_ch = text[i + 1] if i + 1 < n else ""
+            if prev_ch.isalpha() and next_ch.isalpha():
+                if hyphen_mode == "space" and out_chars and out_chars[-1] != " ":
+                    out_chars.append(" ")
+                    span_map.append((i, i + 1))
+                i += 1
+                continue
 
         # 4. Selective ligature expansion (NO blind NFKC/NFKD)
         lig = _LIGATURE_MAP.get(ch)
@@ -462,35 +521,230 @@ def _clean_page_text_for_storage(
 # ---------------------------------------------------------------------------
 
 
+def _is_narrow_punct_box(box: _TextBox) -> bool:
+    stripped = box.text.strip()
+    if not stripped or len(stripped) > 2:
+        return False
+    return all(ch in _NARROW_PUNCT_CHARS for ch in stripped)
+
+
+def _dedup_overlap_text(prev: _TextBox, box: _TextBox) -> str | None:
+    """Return non-overlapping suffix of ``box.text``, or ``None`` if fully duplicated."""
+    if box.x0 >= prev.x1 - 0.1:
+        return box.text
+    if box.x0 >= prev.x0 - 0.5 and box.x1 <= prev.x1 + 0.5 and box.text in prev.text:
+        return None
+    max_k = min(len(prev.text), len(box.text))
+    for k in range(max_k, 0, -1):
+        if prev.text.endswith(box.text[:k]):
+            remainder = box.text[k:]
+            return remainder if remainder else None
+    return box.text
+
+
+def _extract_pdfium_char_runs(
+    textpage: Any, width_pt: float, height_pt: float
+) -> list[_TextBox] | None:
+    """Extract duplicate-free ``_TextBox`` runs via ``count_chars()`` + ``get_charbox()``."""
+    count_chars_fn = getattr(textpage, "count_chars", None)
+    get_charbox_fn = getattr(textpage, "get_charbox", None)
+    get_text_range_fn = getattr(textpage, "get_text_range", None)
+    if not (callable(count_chars_fn) and callable(get_charbox_fn) and callable(get_text_range_fn)):
+        return None
+
+    n_chars = int(count_chars_fn())
+    if n_chars <= 0:
+        return []
+    full_text = str(get_text_range_fn() or "")
+    if len(full_text) != n_chars:
+        return None
+
+    col_gap_thresh = max(10.0, 0.02 * width_pt)
+    runs: list[_TextBox] = []
+
+    run_chars: list[str] = []
+    run_x0 = 0.0
+    run_top = 0.0
+    run_x1 = 0.0
+    run_bottom = 0.0
+    run_has_box = False
+    run_prev_x0 = 0.0
+    run_prev_top = 0.0
+    run_prev_x1 = 0.0
+    run_prev_bottom = 0.0
+    run_is_vertical = False
+    pending_space = False
+
+    def flush_run() -> None:
+        nonlocal run_chars, run_has_box, run_is_vertical, pending_space
+        if run_chars and run_has_box:
+            text = "".join(run_chars).strip()
+            if text:
+                runs.append(
+                    _TextBox(
+                        x0=round(run_x0, 2),
+                        top=round(run_top, 2),
+                        x1=round(run_x1, 2),
+                        bottom=round(run_bottom, 2),
+                        text=text,
+                    )
+                )
+        run_chars = []
+        run_has_box = False
+        run_is_vertical = False
+        pending_space = False
+
+    def start_run(ch: str, cx0: float, ctop: float, cx1: float, cbot: float) -> None:
+        nonlocal run_chars, run_x0, run_top, run_x1, run_bottom, run_has_box
+        nonlocal run_prev_x0, run_prev_top, run_prev_x1, run_prev_bottom
+        nonlocal run_is_vertical, pending_space
+        run_chars = [ch]
+        run_x0, run_top, run_x1, run_bottom = cx0, ctop, cx1, cbot
+        run_prev_x0, run_prev_top, run_prev_x1, run_prev_bottom = cx0, ctop, cx1, cbot
+        run_has_box = True
+        run_is_vertical = False
+        pending_space = False
+
+    for ci, ch in enumerate(full_text):
+        if ch in "\r\n":
+            flush_run()
+            continue
+        if ch in _SOFT_EOL_MARKERS:
+            if run_chars:
+                run_chars.append(ch)
+                flush_run()
+            continue
+        if ch.isspace():
+            if run_chars:
+                pending_space = True
+            continue
+
+        left, bottom, right, top = get_charbox_fn(ci)
+        cx0 = float(left)
+        cx1 = float(right)
+        ctop = max(0.0, height_pt - float(top))
+        cbot = max(ctop, height_pt - float(bottom))
+        ch_h = max(0.0, cbot - ctop)
+        ch_cy = (ctop + cbot) / 2.0
+        ch_cx = (cx0 + cx1) / 2.0
+
+        if not run_has_box:
+            start_run(ch, cx0, ctop, cx1, cbot)
+            continue
+
+        # Detect rotated vertical margin text (e.g. vertical arXiv stamp)
+        prev_cx = (run_prev_x0 + run_prev_x1) / 2.0
+        prev_w = max(run_prev_x1 - run_prev_x0, 4.0)
+        same_x_col = abs(ch_cx - prev_cx) <= max(prev_w, cx1 - cx0, 10.0)
+        vert_step = min(abs(run_prev_top - cbot), abs(ctop - run_prev_bottom))
+        moving_vertical = (
+            same_x_col
+            and (cbot <= run_prev_top + 4.0 or ctop >= run_prev_bottom - 4.0)
+            and vert_step <= 28.0
+        )
+        if run_is_vertical:
+            if moving_vertical:
+                if pending_space:
+                    run_chars.append(" ")
+                pending_space = False
+                run_chars.append(ch)
+                run_x0 = min(run_x0, cx0)
+                run_x1 = max(run_x1, cx1)
+                run_top = min(run_top, ctop)
+                run_bottom = max(run_bottom, cbot)
+                run_prev_x0, run_prev_top, run_prev_x1, run_prev_bottom = cx0, ctop, cx1, cbot
+                continue
+            flush_run()
+            start_run(ch, cx0, ctop, cx1, cbot)
+            continue
+        if len(run_chars) == 1 and moving_vertical and run_x0 < 0.16 * width_pt:
+            run_is_vertical = True
+            if pending_space:
+                run_chars.append(" ")
+            pending_space = False
+            run_chars.append(ch)
+            run_x0 = min(run_x0, cx0)
+            run_x1 = max(run_x1, cx1)
+            run_top = min(run_top, ctop)
+            run_bottom = max(run_bottom, cbot)
+            run_prev_x0, run_prev_top, run_prev_x1, run_prev_bottom = cx0, ctop, cx1, cbot
+            continue
+
+        # Horizontal same-line flow check (Y-band overlap / center tolerance + monotonic X)
+        run_h = max(run_bottom - run_top, 4.0)
+        run_cy = (run_top + run_bottom) / 2.0
+        y_overlap = min(run_bottom, cbot) - max(run_top, ctop)
+        min_h = max(min(run_h, ch_h), 4.0)
+        is_small_glyph = ch_h < 4.0 or ch in _NARROW_PUNCT_CHARS or ch in ".*'\"`"
+        same_y = (
+            y_overlap >= 0.45 * min_h
+            or abs(ch_cy - run_cy) <= 0.45 * run_h
+            or (is_small_glyph and abs(ch_cy - run_cy) <= 0.65 * run_h)
+            or (ch_h < 4.0 and y_overlap > 0.0)
+        )
+        gap_x = cx0 - run_x1
+        same_x_flow = (cx0 >= run_x0 - 2.0) and (gap_x < col_gap_thresh)
+
+        if same_y and same_x_flow:
+            # PDFium's get_text_range() already inserts real word spaces using exact font
+            # advance widths; only synthesize a space on large unspaced horizontal jumps.
+            if pending_space or (
+                gap_x > max(0.55 * run_h, 4.0)
+                and ch not in ".,;:!?)]}"
+                and run_chars[-1] not in "([{\"'"
+            ):
+                run_chars.append(" ")
+            pending_space = False
+            run_chars.append(ch)
+            run_x0 = min(run_x0, cx0)
+            run_x1 = max(run_x1, cx1)
+            run_top = min(run_top, ctop)
+            run_bottom = max(run_bottom, cbot)
+            run_prev_x0, run_prev_top, run_prev_x1, run_prev_bottom = cx0, ctop, cx1, cbot
+            continue
+
+        flush_run()
+        start_run(ch, cx0, ctop, cx1, cbot)
+
+    flush_run()
+    return runs
+
+
 def _extract_pdfium_boxes(
     textpage: Any, width_pt: float, height_pt: float
 ) -> tuple[list[_TextBox], list[dict[str, Any]]]:
     """Extract top-down ``_TextBox`` items from a ``pypdfium2`` textpage."""
+    raw_boxes = _extract_pdfium_char_runs(textpage, width_pt, height_pt)
+    if raw_boxes is None:
+        raw_boxes = []
+        n_rects = textpage.count_rects()
+        for idx in range(n_rects):
+            left, bottom, right, top = textpage.get_rect(idx)
+            raw = textpage.get_text_bounded(left, bottom, right, top) or ""
+            text = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+            if not text:
+                continue
+            td_top = max(0.0, height_pt - float(top))
+            td_bottom = max(td_top, height_pt - float(bottom))
+            raw_boxes.append(
+                _TextBox(
+                    x0=round(float(left), 2),
+                    top=round(td_top, 2),
+                    x1=round(float(right), 2),
+                    bottom=round(td_bottom, 2),
+                    text=text,
+                )
+            )
+
     boxes: list[_TextBox] = []
     stripped_margin: list[dict[str, Any]] = []
-    n_rects = textpage.count_rects()
-    for idx in range(n_rects):
-        left, bottom, right, top = textpage.get_rect(idx)
-        raw = textpage.get_text_bounded(left, bottom, right, top) or ""
-        text = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
-        if not text:
-            continue
-        # Convert bottom-left PDF coordinates to top-down coordinates
-        td_top = max(0.0, height_pt - float(top))
-        td_bottom = max(td_top, height_pt - float(bottom))
-        box = _TextBox(
-            x0=round(float(left), 2),
-            top=round(td_top, 2),
-            x1=round(float(right), 2),
-            bottom=round(td_bottom, 2),
-            text=text,
-        )
+    for box in raw_boxes:
         # Detect vertical arXiv margin stamp (rotated tall narrow box or arXiv stamp in margin)
         is_vertical_stamp = (
             box.height > 2.5 * max(box.width, 1.0) and box.x0 < 0.16 * width_pt
         )
-        if _ARXIV_STAMP_RE.match(text) and (is_vertical_stamp or box.x0 < 0.16 * width_pt):
-            stripped_margin.append({"kind": "arxiv_stamp", "text": text})
+        if _ARXIV_STAMP_RE.match(box.text) and (is_vertical_stamp or box.x0 < 0.16 * width_pt):
+            stripped_margin.append({"kind": "arxiv_stamp", "text": box.text})
             continue
         boxes.append(box)
 
@@ -510,33 +764,138 @@ def _extract_pdfium_boxes(
     if to_drop:
         boxes = [b for b in boxes if id(b) not in to_drop]
 
+    # Merge same-line fragments (e.g. TrueType diacritic rects, floating hyphens, mid-line
+    # PDFium breaks) WITHOUT ever merging across column gutters (>= 7.0pt).
+    if boxes:
+        boxes = _merge_inline_boxes(boxes, max_gap=7.0)
+
     return boxes, stripped_margin
 
 
-def _merge_inline_boxes(boxes: list[_TextBox]) -> list[_TextBox]:
-    """Merge boxes that sit on the same visual line within a single column."""
+def _merge_inline_boxes(
+    boxes: list[_TextBox], *, max_gap: float | None = None
+) -> list[_TextBox]:
+    """Cluster boxes into horizontal Y-bands FIRST, then sort strictly by ``x0`` and merge.
+
+    Prevents TrueType Turkish diacritics (``ğ, ı, ş, İ``) and shifted Word/DergiPark hyphens
+    (``-``, ``–``, ``—``, ``,``) from tearing onto standalone lines, deduplicates overlapping
+    char reads, and applies proportional word-space thresholds (``gap > 0.28 * median_h``).
+    """
     if not boxes:
         return []
-    ordered = sorted(boxes, key=lambda b: (b.top, b.x0))
-    merged: list[_TextBox] = [ordered[0]]
-    for box in ordered[1:]:
-        prev = merged[-1]
-        min_h = max(min(prev.height, box.height), 4.0)
-        y_overlap = min(prev.bottom, box.bottom) - max(prev.top, box.top)
-        same_line = y_overlap >= 0.45 * min_h or abs(prev.top - box.top) <= 0.35 * min_h
-        if same_line and box.x0 >= prev.x0 - 2.0:
-            # Join inline fragments in x-order
-            gap = box.x0 - prev.x1
-            sep = " " if gap > 1.5 and not prev.text.endswith(" ") else ""
-            merged[-1] = _TextBox(
-                x0=min(prev.x0, box.x0),
-                top=min(prev.top, box.top),
-                x1=max(prev.x1, box.x1),
-                bottom=max(prev.bottom, box.bottom),
-                text=(prev.text + sep + box.text).strip(),
-            )
+
+    # 1. Cluster into horizontal line bands FIRST using vertical overlap / center tolerance.
+    #    Process taller body boxes before narrow punctuation so band_cy/band_h reflect real text.
+    by_cy = sorted(
+        boxes,
+        key=lambda b: (
+            1 if (_is_narrow_punct_box(b) or b.height < 3.0) else 0,
+            (b.top + b.bottom) / 2.0,
+            b.x0,
+        ),
+    )
+
+    bands: list[list[_TextBox]] = []
+    # Track representative (top, bottom, cy, height) per band using non-tiny boxes where available
+    band_stats: list[list[float]] = []
+
+    for box in by_cy:
+        b_cy = (box.top + box.bottom) / 2.0
+        is_narrow = _is_narrow_punct_box(box) or box.height < 3.0
+        best_idx: int | None = None
+        best_dist = float("inf")
+
+        for idx, (b_top, b_bot, band_cy, band_h) in enumerate(band_stats):
+            eff_band_h = max(band_h, 4.0)
+            min_h = max(min(band_h, box.height), 4.0)
+            y_overlap = min(b_bot, box.bottom) - max(b_top, box.top)
+            cy_dist = abs(b_cy - band_cy)
+            if is_narrow:
+                in_band = (
+                    cy_dist <= 0.60 * eff_band_h
+                    or (y_overlap > 0.0 and y_overlap >= 0.45 * max(min(band_h, box.height), 0.5))
+                )
+            else:
+                in_band = (
+                    y_overlap >= 0.45 * min_h
+                    or cy_dist <= 0.40 * eff_band_h
+                )
+            if in_band and cy_dist < best_dist:
+                best_dist = cy_dist
+                best_idx = idx
+
+        if best_idx is None:
+            bands.append([box])
+            band_stats.append([box.top, box.bottom, b_cy, max(box.height, 1.0)])
         else:
-            merged.append(box)
+            bands[best_idx].append(box)
+            if not is_narrow:
+                non_narrow = [
+                    x for x in bands[best_idx] if not (_is_narrow_punct_box(x) or x.height < 3.0)
+                ]
+                ref = non_narrow or bands[best_idx]
+                ntop = min(x.top for x in ref)
+                nbot = max(x.bottom for x in ref)
+                band_stats[best_idx] = [ntop, nbot, (ntop + nbot) / 2.0, max(nbot - ntop, 1.0)]
+
+    # 2. Within each Y-band, sort strictly by x0, deduplicate overlaps, and merge left-to-right.
+    merged: list[_TextBox] = []
+    for band in bands:
+        band.sort(key=lambda b: (b.x0, b.x1))
+        heights = [b.height for b in band if b.height >= 3.0]
+        median_char_h = statistics.median(heights) if heights else max(band[0].height, 8.0)
+        space_thresh = max(0.28 * median_char_h, 1.6)
+
+        cur = band[0]
+        for box in band[1:]:
+            gap = box.x0 - cur.x1
+            if max_gap is not None and gap >= max_gap:
+                merged.append(cur)
+                cur = box
+                continue
+
+            add_text = _dedup_overlap_text(cur, box)
+            if add_text is None:
+                cur = _TextBox(
+                    x0=min(cur.x0, box.x0),
+                    top=min(cur.top, box.top),
+                    x1=max(cur.x1, box.x1),
+                    bottom=max(cur.bottom, box.bottom),
+                    text=cur.text,
+                )
+                continue
+
+            # Guard against fusing two colliding multi-word column runs (negative gap with
+            # zero shared text overlap, e.g. wide left-column line grazing right column).
+            if (
+                max_gap is not None
+                and gap < -2.0
+                and add_text == box.text
+                and not _is_narrow_punct_box(box)
+                and cur.width > 20.0
+                and box.width > 20.0
+            ):
+                merged.append(cur)
+                cur = box
+                continue
+
+            needs_space = (
+                gap > space_thresh
+                and not cur.text.endswith((" ", "\t"))
+                and not add_text.startswith((" ", "\t", ",", ".", ";", ":", ")", "]", "}"))
+                and not (cur.text.endswith("-") and _is_narrow_punct_box(box))
+            )
+            sep = " " if needs_space else ""
+            cur = _TextBox(
+                x0=min(cur.x0, box.x0),
+                top=min(cur.top, box.top),
+                x1=max(cur.x1, box.x1),
+                bottom=max(cur.bottom, box.bottom),
+                text=(cur.text + sep + add_text).strip(),
+            )
+        merged.append(cur)
+
+    merged.sort(key=lambda b: (b.top, b.x0))
     return merged
 
 
@@ -576,42 +935,84 @@ def _is_multicolumn_page(boxes: list[_TextBox], width_pt: float) -> bool:
 def _find_x_gutters(
     boxes: list[_TextBox], band_left: float, band_right: float, page_width: float
 ) -> list[float]:
-    """Find vertical gutter X-cut positions inside the central 20%-80% window."""
-    if len(boxes) < 4:
-        return []
-    intervals = sorted((b.x0, b.x1) for b in boxes)
-    merged_x: list[tuple[float, float]] = [intervals[0]]
-    for x0, x1 in intervals[1:]:
-        px0, px1 = merged_x[-1]
-        if x0 <= px1 + 1.0:
-            merged_x[-1] = (px0, max(px1, x1))
-        else:
-            merged_x.append((x0, x1))
+    """Find vertical gutter X-cut positions using a 1pt vertical-density valley histogram.
 
-    if len(merged_x) < 2:
+    Prefers exact zero-density gutters (``density == 0``), and falls back to tolerating
+    ``<= 1`` bridging outlier box (e.g. a centered page number or short header on a 1-page PDF)
+    when flanked by dense columns on both sides.
+    """
+    if len(boxes) < 4 or page_width <= 0:
         return []
 
-    win_lo = 0.20 * page_width
-    win_hi = 0.80 * page_width
+    win_lo = max(band_left, 0.20 * page_width)
+    win_hi = min(band_right, 0.80 * page_width)
     min_gap = max(8.0, 0.015 * page_width)
-    cuts: list[float] = []
-    for (_, x1_left), (x0_right, _) in zip(merged_x, merged_x[1:], strict=False):
-        gap = x0_right - x1_left
-        mid = (x1_left + x0_right) / 2.0
-        if gap >= min_gap and win_lo <= mid <= win_hi and band_left < mid < band_right:
-            cuts.append(mid)
-    return cuts
+    if win_hi - win_lo < min_gap:
+        return []
+
+    x_min = int(math.floor(band_left))
+    x_max = int(math.ceil(band_right))
+    n_bins = max(0, x_max - x_min)
+    if n_bins < int(math.ceil(min_gap)):
+        return []
+
+    density = [0] * n_bins
+    for b in boxes:
+        lo_i = max(0, int(math.floor(b.x0)) - x_min)
+        hi_i = min(n_bins, int(math.ceil(b.x1)) - x_min)
+        for k in range(lo_i, hi_i):
+            density[k] += 1
+
+    def _scan_valleys(max_density: int) -> list[float]:
+        found: list[float] = []
+        idx = 0
+        while idx < n_bins:
+            if density[idx] <= max_density:
+                start = idx
+                while idx < n_bins and density[idx] <= max_density:
+                    idx += 1
+                end = idx
+                v_left = float(x_min + start)
+                v_right = float(x_min + end)
+                gap = v_right - v_left
+                mid = (v_left + v_right) / 2.0
+                if gap >= min_gap and win_lo <= mid <= win_hi and band_left < mid < band_right:
+                    left_peak = max(density[:start], default=0)
+                    right_peak = max(density[end:], default=0)
+                    if max_density == 0:
+                        if left_peak >= 1 and right_peak >= 1:
+                            found.append(mid)
+                    else:
+                        left_boxes = sum(1 for b in boxes if (b.x0 + b.x1) / 2.0 < mid)
+                        right_boxes = sum(1 for b in boxes if (b.x0 + b.x1) / 2.0 >= mid)
+                        bridging = sum(1 for b in boxes if b.x0 < mid < b.x1)
+                        if (
+                            left_peak >= 2
+                            and right_peak >= 2
+                            and left_boxes >= 2
+                            and right_boxes >= 2
+                            and bridging <= 1
+                        ):
+                            found.append(mid)
+            else:
+                idx += 1
+        return found
+
+    exact_cuts = _scan_valleys(0)
+    if exact_cuts:
+        return exact_cuts
+    return _scan_valleys(1)
 
 
-def _xycut_order(
+def _xycut_order_with_status(
     boxes: list[_TextBox],
     page_width: float,
     *,
     depth: int = 0,
-) -> list[_TextBox]:
-    """Geometric XY-Cut++ pre-masked multi-column reading order (supports 2 & 3 columns)."""
+) -> tuple[list[_TextBox], bool]:
+    """Geometric XY-Cut++ ordering returning ``(ordered_boxes, did_xcut)``."""
     if len(boxes) <= 1 or depth >= 6:
-        return _merge_inline_boxes(boxes)
+        return _merge_inline_boxes(boxes), False
 
     band_left = min(b.x0 for b in boxes)
     band_right = max(b.x1 for b in boxes)
@@ -624,20 +1025,24 @@ def _xycut_order(
     non_spanning = [b for b in boxes if b.width < span_thresh]
 
     if spanning and non_spanning:
-        # Partition vertically around spanning boxes
         spanning_sorted = sorted(spanning, key=lambda b: (b.top, b.x0))
         ordered_out: list[_TextBox] = []
+        any_xcut = False
         y_cursor = -1.0
         for sp in spanning_sorted:
             above = [b for b in non_spanning if y_cursor < (b.top + b.bottom) / 2.0 < sp.top]
             if above:
-                ordered_out.extend(_xycut_order(above, page_width, depth=depth + 1))
+                sub_ord, sub_cut = _xycut_order_with_status(above, page_width, depth=depth + 1)
+                ordered_out.extend(sub_ord)
+                any_xcut = any_xcut or sub_cut
             ordered_out.append(sp)
             y_cursor = max(y_cursor, sp.bottom)
         below = [b for b in non_spanning if (b.top + b.bottom) / 2.0 >= y_cursor]
         if below:
-            ordered_out.extend(_xycut_order(below, page_width, depth=depth + 1))
-        return ordered_out
+            sub_ord, sub_cut = _xycut_order_with_status(below, page_width, depth=depth + 1)
+            ordered_out.extend(sub_ord)
+            any_xcut = any_xcut or sub_cut
+        return ordered_out, any_xcut
 
     # Try X-cuts (central 20%-80% gutter window)
     if band_width >= 0.40 * page_width:
@@ -652,10 +1057,22 @@ def _xycut_order(
             if len(columns) >= 2 and all(len(c) >= 1 for c in columns):
                 out: list[_TextBox] = []
                 for col in columns:
-                    out.extend(_xycut_order(col, page_width, depth=depth + 1))
-                return out
+                    sub_ord, _ = _xycut_order_with_status(col, page_width, depth=depth + 1)
+                    out.extend(sub_ord)
+                return out, True
 
-    return _merge_inline_boxes(boxes)
+    return _merge_inline_boxes(boxes), False
+
+
+def _xycut_order(
+    boxes: list[_TextBox],
+    page_width: float,
+    *,
+    depth: int = 0,
+) -> list[_TextBox]:
+    """Geometric XY-Cut++ pre-masked multi-column reading order (supports 2 & 3 columns)."""
+    ordered, _ = _xycut_order_with_status(boxes, page_width, depth=depth)
+    return ordered
 
 
 def _normalize_boilerplate_template(text: str) -> str:
@@ -764,21 +1181,24 @@ def _strip_cross_page_boilerplate(
     return cleaned_pages, stripped_audit
 
 
-def _join_boxes_with_line_spans(
+def _join_boxes_with_line_spans_meta(
     boxes: list[_TextBox],
     *,
     compound_lexicon: frozenset[str] | None = None,
-) -> tuple[str, list[list[float | int]]]:
-    """Build cleaned page text and compact ``page_line_spans`` from ordered ``_TextBox`` items.
+) -> tuple[str, list[list[float | int]], dict[int, float], set[int]]:
+    """Build cleaned page text, ``page_line_spans``, single-line heights, and EOL-merge offsets.
 
     Each span entry is ``[char_start, char_end, x0, top, x1, bottom]``.
+    Cross-column EOL merges cap ``bbox`` to the primary column so bboxes stay column-local,
+    and single-line glyph heights are recorded separately from multi-line union heights.
     """
     if not boxes:
-        return "", []
+        return "", [], {}, set()
 
-    # First join raw lines, keeping track of EOL hyphen merges cleanly per line
     out_parts: list[str] = []
     spans: list[list[float | int]] = []
+    single_line_heights: dict[int, float] = {}
+    eol_merged_offsets: set[int] = set()
     cursor = 0
     n = len(boxes)
     i = 0
@@ -786,8 +1206,6 @@ def _join_boxes_with_line_spans(
     while i < n:
         box = boxes[i]
         raw_line = box.text
-        # Check if this line ends with an EOL hyphen (ASCII hyphen or PDFium \x02/\ufffe)
-        # that continues onto the next box
         merged_boxes = [box]
         while i + 1 < n and raw_line:
             last_ch = raw_line[-1]
@@ -823,14 +1241,46 @@ def _join_boxes_with_line_spans(
             start = cursor
             out_parts.append(cleaned_line)
             cursor += len(cleaned_line)
-            x0 = round(min(b.x0 for b in merged_boxes), 2)
-            top = round(min(b.top for b in merged_boxes), 2)
-            x1 = round(max(b.x1 for b in merged_boxes), 2)
-            bottom = round(max(b.bottom for b in merged_boxes), 2)
+
+            # Cap cross-column bbox union to the primary column (boxes matching first box column)
+            first = merged_boxes[0]
+            crosses_col = any(
+                b.top < first.top - 10.0 or abs(b.x0 - first.x0) > 100.0
+                for b in merged_boxes[1:]
+            )
+            bbox_boxes = (
+                [
+                    b
+                    for b in merged_boxes
+                    if b.top >= first.top - 10.0 and abs(b.x0 - first.x0) <= 100.0
+                ]
+                if crosses_col
+                else merged_boxes
+            ) or [first]
+
+            x0 = round(min(b.x0 for b in bbox_boxes), 2)
+            top = round(min(b.top for b in bbox_boxes), 2)
+            x1 = round(max(b.x1 for b in bbox_boxes), 2)
+            bottom = round(max(b.bottom for b in bbox_boxes), 2)
             spans.append([start, cursor, x0, top, x1, bottom])
+            single_line_heights[start] = round(max(b.height for b in merged_boxes), 2)
+            if len(merged_boxes) > 1:
+                eol_merged_offsets.add(start)
         i += 1
 
-    return "".join(out_parts), spans
+    return "".join(out_parts), spans, single_line_heights, eol_merged_offsets
+
+
+def _join_boxes_with_line_spans(
+    boxes: list[_TextBox],
+    *,
+    compound_lexicon: frozenset[str] | None = None,
+) -> tuple[str, list[list[float | int]]]:
+    """Build cleaned page text and compact ``page_line_spans`` from ordered ``_TextBox`` items."""
+    text, spans, _, _ = _join_boxes_with_line_spans_meta(
+        boxes, compound_lexicon=compound_lexicon
+    )
+    return text, spans
 
 
 # ---------------------------------------------------------------------------
@@ -845,21 +1295,27 @@ def _detect_page_sections(
     *,
     line_spans: list[list[float | int]] | None = None,
     median_line_height: float | None = None,
+    single_line_heights: dict[int, float] | None = None,
+    eol_merged_offsets: set[int] | None = None,
 ) -> list[DocumentSection]:
     """Detect numbered, TR/EN IMRaD, and typographic headings on a single page."""
     sections: list[DocumentSection] = []
-    # Map line start offsets to line heights when geometric spans are available
+    # Map line start offsets to single-line glyph heights (never multi-line EOL union heights)
     height_by_offset: dict[int, float] = {}
-    if line_spans:
+    if single_line_heights is not None:
+        height_by_offset.update(single_line_heights)
+    elif line_spans:
         for entry in line_spans:
             if len(entry) >= 6:
                 height_by_offset[int(entry[0])] = float(entry[5]) - float(entry[3])
 
+    merged_offsets = eol_merged_offsets or set()
     pos = 0
     for raw_line in page_text.splitlines(keepends=True):
         stripped = raw_line.strip()
         if (
-            stripped
+            pos not in merged_offsets
+            and stripped
             and len(stripped) <= 95
             and not stripped.endswith((".", ",", ";", ":"))
             and "http" not in stripped.lower()
@@ -979,7 +1435,8 @@ def parse_pdf(
 
     raw_pdfium_texts: list[str] = []
     page_sizes: list[tuple[float, float]] = []
-    ordered_boxes_per_page: list[list[_TextBox]] = []
+    raw_boxes_per_page: list[list[_TextBox]] = []
+    margin_stripped_per_page: list[list[dict[str, Any]]] = []
 
     try:
         pdf_doc = pdfium.PdfDocument(str(target))
@@ -1010,28 +1467,8 @@ def parse_pdf(
 
                 norm_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n")
                 raw_pdfium_texts.append(norm_raw)
-
-                if boxes:
-                    if _is_multicolumn_page(boxes, width_f):
-                        ordered = _xycut_order(boxes, width_f)
-                        layout_modes[str(idx + 1)] = "xycut_multicolumn"
-                    else:
-                        ordered = _merge_inline_boxes(boxes)
-                        layout_modes[str(idx + 1)] = "fast_1col"
-                    # Page-level pypdfium2 fallback if rect extraction dropped >25% of text
-                    raw_non_ws = len(re.sub(r"\s+", "", norm_raw))
-                    box_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in ordered)
-                    margin_non_ws = sum(
-                        len(re.sub(r"\s+", "", str(m["text"]))) for m in margin_stripped
-                    )
-                    if raw_non_ws > 20 and (box_non_ws + margin_non_ws) < 0.75 * raw_non_ws:
-                        ordered_boxes_per_page.append([])
-                        layout_modes[str(idx + 1)] = "pypdfium2_raw_fallback"
-                    else:
-                        ordered_boxes_per_page.append(ordered)
-                else:
-                    ordered_boxes_per_page.append([])
-                    layout_modes[str(idx + 1)] = "pypdfium2_raw_fallback"
+                raw_boxes_per_page.append(boxes)
+                margin_stripped_per_page.append(margin_stripped)
             finally:
                 page.close()
     finally:
@@ -1040,11 +1477,56 @@ def parse_pdf(
     # Build in-document compound lexicon from raw text before line joining
     compound_lexicon = _extract_compound_lexicon("\n".join(raw_pdfium_texts))
 
-    # Cross-page boilerplate stripping (running headers/footers, verso-recto, page numbers)
-    cleaned_boxes_per_page, cross_page_stripped = _strip_cross_page_boilerplate(
-        ordered_boxes_per_page, page_sizes
+    # Strip cross-page boilerplate (headers, footers, verso-recto, page numbers) BEFORE
+    # _is_multicolumn_page() and _xycut_order() so centered footers / narrow headers
+    # never bridge the central column gutter (PDF-05).
+    deboilerplate_boxes_per_page, cross_page_stripped = _strip_cross_page_boilerplate(
+        raw_boxes_per_page, page_sizes
     )
     stripped_boilerplate.extend(cross_page_stripped)
+
+    cross_stripped_by_page: dict[int, int] = {}
+    for entry in cross_page_stripped:
+        pno = int(entry.get("page_no", 0))
+        cross_stripped_by_page[pno] = cross_stripped_by_page.get(pno, 0) + len(
+            re.sub(r"\s+", "", str(entry.get("text", "")))
+        )
+
+    cleaned_boxes_per_page: list[list[_TextBox]] = []
+    for idx, (boxes, (width_f, _), norm_raw, margin_stripped) in enumerate(
+        zip(
+            deboilerplate_boxes_per_page,
+            page_sizes,
+            raw_pdfium_texts,
+            margin_stripped_per_page,
+            strict=True,
+        ),
+        start=1,
+    ):
+        if boxes:
+            if _is_multicolumn_page(boxes, width_f):
+                ordered, did_xcut = _xycut_order_with_status(boxes, width_f)
+                layout_modes[str(idx)] = (
+                    "xycut_multicolumn" if did_xcut else "xycut_fallback_1col"
+                )
+            else:
+                ordered = _merge_inline_boxes(boxes)
+                layout_modes[str(idx)] = "fast_1col"
+            # Page-level pypdfium2 fallback if extraction dropped >25% of text
+            raw_non_ws = len(re.sub(r"\s+", "", norm_raw))
+            box_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in ordered)
+            margin_non_ws = sum(
+                len(re.sub(r"\s+", "", str(m["text"]))) for m in margin_stripped
+            )
+            cross_non_ws = cross_stripped_by_page.get(idx, 0)
+            if raw_non_ws > 20 and (box_non_ws + margin_non_ws + cross_non_ws) < 0.75 * raw_non_ws:
+                cleaned_boxes_per_page.append([])
+                layout_modes[str(idx)] = "pypdfium2_raw_fallback"
+            else:
+                cleaned_boxes_per_page.append(ordered)
+        else:
+            cleaned_boxes_per_page.append([])
+            layout_modes[str(idx)] = "pypdfium2_raw_fallback"
 
     # Open pdfplumber ONLY when tables are requested OR a page had empty pypdfium2 text
     empty_pages = {i + 1 for i, t in enumerate(raw_pdfium_texts) if not t.strip()}
@@ -1109,14 +1591,16 @@ def parse_pdf(
         zip(raw_pdfium_texts, page_sizes, strict=True), start=1
     ):
         boxes = cleaned_boxes_per_page[idx - 1]
+        single_line_heights: dict[int, float] | None = None
+        eol_merged_offsets: set[int] = set()
         if idx in plumber_fallback_texts:
             page_text = _clean_page_text_for_storage(
                 plumber_fallback_texts[idx], compound_lexicon=compound_lexicon
             )
             spans: list[list[float | int]] = []
         elif boxes:
-            page_text, spans = _join_boxes_with_line_spans(
-                boxes, compound_lexicon=compound_lexicon
+            page_text, spans, single_line_heights, eol_merged_offsets = (
+                _join_boxes_with_line_spans_meta(boxes, compound_lexicon=compound_lexicon)
             )
         else:
             page_text = _clean_page_text_for_storage(raw_text, compound_lexicon=compound_lexicon)
@@ -1157,6 +1641,8 @@ def parse_pdf(
                 start,
                 line_spans=spans,
                 median_line_height=median_line_height,
+                single_line_heights=single_line_heights,
+                eol_merged_offsets=eol_merged_offsets,
             )
         )
 
@@ -1485,101 +1971,117 @@ def anchor_quote(doc: CanonicalDocument, quote: str) -> SourceSpan:
     compound_lexicon = _extract_compound_lexicon(doc.full_text)
 
     # 2. Normalized match per page: context-aware -> hyphen-preserved -> hyphen-joined,
-    #    each tried case-sensitively then Turkish-folded.
-    for fold_case in (False, True):
-        for preserve_hyphens in (None, True, False):
-            norm_needle, _ = normalize_pdf_text(
-                needle,
-                fold_case=fold_case,
-                preserve_hyphens=preserve_hyphens,
-                compound_lexicon=compound_lexicon,
-            )
-            if not norm_needle:
-                continue
-            for page in doc.pages:
-                norm_page, span_map = normalize_pdf_text(
-                    page.text,
-                    fold_case=fold_case,
-                    preserve_hyphens=preserve_hyphens,
-                    compound_lexicon=compound_lexicon,
-                )
-                pos = norm_page.find(norm_needle)
-                if pos != -1:
-                    orig_start = span_map[pos][0]
-                    orig_end = span_map[pos + len(norm_needle) - 1][1]
-                    sec = _find_enclosing_section(
-                        doc,
-                        page_no=page.page_no,
-                        full_offset=page.char_start + orig_start,
-                    )
-                    bbox = _lookup_span_bbox(
-                        doc, page_no=page.page_no, char_start=orig_start, char_end=orig_end
-                    )
-                    return SourceSpan(
-                        parser_engine=doc.parser_backend,
-                        doc_sha256=doc.doc_sha256,
-                        page_no=page.page_no,
-                        bbox=bbox,
-                        char_start=orig_start,
-                        char_end=orig_end,
-                        section_path=sec.title if sec else None,
-                        xpath=sec.xpath if sec else None,
-                        anchor_status="normalized_match",
-                    )
+    #    followed by v2.2 floating-hyphen and alphabetic compound-hyphen tolerance.
+    stage_configs: list[tuple[bool, bool | None, bool, Literal["default", "space", "remove"]]] = [
+        (fold_case, preserve_hyphens, False, "default")
+        for fold_case in (False, True)
+        for preserve_hyphens in (None, True, False)
+    ] + [
+        (fold_case, None, True, h_mode)
+        for fold_case in (False, True)
+        for h_mode in ("default", "space", "remove")
+    ]
 
-    # 3. Cross-page match on full_text (quote straddling a page break)
-    for fold_case in (False, True):
-        for preserve_hyphens in (None, True, False):
-            norm_needle, _ = normalize_pdf_text(
-                needle,
+    for fold_case, preserve_hyphens, strip_floating, h_mode in stage_configs:
+        norm_needle, _ = normalize_pdf_text(
+            needle,
+            fold_case=fold_case,
+            preserve_hyphens=preserve_hyphens,
+            compound_lexicon=compound_lexicon,
+            strip_floating_hyphens=strip_floating,
+            hyphen_mode=h_mode,
+        )
+        if not norm_needle:
+            continue
+        for page in doc.pages:
+            norm_page, span_map = normalize_pdf_text(
+                page.text,
                 fold_case=fold_case,
                 preserve_hyphens=preserve_hyphens,
                 compound_lexicon=compound_lexicon,
+                strip_floating_hyphens=strip_floating,
+                hyphen_mode=h_mode,
             )
-            if not norm_needle:
-                continue
-            norm_full, span_map = normalize_pdf_text(
-                doc.full_text,
-                fold_case=fold_case,
-                preserve_hyphens=preserve_hyphens,
-                compound_lexicon=compound_lexicon,
-            )
-            pos = norm_full.find(norm_needle)
+            pos = norm_page.find(norm_needle)
             if pos != -1:
-                full_start = span_map[pos][0]
-                full_end = span_map[pos + len(norm_needle) - 1][1]
-                start_page = _locate_page_for_offset(doc, full_start)
-                end_page = _locate_page_for_offset(doc, max(full_start, full_end - 1))
-                rel_start = max(0, full_start - start_page.char_start)
-                rel_end = min(
-                    len(start_page.text), max(rel_start, full_end - start_page.char_start)
-                )
+                orig_start = span_map[pos][0]
+                orig_end = span_map[pos + len(norm_needle) - 1][1]
                 sec = _find_enclosing_section(
-                    doc, page_no=start_page.page_no, full_offset=full_start
+                    doc,
+                    page_no=page.page_no,
+                    full_offset=page.char_start + orig_start,
                 )
                 bbox = _lookup_span_bbox(
-                    doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
+                    doc, page_no=page.page_no, char_start=orig_start, char_end=orig_end
                 )
-                page_end: int | None = None
-                page_end_char: int | None = None
-                if end_page.page_no > start_page.page_no:
-                    page_end = end_page.page_no
-                    page_end_char = min(
-                        len(end_page.text), max(0, full_end - end_page.char_start)
-                    )
                 return SourceSpan(
                     parser_engine=doc.parser_backend,
                     doc_sha256=doc.doc_sha256,
-                    page_no=start_page.page_no,
+                    page_no=page.page_no,
                     bbox=bbox,
-                    char_start=rel_start,
-                    char_end=rel_end,
+                    char_start=orig_start,
+                    char_end=orig_end,
                     section_path=sec.title if sec else None,
                     xpath=sec.xpath if sec else None,
                     anchor_status="normalized_match",
-                    page_end=page_end,
-                    page_end_char=page_end_char,
                 )
+
+    # 3. Cross-page match on full_text (quote straddling a page break)
+    for fold_case, preserve_hyphens, strip_floating, h_mode in stage_configs:
+        norm_needle, _ = normalize_pdf_text(
+            needle,
+            fold_case=fold_case,
+            preserve_hyphens=preserve_hyphens,
+            compound_lexicon=compound_lexicon,
+            strip_floating_hyphens=strip_floating,
+            hyphen_mode=h_mode,
+        )
+        if not norm_needle:
+            continue
+        norm_full, span_map = normalize_pdf_text(
+            doc.full_text,
+            fold_case=fold_case,
+            preserve_hyphens=preserve_hyphens,
+            compound_lexicon=compound_lexicon,
+            strip_floating_hyphens=strip_floating,
+            hyphen_mode=h_mode,
+        )
+        pos = norm_full.find(norm_needle)
+        if pos != -1:
+            full_start = span_map[pos][0]
+            full_end = span_map[pos + len(norm_needle) - 1][1]
+            start_page = _locate_page_for_offset(doc, full_start)
+            end_page = _locate_page_for_offset(doc, max(full_start, full_end - 1))
+            rel_start = max(0, full_start - start_page.char_start)
+            rel_end = min(
+                len(start_page.text), max(rel_start, full_end - start_page.char_start)
+            )
+            sec = _find_enclosing_section(
+                doc, page_no=start_page.page_no, full_offset=full_start
+            )
+            bbox = _lookup_span_bbox(
+                doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
+            )
+            page_end: int | None = None
+            page_end_char: int | None = None
+            if end_page.page_no > start_page.page_no:
+                page_end = end_page.page_no
+                page_end_char = min(
+                    len(end_page.text), max(0, full_end - end_page.char_start)
+                )
+            return SourceSpan(
+                parser_engine=doc.parser_backend,
+                doc_sha256=doc.doc_sha256,
+                page_no=start_page.page_no,
+                bbox=bbox,
+                char_start=rel_start,
+                char_end=rel_end,
+                section_path=sec.title if sec else None,
+                xpath=sec.xpath if sec else None,
+                anchor_status="normalized_match",
+                page_end=page_end,
+                page_end_char=page_end_char,
+            )
 
     # 4. Stage-4 bounded token-window fuzzy fallback (STRICTLY anchor_verified=False)
     fuzzy = _stage4_fuzzy_anchor(doc, needle, compound_lexicon=compound_lexicon)

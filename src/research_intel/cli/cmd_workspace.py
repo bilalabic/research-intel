@@ -86,6 +86,48 @@ def _deep_merge(target: dict[str, Any], updates: dict[str, Any]) -> dict[str, An
     return merged
 
 
+_DEFAULT_PROJECT_TYPE_BY_PACK: dict[str, str] = {
+    "literature-review": "systematic_review",
+    "tubitak-2209a": "empirical_study",
+    "journal-article": "empirical_study",
+    "thesis": "empirical_study",
+    "grant-proposal": "empirical_study",
+}
+
+
+def _copy_localized_pack_templates(ws: Any, *, force: bool = False) -> list[str]:
+    """Copy pack starter templates, preferring ``<stem>.<locale>.md`` when available."""
+    from research_intel.core.security import resolve_safe_path
+    from research_intel.packs.registry import get_pack, pack_root
+
+    config = ws.load_config()
+    manifest = get_pack(config.active_pack.pack_id)
+    p_root = pack_root(manifest.pack_id)
+    copied: list[str] = []
+
+    for tpl in manifest.templates:
+        base_src = resolve_safe_path(p_root, tpl.path)
+        src_path = base_src
+        if config.locale != "en" and base_src.suffix.lower() == ".md":
+            tpl_rel = Path(tpl.path)
+            localized_rel = tpl_rel.with_name(f"{base_src.stem}.{config.locale}{base_src.suffix}")
+            localized_cand = resolve_safe_path(p_root, localized_rel.as_posix())
+            if localized_cand.is_file():
+                src_path = localized_cand
+        if not src_path.is_file():
+            continue
+        target_subdir = "drafts" if tpl.format == "markdown" else "templates"
+        dest_dir = ws.outputs_dir / target_subdir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = resolve_safe_path(dest_dir, base_src.name)
+        if dest_path.exists() and not force:
+            continue
+        shutil.copy2(src_path, dest_path)
+        copied.append(dest_path.relative_to(ws.root).as_posix())
+
+    return copied
+
+
 def _build_next_steps(
     pack_id: str,
     *,
@@ -95,16 +137,26 @@ def _build_next_steps(
 ) -> list[str]:
     ws_flag = f" --workspace {workspace_dir}" if workspace_dir else ""
     stage_flag = f" --stage {first_stage}" if first_stage else ""
+    if pack_id == "literature-review":
+        query_ph = "<konu>" if locale == "tr" else "<topic>"
+        return [
+            f"ri status{ws_flag}",
+            f'ri discover search "{query_ph}" --save{ws_flag} --json',
+            f"ri verify catalog{ws_flag} --json",
+            f"ri screen prepare --stage title_abstract --slot a{ws_flag} --json",
+            f"ri export prisma-flow --format both --locale {locale}{ws_flag} --json",
+            f"ri pack check{stage_flag}{ws_flag}",
+        ]
     if locale == "tr":
         return [
             f"ri status{ws_flag}",
-            f"ri discover search \"<konu>\" --save{ws_flag} --json",
+            f'ri discover search "<konu>" --save{ws_flag} --json',
             f"ri verify catalog{ws_flag} --json",
             f"ri pack check{stage_flag}{ws_flag}",
         ]
     return [
         f"ri status{ws_flag}",
-        f"ri discover search \"<topic>\" --save{ws_flag} --json",
+        f'ri discover search "<topic>" --save{ws_flag} --json',
         f"ri verify catalog{ws_flag} --json",
         f"ri pack check{stage_flag}{ws_flag}",
     ]
@@ -160,7 +212,8 @@ def handle_init(args: argparse.Namespace) -> int:
     locale = args.locale or payload.get("locale") or "tr"
     title = args.title or payload.get("title")
     workspace_id = args.workspace_id or payload.get("workspace_id")
-    project_type = args.project_type or payload.get("project_type") or "empirical_study"
+    default_project_type = _DEFAULT_PROJECT_TYPE_BY_PACK.get(pack_id, "empirical_study")
+    project_type = args.project_type or payload.get("project_type") or default_project_type
     pack_version = args.pack_version or payload.get("pack_version")
     rules_file = args.rules_file or payload.get("rules_file")
     skill_mode = args.skill_mode or payload.get("skill_distribution_mode") or "global"
@@ -196,7 +249,9 @@ def handle_init(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="INIT_FAILED", message=str(exc), remediation=remediation)],
         )
 
-    copied_templates = ws.copy_pack_templates(force=bool(args.force)) if with_templates else []
+    copied_templates = (
+        _copy_localized_pack_templates(ws, force=bool(args.force)) if with_templates else []
+    )
     config = ws.load_config()
     state = ws.load_state()
     manifest = get_pack(config.active_pack.pack_id)
@@ -1084,12 +1139,15 @@ def handle_quickstart(args: argparse.Namespace) -> int:
     first_stage = current_stage or (stages[0] if stages else None)
     templates = [t.path for t in manifest.templates]
 
+    is_prisma = manifest.pack_id == "literature-review"
+    query_token = "<sorgu>" if locale == "tr" else "<query>"
+
     if ws is None:
         steps = [
             {
                 "step": 1,
                 "goal": (
-                    "Initialize workspace" if locale == "en" else "Calisma alanini olustur"
+                    "Initialize workspace" if locale == "en" else "Çalışma alanını oluştur"
                 ),
                 "command": (
                     f"ri init ./my-study --pack {manifest.pack_id} "
@@ -1099,7 +1157,7 @@ def handle_quickstart(args: argparse.Namespace) -> int:
             {
                 "step": 2,
                 "goal": (
-                    "Verify environment & tools" if locale == "en" else "Ortam sagligini dogrula"
+                    "Verify environment & tools" if locale == "en" else "Ortam sağlığını doğrula"
                 ),
                 "command": "ri doctor --workspace ./my-study",
             },
@@ -1108,21 +1166,112 @@ def handle_quickstart(args: argparse.Namespace) -> int:
                 "goal": (
                     "Discover & verify sources (CG2)"
                     if locale == "en"
-                    else "Kaynak tara ve dogrula (CG2)"
+                    else "Kaynak tara ve doğrula (CG2)"
                 ),
-                "command": 'ri discover search "<query>" --save --workspace ./my-study --json',
+                "command": (
+                    f'ri discover search "{query_token}" --save --workspace ./my-study --json'
+                ),
+            },
+        ]
+        if is_prisma:
+            steps.extend(
+                [
+                    {
+                        "step": 4,
+                        "goal": (
+                            "Run PRISMA 2020 dual screening"
+                            if locale == "en"
+                            else "PRISMA 2020 çift tarama yürüt"
+                        ),
+                        "command": (
+                            "ri screen prepare --stage title_abstract --slot a "
+                            "--workspace ./my-study --json"
+                        ),
+                    },
+                    {
+                        "step": 5,
+                        "goal": (
+                            "Export PRISMA 2020 flow & validate pack (CG5)"
+                            if locale == "en"
+                            else "PRISMA 2020 akış şemasını dışa aktar ve paketi denetle (CG5)"
+                        ),
+                        "command": (
+                            f"ri export prisma-flow --format both --locale {locale} "
+                            "--workspace ./my-study --json"
+                        ),
+                    },
+                ]
+            )
+        else:
+            steps.append(
+                {
+                    "step": 4,
+                    "goal": (
+                        "Run capability gates & pack check"
+                        if locale == "en"
+                        else "Kapıları ve paket kurallarını denetle"
+                    ),
+                    "command": (
+                        f"ri pack check --stage {first_stage} --workspace ./my-study"
+                        if first_stage
+                        else "ri check gates --workspace ./my-study"
+                    ),
+                }
+            )
+    elif is_prisma:
+        steps = [
+            {
+                "step": 1,
+                "goal": (
+                    "Check workspace & gates" if locale == "en" else "Durumu ve kapıları görüntüle"
+                ),
+                "command": "ri status",
+            },
+            {
+                "step": 2,
+                "goal": (
+                    "Discover sources & log search (CG2)"
+                    if locale == "en"
+                    else "Kaynak tara ve tarama günlüğünü kaydet (CG2)"
+                ),
+                "command": f'ri discover search "{query_token}" --save --json',
+            },
+            {
+                "step": 3,
+                "goal": (
+                    "Verify catalog sources (CG2)"
+                    if locale == "en"
+                    else "Katalog kaynaklarını doğrula (CG2)"
+                ),
+                "command": "ri verify catalog --json",
             },
             {
                 "step": 4,
                 "goal": (
-                    "Run capability gates & pack check"
+                    "Run PRISMA dual screening (Slot A/B + human tie-break)"
                     if locale == "en"
-                    else "Kapilari ve paket kurallarini denetle"
+                    else "PRISMA çift tarama yürüt (Slot A/B + insan hakem)"
+                ),
+                "command": "ri screen prepare --stage title_abstract --slot a --json",
+            },
+            {
+                "step": 5,
+                "goal": (
+                    "Export PRISMA 2020 flow diagram"
+                    if locale == "en"
+                    else "PRISMA 2020 akış diyagramını dışa aktar"
+                ),
+                "command": f"ri export prisma-flow --format both --locale {locale} --json",
+            },
+            {
+                "step": 6,
+                "goal": (
+                    "Validate PRISMA Domain Pack (CG5)"
+                    if locale == "en"
+                    else "PRISMA paket kurallarını doğrula (CG5)"
                 ),
                 "command": (
-                    f"ri pack check --stage {first_stage} --workspace ./my-study"
-                    if first_stage
-                    else "ri check gates --workspace ./my-study"
+                    f"ri pack check --stage {first_stage}" if first_stage else "ri pack check"
                 ),
             },
         ]
@@ -1131,43 +1280,52 @@ def handle_quickstart(args: argparse.Namespace) -> int:
             {
                 "step": 1,
                 "goal": (
-                    "Check workspace & gates" if locale == "en" else "Durum ve kapilari goruntule"
+                    "Check workspace & gates" if locale == "en" else "Durumu ve kapıları görüntüle"
                 ),
                 "command": "ri status",
             },
             {
                 "step": 2,
                 "goal": (
-                    "Verify catalog sources (CG2)"
+                    "Discover & save candidate sources (CG2)"
                     if locale == "en"
-                    else "Katalog kaynaklarini dogrula (CG2)"
+                    else "Aday kaynakları tara ve kaydet (CG2)"
                 ),
-                "command": "ri verify catalog --json",
+                "command": f'ri discover search "{query_token}" --save --json',
             },
             {
                 "step": 3,
                 "goal": (
-                    "Ingest PDF/JATS & link evidence (CG3)"
+                    "Verify catalog sources (CG2)"
                     if locale == "en"
-                    else "Tam metin al ve kanit bagla (CG3)"
+                    else "Katalog kaynaklarını doğrula (CG2)"
                 ),
-                "command": "ri ingest pdf <file.pdf> --source-id <src-id> --json",
+                "command": "ri verify catalog --json",
             },
             {
                 "step": 4,
                 "goal": (
-                    "Audit claims & synthesis graph (CG4)"
+                    "Ingest PDF/JATS & link evidence (CG3)"
                     if locale == "en"
-                    else "Iddia ve sentez grafini denetle (CG4)"
+                    else "Tam metin al ve kanıt bağla (CG3)"
                 ),
-                "command": "ri synthesis validate --input <graph.json> --out outputs/synthesis.md",
+                "command": "ri ingest pdf <file.pdf> --source-id <src-id> --json",
             },
             {
                 "step": 5,
                 "goal": (
+                    "Audit claims & synthesis graph (CG4)"
+                    if locale == "en"
+                    else "İddia ve sentez grafını denetle (CG4)"
+                ),
+                "command": "ri synthesis validate --input <graph.json> --out outputs/synthesis.md",
+            },
+            {
+                "step": 6,
+                "goal": (
                     "Validate active Domain Pack (CG5)"
                     if locale == "en"
-                    else "Aktif paket kurallarini dogrula (CG5)"
+                    else "Aktif paket kurallarını doğrula (CG5)"
                 ),
                 "command": (
                     f"ri pack check --stage {first_stage}" if first_stage else "ri pack check"

@@ -520,8 +520,13 @@ def handle_export_ai_disclosure(args: argparse.Namespace) -> int:
     out_written: str | None = None
     if args.out:
         out_path = Path(args.out).resolve()
+        disk_text = (
+            text
+            if text.lstrip("\ufeff").lstrip().startswith("<!-- ri-generated-report -->")
+            else f"<!-- ri-generated-report -->\n{text}"
+        )
         try:
-            write_text_utf8(out_path, text)
+            write_text_utf8(out_path, disk_text)
         except PermissionError as exc:
             return emit_permission_error(
                 "ri export ai-disclosure",

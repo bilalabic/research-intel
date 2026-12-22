@@ -13,11 +13,13 @@ Implements ADR-009:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets
+from research_intel.core.security import is_mocked_httpx_client, redact_secrets
 from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.discovery import crossref
@@ -195,6 +197,20 @@ def _merge_consulted(*lists: list[AuthoritySource]) -> list[AuthoritySource]:
     return out
 
 
+def _bind_warning_source_id(
+    warnings: Sequence[CliMessage],
+    source_id: str,
+) -> list[CliMessage]:
+    """Ensure every forwarded reconciliation warning carries explicit ``source_id``."""
+    out: list[CliMessage] = []
+    for w in warnings:
+        if w.source_id:
+            out.append(w)
+        else:
+            out.append(w.model_copy(update={"source_id": source_id}))
+    return out
+
+
 def _sync_workspace_state_from_catalog(
     ws: Workspace,
     catalog: SourceCatalog,
@@ -363,6 +379,7 @@ def verify_source(
     year: int | None = None,
     author: str | None = None,
     arxiv_id: str | None = None,
+    openalex_id: str | None = None,
     save_id: str | None = None,
     allow_retracted_as_subject: bool = False,
     user_attestation: UserAttestation | None = None,
@@ -375,8 +392,9 @@ def verify_source(
     norm_doi = normalize_doi(doi)
     clean_title = (title or "").strip() or None
     clean_arxiv = (arxiv_id or "").strip() or None
-    if not norm_doi and not clean_title and not clean_arxiv:
-        raise ValueError("verify_source requires --doi, --title, or --arxiv-id.")
+    clean_oa_id = (openalex_id or "").strip() or None
+    if not norm_doi and not clean_title and not clean_arxiv and not clean_oa_id:
+        raise ValueError("verify_source requires --doi, --title, --arxiv-id, or --openalex-id.")
 
     own_http = http is None
     client = http or AcademicHttpClient(cache_dir=ws.cache_dir if ws is not None else None)
@@ -391,6 +409,7 @@ def verify_source(
             year=year,
             author=author,
             arxiv_id=clean_arxiv,
+            openalex_id=clean_oa_id,
             mailto=mailto,
         )
 
@@ -447,7 +466,7 @@ def verify_source(
         if tier == EvidenceTier.L2_ABSTRACT_ONLY and record.files.ingest_method == "metadata_only":
             record.files.ingest_method = "abstract_only"
 
-        warnings = list(reconciliation.warnings)
+        warnings = _bind_warning_source_id(reconciliation.warnings, record.source_id)
         errors: list[CliMessage] = []
         exit_code = ExitCode.OK
         ok = True
@@ -602,13 +621,16 @@ def verify_catalog(
     offline: bool = False,
     http: AcademicHttpClient | None = None,
     rw_index: RetractionWatchIndex | None = None,
+    max_workers: int | None = None,
 ) -> VerifyCatalogResult:
     """Verify all entries in ``sources/catalog.json`` and update ``CG2_SOURCES_VERIFIED``.
 
     Always runs offline Retraction Watch CSV checks across the entire catalog.
     Runs online Layer A reconciliation for unverified ``candidate`` records (or all records when
-    ``recheck=True`` and ``offline=False``). Fails closed (exit 4) if any source is
-    ``RETRACTED_BLOCKED`` (without ``allow_retracted_as_subject``) or ``UNVERIFIED_BLOCKED``.
+    ``recheck=True`` and ``offline=False``) using bounded concurrency (``max_workers<=4``)
+    while preserving deterministic catalog ordering and sequential catalog writes. Fails closed
+    (exit 4) if any source is ``RETRACTED_BLOCKED`` (without ``allow_retracted_as_subject``)
+    or ``UNVERIFIED_BLOCKED``.
     """
     catalog = ws.load_catalog()
     active_rw = rw_index if rw_index is not None else load_retraction_watch_cache(ws)
@@ -627,10 +649,27 @@ def verify_catalog(
     tier_counts: dict[str, int] = {tier.value: 0 for tier in EvidenceTier}
 
     try:
-        updated_sources: list[SourceRecord] = []
-        for src in catalog.sources:
+        # Phase 1: Prepare per-source metadata and execute online reconciliation (bounded parallel)
+        source_meta: list[
+            tuple[
+                str | None,
+                str | None,
+                str | None,
+                str,
+                int | None,
+                str | None,
+                bool,
+                bool,
+            ]
+        ] = []
+        online_tasks: list[
+            tuple[int, str | None, str, int | None, str | None, str | None, str | None]
+        ] = []
+
+        for idx, src in enumerate(catalog.sources):
             src_doi = normalize_doi(src.identifiers.doi or src.csl.DOI)
             src_arxiv_id = src.identifiers.arxiv_id
+            src_openalex_id = src.identifiers.openalex_id
             src_title = src.csl.title
             src_year = (
                 src.csl.issued.date_parts[0][0]
@@ -647,33 +686,86 @@ def verify_catalog(
                 and src.evidence_tier
                 not in (EvidenceTier.UNVERIFIED_BLOCKED, EvidenceTier.RETRACTED_BLOCKED)
             )
-
-            should_query_online = (
-                not offline
-                and (
-                    recheck
-                    or (
-                        src.lifecycle_status == "candidate"
-                        and src.verification.status != VerificationStatus.MANUAL_HITL_VERIFIED
-                        and src.evidence_tier != EvidenceTier.RETRACTED_BLOCKED
-                    )
+            should_query_online = not offline and (
+                recheck
+                or (
+                    src.lifecycle_status == "candidate"
+                    and src.verification.status != VerificationStatus.MANUAL_HITL_VERIFIED
+                    and src.evidence_tier != EvidenceTier.RETRACTED_BLOCKED
                 )
             )
+            source_meta.append(
+                (
+                    src_doi,
+                    src_arxiv_id,
+                    src_openalex_id,
+                    src_title,
+                    src_year,
+                    src_author,
+                    was_verified,
+                    should_query_online,
+                )
+            )
+            if should_query_online and (src_doi or src_title or src_arxiv_id or src_openalex_id):
+                online_tasks.append(
+                    (
+                        idx,
+                        src_doi,
+                        src_title,
+                        src_year,
+                        src_author,
+                        src_arxiv_id,
+                        src_openalex_id,
+                    )
+                )
+
+        def _reconcile_one(
+            task: tuple[int, str | None, str, int | None, str | None, str | None, str | None],
+        ) -> tuple[int, ReconciliationResult]:
+            t_idx, t_doi, t_title, t_year, t_author, t_arxiv, t_oa = task
+            recon_res = reconcile_source(
+                client,
+                doi=t_doi,
+                title=t_title,
+                year=t_year,
+                author=t_author,
+                arxiv_id=t_arxiv,
+                openalex_id=t_oa,
+                mailto=mailto,
+            )
+            return t_idx, recon_res
+
+        if max_workers is not None:
+            effective_workers = min(4, max(1, int(max_workers)), max(1, len(online_tasks)))
+        elif len(online_tasks) <= 1 or is_mocked_httpx_client(client._client):
+            effective_workers = 1
+        else:
+            effective_workers = min(4, len(online_tasks))
+
+        recon_by_idx: dict[int, ReconciliationResult] = {}
+        if online_tasks:
+            if effective_workers > 1:
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    futures = [pool.submit(_reconcile_one, task) for task in online_tasks]
+                    for fut in futures:
+                        t_idx, recon_res = fut.result()
+                        recon_by_idx[t_idx] = recon_res
+            else:
+                for task in online_tasks:
+                    t_idx, recon_res = _reconcile_one(task)
+                    recon_by_idx[t_idx] = recon_res
+
+        # Phase 2: Sequential deterministic merge, retraction check, and catalog update
+        updated_sources: list[SourceRecord] = []
+        for idx, src in enumerate(catalog.sources):
+            src_doi, _, _, src_title, _, _, was_verified, _ = source_meta[idx]
 
             provider_records: list[ProviderRecord] = []
             recheck_transient_preserved = False
-            if should_query_online and (src_doi or src_title or src_arxiv_id):
-                recon = reconcile_source(
-                    client,
-                    doi=src_doi,
-                    title=src_title,
-                    year=src_year,
-                    author=src_author,
-                    arxiv_id=src_arxiv_id,
-                    mailto=mailto,
-                )
+            recon = recon_by_idx.get(idx)
+            if recon is not None:
                 provider_records = recon.records
-                warnings.extend(recon.warnings)
+                warnings.extend(_bind_warning_source_id(recon.warnings, src.source_id))
                 retraction = check_retraction(
                     doi=src_doi,
                     title=src_title,

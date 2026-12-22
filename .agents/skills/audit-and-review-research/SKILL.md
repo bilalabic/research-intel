@@ -5,7 +5,7 @@ license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.1.1"
+  version: "2.2.0"
   gates: "CG1_WORKSPACE_VALID,CG2_SOURCES_VERIFIED,CG3_EVIDENCE_LINKED,CG4_CLAIMS_AUDITED,CG5_PACK_VALIDATED"
 ---
 
@@ -41,21 +41,24 @@ Act as the final fail-closed scientific gatekeeper before advisor, grant panel, 
    - Confirm zero `RETRACTED_BLOCKED`, zero `UNVERIFIED_BLOCKED`, zero `SYNTHETIC_LEAK`, zero placeholders (`TBD`/`TODO`/`XXX`), and zero leaked API keys/emails/TCKN/PII. (`ri check writing` is ONLY a mechanical regex floor — never a substitute for semantic review.)
 
 2. **Execute Layer 1 Parallel `fast`-Tier Semantic Cross-Validation (-> Layer 2 `deep` Escalation):**
-   - **2a. Context-Isolated Layer B Claim Entailment (`evidence-verifier`, `fast` tier -> `deep` tie-break):**
+   - **2a. Context-Isolated Layer B Claim Entailment (`evidence-verifier`, `fast` tier, `packet_write_cli` -> `deep` tie-break):**
      ```powershell
      uv run ri audit prepare-entailment --json
      ```
      - Writes a SHA-256 tamper-sealed packet (`.research/entailment/<batch_id>.json`) wrapping excerpts in `<untrusted_source_excerpt>` delimiters with `evidence_tier` and `limitations_excerpts`.
-     - Invoke isolated `fast`-tier `evidence-verifier` (`haiku` / `flash` / `low` reasoning effort — NEVER pass drafting history) in single-pass or independent dual-pass mode (`.research/entailment/<batch_id>.verdict-a.json` and `.research/entailment/<batch_id>.verdict-b.json`). Whenever dual passes split or a verdict sits on a borderline `OVERREACH` / `PARTIALLY_SUPPORTED` edge, escalate ONLY those disputed claims to a `deep`-tier referee (`opus` / `pro` / `high` reasoning effort) to adjudicate the final `.research/entailment/<batch_id>.verdict.json`, then commit:
+     - Invoke isolated `fast`-tier `evidence-verifier` (`haiku` / `flash` / `low` reasoning effort under `packet_write_cli`, which restricts file writes strictly to transient `.research/` JSON packets — NEVER pass drafting history) in single-pass or independent dual-pass mode (`.research/entailment/<batch_id>.verdict-a.json` and `.research/entailment/<batch_id>.verdict-b.json`; on Google Antigravity, when `/swarm` is explicitly invoked, spawn isolated pass helpers in parallel).
+     - Commit single-pass verdicts or deterministically cross-check dual passes via `--compare-input`:
        ```powershell
        uv run ri audit record-entailment --input .research/entailment/<batch_id>.verdict.json --json
+       uv run ri audit record-entailment --input .research/entailment/<batch_id>.verdict-a.json --compare-input .research/entailment/<batch_id>.verdict-b.json --strict --json
        ```
+       Whenever `--compare-input` flags split verdicts (or a verdict sits on a borderline `OVERREACH` / `PARTIALLY_SUPPORTED` edge), escalate ONLY those disputed claims to a `deep`-tier referee (`opus` / `pro` / `high` reasoning effort) to adjudicate the final `.research/entailment/<batch_id>.verdict.json`.
      - Any `CONTRADICTED`, `OVERREACH`, or `UNSUPPORTED_NEI` verdict (or `deterministic_numbers_ok=False`) keeps `CG4_CLAIMS_AUDITED` fail-closed (`exit_code=4`).
-   - **2b. 4-Class Citation Context Audit & Claim-Drift Triage (`semantic-auditor`, `fast` tier):**
+   - **2b. 4-Class Citation Context Audit & Claim-Drift Triage (`semantic-auditor`, `fast` tier, `packet_write_cli`):**
      ```powershell
      uv run ri audit prepare-citation-context --json
      ```
-     - Invoke an isolated `fast`-tier `semantic-auditor` subagent to classify every citation window (`supporting` | `contrasting` | `method_borrowed` | `background`) into `.research/citation_context/<batch_id>.labels.json` and commit:
+     - Invoke an isolated `fast`-tier `semantic-auditor` subagent (`packet_write_cli`: writes solely to `.research/` transient JSON artifacts) to classify every citation window (`supporting` | `contrasting` | `method_borrowed` | `background`) into `.research/citation_context/<batch_id>.labels.json` and commit:
        ```powershell
        uv run ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
        ```

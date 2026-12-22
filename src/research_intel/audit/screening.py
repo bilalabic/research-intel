@@ -420,21 +420,108 @@ def init_rubric(ws: Workspace, payload: ScreeningRubric | Mapping[str, Any]) -> 
 # ---------------------------------------------------------------------------
 
 
-def _packet_item(rec: SourceRecord) -> ScreeningPacketItem:
+_FULLTEXT_EXCERPT_MAX_CHARS = 1200
+_FULLTEXT_SECTION_KEYWORDS: tuple[str, ...] = (
+    "method",
+    "methodology",
+    "materials",
+    "participant",
+    "sample",
+    "design",
+    "procedure",
+    "result",
+    "finding",
+    "analysis",
+    "yontem",
+    "yöntem",
+    "metodoloji",
+    "katilimci",
+    "katılımcı",
+    "orneklem",
+    "örneklem",
+    "bulgu",
+    "sonuc",
+    "sonuç",
+)
+
+
+def _extract_fulltext_screening_excerpt(ws: Workspace, source_id: str) -> str | None:
+    """Read a compact Methods/Results excerpt (<=1200 chars) from ``.research/tmp/*.doc.json``."""
+    tmp_dir = ws.research_dir / "tmp"
+    try:
+        doc_path = resolve_safe_path(tmp_dir, f"{source_id}.doc.json")
+    except ValueError:
+        return None
+    if not doc_path.is_file():
+        return None
+    try:
+        raw = read_json(doc_path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    parts: list[str] = []
+    sections = raw.get("sections")
+    if isinstance(sections, list):
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            title = str(sec.get("title") or "").strip()
+            body = str(sec.get("text") or "").strip()
+            if not body:
+                continue
+            low = title.casefold()
+            if any(kw in low for kw in _FULLTEXT_SECTION_KEYWORDS):
+                header = f"[{title}] " if title else ""
+                parts.append(f"{header}{' '.join(body.split())}")
+
+    combined = " ".join(parts).strip()
+    if not combined:
+        full_text = str(raw.get("full_text") or "").strip()
+        combined = " ".join(full_text.split())
+    if not combined:
+        return None
+    return combined[:_FULLTEXT_EXCERPT_MAX_CHARS]
+
+
+def _packet_item(
+    rec: SourceRecord,
+    *,
+    ws: Workspace | None = None,
+    stage: str = "title_abstract",
+) -> ScreeningPacketItem:
     year: int | None = None
     if rec.csl.issued and rec.csl.issued.date_parts and rec.csl.issued.date_parts[0]:
         first = rec.csl.issued.date_parts[0][0]
         year = int(first) if isinstance(first, int) else None
+    ft_excerpt = (
+        _extract_fulltext_screening_excerpt(ws, rec.source_id)
+        if ws is not None and stage == "full_text"
+        else None
+    )
     full_text = bool(
-        rec.files.local_pdf_path
+        ft_excerpt
+        or rec.files.local_pdf_path
         or rec.files.jats_xml_path
         or rec.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN
     )
+    abstract_field: str | None = (
+        wrap_untrusted_excerpt(rec.csl.abstract) if rec.csl.abstract else None
+    )
+    if ft_excerpt:
+        wrapped_ft = wrap_untrusted_excerpt(ft_excerpt)
+        if abstract_field:
+            abstract_field = (
+                f"{abstract_field}\n\n[Full-Text Methods/Results Excerpt]\n{wrapped_ft}"
+            )
+        else:
+            abstract_field = wrapped_ft
     return ScreeningPacketItem(
         source_id=rec.source_id,
         citekey=rec.citekey,
         title=wrap_untrusted_excerpt(rec.csl.title),
-        abstract=wrap_untrusted_excerpt(rec.csl.abstract) if rec.csl.abstract else None,
+        abstract=abstract_field,
         year=year,
         venue=rec.csl.container_title,
         doi=rec.identifiers.doi or rec.csl.DOI,
@@ -502,7 +589,7 @@ def prepare_screening(
                 code="SOURCE_NOT_IN_CATALOG",
                 details={"source_id": sid},
             )
-        items.append(_packet_item(rec))
+        items.append(_packet_item(rec, ws=ws, stage=stage))
 
     batch_id = make_screening_batch_id(stage, candidates)
     packet = ScreeningPacket(
@@ -920,7 +1007,11 @@ def _binary(decision: str) -> str:
 
 def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any]:
     """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1 + SE/CI) per stage."""
-    from research_intel.export.stats_agreement import gwet_ac1, pabak
+    from research_intel.export.stats_agreement import (
+        KAPPA_PREVALENCE_PARADOX_WARNING,
+        gwet_ac1,
+        pabak,
+    )
 
     if stage is not None and stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
@@ -958,6 +1049,35 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
             }
             for w in ac1["warnings"]:
                 warnings.append({**w, "stage": stg})
+            has_paradox = any(
+                w.get("code") == KAPPA_PREVALENCE_PARADOX_WARNING and w.get("stage") == stg
+                for w in warnings
+            )
+            pi_val = pab["prevalence_index"]
+            po_val = pab["observed_agreement"]
+            kappa_val = pab["cohen_kappa"]
+            ac1_val = ac1["ac1"]
+            if not has_paradox and (
+                (pi_val is not None and abs(pi_val) >= 0.75)
+                or (po_val >= 0.75 and (kappa_val is None or (ac1_val - kappa_val) >= 0.30))
+            ):
+                kappa_txt = "undefined" if kappa_val is None else f"{kappa_val:.3f}"
+                pi_txt = "" if pi_val is None else f", prevalence index PI = {pi_val:.3f}"
+                warnings.append(
+                    {
+                        "code": KAPPA_PREVALENCE_PARADOX_WARNING,
+                        "message": (
+                            f"High observed agreement (p_o = {po_val:.3f}) or skewed prevalence "
+                            f"collides with low Cohen's kappa ({kappa_txt}){pi_txt}: report "
+                            f"Gwet's AC1 = {ac1_val:.3f} and PABAK = {pab['pabak']:.3f} alongside "
+                            "kappa."
+                        ),
+                        "observed_agreement": round(po_val, 6),
+                        "cohen_kappa": None if kappa_val is None else round(kappa_val, 6),
+                        "prevalence_index": None if pi_val is None else round(pi_val, 6),
+                        "stage": stg,
+                    }
+                )
 
         decided = [st for st in stage_states if st.final_decision is not None]
         included = sum(1 for st in decided if st.final_decision == "include")

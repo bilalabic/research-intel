@@ -3,15 +3,17 @@ name: semantic-auditor
 description: >-
   Isolated SHA-256 packet semantic auditor for 4-class citation-context
   grounding and claim-drift paraphrase versus overreach cross-checking.
-capability_profile: read_only_cli
+capability_profile: packet_write_cli
 model_tier: fast
 instructions_file: prompts/semantic-auditor.md
 antigravity_tools:
   - read_file
+  - write_file
   - run_command
   - send_message
 claude_tools:
   - Read
   - Grep
   - Glob
+  - Write
   - Bash

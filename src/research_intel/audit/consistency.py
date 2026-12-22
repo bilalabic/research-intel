@@ -13,7 +13,7 @@ from typing import Any
 from docx import Document
 from docx.oxml.ns import qn
 
-from research_intel.audit.writing_lint import strip_noise
+from research_intel.audit.writing_lint import is_generated_report, strip_noise
 from research_intel.core.io_utils import read_jsonl, read_text_utf8
 from research_intel.core.text import (
     extract_citations,
@@ -579,6 +579,11 @@ def detect_synthetic_leaks(
     return leaks
 
 
+def _is_protocol_vs_review_pair(name_a: str, name_b: str) -> bool:
+    stems = {Path(name_a).stem.lower(), Path(name_b).stem.lower()}
+    return "review-protocol" in stems and "systematic-review" in stems
+
+
 def _discover_markdown_docs(ws: Workspace, docs: Sequence[Path | str] | None) -> list[Path]:
     if docs:
         resolved: list[Path] = []
@@ -589,12 +594,16 @@ def _discover_markdown_docs(ws: Workspace, docs: Sequence[Path | str] | None) ->
                 p = candidate if candidate.exists() else p
             if not p.is_file():
                 raise FileNotFoundError(f"Document not found for consistency check: {item}")
+            if is_generated_report(p):
+                continue
             resolved.append(p)
         return resolved
 
     if not ws.outputs_dir.is_dir():
         return []
-    return sorted(p for p in ws.outputs_dir.rglob("*.md") if p.is_file())
+    return sorted(
+        p for p in ws.outputs_dir.rglob("*.md") if p.is_file() and not is_generated_report(p)
+    )
 
 
 def check_consistency(
@@ -730,7 +739,7 @@ def check_consistency(
                             ),
                         }
                     )
-                elif only_a or only_b:
+                elif (only_a or only_b) and not _is_protocol_vs_review_pair(name_a, name_b):
                     warnings.append(
                         {
                             "code": "NUMERIC_ASYMMETRY",

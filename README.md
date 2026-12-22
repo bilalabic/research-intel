@@ -93,10 +93,10 @@ See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra pa
 
 | Role (`specs/roles/*.yaml`) | `model_tier` | Claude Code (`.claude/agents/*.md`) | Google Antigravity (`.agents/agents/*.md`) | OpenAI Codex (`.codex/agents/*.toml`) | Profile & Primary Responsibility |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `prisma-screener` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `read_only_cli` — Context-isolated PRISMA slot `a`/`b` dual screening (`.research/screening/`) |
-| `paper-reader` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `read_only_cli` — PaperQA2 RCS extraction & flaw audit (`.research/tmp/`) |
-| `evidence-verifier` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `read_only_cli` — Isolated Layer B entailment & dual-pass cross-check (`.research/entailment/`) |
-| `semantic-auditor` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `read_only_cli` — 4-class citation context & `claim-drift` paraphrase check (`.research/citation_context/`, `.research/drift/`) |
+| `prisma-screener` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — Context-isolated PRISMA slot `a`/`b` dual screening (`.research/screening/`) |
+| `paper-reader` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — PaperQA2 RCS extraction & flaw audit (`.research/tmp/`) |
+| `evidence-verifier` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — Isolated Layer B entailment & dual-pass cross-check (`.research/entailment/`) |
+| `semantic-auditor` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — 4-class citation context & `claim-drift` paraphrase check (`.research/citation_context/`, `.research/drift/`) |
 | `lit-scout` | `balanced` | `model: sonnet` | `model: inherit` | `model_reasoning_effort = "medium"` | `read_only_cli` — STORM TR/EN multi-perspective literature discovery |
 | `method-reviewer` | `deep` | `model: opus` | `model: pro` | `model_reasoning_effort = "high"` | `read_only_cli` — Escalation referee & 3-Persona adversarial peer review |
 
@@ -105,11 +105,11 @@ See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra pa
 | Capability | Commands |
 | :--- | :--- |
 | **TR Ecosystem & S2** | `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` |
-| **PRISMA Dual-Screening & Flow** | `ri screen init-rubric (--input FILE \| --stdin)` · `ri screen prepare --stage title_abstract\|full_text --slot a\|b [--batch-size N] [--auto-advance-uncertain]` · `ri screen record (--input FILE \| --stdin)` · `ri screen resolve (--input FILE \| --stdin)` · `ri screen stats [--stage title_abstract\|full_text]` · `ri export prisma-flow [--format mermaid\|svg\|both\|json] [--out PATH] [--strict]` |
-| **FTS5 & Synthesis Graph** | `ri index rebuild` · `ri index status` · `ri index query <q> [--limit 20] [--semantic]` *(use `--limit 40` for wide synthesis recall)* · `ri synthesis validate --input <f> [--out <out.md>]` · `ri synthesis render [--out <out.md>]` |
+| **PRISMA Dual-Screening & Flow** | `ri screen init-rubric (--input FILE \| --stdin)` · `ri screen prepare --stage title_abstract\|full_text --slot a\|b [--batch-size N] [--auto-advance-uncertain]` · `ri screen record (--input FILE \| --stdin)` · `ri screen resolve (--input FILE \| --stdin)` · `ri screen stats [--stage title_abstract\|full_text]` · `ri export prisma-flow [--format mermaid\|svg\|both\|json] [--locale auto\|tr\|en] [--out PATH] [--strict]` |
+| **Ingest, FTS5 & Synthesis Graph** | `ri ingest pdf\|jats <path> --source-id <id> --out <out.doc.json> [--no-catalog-update]` · `ri index rebuild` · `ri index status` · `ri index query <q> [--limit 20] [--semantic] [--include-excluded]` *(use `--limit 40` for wide synthesis recall)* · `ri synthesis validate --input <f> [--out <out.md>]` · `ri synthesis render [--out <out.md>]` |
 | **Statistical & Provenance Integrity** | `ri check stats-integrity [--docs FILE ...] [--claims] [--update-claims] [--lang tr\|en\|auto] [--strict]` · `ri check living-watch [--sync-retractions] [--online] [--all-flagged] [--report-md PATH] [--strict]` · `ri check claim-drift [--docs FILE ...] [--prepare-drift-packet] [--strict]` |
-| **Entailment & Citation Context** | `ri audit prepare-entailment [--batch-size N]` · `ri audit record-entailment (--input FILE \| --stdin)` · `ri audit prepare-citation-context [--docs FILE ...] [--batch-size N]` · `ri audit record-citation-context (--input FILE \| --stdin) [--strict]` |
-| **Extended Statistics** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power (--input FILE \| --stdin)` |
+| **Entailment & Citation Context** | `ri audit prepare-entailment [--batch-size N]` · `ri audit record-entailment (--input FILE \| --stdin) [--compare-input FILE] [--strict]` · `ri audit prepare-citation-context [--docs FILE ...] [--batch-size N]` · `ri audit record-citation-context (--input FILE \| --stdin) [--strict]` |
+| **Extended Statistics** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power\|holm\|mcnemar (--input FILE \| --stdin)` |
 | **Researcher Interop** | `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` |
 | **MCP `2026-07-28` & UI** | `ri mcp serve\|discover\|call\|generate-configs` (stdio + OAuth 2.1 Streamable HTTP `POST /mcp`, zero legacy SSE; offline MCP App `ui://research-intel/evidence-explorer`) |
 | **Headless Batch Runner** | `ri batch validate --spec <file.yaml>` · `ri batch run --spec <file.yaml> [--run-id ID] [--resume]` · `ri batch status [--run-id ID]` *(opt-in `--extra batch` Prefect 3.0 wrapper)* |

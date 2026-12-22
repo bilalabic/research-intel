@@ -31,6 +31,7 @@ from research_intel.core.io_utils import (
 from research_intel.core.security import redact_secrets
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.dergipark_oai import harvest_dergipark_oai
+from research_intel.discovery.orchestrator import _append_search_log_entry
 from research_intel.discovery.semantic_scholar import (
     S2_DEFAULT_FIELDS,
     fetch_papers_batch,
@@ -45,7 +46,54 @@ from research_intel.discovery.yok_hitl import (
     import_yok_thesis,
     render_yok_search_plan_markdown,
 )
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
+from research_intel.schemas.catalog import SourceRecord
+from research_intel.schemas.common import (
+    CliMessage,
+    EvidenceTier,
+    ExitCode,
+    Locale,
+    VerificationStatus,
+)
+
+
+def _snapshot_catalog_ids(ws: Workspace | None, save: bool) -> set[str]:
+    if not save or ws is None:
+        return set()
+    try:
+        return {s.source_id for s in ws.load_catalog().sources}
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
+def _mark_unverified_tr_candidates(
+    records: list[SourceRecord],
+    *,
+    ws: Workspace | None,
+    save: bool,
+    pre_existing_ids: set[str],
+) -> None:
+    """Ensure newly discovered unverified TR Dizin/OAI records start as UNVERIFIED_BLOCKED."""
+    for rec in records:
+        if rec.verification.status != VerificationStatus.MANUAL_HITL_VERIFIED:
+            rec.evidence_tier = EvidenceTier.UNVERIFIED_BLOCKED
+            rec.lifecycle_status = "candidate"
+            rec.verification.status = VerificationStatus.UNVERIFIED
+
+    if save and ws is not None and records:
+        catalog = ws.load_catalog()
+        changed = False
+        new_ids = {r.source_id for r in records if r.source_id not in pre_existing_ids}
+        for src in catalog.sources:
+            if (
+                src.source_id in new_ids
+                and src.verification.status != VerificationStatus.MANUAL_HITL_VERIFIED
+            ):
+                src.evidence_tier = EvidenceTier.UNVERIFIED_BLOCKED
+                src.lifecycle_status = "candidate"
+                src.verification.status = VerificationStatus.UNVERIFIED
+                changed = True
+        if changed:
+            ws.save_catalog(catalog)
 
 
 def _open_optional_workspace(
@@ -203,6 +251,7 @@ def handle_trdizin(args: argparse.Namespace) -> int:
     limit = int(args.limit if args.limit is not None else payload.get("limit", 20))
     page = int(args.page if args.page is not None else payload.get("page", 1))
 
+    pre_ids = _snapshot_catalog_ids(ws, save)
     res = search_trdizin(
         query,
         limit=limit,
@@ -210,6 +259,26 @@ def handle_trdizin(args: argparse.Namespace) -> int:
         ws=ws,
         save=save,
     )
+    if res.ok:
+        _mark_unverified_tr_candidates(
+            res.records, ws=ws, save=save, pre_existing_ids=pre_ids
+        )
+        if save and ws is not None:
+            _append_search_log_entry(
+                ws,
+                tool_name="ri tr-discover trdizin",
+                branch="database_register",
+                source_kind="api_search",
+                query=res.query,
+                providers=["tr_dizin"],
+                raw_count=len(res.records),
+                dedup_count=len(res.records),
+                saved_count=res.saved_count,
+                saved=True,
+                per_provider_counts={"tr_dizin": len(res.records)},
+                source_ids=[r.source_id for r in res.records],
+                provenance_event_id=res.provenance_event_id,
+            )
     return emit_result(
         "ri tr-discover trdizin",
         ok=res.ok,
@@ -250,6 +319,7 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
             errors=[ws_err],
         )
 
+    pre_ids = _snapshot_catalog_ids(ws, save)
     try:
         res = import_trdizin_export(
             args.input,
@@ -267,6 +337,24 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             errors=[CliMessage(code="TRDIZIN_IMPORT_ERROR", message=redact_secrets(str(exc)))],
+        )
+
+    _mark_unverified_tr_candidates(res.records, ws=ws, save=save, pre_existing_ids=pre_ids)
+    if save and ws is not None:
+        _append_search_log_entry(
+            ws,
+            tool_name="ri tr-discover trdizin-import",
+            branch="database_register",
+            source_kind="local_import",
+            query=Path(res.input_path).name,
+            providers=["tr_dizin"],
+            raw_count=len(res.records),
+            dedup_count=len(res.records),
+            saved_count=res.saved_count,
+            saved=True,
+            per_provider_counts={"tr_dizin": len(res.records)},
+            source_ids=[r.source_id for r in res.records],
+            provenance_event_id=res.provenance_event_id,
         )
 
     return emit_result(
@@ -305,6 +393,7 @@ def handle_dergipark_oai(args: argparse.Namespace) -> int:
             errors=[ws_err],
         )
 
+    pre_ids = _snapshot_catalog_ids(ws, save)
     try:
         res = harvest_dergipark_oai(
             args.base_url,
@@ -325,6 +414,27 @@ def handle_dergipark_oai(args: argparse.Namespace) -> int:
             locale=locale,
             errors=[CliMessage(code="INVALID_OAI_ARGS", message=redact_secrets(str(exc)))],
         )
+
+    if res.ok:
+        _mark_unverified_tr_candidates(
+            res.records, ws=ws, save=save, pre_existing_ids=pre_ids
+        )
+        if save and ws is not None:
+            _append_search_log_entry(
+                ws,
+                tool_name="ri tr-discover dergipark-oai",
+                branch="database_register",
+                source_kind="api_search",
+                query=res.base_url,
+                providers=[res.authority],
+                raw_count=len(res.records),
+                dedup_count=len(res.records),
+                saved_count=res.saved_count,
+                saved=True,
+                per_provider_counts={res.authority: len(res.records)},
+                source_ids=[r.source_id for r in res.records],
+                provenance_event_id=res.provenance_event_id,
+            )
 
     return emit_result(
         "ri tr-discover dergipark-oai",
@@ -620,6 +730,23 @@ def handle_yok_import(args: argparse.Namespace) -> int:
         if res.provenance_event_id:
             last_prov_id = res.provenance_event_id
 
+    if save and ws is not None and imported_records:
+        _append_search_log_entry(
+            ws,
+            tool_name="ri tr-discover yok-import",
+            branch="database_register",
+            source_kind="local_import",
+            query=Path(args.input).name if args.input else "stdin:yok-import",
+            providers=["yok_tez"],
+            raw_count=len(imported_records),
+            dedup_count=len(imported_records),
+            saved_count=saved_count,
+            saved=True,
+            per_provider_counts={"yok_tez": len(imported_records)},
+            source_ids=[str(r["source_id"]) for r in imported_records],
+            provenance_event_id=last_prov_id,
+        )
+
     return emit_result(
         "ri tr-discover yok-import",
         ok=True,
@@ -655,6 +782,7 @@ def handle_harman_oai(args: argparse.Namespace) -> int:
             errors=[ws_err],
         )
 
+    pre_ids = _snapshot_catalog_ids(ws, save)
     try:
         res = harvest_institutional_oai(
             args.base_url,
@@ -675,6 +803,27 @@ def handle_harman_oai(args: argparse.Namespace) -> int:
             locale=locale,
             errors=[CliMessage(code="HARMAN_OAI_BLOCKED", message=redact_secrets(str(exc)))],
         )
+
+    if res.ok:
+        _mark_unverified_tr_candidates(
+            res.records, ws=ws, save=save, pre_existing_ids=pre_ids
+        )
+        if save and ws is not None:
+            _append_search_log_entry(
+                ws,
+                tool_name="ri tr-discover harman-oai",
+                branch="database_register",
+                source_kind="api_search",
+                query=res.base_url,
+                providers=[res.authority],
+                raw_count=len(res.records),
+                dedup_count=len(res.records),
+                saved_count=res.saved_count,
+                saved=True,
+                per_provider_counts={res.authority: len(res.records)},
+                source_ids=[r.source_id for r in res.records],
+                provenance_event_id=res.provenance_event_id,
+            )
 
     return emit_result(
         "ri tr-discover harman-oai",
@@ -830,6 +979,23 @@ def handle_s2_batch(args: argparse.Namespace) -> int:
             workspace_id=ws_id,
             locale=locale,
             errors=[CliMessage(code="INVALID_PAPER_IDS", message=redact_secrets(str(exc)))],
+        )
+
+    if res.ok and save and ws is not None:
+        _append_search_log_entry(
+            ws,
+            tool_name="ri tr-discover s2-batch",
+            branch="database_register",
+            source_kind="api_search",
+            query=f"s2_batch:{len(ids)}_ids",
+            providers=["semantic_scholar"],
+            raw_count=len(res.records),
+            dedup_count=len(res.records),
+            saved_count=res.saved_count,
+            saved=True,
+            per_provider_counts={"semantic_scholar": len(res.records)},
+            source_ids=[r.source_id for r in res.records],
+            provenance_event_id=res.provenance_event_id,
         )
 
     return emit_result(

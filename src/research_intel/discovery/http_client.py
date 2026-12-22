@@ -15,6 +15,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -28,7 +30,7 @@ import httpx
 from pydantic import SecretStr
 
 from research_intel import __version__
-from research_intel.core.io_utils import read_json, write_json
+from research_intel.core.io_utils import atomic_replace, read_json, write_json
 from research_intel.core.security import (
     is_mocked_httpx_client,
     redact_secrets,
@@ -235,6 +237,7 @@ class AcademicHttpClient:
             key_configured=get_openalex_api_key() is not None
         )
         self.provider_requests: dict[str, int] = {}
+        self._state_lock = threading.Lock()
 
     def _should_check_dns(self) -> bool:
         if self._check_dns_override is not None:
@@ -461,15 +464,17 @@ class AcademicHttpClient:
             cached = self._read_cache(clean_url, expect_json=expect_json)
             if cached is not None:
                 if provider == "openalex":
-                    self.openalex_telemetry.record_request(
-                        cost_tier=cost_tier,
-                        from_cache=True,
-                        key_configured=bearer_secret is not None,
-                    )
+                    with self._state_lock:
+                        self.openalex_telemetry.record_request(
+                            cost_tier=cost_tier,
+                            from_cache=True,
+                            key_configured=bearer_secret is not None,
+                        )
                 return cached
 
         if provider:
-            self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
+            with self._state_lock:
+                self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
 
         last_result: FetchResult | None = None
         for attempt in range(self.max_retries):
@@ -516,12 +521,13 @@ class AcademicHttpClient:
                 "ratelimit-remaining",
             )
             if provider == "openalex":
-                self.openalex_telemetry.record_request(
-                    cost_tier=cost_tier,
-                    from_cache=False,
-                    ratelimit_remaining=rl_remaining,
-                    key_configured=bearer_secret is not None,
-                )
+                with self._state_lock:
+                    self.openalex_telemetry.record_request(
+                        cost_tier=cost_tier,
+                        from_cache=False,
+                        ratelimit_remaining=rl_remaining,
+                        key_configured=bearer_secret is not None,
+                    )
 
             if status in (404, 410):
                 return FetchResult(
@@ -682,6 +688,170 @@ class AcademicHttpClient:
             url_validator=url_validator,
         )
 
+    def download_to_file(
+        self,
+        url: str,
+        dest_path: Path | str,
+        *,
+        max_bytes: int = 250 * 1024 * 1024,
+        etag: str | None = None,
+        headers: dict[str, str] | None = None,
+        provider: str | None = None,
+        url_validator: Callable[[str], Any] | None = None,
+    ) -> tuple[Path, str | None, bool]:
+        """Stream a remote resource directly to ``dest_path`` with SSRF & size guards.
+
+        Supports conditional ``If-None-Match`` requests (returning ``not_modified=True``
+        on HTTP 304 without rewriting ``dest_path``), redirect-safe SSRF validation on
+        every hop, bounded streaming writes to a sibling temp file, and ``atomic_replace``.
+
+        Returns:
+            ``(written_path, new_etag, not_modified)``
+        """
+        dest = Path(dest_path)
+        bound = max(1, int(max_bytes))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        clean_url = canonical_cache_url(url)
+
+        req_headers: dict[str, str] = {"User-Agent": self.user_agent}
+        if headers:
+            req_headers.update(headers)
+        if etag and etag.strip():
+            req_headers["If-None-Match"] = etag.strip()
+        extra_secrets = self._extract_secret_values(req_headers, None)
+
+        if provider:
+            with self._state_lock:
+                self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
+
+        last_err: str | None = None
+        for attempt in range(self.max_retries):
+            current_url = url
+            current_headers = dict(req_headers)
+            retry_delay: float | None = None
+            try:
+                for _hop in range(self.max_redirects + 1):
+                    self._validate_hop(current_url, url_validator=url_validator)
+                    with self._client.stream(
+                        "GET",
+                        current_url,
+                        headers=current_headers,
+                        follow_redirects=False,
+                    ) as resp:
+                        status = resp.status_code
+                        if status in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("location")
+                            if not location:
+                                raise ValueError(
+                                    f"Redirect response ({status}) missing Location header."
+                                )
+                            next_url = urllib.parse.urljoin(current_url, location)
+                            cur_parts = urllib.parse.urlsplit(current_url)
+                            nxt_parts = urllib.parse.urlsplit(next_url)
+                            cur_origin = (
+                                cur_parts.scheme.lower(),
+                                (cur_parts.hostname or "").lower(),
+                                cur_parts.port,
+                            )
+                            nxt_origin = (
+                                nxt_parts.scheme.lower(),
+                                (nxt_parts.hostname or "").lower(),
+                                nxt_parts.port,
+                            )
+                            if cur_origin != nxt_origin:
+                                current_headers = {
+                                    k: v
+                                    for k, v in current_headers.items()
+                                    if k.lower() not in _SENSITIVE_REDIRECT_HEADERS
+                                }
+                            current_url = next_url
+                            continue
+
+                        if status == 304:
+                            new_etag = resp.headers.get("etag") or (etag.strip() if etag else None)
+                            return dest, new_etag, True
+
+                        if status == 429 or 500 <= status < 600:
+                            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                            retry_delay = (
+                                retry_after
+                                if retry_after is not None
+                                else min(self.backoff_base * (2**attempt), MAX_RETRY_AFTER_SEC)
+                            )
+                            last_err = redact_secrets(
+                                f"HTTP {status} (transient) downloading {clean_url}",
+                                extra_secrets=extra_secrets,
+                            )
+                            break
+
+                        if status < 200 or status >= 300:
+                            msg = redact_secrets(
+                                f"HTTP {status} downloading {clean_url}",
+                                extra_secrets=extra_secrets,
+                            )
+                            self._warn(msg, extra_secrets=extra_secrets)
+                            raise RuntimeError(msg)
+
+                        content_len = _parse_int_header(resp.headers, "content-length")
+                        if content_len is not None and content_len > bound:
+                            raise ValueError(
+                                f"Response body exceeded maximum allowed size ({bound} bytes)."
+                            )
+
+                        fd, tmp_name = tempfile.mkstemp(prefix=".ri_dl_", dir=str(dest.parent))
+                        tmp_path = Path(tmp_name)
+                        total = 0
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    total += len(chunk)
+                                    if total > bound:
+                                        raise ValueError(
+                                            "Response body exceeded maximum allowed size "
+                                            f"({bound} bytes)."
+                                        )
+                                    fh.write(chunk)
+                            atomic_replace(tmp_path, dest)
+                        except BaseException:
+                            tmp_path.unlink(missing_ok=True)
+                            raise
+
+                        new_etag = resp.headers.get("etag")
+                        return dest, (new_etag.strip() if new_etag else None), False
+                else:
+                    raise ValueError(
+                        f"Exceeded maximum redirects ({self.max_redirects}) for "
+                        f"{sanitize_url(url)}."
+                    )
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                self._warn(f"{clean_url} -> {safe_err}", extra_secrets=extra_secrets)
+                raise ValueError(safe_err) from exc
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                last_err = redact_secrets(
+                    f"{type(exc).__name__}: {exc}",
+                    extra_secrets=extra_secrets,
+                )
+                if attempt < self.max_retries - 1:
+                    self._sleep(self.backoff_base * (2**attempt))
+                    continue
+                self._warn(f"{clean_url} -> {last_err}", extra_secrets=extra_secrets)
+                raise RuntimeError(last_err) from exc
+
+            if retry_delay is not None:
+                if attempt < self.max_retries - 1:
+                    self._sleep(retry_delay)
+                    continue
+                self._warn(
+                    last_err or f"Download failed for {clean_url}",
+                    extra_secrets=extra_secrets,
+                )
+                raise RuntimeError(last_err or f"Download failed for {clean_url}")
+
+        raise RuntimeError(last_err or f"Exhausted retries downloading {clean_url}")
+
 
 # ---------------------------------------------------------------------------
 # Shared Normalized Provider Record & SourceRecord Conversion Helpers
@@ -750,7 +920,7 @@ def clean_doi_for_schema(raw: str | None) -> str | None:
 def clean_openalex_id(raw: str | None) -> str | None:
     if not raw:
         return None
-    m = _OPENALEX_ID_RE.search(raw.strip())
+    m = _OPENALEX_ID_RE.search(raw.strip().rstrip("/").upper())
     return m.group(1) if m else None
 
 

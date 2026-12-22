@@ -14,14 +14,16 @@ import re
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
-from research_intel.core.text import norm_words, normalize_doi, text_similarity
+from research_intel.core.text import fold_tr, norm_words, normalize_doi, text_similarity
 from research_intel.discovery import arxiv, crossref, europe_pmc, openalex
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
     FetchResult,
     ProviderRecord,
     clean_doi_for_schema,
+    clean_openalex_id,
     get_openalex_api_key,
 )
 from research_intel.schemas.catalog import AuthoritySource, VorStatus
@@ -31,6 +33,118 @@ TITLE_MATCH_THRESHOLD = 0.90
 DOI_HANDLES_API = "https://doi.org/api/handles"
 _ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
 _ARXIV_VERSION_RE = re.compile(r"v[0-9]+$", re.IGNORECASE)
+_ZENODO_DOI_RE = re.compile(r"^10\.5281/zenodo\.(\d+)$", re.IGNORECASE)
+_ZENODO_URL_ID_RE = re.compile(r"zenodo\.org/records?/(\d+)", re.IGNORECASE)
+_ZENODO_MAX_ID_PROXIMITY = 5
+_TR_DIACRITIC_RE = re.compile(r"[çğıİöşüÇĞÖŞÜ]")
+_TR_SIGNAL_WORDS: frozenset[str] = frozenset(
+    {
+        "ve",
+        "bir",
+        "ile",
+        "icin",
+        "uzerine",
+        "etkisi",
+        "incelenmesi",
+        "degerlendirme",
+        "arastirma",
+        "egitim",
+        "ogrenme",
+        "ogrenci",
+        "ogrencilerin",
+        "ogretmen",
+        "yuksekogretim",
+        "yuksekogretimde",
+        "calisma",
+        "yontem",
+        "turkiye",
+        "turkce",
+        "dil",
+        "yazma",
+        "geri",
+        "bildirim",
+        "bildirimin",
+        "modelleri",
+        "modellerinin",
+        "becerileri",
+        "becerilerine",
+        "iliskin",
+        "gorusleri",
+        "analizi",
+        "kullanimi",
+        "destekli",
+        "tabanli",
+        "sureci",
+        "bicimlendirici",
+        "buyuk",
+        "yapay",
+        "zeka",
+        "dergi",
+        "sistematik",
+        "literatur",
+        "alanyazin",
+        "taramasi",
+        "meta",
+        "performansi",
+        "basarimi",
+        "duzenlemeli",
+    }
+)
+_EN_SIGNAL_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "of",
+        "in",
+        "on",
+        "for",
+        "and",
+        "with",
+        "from",
+        "to",
+        "an",
+        "using",
+        "based",
+        "study",
+        "effect",
+        "effects",
+        "impact",
+        "analysis",
+        "review",
+        "systematic",
+        "higher",
+        "education",
+        "writing",
+        "academic",
+        "learning",
+        "students",
+        "student",
+        "feedback",
+        "formative",
+        "language",
+        "large",
+        "models",
+        "model",
+        "evaluation",
+        "approach",
+        "investigation",
+        "exploring",
+        "examining",
+        "towards",
+        "toward",
+        "artificial",
+        "intelligence",
+        "self",
+        "regulated",
+        "skills",
+        "performance",
+        "assisted",
+        "enhancing",
+        "improving",
+        "perception",
+        "perceptions",
+        "teachers",
+    }
+)
 
 
 def _strip_arxiv_version(arxiv_id: str | None) -> str | None:
@@ -73,7 +187,320 @@ def _first_author_token(rec: ProviderRecord) -> str | None:
     return None
 
 
-def _check_cross_provider_consistency(records: Sequence[ProviderRecord]) -> list[str]:
+def _unwrap_crossref_message(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    msg = raw.get("message")
+    if isinstance(msg, dict):
+        return msg
+    return raw
+
+
+def _extract_string_list(val: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            out.append(s)
+    elif isinstance(val, list):
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+    return out
+
+
+def _extract_crossref_alt_titles(crossref_raw: dict[str, Any] | None) -> list[str]:
+    msg = _unwrap_crossref_message(crossref_raw)
+    if not msg:
+        return []
+    titles: list[str] = []
+    primary_titles = _extract_string_list(msg.get("title"))
+    subtitles = _extract_string_list(msg.get("subtitle"))
+    for key in (
+        "title",
+        "original-title",
+        "original_title",
+        "subtitle",
+        "short-title",
+        "translated-title",
+    ):
+        for t in _extract_string_list(msg.get(key)):
+            if t not in titles:
+                titles.append(t)
+    for t in primary_titles:
+        for sub in subtitles:
+            combined = f"{t}: {sub}"
+            if combined not in titles:
+                titles.append(combined)
+    return titles
+
+
+def _extract_openalex_alt_titles(openalex_raw: dict[str, Any] | None) -> list[str]:
+    if not isinstance(openalex_raw, dict):
+        return []
+    titles: list[str] = []
+    for key in ("title", "display_name", "original_title", "alternate_titles", "subtitle"):
+        for t in _extract_string_list(openalex_raw.get(key)):
+            if t not in titles:
+                titles.append(t)
+    return titles
+
+
+def _extract_raw_authors_titles_year(
+    raw: dict[str, Any] | None,
+) -> tuple[list[str], list[str], int | None]:
+    if not isinstance(raw, dict):
+        return [], [], None
+    msg = _unwrap_crossref_message(raw)
+    if msg is not None and (
+        "author" in msg or "DOI" in msg or "relation" in msg or "original-title" in msg
+    ):
+        authors: list[str] = []
+        for a in msg.get("author") or []:
+            if not isinstance(a, dict):
+                continue
+            fam = str(a.get("family") or "").strip()
+            giv = str(a.get("given") or "").strip()
+            lit = str(a.get("name") or a.get("literal") or "").strip()
+            name = f"{giv} {fam}".strip() if (giv or fam) else lit
+            if name:
+                authors.append(name)
+        year: int | None = None
+        for yk in ("published-print", "published-online", "issued", "published", "created"):
+            yv = msg.get(yk)
+            if isinstance(yv, dict):
+                dp = yv.get("date-parts")
+                if isinstance(dp, list) and dp and isinstance(dp[0], list) and dp[0]:
+                    first = dp[0][0]
+                    if isinstance(first, int):
+                        year = first
+                        break
+                    if isinstance(first, str) and first.isdigit():
+                        year = int(first)
+                        break
+        return authors, _extract_crossref_alt_titles(msg), year
+
+    # OpenAlex raw work dict
+    oa_authors: list[str] = []
+    for auth in raw.get("authorships") or []:
+        if not isinstance(auth, dict):
+            continue
+        author_obj = auth.get("author") or {}
+        name = (
+            (author_obj.get("display_name") if isinstance(author_obj, dict) else None)
+            or auth.get("raw_author_name")
+        )
+        if isinstance(name, str) and name.strip():
+            oa_authors.append(name.strip())
+    oa_year = raw.get("publication_year")
+    if isinstance(oa_year, str) and oa_year.isdigit():
+        oa_year = int(oa_year)
+    elif not isinstance(oa_year, int):
+        oa_year = None
+    return oa_authors, _extract_openalex_alt_titles(raw), oa_year
+
+
+def _title_language_hint(title: str, lang_hint: str | None = None) -> str:
+    """Heuristically classify a title as 'tr', 'en', or 'other' for TR<->EN detection."""
+    cleaned = title.strip()
+    if not cleaned:
+        return "other"
+    tokens = set(norm_words(cleaned).split())
+    tr_hits = len(tokens & _TR_SIGNAL_WORDS)
+    en_hits = len(tokens & _EN_SIGNAL_WORDS)
+    has_tr_diacritics = bool(_TR_DIACRITIC_RE.search(cleaned))
+
+    if has_tr_diacritics and tr_hits >= 1:
+        return "tr"
+    if tr_hits >= 2 and tr_hits > en_hits:
+        return "tr"
+    if has_tr_diacritics and en_hits == 0:
+        return "tr"
+    if en_hits >= 2 and en_hits > tr_hits and not has_tr_diacritics:
+        return "en"
+    if lang_hint:
+        norm_lang = fold_tr(lang_hint, ascii_fold=True)
+        if norm_lang in ("tr", "tur", "turkish", "turkce") and en_hits <= 1:
+            return "tr"
+        if norm_lang in ("en", "eng", "english") and not has_tr_diacritics and tr_hits == 0:
+            return "en"
+    if en_hits >= 1 and tr_hits == 0 and not has_tr_diacritics:
+        return "en"
+    if tr_hits >= 1 and en_hits == 0:
+        return "tr"
+    return "other"
+
+
+def _looks_cross_language_pair(
+    title_a: str,
+    title_b: str,
+    rec_lang: str | None = None,
+) -> bool:
+    """Return True when two titles appear to be a cross-language TR<->EN pair."""
+    lang_a = _title_language_hint(title_a)
+    lang_b = _title_language_hint(title_b, rec_lang)
+    if (lang_a == "tr" and lang_b == "en") or (lang_a == "en" and lang_b == "tr"):
+        return True
+    # Also accept Turkish title paired with non-Turkish ASCII title when provider lang is en/tr
+    if lang_a == "tr" and not _TR_DIACRITIC_RE.search(title_b) and lang_b != "tr":
+        return bool(set(norm_words(title_b).split()) & _EN_SIGNAL_WORDS)
+    if lang_b == "tr" and not _TR_DIACRITIC_RE.search(title_a) and lang_a != "tr":
+        return bool(set(norm_words(title_a).split()) & _EN_SIGNAL_WORDS)
+    return False
+
+
+def _authors_overlap(authors_a: Sequence[str], authors_b: Sequence[str]) -> bool:
+    if not authors_a or not authors_b:
+        return False
+    for name in authors_a:
+        tokens = norm_words(name).split()
+        if not tokens:
+            continue
+        # Match surname (last token) or full name
+        if author_matches(tokens[-1], authors_b) or author_matches(name, authors_b):
+            return True
+    return False
+
+
+def _are_linked_zenodo_dois(
+    doi_a: str | None,
+    doi_b: str | None,
+    crossref_raw: dict[str, Any] | None = None,
+    openalex_raw: dict[str, Any] | None = None,
+    *,
+    rec_a: ProviderRecord | None = None,
+    rec_b: ProviderRecord | None = None,
+    query_author: str | None = None,
+    query_title: str | None = None,
+    query_year: int | None = None,
+) -> bool:
+    """Recognize linked Zenodo version-vs-concept DOIs (``10.5281/zenodo.<id>``)."""
+    d_a = clean_doi_for_schema(doi_a)
+    d_b = clean_doi_for_schema(doi_b)
+    if not d_a or not d_b:
+        return False
+    m_a = _ZENODO_DOI_RE.match(d_a)
+    m_b = _ZENODO_DOI_RE.match(d_b)
+    if not m_a or not m_b:
+        return False
+    if d_a == d_b:
+        return True
+
+    id_a = int(m_a.group(1))
+    id_b = int(m_b.group(1))
+
+    # 1. Explicit Crossref relation.is-version-of / has-version / is-identical-to
+    cr_msg = _unwrap_crossref_message(crossref_raw)
+    if cr_msg is not None:
+        cr_linked: set[str] = set()
+        cr_doi = clean_doi_for_schema(cr_msg.get("DOI"))
+        if cr_doi:
+            cr_linked.add(cr_doi)
+        relation = cr_msg.get("relation")
+        if isinstance(relation, dict):
+            for rel_key in ("is-version-of", "has-version", "is-identical-to"):
+                entries = relation.get(rel_key)
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    rel_doi = clean_doi_for_schema(entry.get("id"))
+                    if rel_doi:
+                        cr_linked.add(rel_doi)
+        if d_a in cr_linked and d_b in cr_linked:
+            return True
+
+    # 2. Explicit OpenAlex ids / locations carrying both Zenodo DOIs or record IDs
+    if isinstance(openalex_raw, dict):
+        oa_zenodo_ids: set[int] = set()
+        ids_obj = openalex_raw.get("ids") if isinstance(openalex_raw.get("ids"), dict) else {}
+        for raw_doi in (openalex_raw.get("doi"), ids_obj.get("doi")):
+            norm = clean_doi_for_schema(str(raw_doi) if raw_doi else None)
+            if norm and (zm := _ZENODO_DOI_RE.match(norm)):
+                oa_zenodo_ids.add(int(zm.group(1)))
+        loc_candidates: list[Any] = []
+        for lk in ("primary_location", "best_oa_location"):
+            if isinstance(openalex_raw.get(lk), dict):
+                loc_candidates.append(openalex_raw[lk])
+        if isinstance(openalex_raw.get("locations"), list):
+            loc_candidates.extend(openalex_raw["locations"])
+        for loc in loc_candidates:
+            if not isinstance(loc, dict):
+                continue
+            loc_doi = clean_doi_for_schema(loc.get("doi"))
+            if loc_doi and (zm := _ZENODO_DOI_RE.match(loc_doi)):
+                oa_zenodo_ids.add(int(zm.group(1)))
+            for url_key in ("landing_page_url", "pdf_url"):
+                u_val = loc.get(url_key)
+                if isinstance(u_val, str):
+                    for zm_url in _ZENODO_URL_ID_RE.finditer(u_val):
+                        oa_zenodo_ids.add(int(zm_url.group(1)))
+        if id_a in oa_zenodo_ids and id_b in oa_zenodo_ids:
+            return True
+
+    # 3. Numeric proximity (concept vs version deposit) + corroborating authors/title
+    if abs(id_a - id_b) <= _ZENODO_MAX_ID_PROXIMITY:
+        cr_authors, cr_titles, cr_year = _extract_raw_authors_titles_year(crossref_raw)
+        oa_authors, oa_titles, oa_year = _extract_raw_authors_titles_year(openalex_raw)
+
+        if rec_a is not None and rec_b is not None:
+            left_authors = rec_a.author_display_names()
+            left_titles = [rec_a.title]
+            left_year = rec_a.year
+            right_authors = rec_b.author_display_names()
+            right_titles = [rec_b.title]
+            right_year = rec_b.year
+            if rec_a.provider == "crossref":
+                left_titles.extend(t for t in cr_titles if t not in left_titles)
+            elif rec_a.provider == "openalex":
+                left_titles.extend(t for t in oa_titles if t not in left_titles)
+            if rec_b.provider == "crossref":
+                right_titles.extend(t for t in cr_titles if t not in right_titles)
+            elif rec_b.provider == "openalex":
+                right_titles.extend(t for t in oa_titles if t not in right_titles)
+        elif rec_b is not None and (query_author or query_title or query_year is not None):
+            left_authors = [query_author] if query_author else []
+            left_titles = [query_title] if query_title else []
+            left_year = query_year
+            right_authors = rec_b.author_display_names()
+            right_titles = [rec_b.title]
+            right_year = rec_b.year
+            if rec_b.provider == "crossref":
+                right_titles.extend(t for t in cr_titles if t not in right_titles)
+            elif rec_b.provider == "openalex":
+                right_titles.extend(t for t in oa_titles if t not in right_titles)
+        else:
+            left_authors, left_titles, left_year = cr_authors, cr_titles, cr_year
+            right_authors, right_titles, right_year = oa_authors, oa_titles, oa_year
+
+        authors_ok = _authors_overlap(left_authors, right_authors)
+        titles_similar = any(
+            text_similarity(ta, tb) >= 0.75 for ta in left_titles for tb in right_titles
+        )
+        titles_bilingual = any(
+            _looks_cross_language_pair(ta, tb) for ta in left_titles for tb in right_titles
+        )
+        years_ok = (
+            left_year is not None and right_year is not None and abs(left_year - right_year) <= 1
+        )
+        if authors_ok and (titles_similar or (titles_bilingual and years_ok)):
+            return True
+        if not left_authors or not right_authors:
+            if any(text_similarity(ta, tb) >= 0.85 for ta in left_titles for tb in right_titles):
+                return True
+        if authors_ok and not left_titles and years_ok:
+            return True
+
+    return False
+
+
+def _check_cross_provider_consistency(
+    records: Sequence[ProviderRecord],
+    *,
+    crossref_raw: dict[str, Any] | None = None,
+    openalex_raw: dict[str, Any] | None = None,
+) -> list[str]:
     """Cross-check retrieved provider records to prevent merging two distinct papers."""
     conflicts: list[str] = []
     n = len(records)
@@ -82,6 +509,15 @@ def _check_cross_provider_consistency(records: Sequence[ProviderRecord]) -> list
             rec_a = records[i]
             rec_b = records[j]
             if _are_linked_preprint_vor(rec_a, rec_b):
+                continue
+            if _are_linked_zenodo_dois(
+                rec_a.doi,
+                rec_b.doi,
+                crossref_raw,
+                openalex_raw,
+                rec_a=rec_a,
+                rec_b=rec_b,
+            ):
                 continue
 
             doi_a = clean_doi_for_schema(rec_a.doi)
@@ -333,6 +769,7 @@ def reconcile_source(
     year: int | None = None,
     author: str | None = None,
     arxiv_id: str | None = None,
+    openalex_id: str | None = None,
     mailto: str | None = None,
     include_europe_pmc: bool = True,
 ) -> ReconciliationResult:
@@ -340,18 +777,21 @@ def reconcile_source(
     norm_doi = normalize_doi(doi)
     clean_title = (title or "").strip() or None
     clean_arxiv_id = arxiv.normalize_arxiv_id(arxiv_id) if arxiv_id else None
+    clean_oa_id = clean_openalex_id(openalex_id)
     if clean_arxiv_id is None and norm_doi:
         m_arx = _ARXIV_DOI_RE.match(norm_doi)
         if m_arx:
             clean_arxiv_id = arxiv.normalize_arxiv_id(m_arx.group(1))
-    if not norm_doi and not clean_title and not clean_arxiv_id:
-        raise ValueError("reconcile_source requires doi, title, or arxiv_id.")
+    if not norm_doi and not clean_title and not clean_arxiv_id and not clean_oa_id:
+        raise ValueError("reconcile_source requires doi, title, arxiv_id, or openalex_id.")
 
     found: list[ProviderRecord] = []
     sources_consulted: list[AuthoritySource] = []
     rejected: list[str] = []
     warnings: list[CliMessage] = []
     has_transient = False
+    cr_raw: dict[str, Any] | None = None
+    oa_raw: dict[str, Any] | None = None
 
     def _note_fetch(provider: AuthoritySource, res: FetchResult) -> None:
         nonlocal has_transient
@@ -375,6 +815,8 @@ def reconcile_source(
         _note_fetch("crossref", cr_res)
         if cr_rec is not None:
             found.append(cr_rec)
+            if isinstance(cr_res.payload, dict):
+                cr_raw = cr_res.payload
     elif clean_title:
         cr_list, cr_res = crossref.search_works(
             http, clean_title, limit=5, bibliographic=True, mailto=mailto
@@ -386,12 +828,21 @@ def reconcile_source(
         if best is not None:
             found.append(best)
 
-    # 2. OpenAlex ($0 singleton DOI lookup; search when keyed or title lookup)
+    # 2. OpenAlex ($0 singleton DOI or Work-ID lookup; search when keyed)
     if norm_doi:
         oa_rec, oa_res = openalex.lookup_doi(http, norm_doi)
         _note_fetch("openalex", oa_res)
         if oa_rec is not None:
             found.append(oa_rec)
+            if isinstance(oa_res.payload, dict):
+                oa_raw = oa_res.payload
+    elif clean_oa_id:
+        oa_rec, oa_res = openalex.lookup_work_id(http, clean_oa_id)
+        _note_fetch("openalex", oa_res)
+        if oa_rec is not None:
+            found.append(oa_rec)
+            if isinstance(oa_res.payload, dict):
+                oa_raw = oa_res.payload
     elif clean_title and get_openalex_api_key() is not None:
         oa_list, oa_res = openalex.search_works(http, clean_title, limit=5, per_page=100)
         _note_fetch("openalex", oa_res)
@@ -460,28 +911,115 @@ def reconcile_source(
         if primary_doi_resolved is False:
             issues.append(f"DOI {norm_doi} does not resolve at doi.org (404 / invalid handle).")
 
+    # Pre-collect secondary/translated titles from Crossref & OpenAlex raw payloads
+    cr_alt_titles = _extract_crossref_alt_titles(cr_raw)
+    oa_alt_titles = _extract_openalex_alt_titles(oa_raw)
+    crossref_primary_title = next((r.title for r in found if r.provider == "crossref"), None)
+    crossref_alt_matched = bool(
+        ref_title
+        and any(text_similarity(t, ref_title) >= TITLE_MATCH_THRESHOLD for t in cr_alt_titles)
+    )
+
     for rec in found:
         ok = True
-        sim = text_similarity(rec.title, ref_title) if ref_title else 1.0
-        similarity_scores.append(sim)
-        if ref_title and sim < TITLE_MATCH_THRESHOLD:
-            issues.append(
-                f"{rec.provider}: title mismatch "
-                f"(similarity={sim:.2f} < {TITLE_MATCH_THRESHOLD:.2f})"
-            )
-            ok = False
-        if year is not None and rec.year is not None and abs(rec.year - year) > 1:
+        year_ok = not (year is not None and rec.year is not None and abs(rec.year - year) > 1)
+        if not year_ok:
             issues.append(f"{rec.provider}: year {rec.year} != {year}")
             ok = False
-        if author and rec.authors and not author_matches(author, rec.author_display_names()):
+
+        author_ok = not (
+            author and rec.authors and not author_matches(author, rec.author_display_names())
+        )
+        if not author_ok:
             issues.append(f"{rec.provider}: author {author!r} not in author list")
             ok = False
+
+        zenodo_linked = False
+        doi_ok = True
         if norm_doi and rec.doi and rec.doi != norm_doi:
-            issues.append(f"{rec.provider}: DOI {rec.doi} != {norm_doi}")
-            ok = False
+            if _are_linked_zenodo_dois(
+                norm_doi,
+                rec.doi,
+                cr_raw,
+                oa_raw,
+                rec_b=rec,
+                query_author=author,
+                query_title=ref_title,
+                query_year=year,
+            ):
+                zenodo_linked = True
+                warnings.append(
+                    CliMessage(
+                        code="ZENODO_VERSION_CONCEPT_DOI",
+                        message=(
+                            f"{rec.provider} resolved Zenodo DOI {norm_doi} to linked "
+                            f"version/concept DOI {rec.doi}."
+                        ),
+                        details={"queried_doi": norm_doi, "resolved_doi": rec.doi},
+                    )
+                )
+            else:
+                issues.append(f"{rec.provider}: DOI {rec.doi} != {norm_doi}")
+                doi_ok = False
+                ok = False
+
+        sim = text_similarity(rec.title, ref_title) if ref_title else 1.0
+        if ref_title and sim < TITLE_MATCH_THRESHOLD:
+            rec_alt_titles = [rec.title]
+            if rec.provider == "crossref":
+                rec_alt_titles.extend(t for t in cr_alt_titles if t not in rec_alt_titles)
+            elif rec.provider == "openalex":
+                rec_alt_titles.extend(t for t in oa_alt_titles if t not in rec_alt_titles)
+            best_alt_sim = max(text_similarity(t, ref_title) for t in rec_alt_titles)
+
+            alt_title_ok = best_alt_sim >= TITLE_MATCH_THRESHOLD or (
+                crossref_alt_matched
+                and crossref_primary_title is not None
+                and text_similarity(rec.title, crossref_primary_title) >= TITLE_MATCH_THRESHOLD
+            )
+            bilingual_doi_ok = (
+                norm_doi is not None
+                and primary_doi_resolved is True
+                and doi_ok
+                and year_ok
+                and author_ok
+                and year is not None
+                and rec.year is not None
+                and bool(author)
+                and bool(rec.authors)
+                and _looks_cross_language_pair(ref_title, rec.title, rec.language)
+            )
+            if alt_title_ok or bilingual_doi_ok:
+                effective_sim = max(sim, best_alt_sim, TITLE_MATCH_THRESHOLD)
+                similarity_scores.append(effective_sim)
+                warnings.append(
+                    CliMessage(
+                        code="BILINGUAL_TITLE_VARIANT",
+                        message=(
+                            f"{rec.provider}: bilingual/alternate title variant accepted on "
+                            f"verified DOI/metadata (primary similarity={sim:.2f})."
+                        ),
+                        details={
+                            "provider": rec.provider,
+                            "title_similarity": round(sim, 4),
+                            "query_title": ref_title,
+                            "provider_title": rec.title,
+                            "matched_via": "alternate_title" if alt_title_ok else "doi_bilingual",
+                        },
+                    )
+                )
+            else:
+                similarity_scores.append(sim)
+                issues.append(
+                    f"{rec.provider}: title mismatch "
+                    f"(similarity={sim:.2f} < {TITLE_MATCH_THRESHOLD:.2f})"
+                )
+                ok = False
+        else:
+            similarity_scores.append(sim)
 
         rec_doi = clean_doi_for_schema(rec.doi)
-        if rec_doi:
+        if rec_doi and not (zenodo_linked and primary_doi_resolved is True):
             resolved = _check_doi_handle(rec_doi)
             if primary_doi_resolved is None:
                 primary_doi_resolved = resolved
@@ -497,7 +1035,11 @@ def reconcile_source(
 
     # 4b. Cross-check retrieved records across providers (blocks distinct-paper merges)
     if len(found) >= 2:
-        cross_conflicts = _check_cross_provider_consistency(found)
+        cross_conflicts = _check_cross_provider_consistency(
+            found,
+            crossref_raw=cr_raw,
+            openalex_raw=oa_raw,
+        )
         for msg in cross_conflicts:
             if msg not in issues:
                 issues.append(msg)

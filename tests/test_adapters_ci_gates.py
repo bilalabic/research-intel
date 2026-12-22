@@ -818,7 +818,18 @@ def test_analyze_and_visualize_data_export_stats_api_signatures_smoke() -> None:
     assert "confidence" in wilson_params
     assert "alpha" not in wilson_params
 
-    for subcmd in ("wilson", "ttest", "mannwhitney", "anova", "kruskal", "kappa", "alpha", "power"):
+    for subcmd in (
+        "wilson",
+        "ttest",
+        "mannwhitney",
+        "anova",
+        "kruskal",
+        "kappa",
+        "alpha",
+        "power",
+        "holm",
+        "mcnemar",
+    ):
         assert f"ri stats {subcmd}" in skill_text
 
 

@@ -6,7 +6,7 @@ compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with u
 metadata:
   layer: pack
   pack_id: literature-review
-  version: "2.1.1"
+  version: "2.2.0"
   gates: "CG5_PACK_VALIDATED"
 ---
 
@@ -33,7 +33,7 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
    Read section bounds, required methodological elements, and PRISMA flow invariants from `packs/literature-review/rules/prisma-2020.json`.
 
 2. **Stage 1 — Protocol & Eligibility Rubric (`protocol`):**
-   - Draft `outputs/drafts/review-protocol.md` from `packs/literature-review/templates/review-protocol.md`.
+   - Draft `outputs/drafts/review-protocol.md` from `packs/literature-review/templates/review-protocol.md` (or `review-protocol.tr.md` automatically copied when running `ri init --pack literature-review --locale tr --with-templates`).
    - Lock the research question (`PICO` / `PICOS` / `SPIDER` / `PEO`), inclusion/exclusion criteria, target databases, Boolean search strings, risk-of-bias instrument, and 12-code exclusion taxonomy into `.research/tmp/screening_rubric.json` and persist `sources/screening_rubric.json` before screening begins:
      ```powershell
      uv run ri screen init-rubric --input .research/tmp/screening_rubric.json --json
@@ -48,9 +48,9 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
      uv run ri screen prepare --stage title_abstract --slot a --json
      uv run ri screen prepare --stage title_abstract --slot b --json
      ```
-     *(For full-text eligibility after title/abstract screening, run `uv run ri screen prepare --stage full_text --slot a --json` and `--slot b --json`, adding `--auto-advance-uncertain` when protocol rules advance uncertain title/abstract records directly to full-text review.)*
-   - **4b. Spawn Two Isolated Parallel `fast`-Tier `prisma-screener` Subagents (`Layer 1`):**
-     - Pass `.research/screening/<batch_id>-a.json` ONLY to **Screener A** (`slot: "a"`, high-sensitivity inclusive screening: prefers `"uncertain"` over `"exclude"` when abstract evidence is ambiguous) and `.research/screening/<batch_id>-b.json` ONLY to **Screener B** (`slot: "b"`, strict literal PICO/SPIDER enforcement) — both running at `fast` tier (`haiku` / `flash` / `low` reasoning effort) with distinct `screener_id`, `screener_kind: "llm_model"`, explicit `model_id`, and zero visibility into the other slot's decisions.
+     - **Ingest OA Full Texts BEFORE Full-Text Screening:** After `title_abstract` screening completes, download and ingest available open-access full texts (`ri ingest pdf` / `ri ingest jats`) BEFORE calling `ri screen prepare --stage full_text --slot a --json` and `--slot b --json` (adding `--auto-advance-uncertain` when protocol rules advance uncertain title/abstract records directly to full-text review). This populates `full_text_available` accurately so full-text screeners evaluate actual manuscripts rather than abstracts alone.
+   - **4b. Spawn Two Isolated Parallel `fast`-Tier `prisma-screener` Subagents (`Layer 1`, `packet_write_cli`):**
+     - Pass `.research/screening/<batch_id>-a.json` ONLY to **Screener A** (`slot: "a"`, high-sensitivity inclusive screening: prefers `"uncertain"` over `"exclude"` when abstract evidence is ambiguous) and `.research/screening/<batch_id>-b.json` ONLY to **Screener B** (`slot: "b"`, strict literal PICO/SPIDER enforcement) — both running at `fast` tier (`haiku` / `flash` / `low` reasoning effort) under the `packet_write_cli` profile (write access restricted solely to transient `.research/` JSON artifacts) with distinct `screener_id`, `screener_kind: "llm_model"`, explicit `model_id`, and zero visibility into the other slot's decisions. *(On Google Antigravity, when `/swarm` is explicitly invoked, spawn isolated Slot A and Slot B helpers in parallel with separate packet paths.)*
      - Every `"exclude"` vote MUST declare one of the **12 canonical `ExclusionReasonCode` values** (`wrong_population_sample`, `wrong_intervention_phenomenon`, `wrong_comparator`, `wrong_outcome_evaluation`, `wrong_study_design_research_type`, `wrong_setting_or_timeframe`, `wrong_language`, `wrong_publication_type`, `duplicate_record`, `retracted_or_corrupted`, `full_text_not_retrieved`, `other_specified`).
      - Workers write `.research/screening/<batch_id>-a.votes.json` and `.research/screening/<batch_id>-b.votes.json`; the **lead agent commits sequentially** into `sources/screening.jsonl`:
        ```powershell
@@ -62,11 +62,13 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
      uv run ri screen stats --json
      ```
      Inspect and report Cohen's kappa, **PABAK** (with Prevalence Index `PI` and Bias Index `BI`), **Gwet's AC1** (with 95% normal-approximation CI), `KAPPA_PREVALENCE_PARADOX_WARNING` (common when ~90–95% of abstracts are excluded), and `conflict_pending` counts.
-   - **4d. Layer 2 `deep`-Tier Discrepancy Summary -> Mandatory Human Tie-Break (`resolver_kind: "human"`):**
-     For every `conflict_pending` record, synthesize a concise **`deep`-tier comparison summary** contrasting Slot A vs. Slot B rationales against the PICO/SPIDER criteria, and pause for **mandatory human adjudication** (AI-only tie-breaks are structurally rejected with `exit_code=4` under RAISE 2025 / PRISMA-trAIce 2025). Persist the researcher's final decisions (`resolver_kind: "human"`, explicit `resolver_id` and `rationale`) and sync `pack_config.prisma`:
-     ```powershell
-     uv run ri screen resolve --input .research/tmp/resolutions.json --json
-     ```
+   - **4d. Layer 2 `deep`-Tier Discrepancy Summary, `agreed_exclude` Spot-Check & Mandatory Human Tie-Break (`resolver_kind: "human"`):**
+     - For every `conflict_pending` record, synthesize a concise **`deep`-tier comparison summary** contrasting Slot A vs. Slot B rationales against the PICO/SPIDER criteria, and pause for **mandatory human adjudication** (AI-only tie-breaks are structurally rejected with `exit_code=4` under RAISE 2025 / PRISMA-trAIce 2025).
+     - Also perform **human spot-check verification on `agreed_exclude` records** (sampling at `human_verification_sample_rate`, typically 5–10%): whenever human review detects a false-negative exclusion, record a human override (`final_decision: "include"`, `resolver_kind: "human"`) via `ri screen resolve` so the audit trail stays append-only and transparent.
+     - Persist the researcher's final decisions (`resolver_kind: "human"`, explicit `resolver_id` and `rationale`) and sync `pack_config.prisma`:
+       ```powershell
+       uv run ri screen resolve --input .research/tmp/resolutions.json --json
+       ```
 
 5. **Stage 4–5 — Tiered Extraction & Synthesis (`extract`, `synthesize`):**
    - Delegate full-text extraction of included studies to `extract-paper-evidence` (parallel `fast`-tier `paper-reader` workers -> sequential `ri evidence add`, `CG3_EVIDENCE_LINKED`), preserving exact `L1_FULLTEXT_SPAN`, `L2_ABSTRACT_ONLY`, and `L3_METADATA_CITED` tiers.
@@ -75,13 +77,13 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
 
 6. **Stage 6 — Dual-Branch PRISMA Flow Export, Living Watch & Fail-Closed Audit (`audit`):**
    ```powershell
-   uv run ri export prisma-flow --format both --out outputs/prisma --strict --json
+   uv run ri export prisma-flow --format both --locale auto --out outputs/prisma --strict --json
    uv run ri check living-watch --report-md outputs/living-watch.md --strict --json
    uv run ri pack check --stage audit --strict --json
    uv run ri check gates --strict --json
    uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
    ```
-   - `ri export prisma-flow --format both --out outputs/prisma --strict --json` deterministically aggregates `sources/search_log.jsonl` (`database_register` + `other_methods` branches) and `sources/screening.jsonl`, verifies exact per-branch integer closure and zero pending conflicts, and writes HTML-free Mermaid (`outputs/prisma/prisma-flow.mmd`) plus standalone Okabe-Ito colorblind-safe SVG (`outputs/prisma/prisma-flow.svg`).
+   - `ri export prisma-flow --format both --locale auto --out outputs/prisma --strict --json` deterministically aggregates `sources/search_log.jsonl` (`database_register` + `other_methods` branches) and `sources/screening.jsonl`, verifies exact per-branch integer closure and zero pending conflicts, and writes localized (`--locale auto|tr|en`) HTML-free Mermaid (`outputs/prisma/prisma-flow.mmd`) plus standalone Okabe-Ito colorblind-safe SVG (`outputs/prisma/prisma-flow.svg`).
 
 ## Fail-Closed Guardrails
 

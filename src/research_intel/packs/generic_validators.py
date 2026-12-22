@@ -67,6 +67,9 @@ _APA_PAREN_CITE_RE = re.compile(
 )
 _REF_NUMBER_PREFIX_RE = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)\.)\s+")
 _FENCE_BLOCK_RE = re.compile(r"(```.*?```|~~~.*?~~~)", flags=re.DOTALL)
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})[ \t]*$")
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _SUMMARY_ROW_TOKENS: frozenset[str] = frozenset({"total", "toplam", "sum", "genel toplam"})
 _NON_AUTHOR_STANDARD_KEYS: frozenset[str] = frozenset(
     {
@@ -572,15 +575,74 @@ def _check_citations_and_references(
     return check_info
 
 
+def _aggregate_level2_bodies(md: str) -> dict[str, str]:
+    """Aggregate level-2 (``##``) section bodies including descendant ``###``+ prose.
+
+    Descendant headings themselves are omitted so empty subsection scaffolds never
+    satisfy ``min_chars`` / ``min_words`` bounds without actual body text.
+    """
+    text = md.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    bodies: dict[str, str] = {}
+    current_h2: str | None = None
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines():
+        if not in_fence:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm is not None:
+                marker, info = fm.group(1), fm.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    in_fence = True
+                    fence_char, fence_len = marker[0], len(marker)
+                    if current_h2 is not None:
+                        bodies[current_h2] += line + "\n"
+                    continue
+        else:
+            cm = _FENCE_CLOSE_RE.match(line)
+            if cm is not None:
+                marker = cm.group(1)
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+            if current_h2 is not None:
+                bodies[current_h2] += line + "\n"
+            continue
+
+        hm = _ATX_HEADING_RE.match(line)
+        if hm:
+            level = len(hm.group(1))
+            title = hm.group(2).strip()
+            if level == 1:
+                current_h2 = None
+            elif level == 2:
+                current_h2 = title
+                if current_h2 in bodies:
+                    if bodies[current_h2].strip():
+                        bodies[current_h2] = bodies[current_h2].rstrip("\n") + "\n\n"
+                else:
+                    bodies[current_h2] = ""
+            continue
+
+        if current_h2 is not None:
+            bodies[current_h2] += line + "\n"
+
+    return bodies
+
+
 def _check_required_sections(
     secs: dict[str, str],
     section_specs: Sequence[dict[str, Any]],
     *,
+    md_text: str | None = None,
     stage: str | None = None,
     errors: list[str],
     results: list[dict[str, Any]],
 ) -> dict[str, str]:
     """Validate declarative required section presence and character/word bounds."""
+    h2_bodies = _aggregate_level2_bodies(md_text) if md_text is not None else {}
     matched_headings: dict[str, str] = {}
     for spec in section_specs:
         sec_id = str(spec["id"])
@@ -595,9 +657,10 @@ def _check_required_sections(
             continue
 
         heading, body = found
+        effective_body = h2_bodies.get(heading, body)
         matched_headings[sec_id] = heading
-        chars = _clean_char_count(body)
-        words = _clean_word_count(body)
+        chars = _clean_char_count(effective_body)
+        words = _clean_word_count(effective_body)
 
         sec_ok = True
         min_chars = spec.get("min_chars")
@@ -692,45 +755,76 @@ def _finalize_result(
 # 1. Literature Review (PRISMA 2020) Validator
 # ---------------------------------------------------------------------------
 
-_PRISMA_LABEL_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("other_removed_before_screening", ("other reason", "diger neden", "automation tools")),
-    ("duplicates_removed", ("duplicate", "mukerrer", "tekrarlanan")),
-    (
-        "records_identified",
-        ("records identified", "identified", "tanimlanan kayit", "belirlenen kayit"),
-    ),
-    (
-        "reports_excluded_fulltext",
-        ("reports excluded", "full-text excluded", "full text excluded", "tam metinde dislanan"),
-    ),
-    (
-        "records_excluded_title_abstract",
+_PRISMA_LABEL_MAP: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (key, tuple(re.compile(pat) for pat in patterns))
+    for key, patterns in (
         (
-            "records excluded",
-            "title/abstract excluded",
-            "title and abstract excluded",
-            "taramada dislanan",
+            "other_removed_before_screening",
+            (
+                r"other reason",
+                r"diger neden",
+                r"automation tools",
+                r"otomasyon\w*.*(?:cikarilan|elenen|dislanan)",
+            ),
         ),
-    ),
-    ("records_screened", ("records screened", "screened", "taranan kayit")),
-    ("reports_not_retrieved", ("not retrieved", "erisilemeyen")),
-    (
-        "reports_sought",
-        ("reports sought", "sought for retrieval", "tam metni aranan", "erisim aranan"),
-    ),
-    (
-        "reports_assessed",
         (
-            "reports assessed",
-            "assessed for eligibility",
-            "uygunluk degerlendirilen",
-            "tam metin degerlendirilen",
+            "duplicates_removed",
+            (r"duplicate", r"mukerrer", r"tekrar\w*", r"yinele\w*"),
         ),
-    ),
-    (
-        "studies_included",
-        ("studies included", "included in review", "dahil edilen calisma", "dahil edilen"),
-    ),
+        (
+            "records_identified",
+            (
+                r"records identified",
+                r"identified",
+                r"tanimlanan kayit",
+                r"belirlenen kayit",
+                r"saptanan kayit",
+            ),
+        ),
+        (
+            "reports_excluded_fulltext",
+            (
+                r"reports excluded",
+                r"full-text excluded",
+                r"full text excluded",
+                r"tam met(?:in|n)\w*.*(?:dislanan|cikarilan)",
+            ),
+        ),
+        (
+            "records_excluded_title_abstract",
+            (
+                r"records excluded",
+                r"title/abstract excluded",
+                r"title and abstract excluded",
+                r"taramada dislanan",
+                r"baslik\w*\s*(?:ve|/)\s*ozet\w*.*(?:dislanan|elenen)",
+            ),
+        ),
+        ("records_screened", (r"records screened", r"screened", r"taranan kayit")),
+        ("reports_not_retrieved", (r"not retrieved", r"erisilemeyen", r"ulasilamayan")),
+        (
+            "reports_sought",
+            (
+                r"reports sought",
+                r"sought for retrieval",
+                r"tam met(?:in|n)\w*.*(?:aranan|istenen)",
+                r"erisim\w*.*aranan",
+            ),
+        ),
+        (
+            "reports_assessed",
+            (
+                r"reports assessed",
+                r"assessed for eligibility",
+                r"uygunlu\w*(?:\s+\w+)?\s+degerlendirilen",
+                r"tam met(?:in|n)\w*.*degerlendirilen",
+            ),
+        ),
+        (
+            "studies_included",
+            (r"studies included", r"included in review", r"dahil edilen calisma", r"dahil edilen"),
+        ),
+    )
 )
 
 
@@ -750,6 +844,7 @@ def _extract_prisma_counts_from_md(md_text: str) -> dict[str, int] | None:
                 k in fh for k in ("stage", "step", "prisma", "item", "asama", "adim")
             ):
                 label_col = h
+                continue
             if count_col is None and any(
                 k in fh for k in ("count", "n", "records", "sayi", "adet")
             ):
@@ -763,8 +858,8 @@ def _extract_prisma_counts_from_md(md_text: str) -> dict[str, int] | None:
             num = _parse_number(row.get(count_col, ""))
             if num is None or not math.isfinite(num):
                 continue
-            for key, needles in _PRISMA_LABEL_MAP:
-                if any(n in lbl for n in needles):
+            for key, patterns in _PRISMA_LABEL_MAP:
+                if any(pat.search(lbl) for pat in patterns):
                     matched_in_table[key] = int(round(num))
                     break
         if len(matched_in_table) >= 3:
@@ -1022,7 +1117,9 @@ def validate_prisma_review(
         if is_protocol
         else rules.get("review_required_sections", [])
     )
-    _check_required_sections(secs, sec_specs, stage=norm_stage, errors=errors, results=results)
+    _check_required_sections(
+        secs, sec_specs, md_text=md_text, stage=norm_stage, errors=errors, results=results
+    )
 
     # 4. Inclusion/exclusion criteria, search databases & risk-of-bias elements
     folded_body = fold_tr(_strip_comments(md_text), ascii_fold=True)
@@ -1186,7 +1283,9 @@ def validate_imrad_article(
             if "abstract_max_words" in profile_cfg:
                 spec["max_words"] = int(profile_cfg["abstract_max_words"])
         sec_specs.append(spec)
-    _check_required_sections(secs, sec_specs, stage=norm_stage, errors=errors, results=results)
+    _check_required_sections(
+        secs, sec_specs, md_text=md_text, stage=norm_stage, errors=errors, results=results
+    )
 
     # 5. Keywords check (when present)
     _check_keywords_line(
@@ -1332,6 +1431,7 @@ def validate_thesis_workspace(
     _check_required_sections(
         secs,
         rules.get("required_chapters", []),
+        md_text=md_text,
         stage=norm_stage,
         errors=errors,
         results=results,
@@ -1702,6 +1802,7 @@ def validate_grant_proposal(
     _check_required_sections(
         secs,
         rules.get("required_sections", []),
+        md_text=md_text,
         stage=norm_stage,
         errors=errors,
         results=results,

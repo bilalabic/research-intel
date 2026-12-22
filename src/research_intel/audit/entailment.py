@@ -299,16 +299,68 @@ def prepare_entailment(
     }
 
 
+def _effective_verdict(decision: Any) -> EntailmentVerdict:
+    verdict = decision.verdict
+    if (
+        not decision.tier_overclaim_ok or "tier_overclaim" in decision.overreach_flags
+    ) and verdict in {
+        EntailmentVerdict.SUPPORTED,
+        EntailmentVerdict.PARTIALLY_SUPPORTED,
+    }:
+        return EntailmentVerdict.OVERREACH
+    return verdict
+
+
+def _validate_decision_map(
+    payload: EntailmentResultPayload,
+    expected_set: set[str],
+) -> dict[str, Any]:
+    decision_by_id: dict[str, Any] = {}
+    for decision in payload.decisions:
+        if decision.claim_id in decision_by_id:
+            raise EntailmentBlockedError(
+                f"Duplicate decision for claim '{decision.claim_id}' in entailment payload.",
+                code="DUPLICATE_CLAIM_DECISION",
+            )
+        if decision.claim_id not in expected_set:
+            raise EntailmentBlockedError(
+                f"Unexpected claim_id '{decision.claim_id}' not present in prepared batch "
+                f"'{payload.batch_id}'.",
+                code="UNEXPECTED_CLAIM_DECISION",
+            )
+        decision_by_id[decision.claim_id] = decision
+
+    missing_decisions = sorted(expected_set - set(decision_by_id))
+    if missing_decisions:
+        raise EntailmentBlockedError(
+            f"Incomplete entailment batch '{payload.batch_id}': missing decision(s) for "
+            f"{missing_decisions}.",
+            code="INCOMPLETE_ENTAILMENT_BATCH",
+            details={"missing_claim_ids": missing_decisions},
+        )
+    return decision_by_id
+
+
 def record_entailment(
     ws: Workspace,
     result_payload: EntailmentResultPayload | dict[str, Any],
+    *,
+    compare_payload: EntailmentResultPayload | dict[str, Any] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
-    """Validate, verify ``batch_sha256``, persist verdicts, and log scrubbed provenance."""
+    """Verify ``batch_sha256``, live catalog, dual-pass splits, and persist entailment verdicts."""
     payload = (
         result_payload
         if isinstance(result_payload, EntailmentResultPayload)
         else EntailmentResultPayload.model_validate(result_payload)
     )
+    cmp_payload: EntailmentResultPayload | None = None
+    if compare_payload is not None:
+        cmp_payload = (
+            compare_payload
+            if isinstance(compare_payload, EntailmentResultPayload)
+            else EntailmentResultPayload.model_validate(compare_payload)
+        )
 
     try:
         packet_path = resolve_safe_path(ws.entailment_dir, f"{payload.batch_id}.json")
@@ -365,30 +417,78 @@ def record_entailment(
 
     expected_claim_ids = [item.claim_id for item in stored_packet.items]
     expected_set = set(expected_claim_ids)
+    decision_by_id = _validate_decision_map(payload, expected_set)
 
-    decision_by_id: dict[str, Any] = {}
-    for decision in payload.decisions:
-        if decision.claim_id in decision_by_id:
+    # Dual-pass split detection (V22-010): require deep adjudication on any verdict split
+    if cmp_payload is not None:
+        if cmp_payload.batch_id != payload.batch_id:
             raise EntailmentBlockedError(
-                f"Duplicate decision for claim '{decision.claim_id}' in entailment payload.",
-                code="DUPLICATE_CLAIM_DECISION",
+                f"Compare payload batch_id '{cmp_payload.batch_id}' does not match "
+                f"primary batch_id '{payload.batch_id}'.",
+                code="COMPARE_BATCH_ID_MISMATCH",
+                details={
+                    "batch_id": payload.batch_id,
+                    "compare_batch_id": cmp_payload.batch_id,
+                },
             )
-        if decision.claim_id not in expected_set:
+        if cmp_payload.batch_sha256 != expected_sha:
             raise EntailmentBlockedError(
-                f"Unexpected claim_id '{decision.claim_id}' not present in prepared batch "
-                f"'{payload.batch_id}'.",
-                code="UNEXPECTED_CLAIM_DECISION",
+                f"Compare payload batch_sha256 mismatch for '{payload.batch_id}'.",
+                code="BATCH_SHA256_MISMATCH",
+                details={
+                    "batch_id": payload.batch_id,
+                    "expected_sha256": expected_sha,
+                    "received_sha256": cmp_payload.batch_sha256,
+                },
             )
-        decision_by_id[decision.claim_id] = decision
-
-    missing_decisions = sorted(expected_set - set(decision_by_id))
-    if missing_decisions:
-        raise EntailmentBlockedError(
-            f"Incomplete entailment batch '{payload.batch_id}': missing decision(s) for "
-            f"{missing_decisions}.",
-            code="INCOMPLETE_ENTAILMENT_BATCH",
-            details={"missing_claim_ids": missing_decisions},
-        )
+        cmp_by_id = _validate_decision_map(cmp_payload, expected_set)
+        disputes: list[dict[str, Any]] = []
+        for cid in expected_claim_ids:
+            dec_a = decision_by_id[cid]
+            dec_b = cmp_by_id[cid]
+            va = _effective_verdict(dec_a)
+            vb = _effective_verdict(dec_b)
+            if va != vb:
+                disputes.append(
+                    {
+                        "claim_id": cid,
+                        "pass_a_verdict": va.value,
+                        "pass_b_verdict": vb.value,
+                        "pass_a_model": payload.verifier_model,
+                        "pass_b_model": cmp_payload.verifier_model,
+                        "pass_a_flags": list(dec_a.overreach_flags),
+                        "pass_b_flags": list(dec_b.overreach_flags),
+                        "pass_a_rationale": redact_secrets(dec_a.rationale)[:1000],
+                        "pass_b_rationale": redact_secrets(dec_b.rationale)[:1000],
+                    }
+                )
+        if disputes:
+            disputes_path = resolve_safe_path(
+                ws.entailment_dir, f"{payload.batch_id}.disputes.json"
+            )
+            write_json(
+                disputes_path,
+                {
+                    "batch_id": payload.batch_id,
+                    "batch_sha256": expected_sha,
+                    "created_at": utc_now_iso(),
+                    "pass_a_model": payload.verifier_model,
+                    "pass_b_model": cmp_payload.verifier_model,
+                    "disputed_claim_ids": [d["claim_id"] for d in disputes],
+                    "disputes": disputes,
+                },
+            )
+            raise EntailmentBlockedError(
+                f"Dual-pass entailment split detected on {len(disputes)} claim(s) in batch "
+                f"'{payload.batch_id}'; deep-tier adjudication is required.",
+                code="SPLIT_VERDICT_DEEP_REQUIRED",
+                details={
+                    "batch_id": payload.batch_id,
+                    "disputes_path": str(disputes_path),
+                    "disputed_claim_ids": [d["claim_id"] for d in disputes],
+                    "disputes": disputes,
+                },
+            )
 
     claims = _load_claims(ws)
     claims_index = {c.claim_id: idx for idx, c in enumerate(claims)}
@@ -400,22 +500,60 @@ def record_entailment(
             code="CLAIMS_MISSING_FROM_STORE",
         )
 
+    # Live catalog re-verification (V22-010 / ENTAIL-01): fail closed if a linked source
+    # became RETRACTED_BLOCKED or UNVERIFIED_BLOCKED after prepare-entailment ran.
+    catalog = ws.load_catalog()
+    evidence_map = _load_evidence_map(ws)
+    stale_sources: list[dict[str, Any]] = []
+    for cid in expected_claim_ids:
+        eff = _effective_verdict(decision_by_id[cid])
+        if eff not in {EntailmentVerdict.SUPPORTED, EntailmentVerdict.PARTIALLY_SUPPORTED}:
+            continue
+        existing = claims[claims_index[cid]]
+        for link in existing.evidence_links:
+            ev = evidence_map.get(link.evidence_id)
+            if ev is None:
+                continue
+            src = catalog.get_by_id(ev.source_id)
+            if src is None:
+                continue
+            is_retracted_blocked = (
+                src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+                or src.verification.retraction_status == "retracted"
+            ) and not src.verification.allow_retracted_as_subject
+            is_unverified_blocked = src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED
+            if is_retracted_blocked or is_unverified_blocked:
+                stale_sources.append(
+                    {
+                        "claim_id": cid,
+                        "evidence_id": ev.evidence_id,
+                        "source_id": src.source_id,
+                        "evidence_tier": src.evidence_tier.value,
+                        "retraction_status": src.verification.retraction_status,
+                    }
+                )
+    if stale_sources:
+        raise EntailmentBlockedError(
+            f"Entailment packet '{payload.batch_id}' is stale: {len(stale_sources)} linked "
+            "source(s) are now RETRACTED_BLOCKED or UNVERIFIED_BLOCKED in sources/catalog.json.",
+            code="STALE_PACKET_SOURCE_RETRACTED",
+            details={
+                "batch_id": payload.batch_id,
+                "stale_sources": stale_sources,
+            },
+        )
+
     now = utc_now_iso()
     verdict_counts: Counter[str] = Counter()
     blocking_claims: list[dict[str, Any]] = []
     updated_ids: list[str] = []
+    blocking_verdicts = BLOCKING_ENTAILMENT_VERDICTS | (
+        {EntailmentVerdict.PARTIALLY_SUPPORTED} if strict else frozenset()
+    )
 
     for cid in expected_claim_ids:
         decision = decision_by_id[cid]
-        effective_verdict = decision.verdict
-        # Fail-closed escalation: tier_overclaim cannot remain SUPPORTED
-        if (
-            not decision.tier_overclaim_ok or "tier_overclaim" in decision.overreach_flags
-        ) and effective_verdict in {
-            EntailmentVerdict.SUPPORTED,
-            EntailmentVerdict.PARTIALLY_SUPPORTED,
-        }:
-            effective_verdict = EntailmentVerdict.OVERREACH
+        effective_verdict = _effective_verdict(decision)
 
         idx = claims_index[cid]
         existing = claims[idx]
@@ -438,7 +576,7 @@ def record_entailment(
         verdict_counts[effective_verdict.value] += 1
         updated_ids.append(cid)
 
-        if effective_verdict in BLOCKING_ENTAILMENT_VERDICTS:
+        if effective_verdict in blocking_verdicts:
             blocking_claims.append(
                 {
                     "claim_id": cid,
@@ -489,6 +627,8 @@ def record_entailment(
         "batch_id": payload.batch_id,
         "batch_sha256": expected_sha,
         "verifier_model": payload.verifier_model,
+        "strict": bool(strict),
+        "dual_pass_compared": cmp_payload is not None,
         "updated_claims": updated_ids,
         "verdict_counts": dict(sorted(verdict_counts.items())),
         "blocking_claims": blocking_claims,

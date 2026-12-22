@@ -19,9 +19,29 @@ from research_intel.schemas.common import Locale
 
 _FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_HEADING_RE = re.compile(r"^#{1,3}\s+(.+?)\s*#*\s*$")
+_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 _NUM_PREFIX_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*")
 _TRAILING_WEIGHT_RE = re.compile(r"(?:%\s*\d+[.,]?\d*|\d+[.,]?\d*\s*%)\s*$")
+_LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
+_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md"}
+)
+
+
+def is_generated_report(path: Path, text: str | None = None) -> bool:
+    """Return True if ``path`` is a machine-generated system report (living-watch/ai-disclosure)."""
+    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+        return True
+    if text is None:
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(256).decode("utf-8-sig", errors="ignore")
+        except OSError:
+            return False
+    else:
+        head = text.lstrip("\ufeff")[:256]
+    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
 
 
 def strip_noise(md: str) -> str:
@@ -52,8 +72,43 @@ def _section_line_map(md: str) -> list[tuple[int, str]]:
     for line_no, line in enumerate(md.splitlines(), start=1):
         match = _HEADING_RE.match(line)
         if match:
-            out.append((line_no, match.group(1).strip()))
+            out.append((line_no, match.group(2).strip()))
     return out
+
+
+def _section_levels(md: str) -> dict[str, int]:
+    levels: dict[str, int] = {}
+    for line in md.splitlines():
+        match = _HEADING_RE.match(line)
+        if match:
+            title = match.group(2).strip()
+            levels.setdefault(title, len(match.group(1)))
+    return levels
+
+
+def _is_h1_doc_title_or_empty(
+    title: str,
+    body: str,
+    keys: list[str],
+    section_levels: dict[str, int],
+) -> bool:
+    """Return True if a heading is an empty-body header or an H1 document title block."""
+    if not strip_markdown(body).strip():
+        return True
+    if section_levels.get(title) == 1:
+        t_fold = fold_tr(title.strip(), ascii_fold=False)
+        stripped = _NUM_PREFIX_RE.sub("", t_fold).strip()
+        # Keep genuine standalone section H1s like '# Özet', '# Abstract', '# 1. Giriş',
+        # but skip multi-word H1 document titles where a keyword merely appears mid-title.
+        starts_with_key = any(
+            t_fold.startswith(fold_tr(k.strip(), ascii_fold=False))
+            or stripped.startswith(fold_tr(k.strip(), ascii_fold=False))
+            for k in keys
+            if k.strip()
+        )
+        if not starts_with_key:
+            return True
+    return False
 
 
 def _section_of(line_no: int, section_lines: list[tuple[int, str]], fallback: str) -> str:
@@ -177,6 +232,7 @@ def _check_abstract_scope(
     sections: dict[str, str],
     rules: dict[str, Any],
     section_lines: list[tuple[int, str]],
+    section_levels: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
     abstract_keys = list(rules.get("abstract_sections") or [])
@@ -184,7 +240,12 @@ def _check_abstract_scope(
     if not abstract_keys or not hints_map:
         return warnings
 
-    matches = _find_matching_sections(sections, abstract_keys)
+    levels = section_levels or {}
+    matches = [
+        (title, body)
+        for title, body in _find_matching_sections(sections, abstract_keys)
+        if not _is_h1_doc_title_or_empty(title, body, abstract_keys, levels)
+    ]
     if not matches:
         return warnings
 
@@ -245,12 +306,18 @@ def _check_citations_present(
     sections: dict[str, str],
     rules: dict[str, Any],
     section_lines: list[tuple[int, str]],
+    section_levels: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     cite_keys = list(rules.get("citation_sections") or [])
     pat = (rules.get("citation") or {}).get("pattern")
     if not cite_keys or not pat:
         return []
-    matches = _find_matching_sections(sections, cite_keys)
+    levels = section_levels or {}
+    matches = [
+        (title, body)
+        for title, body in _find_matching_sections(sections, cite_keys)
+        if not _is_h1_doc_title_or_empty(title, body, cite_keys, levels)
+    ]
     if not matches:
         return []
 
@@ -332,6 +399,30 @@ def _check_work_plan_metrics(
     return warnings
 
 
+def _split_prose_blocks(body: str) -> list[str]:
+    """Split a Markdown section body into prose/list blocks without merging bullets or tables."""
+    blocks: list[str] = []
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if buf:
+            blocks.append("\n".join(buf))
+            buf.clear()
+
+    for ln in body.splitlines():
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("|"):
+            _flush()
+            continue
+        if _LIST_ITEM_LINE_RE.match(ln):
+            _flush()
+            buf.append(ln)
+            continue
+        buf.append(ln)
+    _flush()
+    return blocks
+
+
 def _check_long_sentences(
     sections: dict[str, str],
     rules: dict[str, Any],
@@ -342,12 +433,12 @@ def _check_long_sentences(
     warnings: list[dict[str, Any]] = []
 
     for title, body in sections.items():
-        prose_lines = [ln for ln in body.splitlines() if not ln.lstrip().startswith("|")]
-        plain = strip_markdown("\n".join(prose_lines))
         long_count = 0
-        for sentence in re.split(r"(?<=[.!?])\s+|\n{2,}", plain):
-            if len(sentence.split()) > max_words:
-                long_count += 1
+        for block in _split_prose_blocks(body):
+            plain = strip_markdown(block)
+            for sentence in re.split(r"(?<=[.!?])\s+|\n{2,}", plain):
+                if len(sentence.split()) > max_words:
+                    long_count += 1
         if long_count > 0:
             warnings.append(
                 _warn(
@@ -423,15 +514,16 @@ def lint_markdown_text(
     cleaned = strip_noise(raw_md)
     sections = parse_markdown_sections(cleaned, max_level=3)
     section_lines = _section_line_map(cleaned)
+    section_levels = _section_levels(cleaned)
     line_idx = _build_line_index(cleaned)
 
     warnings: list[dict[str, Any]] = []
     warnings.extend(_check_patterns(cleaned, rules, section_lines, line_idx, untitled))
     warnings.extend(_check_work_plan_metrics(sections, rules, section_lines))
     warnings.extend(_check_objectives_measurable(sections, rules, section_lines))
-    warnings.extend(_check_citations_present(sections, rules, section_lines))
+    warnings.extend(_check_citations_present(sections, rules, section_lines, section_levels))
     warnings.extend(_check_long_sentences(sections, rules, section_lines))
-    warnings.extend(_check_abstract_scope(sections, rules, section_lines))
+    warnings.extend(_check_abstract_scope(sections, rules, section_lines, section_levels))
 
     warnings.sort(key=lambda item: (int(item["line"]), str(item["id"])))
     ok = (len(warnings) == 0) if strict else True
@@ -468,7 +560,9 @@ def check_writing(
 
 
 __all__ = [
+    "GENERATED_REPORT_MARKER",
     "check_writing",
+    "is_generated_report",
     "lint_markdown_text",
     "resolve_writing_locale",
     "strip_noise",

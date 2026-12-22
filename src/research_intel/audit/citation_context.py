@@ -63,6 +63,16 @@ CODE_POLARITY_CONFLICT = "CITATION_POLARITY_CONFLICT"
 CODE_METHOD_NO_FULLTEXT = "METHOD_BORROWED_WITHOUT_FULLTEXT"
 CODE_ONE_SIDED_SYNTHESIS = "ONE_SIDED_SYNTHESIS"
 
+GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
+_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md"}
+)
+_CLM_ANCHOR_RE = re.compile(r"<!--\s*clm\s*:\s*([^>]{1,400}?)\s*-->", re.IGNORECASE)
+_CLM_ID_TOKEN_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
+_PAREN_PREFIX_STOPWORDS: frozenset[str] = frozenset(
+    {"see", "cf", "bkz", "krs", "eg", "ie", "orn", "e.g", "i.e"}
+)
+
 # TR + EN abbreviations that must NOT terminate a sentence.
 _ABBREV_TOKENS: frozenset[str] = frozenset(
     {
@@ -151,7 +161,8 @@ _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _PANDOC_CITE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _PAREN_CITE_RE = re.compile(
-    r"\(([^()]{3,160}?(?:19|20)\d{2}[a-z]?(?:\s*;\s*[^()]{3,160}?(?:19|20)\d{2}[a-z]?)*)\)"
+    r"\(((?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?"
+    r"(?:\s*;\s*(?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?)*)\)"
 )
 _NARRATIVE_CITE_RE = re.compile(
     r"\b([A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]{1,40}"
@@ -421,6 +432,48 @@ def _source_author_year_index(catalog: SourceCatalog) -> tuple[
     return by_citekey, by_author_year
 
 
+def _is_generated_report(path: Path, text: str | None = None) -> bool:
+    """Return True for machine-generated system reports that must be excluded from prose scans."""
+    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+        return True
+    if text is None:
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(256).decode("utf-8-sig", errors="ignore")
+        except OSError:
+            return False
+    else:
+        head = text.lstrip("\ufeff")[:256]
+    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+
+
+def _extract_claim_anchors(text: str) -> list[str]:
+    """Extract valid ``clm-...`` IDs from ``<!-- clm:... -->`` comments in ``text``."""
+    out: list[str] = []
+    for match in _CLM_ANCHOR_RE.finditer(text):
+        for raw_tok in re.split(r"[\s,;]+", match.group(1)):
+            cid = raw_tok.strip().lower()
+            if _CLM_ID_TOKEN_RE.match(cid) and cid not in out:
+                out.append(cid)
+    return out
+
+
+def _iter_paren_spans(sentence: str) -> list[str]:
+    """Linear-time balanced scanner returning parenthetical spans supporting 1 nested level."""
+    spans: list[str] = []
+    stack: list[int] = []
+    for idx, ch in enumerate(sentence):
+        if ch == "(":
+            stack.append(idx)
+        elif ch == ")" and stack:
+            open_idx = stack.pop()
+            if len(stack) <= 1:
+                inner = sentence[open_idx + 1 : idx]
+                if 3 <= len(inner) <= 320:
+                    spans.append(inner)
+    return spans
+
+
 def _match_citations_in_sentence(
     sentence: str,
     by_citekey: Mapping[str, SourceRecord],
@@ -442,9 +495,8 @@ def _match_citations_in_sentence(
         if src is not None:
             _add(src, m.group(0))
 
-    # 2. Parenthetical (Author, 2024; Author et al., 2023)
-    for m in _PAREN_CITE_RE.finditer(sentence):
-        inner = m.group(1)
+    # 2. Parenthetical (Author, 2024; ...) incl. 1 nested (...) e.g. (r(62) = 0,46; Yilmaz, 2024)
+    for inner in _iter_paren_spans(sentence):
         for part in inner.split(";"):
             ym = _YEAR_RE.search(part)
             if not ym:
@@ -454,9 +506,18 @@ def _match_citations_in_sentence(
             tokens = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü'-]{2,}", prefix)
             if not tokens:
                 continue
-            first_tok = fold_tr(tokens[0], ascii_fold=True)
-            for src in by_author_year.get((first_tok, year), []):
-                _add(src, f"({part.strip()})")
+            cand_keys: list[str] = []
+            for tok in tokens[:3]:
+                folded = fold_tr(tok, ascii_fold=True)
+                if folded in _PAREN_PREFIX_STOPWORDS:
+                    continue
+                cand_keys.append(folded)
+                break
+            if not cand_keys:
+                cand_keys.append(fold_tr(tokens[0], ascii_fold=True))
+            for author_key in cand_keys:
+                for src in by_author_year.get((author_key, year), []):
+                    _add(src, f"({part.strip()})")
 
     # 3. Narrative Author (2024) / Author et al. (2024)
     for m in _NARRATIVE_CITE_RE.finditer(sentence):
@@ -473,8 +534,14 @@ def _match_citations_in_sentence(
 def _build_source_synthesis_context(
     ws: Workspace,
     graph: SynthesisGraph | None,
-) -> tuple[dict[str, dict[str, int]], dict[str, list[str]], dict[str, set[str]]]:
-    """Map each ``source_id`` to synthesis edge counts, linked claim IDs, and claim link roles."""
+) -> tuple[
+    dict[str, dict[str, int]],
+    dict[str, list[str]],
+    dict[str, set[str]],
+    dict[tuple[str, str], set[str]],
+    list[tuple[set[str], str, set[str], str]],
+]:
+    """Map each ``source_id`` to directional synthesis counts, claims, and per-claim link roles."""
     evidence_to_source: dict[str, str] = {}
     for row in read_jsonl(ws.evidence_path):
         ev = EvidenceUnit.model_validate(row)
@@ -483,6 +550,7 @@ def _build_source_synthesis_context(
     claim_to_sources: dict[str, set[str]] = {}
     source_to_claims: dict[str, list[str]] = {}
     source_link_relations: dict[str, set[str]] = {}
+    claim_source_relations: dict[tuple[str, str], set[str]] = {}
     for row in read_jsonl(ws.claims_path):
         claim = ClaimRecord.model_validate(row)
         sids: set[str] = set()
@@ -491,30 +559,54 @@ def _build_source_synthesis_context(
             if sid:
                 sids.add(sid)
                 source_link_relations.setdefault(sid, set()).add(link.relation)
+                claim_source_relations.setdefault((claim.claim_id, sid), set()).add(link.relation)
         claim_to_sources[claim.claim_id] = sids
         for sid in sids:
             source_to_claims.setdefault(sid, []).append(claim.claim_id)
 
+    def _resolve_node_sids(node_id: str) -> set[str]:
+        if node_id in claim_to_sources:
+            return set(claim_to_sources[node_id])
+        if node_id in evidence_to_source:
+            return {evidence_to_source[node_id]}
+        if node_id.startswith("src-"):
+            return {node_id}
+        return set()
+
     source_edge_counts: dict[str, dict[str, int]] = {}
+    contradicts_edges: list[tuple[set[str], str, set[str], str]] = []
     if graph is not None:
         for edge in graph.edges:
-            involved_sids: set[str] = set()
-            for node_id in (edge.from_id, edge.to_id):
-                if node_id in claim_to_sources:
-                    involved_sids.update(claim_to_sources[node_id])
-                elif node_id in evidence_to_source:
-                    involved_sids.add(evidence_to_source[node_id])
-                elif node_id.startswith("src-"):
-                    involved_sids.add(node_id)
-            for eid in edge.evidence_ids:
-                sid = evidence_to_source.get(eid)
-                if sid:
-                    involved_sids.add(sid)
-            for sid in involved_sids:
-                counts = source_edge_counts.setdefault(sid, {})
-                counts[edge.relation] = counts.get(edge.relation, 0) + 1
+            from_sids = _resolve_node_sids(edge.from_id)
+            to_sids = _resolve_node_sids(edge.to_id)
+            ev_sids = {
+                evidence_to_source[eid]
+                for eid in edge.evidence_ids
+                if eid in evidence_to_source
+            }
+            if edge.relation == "CONTRADICTS":
+                outgoing_sids = from_sids if from_sids else (ev_sids - to_sids)
+                incoming_sids = to_sids - outgoing_sids
+                contradicts_edges.append((outgoing_sids, edge.from_id, incoming_sids, edge.to_id))
+                for sid in outgoing_sids:
+                    counts = source_edge_counts.setdefault(sid, {})
+                    counts["contradicts_outgoing"] = counts.get("contradicts_outgoing", 0) + 1
+                for sid in incoming_sids:
+                    counts = source_edge_counts.setdefault(sid, {})
+                    counts["contradicted_by"] = counts.get("contradicted_by", 0) + 1
+            else:
+                involved_sids = from_sids | to_sids | ev_sids
+                for sid in involved_sids:
+                    counts = source_edge_counts.setdefault(sid, {})
+                    counts[edge.relation] = counts.get(edge.relation, 0) + 1
 
-    return source_edge_counts, source_to_claims, source_link_relations
+    return (
+        source_edge_counts,
+        source_to_claims,
+        source_link_relations,
+        claim_source_relations,
+        contradicts_edges,
+    )
 
 
 def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
@@ -571,7 +663,9 @@ def _resolve_doc_paths(ws: Workspace, docs: Sequence[str | Path] | None) -> list
         return resolved
     if not ws.outputs_dir.is_dir():
         return []
-    return sorted(ws.outputs_dir.rglob("*.md"))
+    return sorted(
+        p for p in ws.outputs_dir.rglob("*.md") if p.is_file() and not _is_generated_report(p)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -594,7 +688,9 @@ def prepare_citation_context(
     catalog = ws.load_catalog()
     by_citekey, by_author_year = _source_author_year_index(catalog)
     graph = load_synthesis_graph(ws)
-    edge_counts, source_claims, _link_rels = _build_source_synthesis_context(ws, graph)
+    edge_counts, source_claims, _link_rels, _claim_src_rels, _contra_edges = (
+        _build_source_synthesis_context(ws, graph)
+    )
 
     doc_paths = _resolve_doc_paths(ws, docs)
     if not doc_paths:
@@ -604,12 +700,16 @@ def prepare_citation_context(
         )
 
     items: list[CitationContextItem] = []
+    scanned_docs: list[Path] = []
     for doc_path in doc_paths:
+        raw_md = read_text_utf8(doc_path)
+        if _is_generated_report(doc_path, raw_md):
+            continue
+        scanned_docs.append(doc_path)
         try:
             rel_doc = doc_path.resolve().relative_to(ws.root.resolve()).as_posix()
         except ValueError:
             rel_doc = doc_path.name
-        raw_md = read_text_utf8(doc_path)
         for para_line, heading, para_text in _iter_markdown_paragraphs(raw_md):
             role = infer_section_role(heading)
             # Skip bibliography/references section so reference entries aren't treated as citations.
@@ -625,11 +725,17 @@ def prepare_citation_context(
                     continue
                 window = extract_sentence_window(sentences, sent_idx, radius=1)
                 wrapped = wrap_untrusted_excerpt(window)
+                explicit_anchors = _extract_claim_anchors(sentence)
                 for src, marker in matches:
                     full_text = bool(
                         src.files.local_pdf_path
                         or src.files.jats_xml_path
                         or src.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN
+                    )
+                    linked_claims = (
+                        explicit_anchors
+                        if explicit_anchors
+                        else sorted(set(source_claims.get(src.source_id, [])))
                     )
                     ctx_id = _make_context_id(rel_doc, para_line, src.source_id, marker, sent_idx)
                     items.append(
@@ -649,7 +755,7 @@ def prepare_citation_context(
                             synthesis_summary=dict(
                                 sorted(edge_counts.get(src.source_id, {}).items())
                             ),
-                            linked_claim_ids=sorted(set(source_claims.get(src.source_id, []))),
+                            linked_claim_ids=linked_claims,
                         )
                     )
 
@@ -688,7 +794,7 @@ def prepare_citation_context(
         "packet_path": str(packet_path),
         "item_count": len(deduped),
         "context_ids": [it.context_id for it in deduped],
-        "docs_scanned": [str(p) for p in doc_paths],
+        "docs_scanned": [str(p) for p in scanned_docs],
     }
 
 
@@ -703,38 +809,80 @@ def _run_deterministic_checks(
     batch_records: Sequence[CitationContextRecord],
     *,
     strict: bool,
+    item_by_id: Mapping[str, CitationContextItem] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run polarity, full-text method-borrowed, and one-sided synthesis checks."""
+    """Run directional claim-aware polarity, L2 method-borrowed, and one-sided checks."""
     graph = load_synthesis_graph(ws)
-    edge_counts, _source_claims, link_rels = _build_source_synthesis_context(ws, graph)
+    (
+        edge_counts,
+        _source_claims,
+        link_rels,
+        claim_src_rels,
+        contradicts_edges,
+    ) = _build_source_synthesis_context(ws, graph)
 
     warnings: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
     for rec in batch_records:
-        # 1. CITATION_POLARITY_CONFLICT
-        src_edges = edge_counts.get(rec.source_id, {})
-        src_links = link_rels.get(rec.source_id, set())
-        has_contradicts = src_edges.get("CONTRADICTS", 0) > 0 or "contradicts" in src_links
-        if rec.citation_function == "supporting" and has_contradicts:
-            finding = {
-                "code": CODE_POLARITY_CONFLICT,
-                "message": (
-                    f"Citation '{rec.context_id}' ({rec.citekey} in {rec.doc_path}:{rec.line_no}) "
-                    "is labeled 'supporting', but the source participates in a CONTRADICTS "
-                    "relationship in the synthesis graph or claim links."
-                ),
-                "source_id": rec.source_id,
-                "context_id": rec.context_id,
-                "remediation": (
-                    "Verify the citing sentence polarity or qualify the contradiction in the "
-                    "manuscript and synthesis graph."
-                ),
-            }
-            if strict:
-                errors.append(finding)
-            else:
-                warnings.append(finding)
+        # 1. CITATION_POLARITY_CONFLICT (directional + claim-aware, V22-006 / CCTX-02 / FRIC-05)
+        if rec.citation_function == "supporting":
+            item = item_by_id.get(rec.context_id) if item_by_id else None
+            linked_claims = list(item.linked_claim_ids) if item is not None else []
+            explicit_claims = (
+                _extract_claim_anchors(item.context_window) if item is not None else []
+            )
+            src_edges = edge_counts.get(rec.source_id, {})
+            src_links = link_rels.get(rec.source_id, set())
+
+            directly_contradicts_anchored = False
+            for cid in linked_claims:
+                rels_on_claim = claim_src_rels.get((cid, rec.source_id), set())
+                if "contradicts" in rels_on_claim:
+                    directly_contradicts_anchored = True
+                    break
+                if "supports" not in rels_on_claim and any(
+                    rec.source_id in from_sids and to_id == cid
+                    for from_sids, _from_id, _to_sids, to_id in contradicts_edges
+                ):
+                    directly_contradicts_anchored = True
+                    break
+
+            explicitly_supports_anchored = bool(explicit_claims) and all(
+                "supports" in claim_src_rels.get((cid, rec.source_id), set())
+                and "contradicts" not in claim_src_rels.get((cid, rec.source_id), set())
+                for cid in explicit_claims
+            )
+
+            contradicts_out = src_edges.get("contradicts_outgoing", 0)
+            supports_edges = src_edges.get("SUPPORTS", 0)
+            source_actively_contradicts = (
+                contradicts_out > 0 and supports_edges == 0
+            ) or ("contradicts" in src_links and "supports" not in src_links)
+
+            has_polarity_conflict = directly_contradicts_anchored or (
+                not explicitly_supports_anchored and source_actively_contradicts
+            )
+            if has_polarity_conflict:
+                finding = {
+                    "code": CODE_POLARITY_CONFLICT,
+                    "message": (
+                        f"Citation '{rec.context_id}' ({rec.citekey} in "
+                        f"{rec.doc_path}:{rec.line_no}) is labeled 'supporting', but the source "
+                        "actively contradicts the anchored claim or holds an unopposed outgoing "
+                        "CONTRADICTS edge."
+                    ),
+                    "source_id": rec.source_id,
+                    "context_id": rec.context_id,
+                    "remediation": (
+                        "Verify the citing sentence polarity or qualify the contradiction in the "
+                        "manuscript and synthesis graph."
+                    ),
+                }
+                if strict:
+                    errors.append(finding)
+                else:
+                    warnings.append(finding)
 
         # 2. METHOD_BORROWED_WITHOUT_FULLTEXT
         if rec.citation_function == "method_borrowed" and (
@@ -896,7 +1044,9 @@ def record_citation_context(
     all_records = list(merged_by_id.values())
     write_jsonl(citation_contexts_path(ws), all_records)
 
-    warnings, errors = _run_deterministic_checks(ws, all_records, batch_records, strict=strict)
+    warnings, errors = _run_deterministic_checks(
+        ws, all_records, batch_records, strict=strict, item_by_id=item_by_id
+    )
 
     output_digest = sha256_bytes(
         json.dumps(

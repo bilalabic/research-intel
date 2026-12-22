@@ -21,8 +21,8 @@ from research_intel.knowledge.store import (
     KnowledgeStoreError,
     list_claims,
     list_evidence,
-    record_claim,
-    record_evidence,
+    record_claims_batch,
+    record_evidence_batch,
 )
 from research_intel.schemas.common import CliMessage, ExitCode
 
@@ -142,13 +142,13 @@ def handle_evidence_add(args: argparse.Namespace) -> int:
     last_prov_id: str | None = None
 
     try:
-        for item in items:
-            res = record_evidence(
-                ws,
-                item,
-                local_file=args.doc,
-                update=bool(args.update),
-            )
+        results = record_evidence_batch(
+            ws,
+            items,
+            local_file=args.doc,
+            update=bool(args.update),
+        )
+        for res in results:
             added.append(res.evidence.model_dump(mode="json"))
             last_prov_id = res.provenance.prov_id
             for msg in res.warnings:
@@ -160,6 +160,21 @@ def handle_evidence_add(args: argparse.Namespace) -> int:
                     )
                 )
     except KnowledgeStoreError as exc:
+        remediation: str | None = None
+        if exc.code == "ANCHOR_VERIFICATION_FAILED":
+            if exc.details.get("anchor_status") == "fuzzy_match":
+                remediation = (
+                    "Stage-4 fuzzy locator found a near-match; inspect "
+                    "details.match_diagnostics.candidate_excerpt and copy the exact verbatim "
+                    "quote from the parsed document."
+                )
+            else:
+                remediation = (
+                    "Copy the verbatim quote directly from the ingested .doc.json / PDF page "
+                    "and retry."
+                )
+        elif exc.code == "DUPLICATE_EVIDENCE_ID":
+            remediation = "Re-run with --update to replace existing evidence_id entries."
         return emit_result(
             "ri evidence add",
             ok=False,
@@ -167,7 +182,15 @@ def handle_evidence_add(args: argparse.Namespace) -> int:
             as_json=as_json,
             workspace_id=cfg.workspace_id,
             locale=cfg.locale,
-            errors=[CliMessage(code=exc.code, message=str(exc), source_id=exc.source_id)],
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    source_id=exc.source_id,
+                    remediation=remediation,
+                    details=exc.details,
+                )
+            ],
         )
     except (ValidationError, FileNotFoundError, ValueError) as exc:
         return emit_result(
@@ -283,13 +306,16 @@ def handle_claim_add(args: argparse.Namespace) -> int:
     last_prov_id: str | None = None
 
     try:
-        for item in items:
-            res = record_claim(ws, item, update=bool(args.update))
+        results = record_claims_batch(ws, items, update=bool(args.update))
+        for res in results:
             added.append(res.claim.model_dump(mode="json"))
             last_prov_id = res.provenance.prov_id
             for msg in res.warnings:
                 warnings.append(CliMessage(code="TIER_TRANSPARENCY", message=msg))
     except KnowledgeStoreError as exc:
+        remediation: str | None = None
+        if exc.code == "DUPLICATE_CLAIM_ID":
+            remediation = "Re-run with --update to replace existing claim_id entries."
         return emit_result(
             "ri claim add",
             ok=False,
@@ -297,7 +323,15 @@ def handle_claim_add(args: argparse.Namespace) -> int:
             as_json=as_json,
             workspace_id=cfg.workspace_id,
             locale=cfg.locale,
-            errors=[CliMessage(code=exc.code, message=str(exc), source_id=exc.source_id)],
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    source_id=exc.source_id,
+                    remediation=remediation,
+                    details=exc.details,
+                )
+            ],
         )
     except (ValidationError, ValueError) as exc:
         return emit_result(

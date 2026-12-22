@@ -52,6 +52,15 @@ EXPECTED_ROLES = [
     "prisma-screener",
     "semantic-auditor",
 ]
+PACKET_WRITE_ROLES = frozenset(
+    {
+        "evidence-verifier",
+        "paper-reader",
+        "prisma-screener",
+        "semantic-auditor",
+    }
+)
+READ_ONLY_CLI_ROLES = frozenset({"lit-scout", "method-reviewer"})
 EXPECTED_ROLE_TIERS: dict[str, tuple[str, str, str, str]] = {
     "evidence-verifier": ("fast", "haiku", "flash", "low"),
     "lit-scout": ("balanced", "sonnet", "inherit", "medium"),
@@ -139,7 +148,7 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         ag_text = _assert_pure_lf_no_bom(ag_path).decode("utf-8")
         codex_text = _assert_pure_lf_no_bom(codex_path).decode("utf-8")
 
-        # 1. Claude Code camelCase frontmatter, model mapping & read-only enforcement
+        # 1. Claude Code camelCase frontmatter, model mapping & profile enforcement
         c_meta, c_body, c_err = parse_frontmatter(claude_text)
         assert c_err is None and c_meta is not None
         assert set(c_meta.keys()) <= {"name", "description", "model", "tools", "disallowedTools"}
@@ -150,9 +159,14 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         assert "Read" in c_meta["tools"]
         assert "Bash" in c_meta["tools"]
         assert "Edit" in c_meta["disallowedTools"]
-        assert "Write" in c_meta["disallowedTools"]
         assert "Edit" not in c_meta["tools"]
-        assert "Write" not in c_meta["tools"]
+        if role in PACKET_WRITE_ROLES:
+            assert "Write" in c_meta["tools"]
+            assert "Write" not in c_meta["disallowedTools"]
+        else:
+            assert role in READ_ONLY_CLI_ROLES
+            assert "Write" in c_meta["disallowedTools"]
+            assert "Write" not in c_meta["tools"]
         assert c_body.strip()
 
         # 2. Google Antigravity frontmatter, model mapping & strict allowlist
@@ -168,7 +182,10 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
             assert tool in VERIFIED_ANTIGRAVITY_TOOLS
             assert tool in ANTIGRAVITY_ALLOWED_TOOLS
         assert "edit_file" not in a_meta["tools"]
-        assert "write_file" not in a_meta["tools"]
+        if role in PACKET_WRITE_ROLES:
+            assert "write_file" in a_meta["tools"]
+        else:
+            assert "write_file" not in a_meta["tools"]
         if role in ("evidence-verifier", "prisma-screener", "semantic-auditor"):
             assert "search_web" not in a_meta["tools"]
             assert "<untrusted_source_excerpt>" in a_body
@@ -181,13 +198,17 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         assert parsed_toml["model_reasoning_effort"] == exp_effort
         assert "model" not in parsed_toml
         dev_inst = parsed_toml["developer_instructions"]
+        exp_profile = "packet_write_cli" if role in PACKET_WRITE_ROLES else "read_only_cli"
         assert (
-            f"[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: read_only_cli "
+            f"[CODEX SANDBOX-INHERITANCE GUARD — CAPABILITY PROFILE: {exp_profile} "
             f"| MODEL TIER: {exp_tier}]"
         ) in dev_inst
         assert "sandbox_mode" in dev_inst
         assert "approval_policy" in dev_inst
         assert "mcp_servers" in dev_inst
+        if role in PACKET_WRITE_ROLES:
+            assert ".research/" in dev_inst
+            assert "NEVER edit, overwrite, or delete" in dev_inst
 
     # Idempotence & determinism: re-running yields zero changes and identical manifest SHA-256
     second = compile_roles(REPO_ROOT, out_root=tmp_path, check=False)
@@ -1023,3 +1044,89 @@ def test_prisma_screener_and_semantic_auditor_prompt_contracts_v211() -> None:
         "uv run ri screen stats --json",
     ):
         assert cmd in method_md, f"Missing {cmd!r} in method-reviewer.md"
+
+
+def test_packet_write_cli_profile_defaults_and_fail_closed_guards_v22(tmp_path: Path) -> None:
+    """V22-011: packet_write_cli allows .research/ packet writes while forbidding Edit/edit_file."""
+    # 1. Default tools when omitted
+    spec = RoleSpec(
+        name="packet-worker",
+        description="Transient .research/ JSON packet worker.",
+        capability_profile="packet_write_cli",
+        model_tier="fast",
+        instructions_file="prompts/packet-worker.md",
+    )
+    assert spec.resolved_antigravity_tools() == [
+        "read_file",
+        "write_file",
+        "run_command",
+        "send_message",
+    ]
+    cl_tools, cl_disallowed = spec.resolved_claude_tools()
+    assert cl_tools == ["Read", "Grep", "Glob", "Write", "Bash"]
+    assert cl_disallowed == ["Edit"]
+
+    # 2. Fail-closed rejections: edit_file, Edit, NotebookEdit
+    with pytest.raises(RoleCompilationError) as exc_ag:
+        RoleSpec(
+            name="bad-pw-ag",
+            description="Forbidden edit_file.",
+            capability_profile="packet_write_cli",
+            instructions_file="prompts/bad-pw-ag.md",
+            antigravity_tools=["read_file", "edit_file", "write_file"],
+        )
+    assert exc_ag.value.code == "PROFILE_TOOL_VIOLATION"
+    assert exc_ag.value.exit_code == ExitCode.GATE_BLOCKED
+
+    for bad_cl in ("Edit", "NotebookEdit"):
+        with pytest.raises(RoleCompilationError) as exc_cl:
+            RoleSpec(
+                name="bad-pw-cl",
+                description="Forbidden Claude edit tool.",
+                capability_profile="packet_write_cli",
+                instructions_file="prompts/bad-pw-cl.md",
+                claude_tools=["Read", "Write", bad_cl],
+            )
+        assert exc_cl.value.code == "PROFILE_TOOL_VIOLATION"
+        assert exc_cl.value.exit_code == ExitCode.GATE_BLOCKED
+
+    # 3. End-to-end compile renders exact Claude, Antigravity, and Codex sandbox guard
+    repo = tmp_path / "pw_repo"
+    _write_lf(
+        repo / "specs" / "roles" / "prompts" / "packet-worker.md",
+        "# Packet Worker\n\nWrite transient JSON only under `.research/`.\n",
+    )
+    _write_lf(
+        repo / "specs" / "roles" / "packet-worker.yaml",
+        (
+            "name: packet-worker\n"
+            "description: Transient packet writer.\n"
+            "capability_profile: packet_write_cli\n"
+            "model_tier: fast\n"
+            "instructions_file: prompts/packet-worker.md\n"
+        ),
+    )
+    out = tmp_path / "pw_out"
+    rep = compile_roles(repo, out_root=out, check=False)
+    assert rep.ok is True
+
+    c_meta, _, c_err = parse_frontmatter(
+        (out / ".claude" / "agents" / "packet-worker.md").read_text(encoding="utf-8")
+    )
+    assert c_err is None and c_meta is not None
+    assert "Write" in c_meta["tools"] and "Edit" not in c_meta["tools"]
+    assert c_meta["disallowedTools"] == "Edit"
+
+    a_meta, _, a_err = parse_frontmatter(
+        (out / ".agents" / "agents" / "packet-worker.md").read_text(encoding="utf-8")
+    )
+    assert a_err is None and a_meta is not None
+    assert "write_file" in a_meta["tools"] and "edit_file" not in a_meta["tools"]
+
+    cx_text = (out / ".codex" / "agents" / "packet-worker.toml").read_text(encoding="utf-8")
+    cx = tomllib.loads(cx_text)
+    dev_inst = cx["developer_instructions"]
+    assert "CAPABILITY PROFILE: packet_write_cli" in dev_inst
+    assert ".research/" in dev_inst
+    assert "canonical workspace files" in dev_inst
+    assert "manuscripts" in dev_inst

@@ -11,16 +11,29 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import os
 import re
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from research_intel.core.io_utils import read_text_utf8, sha256_bytes, write_text_utf8
+from research_intel.core.io_utils import (
+    atomic_replace,
+    read_text_utf8,
+    sha256_file,
+    write_json,
+    write_text_utf8,
+)
 from research_intel.core.provenance import record_event
 from research_intel.core.text import norm_words, normalize_doi, text_similarity
 from research_intel.core.workspace import Workspace
-from research_intel.discovery.http_client import AcademicHttpClient, ProviderRecord
+from research_intel.discovery.http_client import (
+    AcademicHttpClient,
+    ProviderRecord,
+    canonical_cache_url,
+)
 from research_intel.schemas.catalog import AuthoritySource, RetractionStatus
 from research_intel.schemas.common import utc_now_iso
 
@@ -33,6 +46,8 @@ RETRACTION_WATCH_ATTRIBUTION = (
     "attribution: Crossref and Retraction Watch / Center for Scientific Integrity."
 )
 RETRACTION_CACHE_FILENAME = "retraction_watch.csv"
+RETRACTION_ETAG_FILENAME = "retraction_watch.csv.etag"
+RETRACTION_WATCH_MAX_BYTES: int = 250 * 1024 * 1024  # 250 MiB streaming cap
 
 _INVALID_DOI_MARKERS: frozenset[str] = frozenset({"", "unavailable", "n/a", "na", "none", "null"})
 _EMBEDDED_DOI_RE = re.compile(r"\b(10\.[0-9]{4,9}/[^\s),;]+)")
@@ -77,6 +92,8 @@ class RetractionSyncResult:
     attribution: str = RETRACTION_WATCH_ATTRIBUTION
     synced_at: str = field(default_factory=utc_now_iso)
     provenance_event_id: str | None = None
+    etag: str | None = None
+    not_modified: bool = False
 
 
 def _classify_nature(nature: str) -> RetractionStatus:
@@ -183,10 +200,7 @@ def _status_rank(status: RetractionStatus) -> int:
     return ranks.get(status, 0)
 
 
-def parse_retraction_watch_csv(csv_text: str) -> RetractionWatchIndex:
-    """Parse Retraction Watch CSV text into a ``RetractionWatchIndex``."""
-    cleaned = csv_text.lstrip("\ufeff")
-    reader = csv.DictReader(io.StringIO(cleaned))
+def _parse_retraction_watch_reader(reader: csv.DictReader[str]) -> RetractionWatchIndex:
     if not reader.fieldnames:
         raise ValueError("Retraction Watch CSV is empty or missing a header row.")
 
@@ -218,8 +232,80 @@ def parse_retraction_watch_csv(csv_text: str) -> RetractionWatchIndex:
     return RetractionWatchIndex(records)
 
 
+def parse_retraction_watch_csv(csv_text: str) -> RetractionWatchIndex:
+    """Parse Retraction Watch CSV text into a ``RetractionWatchIndex``."""
+    cleaned = csv_text.lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(cleaned))
+    return _parse_retraction_watch_reader(reader)
+
+
+def parse_retraction_watch_csv_file(path: Path | str) -> RetractionWatchIndex:
+    """Stream-parse a Retraction Watch CSV file from disk without loading duplicate copies."""
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        return _parse_retraction_watch_reader(reader)
+
+
 def default_retraction_cache_path(ws: Workspace) -> Path:
     return ws.cache_dir / RETRACTION_CACHE_FILENAME
+
+
+def default_retraction_etag_path(ws: Workspace) -> Path:
+    return ws.cache_dir / RETRACTION_ETAG_FILENAME
+
+
+def _read_cached_etag(etag_path: Path, url: str) -> str | None:
+    if not etag_path.is_file():
+        return None
+    try:
+        raw = read_text_utf8(etag_path).strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            stored_url = data.get("url")
+            if stored_url and stored_url != canonical_cache_url(url):
+                return None
+            val = data.get("etag")
+            return str(val).strip() if val else None
+        return None
+    return raw
+
+
+def _write_cached_etag(etag_path: Path, url: str, etag: str | None) -> None:
+    if etag and etag.strip():
+        write_json(
+            etag_path,
+            {
+                "url": canonical_cache_url(url),
+                "etag": etag.strip(),
+                "updated_at": utc_now_iso(),
+            },
+        )
+    else:
+        etag_path.unlink(missing_ok=True)
+
+
+def _stream_copy_file(src: Path, dst: Path) -> None:
+    if src.resolve() == dst.resolve():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ri_rw_", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with src.open("rb") as in_fh, os.fdopen(fd, "wb") as out_fh:
+            while chunk := in_fh.read(65536):
+                out_fh.write(chunk)
+        atomic_replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_retraction_watch_cache(ws: Workspace | None) -> RetractionWatchIndex | None:
@@ -229,7 +315,7 @@ def load_retraction_watch_cache(ws: Workspace | None) -> RetractionWatchIndex | 
     cache_path = default_retraction_cache_path(ws)
     if not cache_path.is_file():
         return None
-    return parse_retraction_watch_csv(read_text_utf8(cache_path))
+    return parse_retraction_watch_csv_file(cache_path)
 
 
 def sync_retraction_watch(
@@ -238,32 +324,51 @@ def sync_retraction_watch(
     csv_path: Path | str | None = None,
     url: str = RETRACTION_WATCH_CSV_URL,
     http: AcademicHttpClient | None = None,
+    max_bytes: int = RETRACTION_WATCH_MAX_BYTES,
 ) -> RetractionSyncResult:
     """Update ``.research/cache/retraction_watch.csv`` from a local CSV file or Crossref GitLab."""
+    target = default_retraction_cache_path(ws)
+    etag_path = default_retraction_etag_path(ws)
+    new_etag: str | None = None
+    not_modified = False
+
     if csv_path is not None:
         src = Path(csv_path)
         if not src.is_file():
             raise FileNotFoundError(f"Retraction Watch CSV file not found: {src}")
-        raw_text = read_text_utf8(src)
+        index = parse_retraction_watch_csv_file(src)
+        _stream_copy_file(src, target)
+        etag_path.unlink(missing_ok=True)
         origin = f"local:{src.name}"
     else:
         own_http = http is None
         client = http or AcademicHttpClient(cache_dir=ws.cache_dir)
+        cached_etag = _read_cached_etag(etag_path, url) if target.is_file() else None
         try:
-            res = client.get_text(url, use_cache=False, provider="retraction_watch_offline")
+            if hasattr(client, "download_to_file"):
+                _, new_etag, not_modified = client.download_to_file(
+                    url,
+                    target,
+                    max_bytes=max_bytes,
+                    etag=cached_etag,
+                    provider="retraction_watch_offline",
+                )
+            else:
+                res = client.get_text(url, use_cache=False, provider="retraction_watch_offline")
+                if not res.ok or not isinstance(res.payload, str):
+                    raise RuntimeError(
+                        "Failed to download Retraction Watch CSV: "
+                        f"{res.error_message or res.status_code}"
+                    )
+                write_text_utf8(target, res.payload)
+                new_etag = res.headers.get("etag") if isinstance(res.headers, dict) else None
         finally:
             if own_http:
                 client.close()
-        if not res.ok or not isinstance(res.payload, str):
-            raise RuntimeError(
-                f"Failed to download Retraction Watch CSV: {res.error_message or res.status_code}"
-            )
-        raw_text = res.payload
-        origin = url
 
-    index = parse_retraction_watch_csv(raw_text)
-    target = default_retraction_cache_path(ws)
-    write_text_utf8(target, raw_text)
+        index = parse_retraction_watch_csv_file(target)
+        _write_cached_etag(etag_path, url, new_etag)
+        origin = url
 
     synced_at = utc_now_iso()
     try:
@@ -278,13 +383,14 @@ def sync_retraction_watch(
         ws,
         activity_type="retraction_sync",
         tool_name="ri verify retractions",
-        output_sha256=sha256_bytes(raw_text.encode("utf-8")),
+        output_sha256=sha256_file(target),
         llm_involved=False,
         disclosure_category="none",
         human_verified=False,
         summary_note=(
             f"Synced offline Retraction Watch CSV ({index.record_count} records, "
-            f"{index.doi_count} DOIs). {RETRACTION_WATCH_ATTRIBUTION}"
+            f"{index.doi_count} DOIs, not_modified={not_modified}). "
+            f"{RETRACTION_WATCH_ATTRIBUTION}"
         )[:480],
     )
     return RetractionSyncResult(
@@ -295,6 +401,8 @@ def sync_retraction_watch(
         attribution=RETRACTION_WATCH_ATTRIBUTION,
         synced_at=synced_at,
         provenance_event_id=ev.prov_id,
+        etag=new_etag,
+        not_modified=not_modified,
     )
 
 

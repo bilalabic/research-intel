@@ -145,8 +145,8 @@ Available packs (`ri pack list --json`): `tubitak-2209a`, `literature-review`, `
 ri init ./my-2209a-study --pack tubitak-2209a --locale tr --title "Çalışma Başlığı" --with-templates --json
 ri quickstart --workspace ./my-2209a-study --json
 
-# PRISMA 2020 systematic literature review (EN or TR)
-ri init ./my-prisma --pack literature-review --locale en --title "Systematic Review" --json
+# PRISMA 2020 systematic literature review (EN or TR; --locale tr --with-templates seeds Turkish starter templates)
+ri init ./my-prisma --pack literature-review --locale tr --title "Sistematik Derleme" --with-templates --json
 
 # IMRaD journal article, graduate thesis, or international grant proposal
 ri init ./my-paper --pack journal-article --locale en --title "Empirical Study" --json
@@ -176,12 +176,13 @@ ri screen record --input ./.research/screening/batch-a.votes.json --workspace ./
 ri screen record --input ./.research/screening/batch-b.votes.json --workspace ./my-prisma --json
 ri screen resolve --input ./human-resolutions.json --workspace ./my-prisma --json
 ri screen stats --stage title_abstract --workspace ./my-prisma --json
-ri export prisma-flow --format both --strict --workspace ./my-prisma --json
+ri export prisma-flow --format both --locale auto --strict --workspace ./my-prisma --json
 
-# Pre-submission statcheck/GRIM/A-GRIMMER, 5-hop living-watch, claim-drift & 4-class citation-context audits
+# Pre-submission statcheck/GRIM/A-GRIMMER, 5-hop living-watch, claim-drift, dual-pass entailment & 4-class citation-context audits
 ri check stats-integrity --strict --workspace ./my-paper --json
 ri check living-watch --sync-retractions --strict --workspace ./my-paper --json
 ri check claim-drift --prepare-drift-packet --strict --workspace ./my-paper --json
+ri audit record-entailment --input ./.research/entailment/batch-a.verdict.json --compare-input ./.research/entailment/batch-b.verdict.json --strict --workspace ./my-paper --json
 ri audit prepare-citation-context --batch-size 25 --workspace ./my-paper --json
 ri audit record-citation-context --input ./.research/citation_context/labels.json --strict --workspace ./my-paper --json
 ```
@@ -205,7 +206,7 @@ $env:OPENALEX_API_KEY = "your-key-here"
 ## 8. Windows 11 & Agent Sandbox Notes
 
 1. **PowerShell 5.1 Structured Input:** Always pass JSON payloads through `--input <file.json>` or `--stdin` (UTF-8) instead of inline shell JSON arguments.
-2. **Codex MXC & Antigravity AppContainer Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored).
+2. **Codex MXC, Antigravity AppContainer & `packet_write_cli` Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored). In v2.2.0, the 4 fast packet roles (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`) use `packet_write_cli` (forbidding `edit_file`/`Edit` and restricting writes solely to `.research/`), while `lit-scout` and `method-reviewer` remain strictly `read_only_cli`.
 3. **Engine Contributors:** Edit Core skills only under `.agents/skills/`, Pack skills only under `packs/<id>/skills/`, and role specs only under `specs/roles/`, then run:
    ```bash
    uv run ri compile-roles --json

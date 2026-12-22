@@ -103,6 +103,7 @@ class SearchLogEntry(BaseModel):
     raw_count: int = Field(..., ge=0)
     dedup_count: int = Field(..., ge=0)
     saved_count: int = Field(default=0, ge=0)
+    limit_truncated_count: int = Field(default=0, ge=0)
     saved: bool = False
     per_provider_counts: dict[str, int] = Field(default_factory=dict)
     source_ids: list[str] = Field(default_factory=list)

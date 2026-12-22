@@ -68,6 +68,9 @@ _SAFE_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
 )
 
 _MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB per file safety bound
+_CACHE_SECRET_CODES: frozenset[str] = frozenset(
+    {"raw_secret_detected", "env_secret_assignment_detected"}
+)
 
 
 def _has_env_secret_assignment(text: str) -> bool:
@@ -82,10 +85,12 @@ def _has_env_secret_assignment(text: str) -> bool:
     return False
 
 
-def scan_text_privacy(text: str) -> list[str]:
+def scan_text_privacy(text: str, *, secrets_only: bool = False) -> list[str]:
     """Return deduplicated privacy/secret violation codes detected in ``text``.
 
-    Never returns raw secret or PII substrings.
+    Never returns raw secret or PII substrings. When ``secrets_only=True`` (used for
+    third-party bibliographic API caches under ``.research/cache/``), only secret, API-key,
+    token, and env-assignment leaks are reported, ignoring published author emails.
     """
     codes: list[str] = []
     for raw in detect_provenance_violations(text):
@@ -94,6 +99,8 @@ def scan_text_privacy(text: str) -> list[str]:
             codes.append(code)
     if _has_env_secret_assignment(text) and "env_secret_assignment_detected" not in codes:
         codes.append("env_secret_assignment_detected")
+    if secrets_only:
+        return [c for c in codes if c in _CACHE_SECRET_CODES]
     return codes
 
 
@@ -251,6 +258,7 @@ def _scan_text_lines(
         )
         return findings
 
+    secrets_only = scope == "cache"
     suffix = path.suffix.lower()
     if suffix == ".docx":
         try:
@@ -267,7 +275,7 @@ def _scan_text_lines(
             )
             return findings
         for idx, line in enumerate(lines, start=1):
-            for code in scan_text_privacy(line):
+            for code in scan_text_privacy(line, secrets_only=secrets_only):
                 findings.append(
                     _finding(
                         scope=scope,
@@ -294,7 +302,7 @@ def _scan_text_lines(
             )
             return findings
         for sheet_name, row_idx, line in xlsx_entries:
-            for code in scan_text_privacy(line):
+            for code in scan_text_privacy(line, secrets_only=secrets_only):
                 findings.append(
                     _finding(
                         scope=scope,
@@ -321,7 +329,7 @@ def _scan_text_lines(
     for line_no, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
-        for code in scan_text_privacy(line):
+        for code in scan_text_privacy(line, secrets_only=secrets_only):
             findings.append(
                 _finding(
                     scope=scope,

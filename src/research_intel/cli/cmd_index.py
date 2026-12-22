@@ -38,25 +38,60 @@ def handle_index_rebuild(args: argparse.Namespace) -> int:
 
 
 def handle_index_query(args: argparse.Namespace) -> int:
-    from research_intel.index.semantic_vec import query_hybrid
+    from research_intel.index.semantic_vec import HybridSearchResult, query_hybrid
+    from research_intel.index.sqlite_fts import query_fts
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
+    include_excluded = bool(getattr(args, "include_excluded", False))
     ws, cfg, err_code = open_workspace_and_config(args, "ri index query")
     if err_code is not None or ws is None or cfg is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     t0 = time.perf_counter()
     try:
-        hybrid = query_hybrid(
-            ws,
-            args.text,
-            enable_semantic=bool(args.semantic),
-            kind=args.kind,
-            evidence_tier=args.tier,
-            limit=args.limit,
-            auto_rebuild=not bool(args.no_auto_rebuild),
-        )
+        if not bool(args.semantic):
+            fts_hits = query_fts(
+                ws,
+                args.text,
+                kind=args.kind,
+                evidence_tier=args.tier,
+                limit=args.limit,
+                auto_rebuild=not bool(args.no_auto_rebuild),
+                include_excluded=include_excluded,
+            )
+            hybrid = HybridSearchResult(
+                query=args.text,
+                mode="fts5_only",
+                semantic_requested=False,
+                semantic_used=False,
+                fts_count=len(fts_hits),
+                vec_count=0,
+                hits=fts_hits,
+            )
+        else:
+            hybrid = query_hybrid(
+                ws,
+                args.text,
+                enable_semantic=True,
+                kind=args.kind,
+                evidence_tier=args.tier,
+                limit=args.limit,
+                auto_rebuild=not bool(args.no_auto_rebuild),
+            )
+            if include_excluded and not hybrid.semantic_used:
+                fts_hits = query_fts(
+                    ws,
+                    args.text,
+                    kind=args.kind,
+                    evidence_tier=args.tier,
+                    limit=args.limit,
+                    auto_rebuild=not bool(args.no_auto_rebuild),
+                    include_excluded=True,
+                )
+                hybrid = hybrid.model_copy(
+                    update={"fts_count": len(fts_hits), "hits": fts_hits}
+                )
     except FileNotFoundError as exc:
         return emit_result(
             "ri index query",
@@ -101,6 +136,19 @@ def handle_index_query(args: argparse.Namespace) -> int:
             )
         )
 
+    result_data: dict[str, object] = {
+        "query": args.text,
+        "kind": args.kind,
+        "evidence_tier": args.tier,
+        "mode": hybrid.mode,
+        "semantic_requested": hybrid.semantic_requested,
+        "semantic_used": hybrid.semantic_used,
+        "count": len(hybrid.hits),
+        "hits": [h.model_dump(mode="json") for h in hybrid.hits],
+    }
+    if include_excluded:
+        result_data["include_excluded"] = True
+
     return emit_result(
         "ri index query",
         ok=True,
@@ -111,16 +159,7 @@ def handle_index_query(args: argparse.Namespace) -> int:
         quiet=quiet,
         telemetry={"elapsed_ms": elapsed_ms, "mode": hybrid.mode},
         warnings=warnings,
-        data={
-            "query": args.text,
-            "kind": args.kind,
-            "evidence_tier": args.tier,
-            "mode": hybrid.mode,
-            "semantic_requested": hybrid.semantic_requested,
-            "semantic_used": hybrid.semantic_used,
-            "count": len(hybrid.hits),
-            "hits": [h.model_dump(mode="json") for h in hybrid.hits],
-        },
+        data=result_data,
     )
 
 
@@ -223,6 +262,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--no-auto-rebuild",
         action="store_true",
         help="Fail instead of automatically rebuilding .research/index.db when missing.",
+    )
+    p_query.add_argument(
+        "--include-excluded",
+        action="store_true",
+        help="Include UNVERIFIED_BLOCKED, RETRACTED_BLOCKED, and screened_out catalog records.",
     )
     p_query.set_defaults(handler=handle_index_query)
 

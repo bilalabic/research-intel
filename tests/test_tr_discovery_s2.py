@@ -454,9 +454,11 @@ def test_trdizin_offline_csv_and_xlsx_import(
     assert env_csv["data"]["saved_count"] == 2
     recs_csv = env_csv["data"]["records"]
     assert recs_csv[0]["identifiers"]["trdizin_id"] == "55101"
-    assert recs_csv[0]["evidence_tier"] == "L2_ABSTRACT_ONLY"
+    assert recs_csv[0]["evidence_tier"] == "UNVERIFIED_BLOCKED"
+    assert recs_csv[0]["lifecycle_status"] == "candidate"
     assert recs_csv[1]["identifiers"]["trdizin_id"] == "55102"
-    assert recs_csv[1]["evidence_tier"] == "L3_METADATA_CITED"
+    assert recs_csv[1]["evidence_tier"] == "UNVERIFIED_BLOCKED"
+    assert recs_csv[1]["lifecycle_status"] == "candidate"
     assert recs_csv[1]["user_attestation"] is not None
 
     # 2) Excel (.xlsx) export generated offline via openpyxl
@@ -954,7 +956,8 @@ def test_harman_institutional_oai_and_permanent_yok_ban(
         assert env_ok["data"]["saved_count"] == 1
         rec = env_ok["data"]["records"][0]
         assert rec["csl"]["type"] == "thesis"
-        assert rec["evidence_tier"] == "L2_ABSTRACT_ONLY"
+        assert rec["evidence_tier"] == "UNVERIFIED_BLOCKED"
+        assert rec["lifecycle_status"] == "candidate"
         assert "harman_oai" in rec["verification"]["sources_consulted"]
 
 

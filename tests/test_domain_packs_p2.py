@@ -950,3 +950,198 @@ def test_all_five_packs_zero_dead_v01_scripts_or_audit_gates_drifts() -> None:
             assert legacy_re.search(text) is None, f"Dead v0.1 script ref in {md_path}"
             assert "ri audit gates" not in text, f"Broken 'ri audit gates' in {md_path}"
             assert "--gates " not in text, f"Broken '--gates' flag in {md_path}"
+
+
+def test_prisma_level2_subsection_aggregation_and_turkish_labels_v22(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """V22-016 & V22-020: ## section aggregates ### prose + agglutinative TR PRISMA labels."""
+    import xml.etree.ElementTree as ET
+
+    from research_intel.export.prisma_flow import export_prisma_flow
+
+    ws_dir = tmp_path / "lr-tr-v22"
+    code, init_res = _run_cli_json(
+        capsys,
+        [
+            "init",
+            str(ws_dir),
+            "--pack",
+            "literature-review",
+            "--locale",
+            "tr",
+            "--title",
+            "Türkçe Sistematik Derleme Testi",
+            "--with-templates",
+            "--json",
+        ],
+    )
+    assert code == int(ExitCode.OK), init_res
+    ws = Workspace.open(ws_dir)
+    assert ws.load_config().project_type == "systematic_review"
+
+    # Turkish starter templates copied as review-protocol.md & systematic-review.md
+    proto_tpl = (ws.outputs_dir / "drafts" / "review-protocol.md").read_text(encoding="utf-8")
+    rev_tpl = (ws.outputs_dir / "drafts" / "systematic-review.md").read_text(encoding="utf-8")
+    assert "Sistematik Derleme Protokolü" in proto_tpl
+    assert "Yapılandırılmış Özet" in rev_tpl
+    assert "Uygunluğu değerlendirilen raporlar" in rev_tpl
+
+    ws.save_catalog(_page_2021_catalog())
+
+    # Nested ### subsections under ## 2. Yöntem and ## 3. Bulgular (0 direct chars under ##)
+    tr_review_md = (
+        "# Kanıt Doğrulama Süreçleri Sistematik Derlemesi\n\n"
+        f"## Yapılandırılmış Özet\n{_words(70, seed='derleme')}.\n\n"
+        "## 1. Giriş\n"
+        "Akademik literatürde atıf doğrulama ve kanıt izlenebilirliği süreçleri sistematik "
+        "hatalara açıktır (Page, 2021). Bu çalışma, deterministik doğrulama akışlarının "
+        "tekrarlanabilirlik üzerindeki etkisini bütüncül biçimde incelemektedir.\n\n"
+        "## 2. Yöntem\n\n"
+        "### 2.1 Protokol ve Kayıt\n"
+        "Bu sistematik derleme PRISMA 2020 yönergesine uygun olarak tasarlanmış ve protokol "
+        "tarama öncesinde kayıt altına alınmıştır.\n\n"
+        "### 2.2 Uygunluk Ölçütleri\n"
+        "Dahil etme ve dışlama ölçütleri hakemli ampirik araştırmaları kapsayacak biçimde "
+        "önceden belirlenmiştir.\n\n"
+        "### 2.3 Bilgi Kaynakları ve Arama Stratejisi\n"
+        "OpenAlex, Crossref, Europe PMC ve TR Dizin veritabanlarında tekrarlanabilir Boolean "
+        "tarama dizeleri yürütülmüştür.\n\n"
+        "### 2.4 Seçim Süreci ve Yanlılık Riski\n"
+        "İki bağımsız değerlendirici çift tarama yapmış ve yanlılık riski ile kalite "
+        "değerlendirme süreçleri JBI aracıyla tamamlanmıştır.\n\n"
+        "## 3. Bulgular\n\n"
+        "### 3.1 Çalışma Seçimi\n"
+        "Veri tabanlarından belirlenen 120 kayıttan mükerrerler çıkarıldıktan sonra 90 kayıt "
+        "başlık ve özet düzeyinde taranmış, 15 çalışma derlemeye dahil edilmiştir (Page, 2021).\n\n"
+        "| PRISMA 2020 Aşaması | Sayı |\n"
+        "| :--- | ---: |\n"
+        "| Veri tabanlarından belirlenen kayıtlar | 120 |\n"
+        "| Tarama öncesi çıkarılan yinelenen kayıtlar | 30 |\n"
+        "| Taranan kayıtlar (başlık ve özet) | 90 |\n"
+        "| Başlık ve özette dışlanan kayıtlar | 60 |\n"
+        "| Tam metni aranan raporlar | 30 |\n"
+        "| Tam metnine erişilemeyen raporlar | 5 |\n"
+        "| Uygunluğu değerlendirilen raporlar | 25 |\n"
+        "| Tam metin değerlendirmesinde dışlanan raporlar | 10 |\n"
+        "| Derlemeye dahil edilen çalışmalar | 15 |\n\n"
+        "## 4. Tartışma\n"
+        "Bulgular deterministik doğrulamanın atıf kusurlarını tutarlı biçimde azalttığını "
+        "göstermektedir; sınırlılıklar tam metin erişim oranlarını ve tasarım heterojenliğini "
+        "kapsamaktadır.\n\n"
+        "## Kaynakça\n"
+        "1. Page, M. J. (2021). The PRISMA 2020 statement: an updated guideline for reporting "
+        "systematic reviews. BMJ, 372, n71. https://doi.org/10.1136/bmj.n71\n"
+    )
+    write_text_utf8(ws.outputs_dir / "drafts" / "systematic-review.md", tr_review_md)
+
+    rep = validate_active_pack(ws, stage="audit", strict=True)
+    assert rep["ok"] is True, rep["errors"]
+    prisma_tbl = rep["checks"]["validators"]["prisma-2020"]["checks"]["prisma_table"]
+    assert prisma_tbl["records_identified"] == 120
+    assert prisma_tbl["duplicates_removed"] == 30
+    assert prisma_tbl["records_excluded_title_abstract"] == 60
+    assert prisma_tbl["reports_assessed"] == 25
+    assert prisma_tbl["reports_excluded_fulltext"] == 10
+    assert prisma_tbl["studies_included"] == 15
+
+    # Empty ### subsections under ## 2. Yöntem still fail closed (heading text does not inflate)
+    empty_sub_md = tr_review_md.replace(
+        "Bu sistematik derleme PRISMA 2020 yönergesine uygun olarak tasarlanmış ve protokol "
+        "tarama öncesinde kayıt altına alınmıştır.",
+        "",
+    ).replace(
+        "Dahil etme ve dışlama ölçütleri hakemli ampirik araştırmaları kapsayacak biçimde "
+        "önceden belirlenmiştir.",
+        "",
+    ).replace(
+        "OpenAlex, Crossref, Europe PMC ve TR Dizin veritabanlarında tekrarlanabilir Boolean "
+        "tarama dizeleri yürütülmüştür.",
+        "",
+    ).replace(
+        "İki bağımsız değerlendirici çift tarama yapmış ve yanlılık riski ile kalite "
+        "değerlendirme süreçleri JBI aracıyla tamamlanmıştır.",
+        "",
+    )
+    write_text_utf8(ws.outputs_dir / "drafts" / "systematic-review.md", empty_sub_md)
+    bad_empty = validate_active_pack(ws, stage="audit")
+    assert bad_empty["ok"] is False
+    assert any("2. Yöntem" in err and "too short" in err for err in bad_empty["errors"])
+
+    # Turkish PRISMA flow export (--locale auto resolves tr from workspace + explicit en override)
+    code_tr, pf_tr = _run_cli_json(
+        capsys,
+        ["export", "prisma-flow", "--format", "both", "--workspace", str(ws_dir), "--json"],
+    )
+    assert code_tr == int(ExitCode.OK), pf_tr
+    assert pf_tr["data"]["locale"] == "tr"
+    assert "Veri tabanları ve kayıt dizinleri" in pf_tr["data"]["mermaid"]
+    assert "Derlemeye dahil edilen çalışmalar" in pf_tr["data"]["mermaid"]
+    assert "<" not in pf_tr["data"]["mermaid"]
+    assert "PRISMA 2020 akış diyagramı" in pf_tr["data"]["svg"]
+    ET.fromstring(pf_tr["data"]["svg"].encode("utf-8"))
+
+    code_en, pf_en = _run_cli_json(
+        capsys,
+        [
+            "export",
+            "prisma-flow",
+            "--format",
+            "both",
+            "--locale",
+            "en",
+            "--workspace",
+            str(ws_dir),
+            "--json",
+        ],
+    )
+    assert code_en == int(ExitCode.OK), pf_en
+    assert pf_en["data"]["locale"] == "en"
+    assert "Identification of studies via databases and registers" in pf_en["data"]["mermaid"]
+    assert "Studies included in review" in pf_en["data"]["svg"]
+
+    # Direct export_prisma_flow on counts dict respects locale="tr" vs default "en"
+    sample_counts = pf_tr["data"]["counts"]
+    assert "Studies included in review" in export_prisma_flow(sample_counts)["mermaid"]
+    assert "Derlemeye dahil edilen çalışmalar" in export_prisma_flow(
+        sample_counts, locale="tr"
+    )["mermaid"]
+
+
+def test_prisma_flow_limit_truncated_count_not_counted_as_duplicates_v22(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V22-020: SearchLogEntry.limit_truncated_count goes to other_removed, not duplicates."""
+    from types import SimpleNamespace
+
+    from research_intel.audit import screening as screening_mod
+    from research_intel.export.prisma_flow import (
+        compute_prisma_counts,
+        validate_prisma_flow_counts,
+    )
+
+    ws = Workspace.init_workspace(
+        tmp_path / "lr-trunc", pack_id="literature-review", locale="tr", title="Limit Trunc Test"
+    )
+    ws.save_catalog(_page_2021_catalog())
+
+    fake_entry = SimpleNamespace(
+        saved=True,
+        branch="database_register",
+        raw_count=10,
+        limit_truncated_count=6,
+        per_provider_counts={"openalex": 10},
+        source_ids=["src-page-2021"],
+    )
+    monkeypatch.setattr(screening_mod, "load_search_log", lambda _ws: [fake_entry])
+
+    counts = compute_prisma_counts(ws)
+    db = counts["database_register"]
+    assert db["records_identified"] == 10
+    assert db["other_removed_before_screening"] == 6
+    assert db["duplicates_removed"] == 3
+    assert db["records_awaiting_screening"] == 1
+    errs, _warns = validate_prisma_flow_counts(counts)
+    assert errs == []

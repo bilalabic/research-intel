@@ -226,6 +226,7 @@ def handle_discover_search(args: argparse.Namespace) -> int:
             "providers_succeeded": res.providers_succeeded,
             "count": len(res.candidates),
             "saved_count": res.saved_count,
+            "limit_truncated_count": res.limit_truncated_count,
             "candidates": [c.model_dump(mode="json", by_alias=True) for c in res.candidates],
         },
     )
@@ -286,6 +287,7 @@ def handle_discover_snowball(args: argparse.Namespace) -> int:
             "references_count": res.references_count,
             "count": len(res.candidates),
             "saved_count": res.saved_count,
+            "limit_truncated_count": res.limit_truncated_count,
             "candidates": [c.model_dump(mode="json", by_alias=True) for c in res.candidates],
         },
     )

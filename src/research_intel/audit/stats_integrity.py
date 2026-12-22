@@ -91,6 +91,11 @@ REMEDIATION: dict[str, str] = {
         "The reported value is mathematically impossible (e.g. p > 1, |r| > 1, negative F/chi2/SD "
         "or df <= 0). Re-check the source output and correct the typo."
     ),
+    "PAIRED_T_IMPOSSIBLE_CORRELATION": (
+        "The paired/pre-post t-statistic, sample size, means, and SDs violate the Cauchy-Schwarz "
+        "triangle inequality (|SD_pre - SD_post| <= SD_diff <= SD_pre + SD_post; |r| > 1). "
+        "Re-check N, pre/post means, SDs, and whether an independent vs paired t-test was run."
+    ),
     "STATCHECK_DECISION_ERROR": (
         "The recomputed p-value flips the significance decision at alpha. Re-run the analysis or "
         "correct the test statistic, degrees of freedom, or p-value."
@@ -421,6 +426,29 @@ _P_TAIL = (
 )
 _STAT_TAIL = rf"[ ]{{0,3}}(?P<op>{_OPS})[ ]{{0,3}}(?P<stat>-?{_NUM})"
 _DF_SIMPLE = r"\([ ]{0,2}(?P<df>[0-9][0-9.,]{0,20})[ ]{0,2}\)"
+_NON_PEARSON_R_RE = re.compile(
+    r"spearman|kendall|rank[- ]?biserial|mann[- ]?whitney|wilcoxon|sıra[- ]?çift|point[- ]?biserial"
+)
+_R_NO_DF_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # N = 90, r = 0.38, p = 0.002  /  N = 90 katılımcıda r = 0,38, p = 0,002
+    re.compile(
+        rf"{_LB}N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})"
+        rf"(?:[ ]{{1,2}}(?:kat[ıi]l[ıi]mc[ıi][A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|"
+        rf"öğrenci[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|kişi[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|"
+        rf"örneklem[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|participants?|students?|subjects?))?"
+        rf"(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})r{_STAT_TAIL}{_P_TAIL}"
+    ),
+    # r = 0.38, N = 90, p = 0.002  /  r = 0.38 (N = 90, p = 0.002)
+    re.compile(
+        rf"{_LB}r{_STAT_TAIL}(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})"
+        rf"N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})[ ]{{0,2}}\)?{_P_TAIL}"
+    ),
+    # r = 0.38, p = 0.002 (N = 90)  /  r = 0.38, p = 0.002, N = 90
+    re.compile(
+        rf"{_LB}r{_STAT_TAIL}{_P_TAIL}[ ]{{0,3}}[,;(][ ]{{0,3}}"
+        rf"N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})"
+    ),
+)
 
 _STAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("t", re.compile(rf"{_LB}t[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_P_TAIL}")),
@@ -518,6 +546,42 @@ def extract_stat_results(text: str, *, lang: str = "auto") -> list[StatResult]:
                     end=m.end(),
                     raw=m.group(0),
                     n_total=n_total,
+                )
+            )
+    # Clean-room V22-009: Pearson r with explicit N and omitted (df) -> exact df = N - 2
+    for r_pat in _R_NO_DF_PATTERNS:
+        for m in r_pat.finditer(nt):
+            span = (m.start(), m.end())
+            if any(not (span[1] <= r.start or span[0] >= r.end) for r in results):
+                continue
+            pre_ctx = nt[max(0, m.start() - 50) : m.start()].casefold()
+            if _NON_PEARSON_R_RE.search(pre_ctx):
+                continue
+            gd = m.groupdict()
+            n_parsed = parse_number(
+                (gd.get("n") or "").rstrip(".,"), lang=resolved, integer_context=True
+            )
+            stat = parse_number(gd["stat"], lang=resolved)
+            pval = parse_number(gd["p"], lang=resolved)
+            if n_parsed is None or n_parsed.decimals != 0 or stat is None or pval is None:
+                continue
+            n_int = int(n_parsed.value)
+            df_int = n_int - 2
+            df1_inferred = ParsedNumber(value=Decimal(df_int), decimals=0, raw=str(df_int))
+            results.append(
+                StatResult(
+                    test="r",
+                    df1=df1_inferred,
+                    df2=None,
+                    stat_op=gd["op"],
+                    stat=stat,
+                    p_op=gd["pop"],
+                    p=pval,
+                    start=m.start(),
+                    end=m.end(),
+                    raw=m.group(0),
+                    n_total=n_int,
+                    notes=["df_inferred_from_N"],
                 )
             )
     results.sort(key=lambda r: r.start)
@@ -655,6 +719,14 @@ _CORRECTION_CUES_RE = re.compile(
     r"exact test|fisher'?s exact|fisher exact|kesin test|yates|permutation|permütasyon|"
     r"bootstrap|bayes|monte carlo|adjusted p|düzeltilmiş|düzeltme|corrected|welch"
 )
+_MT_INFLATING_CUES_RE = re.compile(
+    r"bonferroni|holm|benjamini|hochberg|\bfdr\b|false discovery|[sš]id[aá]k"
+)
+_NON_MONOTONIC_CUES_RE = re.compile(
+    r"tukey|\bhsd\b|games[- ]howell|scheff|dunnett|greenhouse|geisser|huynh|feldt|"
+    r"sphericity|küresellik|exact test|fisher'?s exact|fisher exact|kesin test|yates|"
+    r"permutation|permütasyon|bootstrap|bayes|monte carlo|welch"
+)
 _ONE_TAILED_CUES_RE = re.compile(
     r"one[- ]tailed|one[- ]sided|directional hypothes|tek[- ]y[öo]nl[üu]|tek[- ]kuyruk"
 )
@@ -663,10 +735,32 @@ _REPEATED_CUES_RE = re.compile(
     r"hierarchical linear|meta[- ]analy|longitudinal|tekrarl[ıi] ölçüm|denek ?içi|"
     r"karma (?:desen|model|anova)|çok düzeyli|meta[- ]analiz|boylamsal|observations|gözlem"
 )
+_HEADING_LINE_RE = re.compile(r"(?:^|\n)[ ]{0,3}#{1,6}[ ]+[^\n]*(?:\n|$)")
+_HEADING_START_RE = re.compile(r"(?:^|\n)[ ]{0,3}#{1,6}[ ]+")
+
+
+def _enclosing_paragraph_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Bound context lookup to the enclosing paragraph without crossing blank lines or headings."""
+    lo = 0
+    for m in re.finditer(r"\n[ ]*\n", text[:start]):
+        lo = m.end()
+    m_hi = re.search(r"\n[ ]*\n", text[end:])
+    hi = end + m_hi.start() if m_hi else len(text)
+    for hm in _HEADING_LINE_RE.finditer(text[lo:start]):
+        cand = lo + hm.end()
+        if cand <= start:
+            lo = cand
+    hm_after = _HEADING_START_RE.search(text[end:hi])
+    if hm_after:
+        hi = end + hm_after.start()
+    return lo, hi
 
 
 def _cues(regex: re.Pattern[str], text: str, start: int, end: int) -> list[str]:
-    window = text[max(0, start - CONTEXT_WINDOW_CHARS) : end + CONTEXT_WINDOW_CHARS].casefold()
+    p_lo, p_hi = _enclosing_paragraph_bounds(text, start, end)
+    win_lo = max(p_lo, start - CONTEXT_WINDOW_CHARS)
+    win_hi = min(p_hi, end + CONTEXT_WINDOW_CHARS)
+    window = text[win_lo:win_hi].casefold()
     return sorted({m.group(0) for m in regex.finditer(window)})
 
 
@@ -794,7 +888,13 @@ def evaluate_stat_result(
 
     corr_cues = _cues(_CORRECTION_CUES_RE, text, res.start, res.end) if text else []
     if decision_error:
-        if corr_cues:
+        has_mt_inflating = any(_MT_INFLATING_CUES_RE.search(c) for c in corr_cues)
+        has_non_monotonic = any(_NON_MONOTONIC_CUES_RE.search(c) for c in corr_cues)
+        allow_downgrade = bool(corr_cues)
+        if has_mt_inflating and not has_non_monotonic and float(res.p.value) < p_point - 1e-4:
+            # Familywise/FDR corrections (Holm, Bonferroni, FDR, Sidak) can only inflate p-values.
+            allow_downgrade = False
+        if allow_downgrade:
             findings.append(
                 make_finding(
                     "STATCHECK_DECISION_ERROR",
@@ -1051,8 +1151,42 @@ _CONTINUOUS_AFTER_RE = re.compile(
     r"^[ ,]{0,2}(?:ms|msn|milliseconds?|sec|seconds?|saniye|sn|dk|min|minutes?|dakika|years?|"
     r"yıl|yaş|kg|cm|mm|km|hours?|saat|°|%|TL|\$|€|months?|ay\b)"
 )
+_UL = r"[A-Za-zÇĞİÖŞÜçğıöşü]"
 _CONTINUOUS_BEFORE_RE = re.compile(
-    r"(?:age|yaş|reaction time|tepki süresi|weight|height|boy|kilo|bmi|income|gelir|time)"
+    rf"(?<!{_UL})(?:age|yaş|yaşı|reaction time|tepki süresi|weight|height|"
+    rf"boy(?:\s+uzunluğu)?|kilo|bmi|income|gelir|time)(?!{_UL})"
+)
+_PAIRED_T_CUES_RE = re.compile(
+    r"paired[- ]?(?:samples? )?t|dependent[- ]?(?:samples? )?t|within[- ]?subjects?|"
+    r"pre[- ]?(?:and|to|vs\.?|[-–—])?[- ]?post|pretest|posttest|"
+    r"bağımlı\s+(?:örneklem|grup)|eşleştirilmiş|ön[- ]?test|son[- ]?test|"
+    r"öncesi\s+ve\s+sonrası|tekrarlı\s+ölçüm"
+)
+_STRICT_PAIRED_CUES_RE = re.compile(
+    r"paired[- ]?(?:samples? )?t|dependent[- ]?(?:samples? )?t|within[- ]?subjects?|"
+    r"bağımlı\s+(?:örneklem|grup)|eşleştirilmiş|ön[- ]?test\s*[-–—/]\s*son[- ]?test|"
+    r"pre[- ]?post"
+)
+_INDEP_T_CUES_RE = re.compile(
+    r"independent[- ]?(?:samples? )?t|welch|bağımsız\s+(?:örneklem|grup)|"
+    r"control\s+group|kontrol\s+grubu"
+)
+_PAIRED_MEAN_RE = re.compile(
+    rf"{_LB}(?:M|Mean|mean|Ort\.?|ort\.?|Ortalama|ortalama)(?:_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
+    rf"[ ]{{0,2}}[=:][ ]{{0,2}}(?P<m>-?{_NUM})(?![0-9])"
+)
+_PAIRED_SD_RE = re.compile(
+    rf"{_LB}(?P<k>SD|sd|S\.D\.|Std\.?|std\.?|SS|ss|S\.S\.)(?:_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
+    rf"[ ]{{0,2}}[=:][ ]{{0,2}}(?P<sd>-?{_NUM})(?![0-9])"
+)
+_PM_PAIR_RE = re.compile(rf"(?P<m>-?{_NUM})[ ]{{0,2}}±[ ]{{0,2}}(?P<sd>{_NUM})(?![0-9])")
+_ARROW_MEAN_RE = re.compile(
+    rf"{_LB}(?:M|Mean|Ort\.?|Ortalama)[ ]{{0,2}}[=:][ ]{{0,2}}(?P<m1>-?{_NUM})"
+    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,2}}(?P<m2>-?{_NUM})(?![0-9])"
+)
+_ARROW_SD_RE = re.compile(
+    rf"{_LB}(?:SD|SS|Std\.?)[ ]{{0,2}}[=:][ ]{{0,2}}(?P<sd1>{_NUM})"
+    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,2}}(?P<sd2>{_NUM})(?![0-9])"
 )
 
 
@@ -1097,7 +1231,17 @@ def _scan_grim(
         sds = [m for m in sds if not m.group("k").upper().startswith("S.S") or lang == "tr"]
         ns = list(_SMALL_N_RE.finditer(para))
         for mm in means:
-            n_match = _nearest(ns, mm.start(), 160)
+            l_start = para.rfind("\n", 0, mm.start()) + 1
+            l_end = para.find("\n", mm.end())
+            if l_end == -1:
+                l_end = len(para)
+            row_text = para[l_start:l_end]
+            in_pipe_row = "|" in row_text and (
+                row_text.lstrip().startswith("|") or row_text.count("|") >= 2
+            )
+            cand_ns = [m for m in ns if l_start <= m.start() < l_end] if in_pipe_row else ns
+            cand_sds = [m for m in sds if l_start <= m.start() < l_end] if in_pipe_row else sds
+            n_match = _nearest(cand_ns, mm.start(), 160)
             if n_match is None:
                 continue
             n_val = _parse_int(n_match.group("n"), lang)
@@ -1107,7 +1251,8 @@ def _scan_grim(
             line = lines.line_of(p_start + mm.start())
             excerpt = _excerpt(para, max(0, mm.start() - 20), mm.end() + 40)
             after = para[mm.end() : mm.end() + 40]
-            before = para[max(0, mm.start() - 60) : mm.start()].casefold()
+            before_lo = max(l_start, mm.start() - 60) if in_pipe_row else max(0, mm.start() - 60)
+            before = para[before_lo : mm.start()].casefold()
             if _CONTINUOUS_AFTER_RE.search(after) or _CONTINUOUS_BEFORE_RE.search(before):
                 findings.append(
                     make_finding(
@@ -1157,7 +1302,7 @@ def _scan_grim(
                     continue
             if not run_grimmer:
                 continue
-            sd_match = _nearest(sds, mm.end(), 90)
+            sd_match = _nearest(cand_sds, mm.end(), 90)
             if sd_match is None:
                 continue
             sd_num = parse_number(sd_match.group("sd"), lang=lang)
@@ -1747,6 +1892,158 @@ def _resolve_checks(checks: Iterable[str] | None) -> list[str]:
     return out or list(VALID_CHECKS)
 
 
+def _extract_paired_mean_sd_pairs(
+    para: str,
+    *,
+    lang: str,
+) -> list[tuple[int, ParsedNumber, ParsedNumber]]:
+    """Extract ordered ``(pos, mean, sd)`` pairs from a paired/pre-post paragraph."""
+    am = _ARROW_MEAN_RE.search(para)
+    asd = _ARROW_SD_RE.search(para)
+    if am and asd:
+        m1 = parse_number(am.group("m1"), lang=lang)
+        m2 = parse_number(am.group("m2"), lang=lang)
+        s1 = parse_number(asd.group("sd1"), lang=lang)
+        s2 = parse_number(asd.group("sd2"), lang=lang)
+        if m1 and m2 and s1 and s2 and s1.value > 0 and s2.value > 0:
+            return [(am.start(), m1, s1), (am.end(), m2, s2)]
+
+    pm_pairs: list[tuple[int, ParsedNumber, ParsedNumber]] = []
+    for m in _PM_PAIR_RE.finditer(para):
+        mv = parse_number(m.group("m"), lang=lang)
+        sv = parse_number(m.group("sd"), lang=lang)
+        if mv and sv and sv.value > 0:
+            pm_pairs.append((m.start(), mv, sv))
+    if len(pm_pairs) >= 2:
+        return pm_pairs
+
+    means = list(_PAIRED_MEAN_RE.finditer(para))
+    sds = [
+        m
+        for m in _PAIRED_SD_RE.finditer(para)
+        if (lang == "tr" or m.group("k").upper() != "SS")
+        and (lang == "tr" or not m.group("k").upper().startswith("S.S"))
+    ]
+    used_sds: set[int] = set()
+    pairs: list[tuple[int, ParsedNumber, ParsedNumber]] = []
+    for mm in means:
+        mv = parse_number(mm.group("m"), lang=lang)
+        if mv is None:
+            continue
+        best_idx: int | None = None
+        best_dist = 65
+        for idx, sm in enumerate(sds):
+            if idx in used_sds:
+                continue
+            dist = abs(sm.start() - mm.end())
+            if dist < best_dist:
+                best_idx, best_dist = idx, dist
+        if best_idx is None:
+            continue
+        sv = parse_number(sds[best_idx].group("sd"), lang=lang)
+        if sv is None or sv.value <= 0:
+            continue
+        used_sds.add(best_idx)
+        pairs.append((mm.start(), mv, sv))
+    return pairs
+
+
+def _scan_paired_t_triangle(
+    nt: str,
+    results: list[StatResult],
+    *,
+    lang: str,
+    doc: str | None,
+    lines: _LineIndex,
+) -> list[dict[str, Any]]:
+    """Check Cauchy-Schwarz triangle inequality for paired/pre-post t-tests."""
+    findings: list[dict[str, Any]] = []
+    for p_start, p_end in _paragraph_spans(nt):
+        para = nt[p_start:p_end]
+        para_low = para.casefold()
+        if not _PAIRED_T_CUES_RE.search(para_low):
+            continue
+        if _INDEP_T_CUES_RE.search(para_low) and not _STRICT_PAIRED_CUES_RE.search(para_low):
+            continue
+        if len(list(_LITTLE_N_RE.finditer(para))) >= 2:
+            continue
+        t_results = [
+            r
+            for r in results
+            if p_start <= r.start < p_end and r.test == "t" and r.stat.value != 0
+        ]
+        if not t_results:
+            continue
+        pairs = _extract_paired_mean_sd_pairs(para, lang=lang)
+        if len(pairs) < 2:
+            continue
+        big_ns = {_parse_int(m.group("n"), lang) for m in _BIG_N_RE.finditer(para)} - {None}
+        for res in t_results:
+            if len(big_ns) == 1:
+                n_val = next(iter(big_ns))
+            elif res.df1 is not None and res.df1.decimals == 0 and int(res.df1.value) >= 2:
+                n_val = int(res.df1.value) + 1
+            else:
+                continue
+            assert n_val is not None
+            if n_val < 2:
+                continue
+            rel_pos = res.start - p_start
+            before_pairs = [p for p in pairs if p[0] < rel_pos]
+            chosen = before_pairs[-2:] if len(before_pairs) >= 2 else pairs[:2]
+            _, m1_n, sd1_n = chosen[0]
+            _, m2_n, sd2_n = chosen[1]
+
+            m1, e_m1 = float(m1_n.value), float(m1_n.half_ulp)
+            m2, e_m2 = float(m2_n.value), float(m2_n.half_ulp)
+            sd1, e_sd1 = float(sd1_n.value), float(sd1_n.half_ulp)
+            sd2, e_sd2 = float(sd2_n.value), float(sd2_n.half_ulp)
+            t_abs, e_t = abs(float(res.stat.value)), float(res.stat.half_ulp)
+            if t_abs <= 0 or sd1 <= 0 or sd2 <= 0:
+                continue
+
+            sqrt_n = math.sqrt(n_val)
+            sd_diff_point = abs(m2 - m1) * sqrt_n / t_abs
+            r_implied = (sd1 * sd1 + sd2 * sd2 - sd_diff_point * sd_diff_point) / (2.0 * sd1 * sd2)
+
+            diff_min = max(0.0, abs(m2 - m1) - (e_m1 + e_m2))
+            diff_max = abs(m2 - m1) + (e_m1 + e_m2)
+            t_lo = max(1e-12, t_abs - e_t)
+            t_hi = t_abs + e_t
+            sd_diff_min = diff_min * sqrt_n / t_hi
+            sd_diff_max = diff_max * sqrt_n / t_lo
+            sum_sd_max = (sd1 + e_sd1) + (sd2 + e_sd2)
+            diff_sd_min = max(0.0, abs(sd1 - sd2) - (e_sd1 + e_sd2))
+
+            if sd_diff_min > sum_sd_max + 1e-9 or sd_diff_max < diff_sd_min - 1e-9:
+                excerpt = _excerpt(res.raw, 0, len(res.raw))
+                findings.append(
+                    make_finding(
+                        "PAIRED_T_IMPOSSIBLE_CORRELATION",
+                        SEVERITY_ERROR,
+                        "statcheck",
+                        f"Paired t-test implies impossible pre-post correlation r={r_implied:.3f} "
+                        f"(SD_diff = {sd_diff_point:.3f} outside "
+                        f"[{abs(sd1 - sd2):.3f}, {sd1 + sd2:.3f}] for N = {n_val}): {excerpt}",
+                        doc=doc,
+                        line=lines.line_of(res.start),
+                        excerpt=excerpt,
+                        details={
+                            "N": n_val,
+                            "mean_pre": m1,
+                            "mean_post": m2,
+                            "sd_pre": sd1,
+                            "sd_post": sd2,
+                            "t_abs": t_abs,
+                            "sd_diff_implied": _safe_float(sd_diff_point),
+                            "sd_pre_plus_post": _safe_float(sd1 + sd2),
+                            "r_implied": _safe_float(r_implied),
+                        },
+                    )
+                )
+    return findings
+
+
 def audit_text(
     text: str,
     *,
@@ -1787,6 +2084,9 @@ def audit_text(
             rec, fnds = evaluate_stat_result(res, text=nt, alpha=float(alpha), doc=doc, line=line)
             records.append(rec)
             findings.extend(fnds)
+        findings.extend(
+            _scan_paired_t_triangle(nt, results, lang=resolved_lang, doc=doc, lines=lines)
+        )
 
     grim_n = grimmer_n = 0
     if "grim" in active or "grimmer" in active:
@@ -1854,8 +2154,13 @@ _STRUCT_KEY_MAP: dict[str, str] = {
     "n": "N", "N": "N", "sample_size": "N", "p": "p", "p_value": "p", "pvalue": "p",
     "mean": "M", "m": "M", "sd": "SD", "std": "SD", "r": "r", "percent": "%", "pct": "%",
     "percentage": "%", "t": "t", "f": "F", "chi2": "chi2", "z": "z", "d": "d",
-    "cohens_d": "d", "kappa": "kappa",
+    "cohens_d": "d", "kappa": "kappa", "r2": "R2", "R2": "R2", "r_squared": "R2",
 }
+_PCT_PROP_CTX_RE = re.compile(r"%|yüzde|percent|varyans|variance|\br\s*2\b|r²", re.IGNORECASE)
+GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
+_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md"}
+)
 
 
 @dataclass(frozen=True)
@@ -1950,13 +2255,41 @@ def compare_claim_numbers(
                 num = None
             if num is not None:
                 ev_vals.append(KeyedValue(key=key, op="=", num=num))
+    ev_parsed_nums: list[ParsedNumber] = []
     ev_numbers = set()
     for m in _ANY_NUM_RE.finditer(normalize_text(joined)):
         num = parse_number(m.group(0), lang=resolved)
         if num is not None:
             ev_numbers.add(abs(num.value).normalize())
+            ev_parsed_nums.append(num)
     for kv in ev_vals:
         ev_numbers.add(abs(kv.num.value).normalize())
+        ev_parsed_nums.append(kv.num)
+
+    has_pct_prop_ctx = bool(_PCT_PROP_CTX_RE.search(claim_text + "\n" + joined))
+
+    def _matches_100x_equiv(cv: KeyedValue) -> bool:
+        if not has_pct_prop_ctx:
+            return False
+        val = cv.num.value
+        if cv.key == "%" and Decimal(0) <= val <= Decimal(100):
+            prop = val / Decimal(100)
+            eps_c = cv.num.half_ulp / Decimal(100)
+            for ev_num in ev_parsed_nums:
+                if Decimal(0) <= ev_num.value <= Decimal(1) and ev_num.decimals > 0:
+                    if abs(prop - ev_num.value) <= max(eps_c, ev_num.half_ulp) + _DEC_TOL:
+                        return True
+        elif (
+            (cv.key in {"R2", "η2", "ηp2", "ω2"} or (cv.num.decimals > 0))
+            and Decimal(0) <= val <= Decimal(1)
+        ):
+            pct = val * Decimal(100)
+            eps_c = cv.num.half_ulp * Decimal(100)
+            for ev_num in ev_parsed_nums:
+                if Decimal(0) <= ev_num.value <= Decimal(100):
+                    if abs(pct - ev_num.value) <= max(eps_c, ev_num.half_ulp) + _DEC_TOL:
+                        return True
+        return False
 
     contradictions: list[dict[str, Any]] = []
     ungrounded: list[dict[str, Any]] = []
@@ -1964,10 +2297,10 @@ def compare_claim_numbers(
         same_key = [ev for ev in ev_vals if ev.key == cv.key]
         entry = {"key": cv.key, "operator": cv.op, "value": _dec_str(cv.num.value)}
         if same_key:
-            if not any(_overlap(cv, ev) for ev in same_key):
+            if not any(_overlap(cv, ev) for ev in same_key) and not _matches_100x_equiv(cv):
                 ev_vals_str = sorted({_dec_str(e.num.value) or "" for e in same_key})
                 contradictions.append({**entry, "evidence_values": ev_vals_str})
-        elif abs(cv.num.value).normalize() not in ev_numbers:
+        elif abs(cv.num.value).normalize() not in ev_numbers and not _matches_100x_equiv(cv):
             ungrounded.append(entry)
     return {"contradictions": contradictions, "ungrounded": ungrounded}
 
@@ -2120,6 +2453,17 @@ def audit_claims(
 # ---------------------------------------------------------------------------
 
 
+def _is_generated_report(path: Path) -> bool:
+    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+        return True
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(256).decode("utf-8-sig", errors="ignore")
+    except OSError:
+        return False
+    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+
+
 def _resolve_docs(ws: Workspace | None, docs: Sequence[Path | str] | None) -> list[Path]:
     if docs:
         resolved: list[Path] = []
@@ -2136,7 +2480,9 @@ def _resolve_docs(ws: Workspace | None, docs: Sequence[Path | str] | None) -> li
         return []
     if not ws.outputs_dir.is_dir():
         return []
-    return sorted(p for p in ws.outputs_dir.rglob("*.md") if p.is_file())
+    return sorted(
+        p for p in ws.outputs_dir.rglob("*.md") if p.is_file() and not _is_generated_report(p)
+    )
 
 
 def _doc_label(ws: Workspace | None, path: Path) -> str:

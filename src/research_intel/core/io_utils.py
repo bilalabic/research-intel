@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +75,79 @@ def atomic_replace(
             if attempt + 1 >= attempts or not _is_retryable_replace_error(exc):
                 raise
             time.sleep(delay * (2**attempt))
+
+
+@contextlib.contextmanager
+def workspace_file_lock(
+    lock_path: Path | str,
+    timeout_sec: float = 10.0,
+) -> Iterator[Path]:
+    """Acquire an advisory cross-platform file lock on a ``.lock`` sibling file.
+
+    Uses stdlib ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Never locks
+    the target data file itself so atomic temp-file ``os.replace()`` remains safe on Windows.
+    """
+    raw = Path(lock_path)
+    target = raw if raw.suffix == ".lock" else Path(f"{raw}.lock")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+
+    fh = target.open("a+b")
+    locked = False
+    try:
+        sleep_sec = 0.01
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out after {timeout_sec:.1f}s waiting for file lock: {target}"
+                        ) from exc
+                    time.sleep(sleep_sec)
+                    sleep_sec = min(0.05, sleep_sec * 1.5)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN} or (
+                        time.monotonic() >= deadline
+                    ):
+                        if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                            raise TimeoutError(
+                                f"Timed out after {timeout_sec:.1f}s waiting for file lock: "
+                                f"{target}"
+                            ) from exc
+                        raise
+                    time.sleep(sleep_sec)
+                    sleep_sec = min(0.05, sleep_sec * 1.5)
+        yield target
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
 
 
 def configure_utf8_stdio() -> None:

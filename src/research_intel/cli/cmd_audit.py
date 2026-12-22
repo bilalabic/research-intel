@@ -231,6 +231,26 @@ def handle_check_gates(args: argparse.Namespace) -> int:
     )
 
 
+def _resolve_workspace_file(raw: Path, ws: Workspace | None, *, explicit_ws: bool) -> Path:
+    """Resolve relative file arguments against ``ws.root`` when ``--workspace`` is specified."""
+    if raw.is_absolute():
+        return raw
+    if ws is not None and explicit_ws:
+        ws_cand = ws.root / raw
+        if ws_cand.is_file():
+            return ws_cand
+        if raw.is_file():
+            return raw
+        return ws_cand
+    if raw.is_file():
+        return raw
+    if ws is not None:
+        ws_cand = ws.root / raw
+        if ws_cand.is_file():
+            return ws_cand
+    return raw
+
+
 def handle_check_writing(args: argparse.Namespace) -> int:
     from research_intel.audit.writing_lint import check_writing
 
@@ -242,9 +262,12 @@ def handle_check_writing(args: argparse.Namespace) -> int:
     if err_code is not None:
         return err_code
 
+    md_path = _resolve_workspace_file(
+        args.md, ws, explicit_ws=getattr(args, "workspace", None) is not None
+    )
     try:
         rep = check_writing(
-            args.md,
+            md_path,
             lang=getattr(args, "lang", None),
             workspace=ws,
             strict=bool(getattr(args, "strict", False)),
@@ -357,9 +380,12 @@ def handle_check_report(args: argparse.Namespace) -> int:
         return err_code
 
     ws_id, locale, gates = _ws_meta(ws)
+    docx_path = _resolve_workspace_file(
+        args.docx, ws, explicit_ws=getattr(args, "workspace", None) is not None
+    )
     try:
         rep = check_docx_report(
-            args.docx,
+            docx_path,
             draft=bool(getattr(args, "draft", False)),
             workspace=ws,
         )
@@ -429,7 +455,7 @@ def handle_check_all(args: argparse.Namespace) -> int:
     from research_intel.audit.capability_gates import evaluate_gates
     from research_intel.audit.consistency import check_consistency
     from research_intel.audit.privacy import scan_workspace_privacy
-    from research_intel.audit.writing_lint import check_writing
+    from research_intel.audit.writing_lint import check_writing, is_generated_report
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -447,6 +473,8 @@ def handle_check_all(args: argparse.Namespace) -> int:
     writing_reports: list[dict[str, Any]] = []
     if ws.outputs_dir.is_dir():
         for md_path in sorted(ws.outputs_dir.rglob("*.md")):
+            if is_generated_report(md_path):
+                continue
             writing_reports.append(check_writing(md_path, workspace=ws, strict=strict))
 
     warnings_list: list[CliMessage] = []
@@ -678,8 +706,55 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
             ],
         )
 
+    compare_payload: dict[str, Any] | None = None
+    compare_input = getattr(args, "compare_input", None)
+    if compare_input is not None:
+        try:
+            loaded_cmp = load_structured_input(compare_input, False)
+        except (FileNotFoundError, ValueError) as exc:
+            return emit_result(
+                "ri audit record-entailment",
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                errors=[
+                    CliMessage(
+                        code="INVALID_INPUT",
+                        message=str(exc),
+                        remediation=(
+                            "Pass a valid second-pass verdict JSON via '--compare-input FILE'."
+                        ),
+                    )
+                ],
+            )
+        if not isinstance(loaded_cmp, dict):
+            return emit_result(
+                "ri audit record-entailment",
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                errors=[
+                    CliMessage(
+                        code="INVALID_INPUT",
+                        message="Compare entailment payload must be a JSON object.",
+                    )
+                ],
+            )
+        compare_payload = loaded_cmp
+
     try:
-        res = record_entailment(ws, payload)
+        res = record_entailment(
+            ws,
+            payload,
+            compare_payload=compare_payload,
+            strict=bool(getattr(args, "strict", False)),
+        )
     except ValidationError as exc:
         return emit_result(
             "ri audit record-entailment",
@@ -746,6 +821,8 @@ def handle_audit_record_entailment(args: argparse.Namespace) -> int:
             "batch_id": res["batch_id"],
             "batch_sha256": res["batch_sha256"],
             "verifier_model": res["verifier_model"],
+            "strict": res["strict"],
+            "dual_pass_compared": res["dual_pass_compared"],
             "updated_claims": res["updated_claims"],
             "verdict_counts": res["verdict_counts"],
             "blocking_claims": res["blocking_claims"],
@@ -908,6 +985,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Validate and record Layer B entailment verdicts via --input FILE or --stdin.",
     )
     p_rec.add_argument("--input", default=None, help="UTF-8 JSON verdict payload file.")
+    p_rec.add_argument(
+        "--compare-input",
+        default=None,
+        metavar="FILE",
+        help="Optional second-pass UTF-8 JSON verdict payload for dual-pass split detection.",
+    )
+    p_rec.add_argument(
+        "--strict",
+        action="store_true",
+        help="Escalate PARTIALLY_SUPPORTED verdicts to fail-closed exit code 4.",
+    )
     p_rec.add_argument(
         "--stdin",
         action="store_true",

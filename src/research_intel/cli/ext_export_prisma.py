@@ -64,6 +64,7 @@ def handle_export_prisma_flow(args: argparse.Namespace) -> int:
         return err or int(ExitCode.USAGE_ERROR)
 
     fmt = str(getattr(args, "format", "both"))
+    locale_arg = str(getattr(args, "locale", "auto"))
     strict = bool(getattr(args, "strict", False))
     auto_adv = bool(getattr(args, "auto_advance_uncertain", False)) or None
 
@@ -71,6 +72,7 @@ def handle_export_prisma_flow(args: argparse.Namespace) -> int:
         res = export_prisma_flow(
             ws,
             fmt=fmt,
+            locale=locale_arg,
             strict=strict,
             auto_advance_uncertain=auto_adv,
         )
@@ -151,6 +153,7 @@ def handle_export_prisma_flow(args: argparse.Namespace) -> int:
         quiet=quiet,
         data={
             "format": fmt,
+            "locale": res["locale"],
             "counts": res["counts"],
             "counts_sha256": res["counts_sha256"],
             "generated_at": res["generated_at"],
@@ -176,6 +179,12 @@ def register_subcommands(
         choices=["mermaid", "svg", "both", "json"],
         default="both",
         help="Output format (default: both).",
+    )
+    p.add_argument(
+        "--locale",
+        choices=["auto", "tr", "en"],
+        default="auto",
+        help="Diagram label language: auto (workspace locale), tr, or en (default: auto).",
     )
     p.add_argument(
         "--out",

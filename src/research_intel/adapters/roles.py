@@ -27,7 +27,7 @@ from research_intel.core.cli_helpers import bundled_assets_root
 from research_intel.core.io_utils import read_text_utf8, sha256_bytes, write_text_utf8
 from research_intel.schemas.common import KEBAB_ID_PATTERN, SCHEMA_VERSION, ExitCode
 
-CapabilityProfile = Literal["read_only", "read_only_cli", "workspace_write"]
+CapabilityProfile = Literal["read_only", "read_only_cli", "packet_write_cli", "workspace_write"]
 TargetPlatform = Literal["claude_code", "antigravity", "codex"]
 ModelTier = Literal["fast", "balanced", "deep"]
 CodexReasoningEffort = Literal["low", "medium", "high", "xhigh"]
@@ -91,30 +91,35 @@ _KEBAB_RE: re.Pattern[str] = re.compile(KEBAB_ID_PATTERN)
 _DEFAULT_ANTIGRAVITY_TOOLS: dict[CapabilityProfile, tuple[str, ...]] = {
     "read_only": ("read_file", "send_message"),
     "read_only_cli": ("read_file", "run_command", "send_message"),
+    "packet_write_cli": ("read_file", "write_file", "run_command", "send_message"),
     "workspace_write": ("read_file", "edit_file", "write_file", "run_command", "send_message"),
 }
 
 _FORBIDDEN_ANTIGRAVITY_BY_PROFILE: dict[CapabilityProfile, frozenset[str]] = {
     "read_only": frozenset({"edit_file", "write_file", "run_command", "manage_task"}),
     "read_only_cli": frozenset({"edit_file", "write_file"}),
+    "packet_write_cli": frozenset({"edit_file"}),
     "workspace_write": frozenset(),
 }
 
 _DEFAULT_CLAUDE_TOOLS: dict[CapabilityProfile, tuple[str, ...]] = {
     "read_only": ("Read", "Grep", "Glob"),
     "read_only_cli": ("Read", "Grep", "Glob", "Bash"),
+    "packet_write_cli": ("Read", "Grep", "Glob", "Write", "Bash"),
     "workspace_write": ("Read", "Grep", "Glob", "Edit", "Write", "Bash"),
 }
 
 _REQUIRED_CLAUDE_DISALLOWED: dict[CapabilityProfile, tuple[str, ...]] = {
     "read_only": ("Edit", "Write", "Bash"),
     "read_only_cli": ("Edit", "Write"),
+    "packet_write_cli": ("Edit",),
     "workspace_write": (),
 }
 
 _FORBIDDEN_CLAUDE_BY_PROFILE: dict[CapabilityProfile, frozenset[str]] = {
     "read_only": frozenset({"Edit", "Write", "Bash", "NotebookEdit"}),
     "read_only_cli": frozenset({"Edit", "Write", "NotebookEdit"}),
+    "packet_write_cli": frozenset({"Edit", "NotebookEdit"}),
     "workspace_write": frozenset(),
 }
 
@@ -682,6 +687,18 @@ def _codex_sandbox_guard(spec: RoleSpec) -> str:
             "workspace files directly. Execute only read-only inspections and authorized "
             "`ri` CLI commands (writing transient packets strictly under `.research/` "
             "when required by the CLI contract)."
+        )
+    elif spec.capability_profile == "packet_write_cli":
+        guard = (
+            f"{header}\n"
+            "OpenAI Codex TOML subagents inherit the parent session's sandbox_mode, "
+            "approval_policy, and mcp_servers and CANNOT downgrade them declaratively. "
+            "You MUST strictly self-enforce packet-write-only discipline: file writes are "
+            "restricted SOLELY to transient JSON artifacts under `.research/` (such as "
+            "`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, "
+            "`.research/drift/`, or `.research/tmp/`). NEVER edit, overwrite, or delete "
+            "canonical workspace files (`workspace.json`, `sources/`, `knowledge/`, `state/`) "
+            "or manuscripts (`outputs/`)."
         )
     else:
         guard = (

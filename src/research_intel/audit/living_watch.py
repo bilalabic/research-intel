@@ -120,6 +120,10 @@ _ANCHOR_RE = re.compile(r"<!--\s*clm:\s*([^>]{1,400}?)\s*-->", re.IGNORECASE)
 _CITEKEY_RE = re.compile(r"(?<![\w.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _DOI_RE = re.compile(r"(?<![\w/.])(10\.\d{4,9}/[^\s\])>,;\"'<]{1,200})")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
+_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md"}
+)
 
 
 class LivingWatchError(ValueError):
@@ -531,19 +535,23 @@ def _collect_graph_hits(graph: Any, affected_ids: set[str]) -> dict[str, list[di
     if not isinstance(graph, dict) or not affected_ids:
         return hits
 
-    def _walk_strings(value: Any, depth: int = 0) -> set[str]:
+    def _walk_strings(value: Any, depth: int = 0, *, scan_prose: bool = False) -> set[str]:
         found: set[str] = set()
         if depth > 8:
             return found
         if isinstance(value, str):
             if value in affected_ids:
                 found.add(value)
+            if scan_prose:
+                for tok in _ID_TOKEN_RE.findall(value):
+                    if tok in affected_ids:
+                        found.add(tok)
         elif isinstance(value, dict):
             for item in value.values():
-                found |= _walk_strings(item, depth + 1)
+                found |= _walk_strings(item, depth + 1, scan_prose=scan_prose)
         elif isinstance(value, list):
             for item in value:
-                found |= _walk_strings(item, depth + 1)
+                found |= _walk_strings(item, depth + 1, scan_prose=scan_prose)
         return found
 
     for edge in graph.get("edges") or []:
@@ -577,11 +585,25 @@ def _collect_graph_hits(graph: Any, affected_ids: set[str]) -> dict[str, list[di
     for idx, theme in enumerate(graph.get("themes") or []):
         if not isinstance(theme, dict):
             continue
-        matched = _walk_strings(theme)
+        matched = _walk_strings(theme, scan_prose=True)
         if matched:
             label = theme.get("theme_id") or theme.get("id") or theme.get("label") or f"#{idx}"
             hits["themes"].append({"theme": str(label)[:120], "matched_ids": sorted(matched)})
     return hits
+
+
+def _is_generated_report(path: Path, text: str | None = None) -> bool:
+    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+        return True
+    if text is None:
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(256).decode("utf-8-sig", errors="ignore")
+        except OSError:
+            return False
+    else:
+        head = text.lstrip("\ufeff")[:256]
+    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
 
 
 def _iter_output_docs(ws: Workspace) -> list[Path]:
@@ -621,11 +643,13 @@ def _scan_outputs(
     """Return manuscript hits as ``{file, line, section, match_kind, token, ...}`` dicts."""
     hits: list[dict[str, Any]] = []
     for doc in _iter_output_docs(ws):
-        if doc.resolve() in exclude:
+        if doc.resolve() in exclude or _is_generated_report(doc):
             continue
         try:
             text = read_text_utf8(doc)
         except (OSError, UnicodeDecodeError):
+            continue
+        if _is_generated_report(doc, text):
             continue
         rel = _rel_posix(ws, doc)
         section = "(document start)"
@@ -709,6 +733,7 @@ def render_report_md(result: dict[str, Any]) -> str:
     counters = result["counters"]
     status = "BLOCKED (exit 4)" if not result["ok"] else "PASS (exit 0)"
     lines: list[str] = [
+        GENERATED_REPORT_MARKER,
         "# Living Evidence Watch Report (PRISMA-LSR)",
         "",
         f"- Generated: {result['generated_at']}",

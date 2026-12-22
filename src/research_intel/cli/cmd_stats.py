@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,12 @@ from research_intel.core.io_utils import (
 )
 from research_intel.core.provenance import record_event
 from research_intel.core.workspace import Workspace
-from research_intel.export.stats import cohen_kappa, wilson_ci
+from research_intel.export.stats import cohen_kappa, holm, mcnemar_test, wilson_ci
+from research_intel.export.stats_agreement import (
+    KAPPA_PREVALENCE_PARADOX_WARNING,
+    gwet_ac1,
+    pabak,
+)
 from research_intel.export.stats_extended import (
     AlternativeTwoSample,
     MannWhitneyMethod,
@@ -90,7 +96,7 @@ def _missing_subcommand(args: argparse.Namespace) -> int:
                 code="MISSING_SUBCOMMAND",
                 message=(
                     "Specify a stats subcommand: 'wilson', 'ttest', 'mannwhitney', 'anova', "
-                    "'kruskal', 'kappa', 'alpha', or 'power'."
+                    "'kruskal', 'kappa', 'alpha', 'power', 'holm', or 'mcnemar'."
                 ),
             )
         ],
@@ -202,6 +208,23 @@ def _run_stat_command(
         )
 
     warnings: list[CliMessage] = []
+    extra_warnings = result.pop("_cli_warnings", None)
+    if isinstance(extra_warnings, list):
+        for item in extra_warnings:
+            if isinstance(item, CliMessage):
+                warnings.append(item)
+            elif isinstance(item, dict):
+                warnings.append(
+                    CliMessage(
+                        code=str(item.get("code") or "STATS_WARNING"),
+                        message=str(item.get("message") or item.get("code") or "Stats warning"),
+                        details={
+                            k: v
+                            for k, v in item.items()
+                            if k not in {"code", "message"} and v is not None
+                        },
+                    )
+                )
     if isinstance(payload, dict) and (
         payload.get("data_origin") == "synthetic_demo" or payload.get("synthetic") is True
     ):
@@ -357,7 +380,107 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
         res["kappa_ci"] = list(res["kappa_ci"])
     if isinstance(res.get("kappa_ci95"), tuple):
         res["kappa_ci95"] = list(res["kappa_ci95"])
+
+    pab = pabak(ratings_a=labels_a, ratings_b=labels_b)
+    ac1 = gwet_ac1(ratings_a=labels_a, ratings_b=labels_b, confidence=confidence)
+    ac1_95 = (
+        ac1
+        if math.isclose(confidence, 0.95, abs_tol=1e-12)
+        else gwet_ac1(ratings_a=labels_a, ratings_b=labels_b, confidence=0.95)
+    )
+    res["pabak"] = {
+        "pabak": pab["pabak"],
+        "PI": pab["prevalence_index"],
+        "BI": pab["bias_index"],
+        "prevalence_index": pab["prevalence_index"],
+        "bias_index": pab["bias_index"],
+    }
+    res["gwet_ac1"] = {
+        "ac1": ac1["ac1"],
+        "se": ac1["se"],
+        "confidence": ac1["confidence"],
+        "ci": [ac1["ci_low"], ac1["ci_high"]],
+        "ci95": [ac1_95["ci_low"], ac1_95["ci_high"]],
+    }
+
+    if pab["q"] == 2:
+        pi_val = pab["prevalence_index"]
+        po_val = pab["observed_agreement"]
+        kappa_val = pab["cohen_kappa"]
+        ac1_val = ac1["ac1"]
+        paradox_hit = bool(ac1["warnings"]) or (
+            (pi_val is not None and abs(pi_val) >= 0.75)
+            or (po_val >= 0.75 and (kappa_val is None or (ac1_val - kappa_val) >= 0.30))
+            or (
+                pi_val is not None
+                and abs(pi_val) >= 0.50
+                and (kappa_val is None or (po_val - kappa_val) >= 0.25)
+            )
+        )
+        if paradox_hit:
+            kappa_txt = "undefined" if kappa_val is None else f"{kappa_val:.3f}"
+            pi_txt = "" if pi_val is None else f", prevalence index PI = {pi_val:.3f}"
+            res["_cli_warnings"] = [
+                {
+                    "code": KAPPA_PREVALENCE_PARADOX_WARNING,
+                    "message": (
+                        f"High observed agreement (p_o = {po_val:.3f}) or skewed prevalence "
+                        f"collides with low Cohen's kappa ({kappa_txt}){pi_txt}: report "
+                        f"PABAK = {pab['pabak']:.3f} and Gwet's AC1 = {ac1_val:.3f} alongside "
+                        "kappa."
+                    ),
+                    "observed_agreement": round(po_val, 6),
+                    "cohen_kappa": None if kappa_val is None else round(kappa_val, 6),
+                    "prevalence_index": None if pi_val is None else round(pi_val, 6),
+                    "pabak": round(pab["pabak"], 6),
+                    "gwet_ac1": round(ac1_val, 6),
+                }
+            ]
     return res
+
+
+def _compute_holm(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, list):
+        pvalues = payload
+        alpha = 0.05
+    else:
+        obj = _require_dict(payload, "holm")
+        pvalues = _pick_first(obj, "pvalues", "p_values")
+        if not isinstance(pvalues, list):
+            raise ValueError("'pvalues' must be a JSON list of probabilities in [0, 1].")
+        alpha = float(obj.get("alpha", 0.05))
+    rows = holm(pvalues, alpha=alpha)
+    return {
+        "method": "holm_bonferroni",
+        "alpha": float(alpha),
+        "m": len(rows),
+        "rejected_count": sum(1 for row in rows if row["reject"]),
+        "results": rows,
+    }
+
+
+def _require_nonneg_int(obj: dict[str, Any], key: str) -> int:
+    val = _pick_first(obj, key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"'{key}' must be a non-negative integer; got {val!r}.")
+    return val
+
+
+def _compute_mcnemar(payload: Any) -> dict[str, Any]:
+    obj = _require_dict(payload, "mcnemar")
+    both_yes = _require_nonneg_int(obj, "both_yes")
+    only_a = _require_nonneg_int(obj, "only_a")
+    only_b = _require_nonneg_int(obj, "only_b")
+    both_no = _require_nonneg_int(obj, "both_no")
+    res = mcnemar_test(both_yes, only_a, only_b, both_no)
+    return {
+        "method": "mcnemar",
+        "both_yes": both_yes,
+        "only_a": only_a,
+        "only_b": only_b,
+        "both_no": both_no,
+        **res,
+    }
 
 
 def _compute_alpha(payload: Any) -> dict[str, Any]:
@@ -405,7 +528,7 @@ def _add_io_args(parser: argparse.ArgumentParser) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register ``ri stats (wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power)``."""
+    """Register ``ri stats`` subcommands (wilson..power, holm, mcnemar)."""
     p_stats = subparsers.add_parser(
         "stats",
         parents=[GLOBAL_PARENT_PARSER],
@@ -414,7 +537,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_stats.set_defaults(handler=_missing_subcommand)
     sub = p_stats.add_subparsers(
         dest="stats_action",
-        metavar="<wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power>",
+        metavar="<wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power|holm|mcnemar>",
     )
 
     specs: tuple[tuple[str, str, Any], ...] = (
@@ -427,9 +550,23 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         ),
         ("anova", "One-way ANOVA with eta-squared and omega-squared.", _compute_anova),
         ("kruskal", "Kruskal-Wallis H test with epsilon-squared.", _compute_kruskal),
-        ("kappa", "Unweighted Cohen's kappa with 95%% confidence interval.", _compute_kappa),
+        (
+            "kappa",
+            "Cohen's kappa with PABAK (PI/BI), Gwet's AC1 (95%% CI), and paradox warning.",
+            _compute_kappa,
+        ),
         ("alpha", "Cronbach's alpha internal consistency with Feldt CI.", _compute_alpha),
         ("power", "Two-sample t-test power & required sample size via nct.", _compute_power),
+        (
+            "holm",
+            "Holm-Bonferroni (1979) step-down multiple-testing p-value adjustment.",
+            _compute_holm,
+        ),
+        (
+            "mcnemar",
+            "Paired binary McNemar (1947) test (exact binomial when discordant < 25).",
+            _compute_mcnemar,
+        ),
     )
 
     for name, help_text, fn in specs:

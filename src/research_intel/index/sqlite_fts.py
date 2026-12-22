@@ -41,6 +41,15 @@ _VALID_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
 _BM25_WEIGHTS = (0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 1.0)
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
+_EXCLUDED_SOURCE_TIERS: tuple[str, ...] = ("UNVERIFIED_BLOCKED", "RETRACTED_BLOCKED")
+_EXCLUDED_LIFECYCLE_STATUSES: tuple[str, ...] = (
+    "screened_out",
+    "blocked_unverified",
+    "blocked_retracted",
+    "excluded_pre_screening",
+)
+_KIND_MERGE_PRIORITY: dict[str, int] = {"evidence": 0, "claim": 1, "source": 2}
+
 
 def _connect_sqlite(db_path: Path | str) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
@@ -582,6 +591,154 @@ def _find_matched_terms(terms: list[str], title_folded: str, body_folded: str) -
     return sorted(matched)
 
 
+def _query_single_kind(
+    conn: sqlite3.Connection,
+    single_kind: Literal["source", "evidence", "claim"],
+    *,
+    match_expr: str,
+    tier_val: str | None,
+    limit: int,
+    include_excluded: bool,
+    terms: list[str],
+) -> list[tuple[SearchHit, float]]:
+    """Query one entity kind and return ``(SearchHit, raw_positive_bm25)`` pairs."""
+    w_args = ", ".join(str(w) for w in _BM25_WEIGHTS)
+    params: list[Any] = [match_expr]
+    tier_placeholders = ", ".join("?" for _ in _EXCLUDED_SOURCE_TIERS)
+    lc_placeholders = ", ".join("?" for _ in _EXCLUDED_LIFECYCLE_STATUSES)
+
+    if single_kind == "source":
+        sql = f"""
+            SELECT
+                'source' AS kind,
+                sm.record_id,
+                sm.record_id AS source_id,
+                sm.evidence_tier,
+                sm.title,
+                sm.snippet,
+                d.title_folded,
+                d.body_folded,
+                bm25(docs_fts, {w_args}) AS rank
+            FROM docs_fts d
+            INNER JOIN sources_meta sm
+                ON d.kind = 'source' AND d.record_id = sm.record_id
+            WHERE docs_fts MATCH ?
+        """
+        if not include_excluded:
+            sql += (
+                f" AND sm.evidence_tier NOT IN ({tier_placeholders})"
+                f" AND sm.lifecycle_status NOT IN ({lc_placeholders})"
+            )
+            params.extend(_EXCLUDED_SOURCE_TIERS)
+            params.extend(_EXCLUDED_LIFECYCLE_STATUSES)
+        if tier_val is not None:
+            sql += " AND sm.evidence_tier = ?"
+            params.append(tier_val)
+    elif single_kind == "evidence":
+        sql = f"""
+            SELECT
+                'evidence' AS kind,
+                em.record_id,
+                em.source_id,
+                em.evidence_tier,
+                em.title,
+                em.snippet,
+                d.title_folded,
+                d.body_folded,
+                bm25(docs_fts, {w_args}) AS rank
+            FROM docs_fts d
+            INNER JOIN evidence_meta em
+                ON d.kind = 'evidence' AND d.record_id = em.record_id
+            LEFT JOIN sources_meta em_sm
+                ON em.source_id = em_sm.record_id
+            WHERE docs_fts MATCH ?
+        """
+        if not include_excluded:
+            sql += (
+                f" AND (em_sm.record_id IS NULL OR ("
+                f"em_sm.evidence_tier NOT IN ({tier_placeholders})"
+                f" AND em_sm.lifecycle_status NOT IN ({lc_placeholders})))"
+            )
+            params.extend(_EXCLUDED_SOURCE_TIERS)
+            params.extend(_EXCLUDED_LIFECYCLE_STATUSES)
+        if tier_val is not None:
+            sql += " AND em.evidence_tier = ?"
+            params.append(tier_val)
+    else:
+        sql = f"""
+            SELECT
+                'claim' AS kind,
+                cm.record_id,
+                NULL AS source_id,
+                cm.strongest_evidence_tier AS evidence_tier,
+                cm.title,
+                cm.snippet,
+                d.title_folded,
+                d.body_folded,
+                bm25(docs_fts, {w_args}) AS rank
+            FROM docs_fts d
+            INNER JOIN claims_meta cm
+                ON d.kind = 'claim' AND d.record_id = cm.record_id
+            WHERE docs_fts MATCH ?
+        """
+        if tier_val is not None:
+            sql += " AND cm.strongest_evidence_tier = ?"
+            params.append(tier_val)
+
+    sql += " ORDER BY rank ASC, d.record_id ASC LIMIT ?"
+    params.append(int(limit))
+    rows = conn.execute(sql, params).fetchall()
+
+    results: list[tuple[SearchHit, float]] = []
+    for (
+        row_kind,
+        record_id,
+        source_id,
+        ev_tier,
+        title,
+        snippet,
+        title_folded,
+        body_folded,
+        raw_rank,
+    ) in rows:
+        positive_score = max(0.0, -float(raw_rank))
+        rounded = round(positive_score, 8) if positive_score < 1e-4 else round(positive_score, 6)
+        hit_kind: SearchKind = row_kind
+        results.append(
+            (
+                SearchHit(
+                    kind=hit_kind,
+                    record_id=str(record_id),
+                    score=rounded,
+                    title=str(title),
+                    snippet=str(snippet),
+                    source_id=str(source_id) if source_id is not None else None,
+                    evidence_tier=str(ev_tier) if ev_tier is not None else None,
+                    matched_terms=_find_matched_terms(terms, str(title_folded), str(body_folded)),
+                ),
+                positive_score,
+            )
+        )
+    return results
+
+
+def _normalize_kind_hits(pairs: list[tuple[SearchHit, float]]) -> list[SearchHit]:
+    """Normalize raw BM25 scores within one kind into ``(0, 1.0]`` via min-max + reciprocal rank."""
+    if not pairs:
+        return []
+    raw_scores = [raw for _, raw in pairs]
+    max_s = max(raw_scores)
+    min_s = min(raw_scores)
+    span = max_s - min_s
+    normalized: list[SearchHit] = []
+    for rank, (hit, raw) in enumerate(pairs, start=1):
+        mm = (raw - min_s) / span if span > 1e-12 else 1.0
+        rr = 11.0 / (10.0 + float(rank))
+        norm_score = round(0.5 * mm + 0.5 * rr, 6)
+        normalized.append(hit.model_copy(update={"score": norm_score}))
+    return normalized
+
+
 def query_fts(
     ws: Workspace,
     query: str,
@@ -590,8 +747,14 @@ def query_fts(
     evidence_tier: EvidenceTier | str | None = None,
     limit: int = 20,
     auto_rebuild: bool = True,
+    include_excluded: bool = False,
 ) -> list[SearchHit]:
-    """Run a Turkish-folded FTS5 BM25 query with SQL JOIN metadata filtering."""
+    """Run a Turkish-folded FTS5 BM25 query with SQL JOIN metadata filtering.
+
+    By default (``include_excluded=False``), ``UNVERIFIED_BLOCKED``, ``RETRACTED_BLOCKED``,
+    and ``screened_out`` catalog sources are excluded. When ``kind='all'``, BM25 scores are
+    normalized per entity kind so long catalog abstracts never drown out verified evidence.
+    """
     if kind not in _VALID_KINDS:
         raise ValueError(
             f"Unsupported index query kind {kind!r}; expected one of {sorted(_VALID_KINDS)}."
@@ -621,133 +784,41 @@ def query_fts(
             tier_val = None
 
     match_expr = _build_fts5_match_expr(terms)
-    w_args = ", ".join(str(w) for w in _BM25_WEIGHTS)
-    params: list[Any] = [match_expr]
-
-    if kind == "source":
-        sql = f"""
-            SELECT
-                'source' AS kind,
-                sm.record_id,
-                sm.record_id AS source_id,
-                sm.evidence_tier,
-                sm.title,
-                sm.snippet,
-                d.title_folded,
-                d.body_folded,
-                bm25(docs_fts, {w_args}) AS rank
-            FROM docs_fts d
-            INNER JOIN sources_meta sm
-                ON d.kind = 'source' AND d.record_id = sm.record_id
-            WHERE docs_fts MATCH ?
-        """
-        if tier_val is not None:
-            sql += " AND sm.evidence_tier = ?"
-            params.append(tier_val)
-    elif kind == "evidence":
-        sql = f"""
-            SELECT
-                'evidence' AS kind,
-                em.record_id,
-                em.source_id,
-                em.evidence_tier,
-                em.title,
-                em.snippet,
-                d.title_folded,
-                d.body_folded,
-                bm25(docs_fts, {w_args}) AS rank
-            FROM docs_fts d
-            INNER JOIN evidence_meta em
-                ON d.kind = 'evidence' AND d.record_id = em.record_id
-            WHERE docs_fts MATCH ?
-        """
-        if tier_val is not None:
-            sql += " AND em.evidence_tier = ?"
-            params.append(tier_val)
-    elif kind == "claim":
-        sql = f"""
-            SELECT
-                'claim' AS kind,
-                cm.record_id,
-                NULL AS source_id,
-                cm.strongest_evidence_tier AS evidence_tier,
-                cm.title,
-                cm.snippet,
-                d.title_folded,
-                d.body_folded,
-                bm25(docs_fts, {w_args}) AS rank
-            FROM docs_fts d
-            INNER JOIN claims_meta cm
-                ON d.kind = 'claim' AND d.record_id = cm.record_id
-            WHERE docs_fts MATCH ?
-        """
-        if tier_val is not None:
-            sql += " AND cm.strongest_evidence_tier = ?"
-            params.append(tier_val)
-    else:
-        sql = f"""
-            SELECT
-                d.kind,
-                d.record_id,
-                COALESCE(sm.record_id, em.source_id) AS source_id,
-                COALESCE(
-                    sm.evidence_tier, em.evidence_tier, cm.strongest_evidence_tier
-                ) AS evidence_tier,
-                COALESCE(sm.title, em.title, cm.title, d.title) AS title,
-                COALESCE(sm.snippet, em.snippet, cm.snippet, '') AS snippet,
-                d.title_folded,
-                d.body_folded,
-                bm25(docs_fts, {w_args}) AS rank
-            FROM docs_fts d
-            LEFT JOIN sources_meta sm
-                ON d.kind = 'source' AND d.record_id = sm.record_id
-            LEFT JOIN evidence_meta em
-                ON d.kind = 'evidence' AND d.record_id = em.record_id
-            LEFT JOIN claims_meta cm
-                ON d.kind = 'claim' AND d.record_id = cm.record_id
-            WHERE docs_fts MATCH ?
-        """
-        if tier_val is not None:
-            sql += (
-                " AND COALESCE(sm.evidence_tier, em.evidence_tier, cm.strongest_evidence_tier) = ?"
-            )
-            params.append(tier_val)
-
-    sql += " ORDER BY rank ASC, d.record_id ASC LIMIT ?"
-    params.append(int(limit))
 
     with contextlib.closing(_connect_sqlite(db_path)) as conn:
-        rows = conn.execute(sql, params).fetchall()
-
-    hits: list[SearchHit] = []
-    for (
-        row_kind,
-        record_id,
-        source_id,
-        ev_tier,
-        title,
-        snippet,
-        title_folded,
-        body_folded,
-        raw_rank,
-    ) in rows:
-        # SQLite FTS5 bm25() returns negative scores (more negative = better match)
-        positive_score = max(0.0, -float(raw_rank))
-        rounded = round(positive_score, 8) if positive_score < 1e-4 else round(positive_score, 6)
-        hit_kind: SearchKind = row_kind
-        hits.append(
-            SearchHit(
-                kind=hit_kind,
-                record_id=str(record_id),
-                score=rounded,
-                title=str(title),
-                snippet=str(snippet),
-                source_id=str(source_id) if source_id is not None else None,
-                evidence_tier=str(ev_tier) if ev_tier is not None else None,
-                matched_terms=_find_matched_terms(terms, str(title_folded), str(body_folded)),
+        if kind != "all":
+            single_pairs = _query_single_kind(
+                conn,
+                kind,
+                match_expr=match_expr,
+                tier_val=tier_val,
+                limit=int(limit),
+                include_excluded=include_excluded,
+                terms=terms,
             )
+            return [hit for hit, _ in single_pairs]
+
+        merged: list[SearchHit] = []
+        for sub_kind in ("evidence", "claim", "source"):
+            sub_pairs = _query_single_kind(
+                conn,
+                sub_kind,
+                match_expr=match_expr,
+                tier_val=tier_val,
+                limit=int(limit),
+                include_excluded=include_excluded,
+                terms=terms,
+            )
+            merged.extend(_normalize_kind_hits(sub_pairs))
+
+    merged.sort(
+        key=lambda h: (
+            -h.score,
+            _KIND_MERGE_PRIORITY.get(h.kind, 9),
+            h.record_id,
         )
-    return hits
+    )
+    return merged[: int(limit)]
 
 
 def _safe_int(value: str | None) -> int | None:

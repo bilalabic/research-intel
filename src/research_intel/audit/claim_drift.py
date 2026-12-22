@@ -65,6 +65,12 @@ TIER_OVERCLAIM_DRIFT = "TIER_OVERCLAIM_DRIFT"
 UNANCHORED_QUANTITATIVE_CLAIM = "UNANCHORED_QUANTITATIVE_CLAIM"
 CLAIM_ANCHOR_UNKNOWN = "CLAIM_ANCHOR_UNKNOWN"
 DRIFT_WAIVER_MISSING_REASON = "DRIFT_WAIVER_MISSING_REASON"
+DRIFT_WAIVER_FORBIDDEN_ON_ERROR = "DRIFT_WAIVER_FORBIDDEN_ON_ERROR"
+
+GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
+_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md"}
+)
 
 _MAX_DOC_BYTES = 5 * 1024 * 1024
 _MAX_SENTENCE_CHARS = 1500
@@ -133,7 +139,8 @@ _LABEL_BEFORE_RE = re.compile(
     r"wave|dalga|item|madde|page|pages|pp|p\.\s?p|sayfa|no|vol|volume|cilt|sayi|issue|"
     r"study|calisma|experiment|deney|sample|orneklem|group|grup|participant|katilimci|"
     r"cohort|kohort|rq|grant|proje|project|iso|isbn|issn|tubitak|kanun|law|article|"
-    r"version|surum|level|duzey|round|tur|session|oturum|week|hafta|day|gun|module|modul)"
+    r"version|surum|level|duzey|round|tur|session|oturum|week|hafta|day|gun|module|modul|"
+    r"theme|tema|boyut)"
     r"\.?\s*$"
 )
 _PARAM_BEFORE_RE = re.compile(
@@ -180,18 +187,31 @@ _HEDGE_EN_RE = re.compile(
 )
 # Turkish forms are matched on Turkish-lowercased (non-ASCII-folded) text.
 _CAUSAL_TR_RE = re.compile(
-    r"(neden\s+ol|sebep\s+ol|yol\s+aç|nedensel\s+olarak|doğrudan\s+etkile|belirleyicisi|"
+    r"(neden\s+ol|sebep\s+ol|yol\s+aç|nedensel\s+olarak|doğrudan\s+etkile|"
+    r"doğrudan\s+(?:artır|azalt|yükselt|düşür|belirle|üret)|belirleyicisi|"
     r"sonucunu\s+doğur)(\w*+)"
 )
 _CERTAINTY_TR_RE = re.compile(
-    r"(kanıtla|ispatla|açıkça\s+göster|kesin\s+olarak|kesinlikle|şüphesiz|doğrula|"
-    r"tartışmasız)(\w*+)"
+    r"(kanıtla|ispatla|açıkça\s+göster|kesin\s+olarak|kesinlikle|şüphesiz|"
+    r"doğrulamakta|doğrulamış|doğrular|doğruladı|doğruluyor|tartışmasız)(\w*+)"
 )
 _HEDGE_TR_RE = re.compile(
     r"(?:olabilir|olabileceğ|önerir|önermekte|önerilmekte|işaret\s+etmekte|düşündürmekte|"
     r"ilişkili|ilişkisi|ilişkilendiril|bağlantılı|muhtemel|olası|belki|değil|yoktur|"
-    r"bulunmamakta|göstermemekte|gibi\s+görünmekte|varsayım|hipotez|sınırlı\s+kanıt|"
+    r"bulunmamakta|bulunmamış\w*|oluşturmamış\w*|göstermemekte|göstermemiş\w*|"
+    r"saptanmamış\w*|gözlenmemiş\w*|gibi\s+görünmekte|varsayım|hipotez|sınırlı\s+kanıt|"
     r"eğilim|öngörül)"
+)
+_BRACKET_CITE_SPAN_RE = re.compile(r"^\[[0-9,\s–-]{1,30}\]$")
+_INTERVAL_BEFORE_BRACKET_RE = re.compile(
+    r"(?:(?<![a-z])(?:ci|ga|iqr|aralik|range)(?![a-z])|=)",
+    re.IGNORECASE,
+)
+_TABLE_REF_RE = re.compile(r"\b(?:table|tablo)\s*\.?\s*(\d+)\b")
+_TABLE_CAPTION_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:\*{1,2}|_{1,2})?(?:table|tablo)\s*\.?\s*(\d+)"
+    r"(?:\*{1,2}|_{1,2})?(?:\s*[:.–—-]|$)",
+    re.IGNORECASE,
 )
 _TR_NEG_SUFFIXES: tuple[str, ...] = (
     "maz", "mez", "madı", "medi", "mamış", "memiş", "mamak", "memek", "mayan", "meyen",
@@ -641,19 +661,63 @@ def _parse_number(raw: str, locale: str) -> tuple[Decimal, int] | None:
     return Decimal(int_part + "." + frac), len(frac)
 
 
+def _is_generated_report(path: Path, text: str | None = None) -> bool:
+    """Return True for machine-generated system reports excluded from drift audits."""
+    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+        return True
+    if text is None:
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(256).decode("utf-8-sig", errors="ignore")
+        except OSError:
+            return False
+    else:
+        head = text.lstrip("\ufeff")[:256]
+    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+
+
+def _declared_table_numbers(blanked_text: str) -> set[str]:
+    """Collect table numbers actually declared via Markdown headings or table captions."""
+    declared: set[str] = set()
+    lines = blanked_text.split("\n")
+    pipe_lines = [ln.lstrip().startswith("|") for ln in lines]
+    for idx, line in enumerate(lines):
+        folded = _fold(line)
+        title = _heading_title(line)
+        if title is not None:
+            for num in _TABLE_REF_RE.findall(_fold(title)):
+                declared.add(num)
+            continue
+        cm = _TABLE_CAPTION_LINE_RE.match(folded)
+        if cm:
+            declared.add(cm.group(1))
+            continue
+        near_pipe = any(
+            0 <= j < len(pipe_lines) and pipe_lines[j]
+            for j in (idx - 2, idx - 1, idx + 1, idx + 2)
+        )
+        if near_pipe and not pipe_lines[idx] and len(line.strip()) <= 160:
+            for num in _TABLE_REF_RE.findall(folded):
+                declared.add(num)
+    return declared
+
+
 def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
     """Extract numeric tokens and classify non-empirical ones (guardrail 3)."""
     out: list[NumberToken] = []
     folded = _fold(text)
     same_len = len(folded) == len(text)
-    bracket_depth_at: list[int] = []
-    depth = 0
-    for ch in text:
-        bracket_depth_at.append(depth)
+    bracket_span_at: list[tuple[int, int] | None] = [None] * len(text)
+    open_stack: list[int] = []
+    for idx, ch in enumerate(text):
         if ch == "[":
-            depth += 1
-        elif ch == "]" and depth:
-            depth -= 1
+            open_stack.append(idx)
+        elif ch == "]" and open_stack:
+            b_start = open_stack.pop()
+            if not open_stack:
+                span = (b_start, idx + 1)
+                for k in range(b_start, idx + 1):
+                    bracket_span_at[k] = span
     for m in _NUM_RE.finditer(text):
         raw = m.group(0)
         start, end = m.start(), m.end()
@@ -698,7 +762,16 @@ def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
         )
         tok.stat_context = bool(_STAT_BEFORE_RE.search(pre_raw))
         reason: str | None = None
-        if bracket_depth_at[start] > 0:
+        bspan = bracket_span_at[start]
+        is_bracket_ref = False
+        if bspan is not None and decimals == 0 and kind == "plain":
+            b_start, b_end = bspan
+            span_str = text[b_start:b_end]
+            if _BRACKET_CITE_SPAN_RE.match(span_str) and not re.search(r"\d,\d", span_str):
+                pre_bracket = _fold(text[max(0, b_start - 16) : b_start])
+                if not _INTERVAL_BEFORE_BRACKET_RE.search(pre_bracket):
+                    is_bracket_ref = True
+        if is_bracket_ref:
             reason = "bracket_reference"
         elif kind != "p_value" and _PARAM_BEFORE_RE.search(pre_fold):
             reason = "method_parameter"
@@ -1170,7 +1243,28 @@ def audit_document(
     file_label: str = "<memory>",
 ) -> dict[str, Any]:
     """Audit one Markdown document against the claim/evidence ledger (pure function)."""
+    if text.lstrip("\ufeff").lstrip().startswith(GENERATED_REPORT_MARKER):
+        return {
+            "file": file_label,
+            "sentences_analyzed": 0,
+            "anchors_found": 0,
+            "waivers_found": 0,
+            "skipped_sections": 0,
+            "matched": {"tier1": 0, "tier2": 0, "tier3": 0},
+            "guardrails": {
+                "rounding_info": 0,
+                "non_empirical_numbers": 0,
+                "skipped_section_sentences": 0,
+                "hedge_guards": 0,
+                "caveat_inherited": 0,
+                "waivers_honored": 0,
+                "anaphora_links": 0,
+            },
+            "findings": [],
+            "waived_items": [],
+        }
     doc = parse_document(text)
+    declared_tables = _declared_table_numbers(doc.blanked)
     findings: list[dict[str, Any]] = []
     guard = {
         "rounding_info": 0,
@@ -1390,7 +1484,12 @@ def audit_document(
                 if t.kind in {"percent", "p_value"} or t.decimals > 0 or t.stat_context
             ]
             anaphoric_cite = any(_has_any_citation(s) for s in prev)
-            own_data = bool(_OWN_DATA_RE.search(_fold(sent.text)))
+            folded_sent = _fold(sent.text)
+            own_data = bool(_OWN_DATA_RE.search(folded_sent))
+            if own_data:
+                cited_tables = _TABLE_REF_RE.findall(folded_sent)
+                if cited_tables and not any(tno in declared_tables for tno in cited_tables):
+                    own_data = False
             if quantitative and not cited and not _has_any_citation(sent) and not (
                 anaphoric_cite or own_data
             ):
@@ -1414,11 +1513,16 @@ def audit_document(
                     )
                 )
 
-        # --- Guardrail 6: waivers --------------------------------------------------------
+        # --- Guardrail 6: waivers (strictly WARNING-only; never suppress ERRORs) ---------
         if valid_waivers:
+            error_waiver_attempted = False
             for f_item in sent_findings:
                 if f_item["severity"] == "INFO":
                     findings.append(f_item)
+                    continue
+                if f_item["severity"] == "ERROR":
+                    findings.append(f_item)
+                    error_waiver_attempted = True
                     continue
                 guard["waivers_honored"] += 1
                 waived.append(
@@ -1428,6 +1532,28 @@ def audit_document(
                         "waiver_reason": valid_waivers[0].reason,
                         "waiver_line": valid_waivers[0].line,
                     }
+                )
+            if error_waiver_attempted:
+                findings.append(
+                    _finding(
+                        DRIFT_WAIVER_FORBIDDEN_ON_ERROR,
+                        "WARNING",
+                        file=file_label,
+                        sent=sent,
+                        message=(
+                            "drift-ok waiver cannot waive ERROR-level findings "
+                            "(CLAIM_NUMERIC_DRIFT, CLAIM_MODALITY_ESCALATION); "
+                            "error remains active."
+                        ),
+                        remediation=(
+                            "Fix the underlying numeric drift or causal modality escalation "
+                            "instead of waiving an ERROR."
+                        ),
+                        details={
+                            "waiver_reason": valid_waivers[0].reason,
+                            "waiver_line": valid_waivers[0].line,
+                        },
+                    )
                 )
         else:
             findings.extend(sent_findings)
@@ -1459,7 +1585,9 @@ def _resolve_docs(ws: Workspace, docs: Sequence[Path | str] | None) -> list[Path
     if not docs:
         if not ws.outputs_dir.is_dir():
             return []
-        return sorted(p for p in ws.outputs_dir.rglob("*.md") if p.is_file())
+        return sorted(
+            p for p in ws.outputs_dir.rglob("*.md") if p.is_file() and not _is_generated_report(p)
+        )
     resolved: list[Path] = []
     for item in docs:
         raw = Path(item)
@@ -1600,8 +1728,11 @@ def run_claim_drift(
             raise ClaimDriftError(
                 f"Document exceeds {_MAX_DOC_BYTES} bytes: {path.name}", code="DOC_TOO_LARGE"
             )
+        raw_text = read_text_utf8(path)
+        if _is_generated_report(path, raw_text):
+            continue
         doc_reports.append(
-            audit_document(read_text_utf8(path), ctx, file_label=_rel_posix(ws, path))
+            audit_document(raw_text, ctx, file_label=_rel_posix(ws, path))
         )
 
     findings = [f for rep in doc_reports for f in rep["findings"]]
@@ -1701,6 +1832,8 @@ __all__ = [
     "CLAIM_MODALITY_ESCALATION",
     "CLAIM_NUMERIC_DRIFT",
     "CLAIM_NUMERIC_ROUNDED",
+    "DRIFT_WAIVER_FORBIDDEN_ON_ERROR",
+    "DRIFT_WAIVER_MISSING_REASON",
     "TIER_OVERCLAIM_DRIFT",
     "UNANCHORED_QUANTITATIVE_CLAIM",
     "ClaimDriftError",

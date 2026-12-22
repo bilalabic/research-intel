@@ -88,8 +88,8 @@ def test_pyproject_wheel_force_include_zero_bloat_and_version_lock() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
-    # Wave C release gate: version bumped to 2.1.1
-    assert data["project"]["version"] == "2.1.1"
+    # v2.2.0 release gate: version bumped to 2.2.0
+    assert data["project"]["version"] == "2.2.0"
 
     # CI-G8: exact 11 original runtime dependencies, 0 new runtime deps, 0 forbidden
     deps = data["project"]["dependencies"]
@@ -134,7 +134,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
         timeout=10,
     )
     assert first.returncode == 0
-    assert "research-intel 2.1.1" in first.stdout
+    assert "research-intel 2.2.0" in first.stdout
 
     t0 = time.perf_counter()
     warm = subprocess.run(
@@ -147,7 +147,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
     )
     warm_ms = (time.perf_counter() - t0) * 1000.0
     assert warm.returncode == 0
-    assert "research-intel 2.1.1" in warm.stdout
+    assert "research-intel 2.2.0" in warm.stdout
     assert warm_ms < 500.0, f"Warm ri --version took {warm_ms:.1f} ms (expected < 500 ms)"
 
     # python -m research_intel --version and python -m research_intel.cli.app --version: 0 warnings
@@ -161,7 +161,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
             timeout=10,
         )
         assert proc.returncode == 0, proc.stderr
-        assert "research-intel 2.1.1" in proc.stdout
+        assert "research-intel 2.2.0" in proc.stdout
         assert "RuntimeWarning" not in proc.stderr
 
 
@@ -646,12 +646,24 @@ def test_ri_quickstart_with_and_without_workspace(
     assert res1["data"]["workspace_detected"] is False
     assert len(res1["data"]["steps"]) >= 4
 
-    # 2. Human mode renders guided table cleanly
+    # 2. Human mode renders guided table cleanly with proper Turkish UTF-8 diacritics
     rc_h = cli_main(["quickstart", "--pack", "tubitak-2209a", "--locale", "tr"])
     assert rc_h == 0
     h_out = capsys.readouterr().out
     assert "Guided Steps:" in h_out
     assert "tubitak-2209a" in h_out
+    assert "Çalışma alanını oluştur" in h_out
+    assert "Ortam sağlığını doğrula" in h_out
+
+    # 2b. PRISMA quickstart includes ri screen & ri export prisma-flow guidance
+    code_pr, res_pr = _run_cli_json(
+        capsys, ["quickstart", "--pack", "literature-review", "--locale", "tr", "--json"]
+    )
+    assert code_pr == int(ExitCode.OK)
+    pr_cmds = " ".join(s["command"] for s in res_pr["data"]["steps"])
+    assert "ri screen " in pr_cmds
+    assert "ri export prisma-flow" in pr_cmds
+    assert "ri discover search" in pr_cmds
 
     # 3. Inside an initialized workspace
     ws = Workspace.init_workspace(
