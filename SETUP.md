@@ -37,6 +37,8 @@ uv sync --group dev
 uv run ri doctor --json
 ```
 
+> **Bare `ri` vs. `uv run ri`:** Standalone researcher workspaces and all portable `SKILL.md` / role prompts invoke bare `ri <cmd> --json` directly on `PATH` (required by `CI-G9`). Prefix commands with `uv run ri ...` only when running inside an un-activated editable engine checkout.
+
 Confirm `"ok": true` and zero forbidden dependencies in `ri doctor --json`. On Windows PowerShell 5.1, `ri doctor` also checks the active Windows console output codepage (`GetConsoleOutputCP()`) and prints a hint (`chcp 65001`) if an OEM codepage is active; run `ri doctor --fix --json` inside a workspace to auto-repair missing `.research/` subdirectories or default rules paths.
 
 ### Optional Extras
@@ -54,7 +56,7 @@ All heavy or specialized dependencies stay strictly opt-in so core `research-int
 
 ### Recommended Default: Global Skill & Role Installation (`--global --include-roles`)
 
-Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into BOTH user-global roots (zero symlinks) and, with `--include-roles` (alias `--with-roles`), compiles all **6 roles** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer` -> **18 compiled targets**) into the user-global agent roots while keeping research project repositories clean:
+Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into BOTH user-global roots (zero symlinks) and, with `--include-roles` (alias `--with-roles`), compiles all **6 roles** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer` -> **18 compiled targets**) into the user-global agent roots (`~/.claude/agents/`, `~/.gemini/config/agents/`, and `~/.codex/agents/`, preserving unrelated personal agents) while keeping research project repositories clean:
 
 ```bash
 # Preview exact file changes without writing to disk
@@ -66,9 +68,9 @@ ri install-skills --global --include-roles --json
 
 | Platform | Skills Root Read Automatically | Compiled Role Agents (`CI-G7`, 6 Roles -> 18 Targets) | `model_tier` (`fast` / `balanced` / `deep`) | Instructions Bridge |
 | :--- | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | `~/.agents/skills/<name>/SKILL.md` | `~/.agents/agents/<role>.md` *(or `<ws>/.agents/agents/`)* | `model: flash` / `inherit` / `pro` | `AGENTS.md` |
-| **OpenAI Codex** | `$HOME/.agents/skills/<name>/SKILL.md` | `~/.codex/agents/<role>.toml` *(or `<ws>/.codex/agents/`)* | `model_reasoning_effort = "low"` / `"medium"` / `"high"` | `AGENTS.md` + `.codex/config.toml` |
-| **Claude Code** | `~/.claude/skills/<name>/SKILL.md` *(physical mirror)* | `~/.claude/agents/<role>.md` *(or `<ws>/.claude/agents/`)* | `model: haiku` / `sonnet` / `opus` | `CLAUDE.md` (`@AGENTS.md`) |
+| **Google Antigravity** | `~/.agents/skills/<name>/SKILL.md` | `~/.gemini/config/agents/<role>.md` *(local: `<ws>/.agents/agents/`)* | `model: flash` / `inherit` / `pro` | `AGENTS.md` |
+| **OpenAI Codex** | `$HOME/.agents/skills/<name>/SKILL.md` | `~/.codex/agents/<role>.toml` *(local: `<ws>/.codex/agents/`)* | `model_reasoning_effort = "low"` / `"medium"` / `"high"` | `AGENTS.md` + `.codex/config.toml` |
+| **Claude Code** | `~/.claude/skills/<name>/SKILL.md` *(physical mirror)* | `~/.claude/agents/<role>.md` *(local: `<ws>/.claude/agents/`)* | `model: haiku` / `sonnet` / `opus` | `CLAUDE.md` (`@AGENTS.md`) |
 
 - Verify an existing global installation without writing:
   ```bash
@@ -163,25 +165,31 @@ ri verify catalog --workspace ./migrated-study --json
 ri check gates --workspace ./migrated-study --json
 ```
 
-### PRISMA 2020 Dual-Screening & Pre-Submission Scientific Integrity Audits
+### PRISMA 2020 / RAISE (2025/2026) Dual-Screening, Meta-Analysis, Graph Analytics & Pre-Submission Audits
 
-Run isolated dual-screener PRISMA 2020 workflows (`prisma-screener` slots `a` & `b` + mandatory human conflict resolution) and pre-submission statistical, living-watch, claim-drift, and 4-class citation-context audits:
+Run isolated dual-screener PRISMA 2020 + RAISE (2025/2026) + Cochrane/Campbell/JBI/CEE 2025 workflows (`prisma-screener` slots `a` & `b` with optional leak-free SAFE priority ranking + mandatory human conflict resolution), deterministic meta-analysis, synthesis graph SPOF analytics, and pre-submission forensic, living-watch, claim-drift, hash-chained provenance, and 4-class citation-context audits:
 
 ```bash
-# PRISMA 2020 isolated dual-screening, human tie-break, agreement stats (kappa/PABAK/AC1) & flow export
+# PRISMA 2020 / RAISE isolated dual-screening (optional --prioritize), human tie-break, SAFE/hypergeometric stats & flow export
 ri screen init-rubric --input ./rubric.json --workspace ./my-prisma --json
-ri screen prepare --stage title_abstract --slot a --batch-size 25 --workspace ./my-prisma --json
-ri screen prepare --stage title_abstract --slot b --batch-size 25 --workspace ./my-prisma --json
+ri screen prepare --stage title_abstract --slot a --batch-size 25 --prioritize --ranker auto --workspace ./my-prisma --json
+ri screen prepare --stage title_abstract --slot b --batch-size 25 --prioritize --ranker auto --workspace ./my-prisma --json
 ri screen record --input ./.research/screening/batch-a.votes.json --workspace ./my-prisma --json
 ri screen record --input ./.research/screening/batch-b.votes.json --workspace ./my-prisma --json
 ri screen resolve --input ./human-resolutions.json --workspace ./my-prisma --json
-ri screen stats --stage title_abstract --workspace ./my-prisma --json
+ri screen stats --stage title_abstract --target-recall 0.95 --workspace ./my-prisma --json
 ri export prisma-flow --format both --locale auto --strict --workspace ./my-prisma --json
 
-# Pre-submission statcheck/GRIM/A-GRIMMER, 5-hop living-watch, claim-drift, dual-pass entailment & 4-class citation-context audits
-ri check stats-integrity --strict --workspace ./my-paper --json
+# Deterministic meta-analysis (REML/DL/PM/SJ + mKH + Okabe-Ito forest/funnel bundles) & synthesis graph SPOF analytics
+ri stats meta --input ./studies.json --measure auto --estimator reml --ci mkh --forest-out ./outputs/figures/forest --funnel-out ./outputs/figures/funnel --workspace ./my-prisma --json
+ri synthesis analyze --top 10 --workspace ./my-paper --json
+
+# Pre-submission forensic stats-integrity (statcheck/GRIM/A-GRIMMER/DEBIT/Bhatia-Davis/group_t/ANCHOR/tortured/dup), living-watch, claim-drift, unified check all & entailment/citation-context
+ri check stats-integrity --scale-min 1 --scale-max 5 --strict --workspace ./my-paper --json
 ri check living-watch --sync-retractions --strict --workspace ./my-paper --json
 ri check claim-drift --prepare-drift-packet --strict --workspace ./my-paper --json
+# Unified pre-submission sweep (CG1..CG5, privacy, consistency, writing, stats-integrity, claim-drift, offline living-watch, SHA-256 provenance-chain; optional --skip <check>)
+ri check all --strict --workspace ./my-paper --json
 ri audit record-entailment --input ./.research/entailment/batch-a.verdict.json --compare-input ./.research/entailment/batch-b.verdict.json --strict --workspace ./my-paper --json
 ri audit prepare-citation-context --batch-size 25 --workspace ./my-paper --json
 ri audit record-citation-context --input ./.research/citation_context/labels.json --strict --workspace ./my-paper --json
@@ -206,8 +214,8 @@ $env:OPENALEX_API_KEY = "your-key-here"
 ## 8. Windows 11 & Agent Sandbox Notes
 
 1. **PowerShell 5.1 Structured Input:** Always pass JSON payloads through `--input <file.json>` or `--stdin` (UTF-8) instead of inline shell JSON arguments.
-2. **Codex MXC, Antigravity AppContainer & `packet_write_cli` Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored). In v2.2.0, the 4 fast packet roles (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`) use `packet_write_cli` (forbidding `edit_file`/`Edit` and restricting writes solely to `.research/`), while `lit-scout` and `method-reviewer` remain strictly `read_only_cli`.
-3. **Engine Contributors:** Edit Core skills only under `.agents/skills/`, Pack skills only under `packs/<id>/skills/`, and role specs only under `specs/roles/`, then run:
+2. **Codex MXC, Antigravity AppContainer & `packet_write_cli` Sandboxes:** Disposable caches, SQLite FTS5 index (`.research/index.db`), SHA-256 review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), batch run checkpoints (`.research/batch-runs/`), and temp payloads stay strictly inside `<workspace>/.research/` (git-ignored). The 4 fast packet roles (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`) use `packet_write_cli` (forbidding `edit_file`/`Edit` and restricting writes solely to `.research/`), while `lit-scout` and `method-reviewer` remain strictly `read_only_cli`.
+3. **Engine Contributors:** Edit Core skills only under `.agents/skills/`, Pack skills only under `packs/<id>/skills/`, and role specs only under `specs/roles/` (always writing bare `ri` in portable skills and role prompts), then run:
    ```bash
    uv run ri compile-roles --json
    uv run ri compile-roles --check --json

@@ -64,6 +64,21 @@ from decimal import (
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from research_intel.audit.forensics_extra import (
+    FORENSICS_CHECKS,
+    FORENSICS_REMEDIATION,
+    anchor_variance_check,
+    bhatia_davis_check,
+    debit_check,
+    group_t_recalc_check,
+    scan_anchor_tables,
+    scan_bhatia_davis_text,
+    scan_debit_text,
+    scan_duplicate_summary_tuples,
+    scan_group_t_text,
+    scan_tortured_phrases,
+)
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from research_intel.core.workspace import Workspace
 
@@ -75,7 +90,15 @@ SEVERITY_ERROR: Severity = "ERROR"
 SEVERITY_WARNING: Severity = "WARNING"
 SEVERITY_INFO: Severity = "INFO"
 
-VALID_CHECKS: tuple[str, ...] = ("statcheck", "grim", "grimmer", "sums", "df", "claim_numbers")
+VALID_CHECKS: tuple[str, ...] = (
+    "statcheck",
+    "grim",
+    "grimmer",
+    "sums",
+    "df",
+    "claim_numbers",
+    *FORENSICS_CHECKS,
+)
 VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
 VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 STAT_FAMILIES: tuple[str, ...] = ("t", "F", "chi2", "r", "z", "Q")
@@ -155,6 +178,7 @@ REMEDIATION: dict[str, str] = {
         "evidence that reports it or remove the number."
     ),
     "DOC_TOO_LARGE": "Split the document; files above 10 MiB are skipped.",
+    **FORENSICS_REMEDIATION,
 }
 
 
@@ -2370,6 +2394,21 @@ def _scan_paired_t_triangle(
     return findings
 
 
+def _validate_scale_bounds(
+    scale_min: float | Decimal | None,
+    scale_max: float | Decimal | None,
+) -> tuple[Decimal | None, Decimal | None]:
+    if (scale_min is None) != (scale_max is None):
+        raise ValueError("Both scale_min and scale_max must be provided together.")
+    if scale_min is None or scale_max is None:
+        return None, None
+    lo = _to_decimal(scale_min)
+    hi = _to_decimal(scale_max)
+    if lo >= hi:
+        raise ValueError("scale_min must be strictly less than scale_max.")
+    return lo, hi
+
+
 def audit_text(
     text: str,
     *,
@@ -2380,6 +2419,9 @@ def audit_text(
     items: int = 1,
     items_asserted: bool = False,
     checks: Iterable[str] | None = None,
+    scale_min: float | Decimal | None = None,
+    scale_max: float | Decimal | None = None,
+    binary_asserted: bool = False,
 ) -> dict[str, Any]:
     """Audit one document's text; returns findings, per-result records and counters."""
     if not isinstance(text, str):
@@ -2391,6 +2433,7 @@ def audit_text(
     _validate_rounding(rounding)
     if isinstance(items, bool) or not isinstance(items, int) or items < 1:
         raise ValueError("items must be an integer >= 1.")
+    lo_bound, hi_bound = _validate_scale_bounds(scale_min, scale_max)
     active = _resolve_checks(checks)
 
     nt = normalize_text(text)
@@ -2401,7 +2444,7 @@ def audit_text(
 
     results = (
         extract_stat_results(nt, lang=resolved_lang)
-        if ("statcheck" in active or "df" in active or "sums" in active)
+        if ("statcheck" in active or "df" in active or "sums" in active or "group_t" in active)
         else []
     )
     if "statcheck" in active:
@@ -2430,8 +2473,9 @@ def audit_text(
         findings.extend(g_f)
 
     tables: list[PipeTable] = []
-    if "sums" in active:
+    if "sums" in active or "anchor" in active or "duplicate_stats" in active:
         tables = parse_pipe_tables(nt)
+    if "sums" in active:
         for tbl in tables:
             findings.extend(check_table(tbl, lang=resolved_lang, doc=doc))
     if "sums" in active or "df" in active:
@@ -2447,6 +2491,41 @@ def audit_text(
             )
         )
 
+    debit_n = bd_n = group_t_n = anchor_n = tortured_n = dup_n = 0
+    if "debit" in active:
+        d_f, debit_n = scan_debit_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            binary_asserted=binary_asserted,
+            doc=doc,
+        )
+        findings.extend(d_f)
+    if "bhatia_davis" in active:
+        bd_f, bd_n = scan_bhatia_davis_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            doc=doc,
+        )
+        findings.extend(bd_f)
+    if "group_t" in active:
+        gt_f, group_t_n = scan_group_t_text(nt, results, lang=resolved_lang, doc=doc)
+        findings.extend(gt_f)
+    if "anchor" in active and tables:
+        anc_f, anchor_n = scan_anchor_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(anc_f)
+    if "tortured_phrases" in active:
+        tp_f = scan_tortured_phrases(nt, doc=doc, already_normalized=True)
+        tortured_n = len(tp_f)
+        findings.extend(tp_f)
+    if "duplicate_stats" in active and tables:
+        dup_f = scan_duplicate_summary_tuples(nt, lang=resolved_lang, doc=doc, tables=tables)
+        dup_n = len(dup_f)
+        findings.extend(dup_f)
+
     findings.sort(key=lambda f: (f.get("line") or 0, f["code"]))
     return {
         "doc": doc,
@@ -2460,6 +2539,12 @@ def audit_text(
             "grim_checked": grim_n,
             "grimmer_checked": grimmer_n,
             "tables_checked": len(tables),
+            "debit_checked": debit_n,
+            "bhatia_davis_checked": bd_n,
+            "group_t_checked": group_t_n,
+            "anchor_checked": anchor_n,
+            "tortured_phrases_found": tortured_n,
+            "duplicate_stat_tuples_found": dup_n,
         },
     }
 
@@ -2885,6 +2970,9 @@ def run_stats_integrity(
     rounding: str = "up_or_down",
     items: int | None = None,
     strict: bool = False,
+    scale_min: float | Decimal | None = None,
+    scale_max: float | Decimal | None = None,
+    binary_asserted: bool = False,
 ) -> dict[str, Any]:
     """Run the full stats-integrity audit over documents and (optionally) claims."""
     from research_intel.core.io_utils import read_text_utf8
@@ -2898,6 +2986,7 @@ def run_stats_integrity(
     _validate_rounding(rounding)
     if items is not None and (isinstance(items, bool) or not isinstance(items, int) or items < 1):
         raise ValueError("items must be an integer >= 1.")
+    lo_bound, hi_bound = _validate_scale_bounds(scale_min, scale_max)
     if update_claims:
         if claims is False:
             raise ValueError("--update-claims cannot be combined with --no-claims.")
@@ -2923,6 +3012,12 @@ def run_stats_integrity(
         "grim_checked": 0,
         "grimmer_checked": 0,
         "tables_checked": 0,
+        "debit_checked": 0,
+        "bhatia_davis_checked": 0,
+        "group_t_checked": 0,
+        "anchor_checked": 0,
+        "tortured_phrases_found": 0,
+        "duplicate_stat_tuples_found": 0,
     }
     text_checks = [c for c in active if c != "claim_numbers"]
     for path in doc_paths:
@@ -2949,6 +3044,9 @@ def run_stats_integrity(
             items=items or 1,
             items_asserted=items is not None,
             checks=text_checks,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            binary_asserted=binary_asserted,
         )
         findings.extend(rep["findings"])
         for rec in rep["stat_results"]:
@@ -3011,21 +3109,27 @@ __all__ = [
     "ParsedNumber",
     "PipeTable",
     "StatResult",
+    "anchor_variance_check",
     "audit_claims",
     "audit_text",
+    "bhatia_davis_check",
     "check_table",
     "compare_claim_numbers",
     "compute_p_value",
+    "debit_check",
     "detect_lang",
     "evaluate_stat_result",
     "extract_keyed_values",
     "extract_stat_results",
     "grim_check",
     "grimmer_check",
+    "group_t_recalc_check",
     "make_finding",
     "normalize_text",
     "parse_number",
     "parse_pipe_tables",
     "run_stats_integrity",
+    "scan_duplicate_summary_tuples",
+    "scan_tortured_phrases",
     "split_f_df",
 ]

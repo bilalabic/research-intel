@@ -325,6 +325,36 @@ _STANDALONE_PAGE_NO_RE = re.compile(
 )
 _DIGITS_ONLY_RE = re.compile(r"^\d{1,4}$")
 
+# Bilingual Table/Figure caption & geometric footnote patterns (R23-062).
+_CAPTION_LINE_RE = re.compile(
+    r"^\s*(?P<prefix>Table|Tablo|Çizelge|Figure|Fig\.|Fig|Şekil|Şek\.)"
+    r"\s+(?P<label>(?:[A-Z]\.?)?\d+(?:\.\d+)?[a-z]?)"
+    r"\s*(?P<sep>[:.\-—–])\s*(?P<title>.+?)\s*$",
+    re.IGNORECASE,
+)
+_CAPTION_HEADER_ONLY_RE = re.compile(
+    r"^\s*(?P<prefix>Table|Tablo|Çizelge|Figure|Fig\.|Fig|Şekil|Şek\.)"
+    r"\s+(?P<label>(?:[A-Z]\.?)?\d+(?:\.\d+)?[a-z]?)\s*(?P<sep>[:.\-—–])?\s*$",
+    re.IGNORECASE,
+)
+_TABLE_CAPTION_PREFIXES: frozenset[str] = frozenset({"table", "tablo", "çizelge"})
+_FOOTNOTE_MARKER_RE = re.compile(
+    r"^\s*(?:"
+    r"[¹²³⁴⁵⁶⁷⁸⁹⁰]+\s*\S"
+    r"|[*†‡§¶#]+\s*\S"
+    r"|\d{1,2}(?:[.)]|\s+(?=[A-ZÇĞİÖŞÜa-zçğıöşü]))"
+    r"|(?:Note|Notes|Not|Notlar|Source|Kaynak|Corresponding\s+author|Sorumlu\s+yazar)\s*[:.]"
+    r")",
+    re.IGNORECASE,
+)
+_BOOKTABS_TABLE_SETTINGS: dict[str, Any] = {
+    "vertical_strategy": "text",
+    "horizontal_strategy": "text",
+    "snap_tolerance": 3,
+    "min_words_vertical": 2,
+    "min_words_horizontal": 2,
+}
+
 # Curated TR/EN IMRaD unnumbered headings (Turkish-folded, ascii_fold=False).
 _IMRAD_UNNUMBERED_HEADINGS: frozenset[str] = frozenset(
     {
@@ -864,41 +894,75 @@ def _get_page_crop_box(
     return (0.0, 0.0, width_pt, height_pt)
 
 
-def _extract_page_filled_paths(
+def _inspect_page_graphics(
     page: Any,
-) -> list[tuple[float, float, float, float, int, int, int, int]]:
-    """Collect filled path bounding boxes + RGBA colors in paint order for bg-match detection."""
+    height_pt: float,
+) -> tuple[
+    list[tuple[float, float, float, float, int, int, int, int]],
+    bool,
+    list[tuple[float, float, float, float]],
+]:
+    """Single-pass PDFium graphic inspection: filled paths, table fast-gate, & top-down H-rules.
+
+    Returns ``(filled_paths, has_graphical_paths, horizontal_rules_td)`` where:
+    - ``filled_paths`` holds opaque/translucent filled path boxes + RGBA for bg-match detection.
+    - ``has_graphical_paths`` is ``False`` on pure-prose pages lacking vector paths/forms (R23-050).
+    - ``horizontal_rules_td`` lists thin horizontal rules ``(x0, top, x1, bottom)`` in top-down
+      page coordinates for geometric footnote separator detection (R23-062).
+    """
     get_objects_fn = getattr(page, "get_objects", None)
     if not callable(get_objects_fn):
-        return []
+        return [], True, []
+
     filled: list[tuple[float, float, float, float, int, int, int, int]] = []
+    h_rules_td: list[tuple[float, float, float, float]] = []
+    has_graphical_paths = False
     try:
         for obj in get_objects_fn(filter=[pdfium_c.FPDF_PAGEOBJ_PATH]):
+            has_graphical_paths = True
             fm = ctypes.c_int()
             st = ctypes.c_int()
             if not pdfium_c.FPDFPath_GetDrawMode(obj.raw, ctypes.byref(fm), ctypes.byref(st)):
                 continue
-            if fm.value == 0:
-                continue
-            r, g, b, a = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
-            if not pdfium_c.FPDFPageObj_GetFillColor(
-                obj.raw, ctypes.byref(r), ctypes.byref(g), ctypes.byref(b), ctypes.byref(a)
-            ):
-                continue
-            if a.value <= 8:
-                continue
             bounds = obj.get_bounds()
-            if bounds and len(bounds) == 4:
-                bx0, by0, bx1, by1 = (
-                    float(bounds[0]),
-                    float(bounds[1]),
-                    float(bounds[2]),
-                    float(bounds[3]),
-                )
-                if bx1 > bx0 and by1 > by0:
+            if not (bounds and len(bounds) == 4):
+                continue
+            bx0, by0, bx1, by1 = (
+                float(bounds[0]),
+                float(bounds[1]),
+                float(bounds[2]),
+                float(bounds[3]),
+            )
+            if fm.value != 0 and bx1 > bx0 and by1 > by0:
+                r, g, b, a = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+                if (
+                    pdfium_c.FPDFPageObj_GetFillColor(
+                        obj.raw, ctypes.byref(r), ctypes.byref(g), ctypes.byref(b), ctypes.byref(a)
+                    )
+                    and a.value > 8
+                ):
                     filled.append((bx0, by0, bx1, by1, r.value, g.value, b.value, a.value))
+            if (fm.value != 0 or st.value != 0) and (bx1 - bx0) >= 15.0 and (by1 - by0) <= 6.0:
+                td_top = max(0.0, height_pt - by1)
+                td_bot = max(td_top, height_pt - by0)
+                h_rules_td.append(
+                    (round(bx0, 2), round(td_top, 2), round(bx1, 2), round(td_bot, 2))
+                )
+
+        if not has_graphical_paths:
+            for _ in get_objects_fn(filter=[pdfium_c.FPDF_PAGEOBJ_FORM]):
+                has_graphical_paths = True
+                break
     except Exception:  # noqa: BLE001
-        return []
+        return filled, True, h_rules_td
+    return filled, has_graphical_paths, h_rules_td
+
+
+def _extract_page_filled_paths(
+    page: Any,
+) -> list[tuple[float, float, float, float, int, int, int, int]]:
+    """Collect filled path bounding boxes + RGBA colors in paint order for bg-match detection."""
+    filled, _, _ = _inspect_page_graphics(page, 0.0)
     return filled
 
 
@@ -2212,6 +2276,828 @@ def _validate_pdf_guardrails(target: Path, *, max_bytes: int) -> None:
         raise ValueError(f"File {target.name!r} does not have a valid %PDF- header.")
 
 
+# ---------------------------------------------------------------------------
+# Geometric Footnote Detachment, Bilingual Captions & Two-Pass Booktabs Tables
+# ---------------------------------------------------------------------------
+
+
+def _dedup_horizontal_rules(
+    rules: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Merge duplicate/near-coincident horizontal rules (e.g. top/bottom edges of thin rects)."""
+    if not rules:
+        return []
+    ordered = sorted(rules, key=lambda r: (r[1], r[0]))
+    merged: list[tuple[float, float, float, float]] = [ordered[0]]
+    for x0, top, x1, bot in ordered[1:]:
+        px0, ptop, px1, pbot = merged[-1]
+        if abs(top - ptop) <= 2.5 and abs(x0 - px0) <= 8.0 and abs(x1 - px1) <= 8.0:
+            merged[-1] = (min(px0, x0), min(ptop, top), max(px1, x1), max(pbot, bot))
+        else:
+            merged.append((x0, top, x1, bot))
+    return merged
+
+
+def _select_footnote_separator_rules(
+    h_rules_td: list[tuple[float, float, float, float]],
+    width_pt: float,
+    height_pt: float,
+) -> list[tuple[float, float, float, float]]:
+    """Return lower-page horizontal rules that act as footnote separators (not table rules)."""
+    if not h_rules_td or width_pt <= 0.0 or height_pt <= 0.0:
+        return []
+    deduped = _dedup_horizontal_rules(h_rules_td)
+    separators: list[tuple[float, float, float, float]] = []
+    for idx, (rx0, rtop, rx1, rbot) in enumerate(deduped):
+        rw = rx1 - rx0
+        if rtop < 0.70 * height_pt or rbot > 0.96 * height_pt:
+            continue
+        if rw < max(18.0, 0.05 * width_pt):
+            continue
+        # Exclude wide rules paired with another matching wide rule (booktabs table envelope).
+        has_table_partner = False
+        if rw >= 0.35 * width_pt:
+            for jdx, (ox0, otop, ox1, _obot) in enumerate(deduped):
+                if jdx == idx:
+                    continue
+                if (
+                    abs(ox0 - rx0) <= max(18.0, 0.05 * width_pt)
+                    and abs(ox1 - rx1) <= max(18.0, 0.05 * width_pt)
+                    and abs(otop - rtop) >= 8.0
+                ):
+                    has_table_partner = True
+                    break
+        if has_table_partner:
+            continue
+        # Either a short/column separator rule (<= 60% width) or a lone rule in bottom 22%.
+        if rw <= 0.60 * width_pt or rtop >= 0.78 * height_pt:
+            separators.append((rx0, rtop, rx1, rbot))
+    return separators
+
+
+def _extract_page_footnotes(
+    boxes: list[_TextBox],
+    width_pt: float,
+    height_pt: float,
+    *,
+    h_rules_td: list[tuple[float, float, float, float]],
+    doc_median_h: float | None = None,
+    compound_lexicon: frozenset[str] | None = None,
+) -> tuple[list[_TextBox], list[str], int]:
+    """Detach bottom-band geometric footnotes before XY-Cut++ to protect body reading order.
+
+    A box is classified as a footnote when either:
+    1. It sits directly below a detected lower-page footnote separator rule, OR
+    2. It sits in the bottom 20% band (``top >= 0.80 * height_pt``) with strictly smaller font
+       height (``<= 0.88 * body_median_h``) and carries a footnote marker (or continues a
+       detected footnote line immediately above it).
+    """
+    if not boxes or height_pt <= 0.0 or width_pt <= 0.0:
+        return boxes, [], 0
+
+    body_heights = [
+        b.height
+        for b in boxes
+        if 0.08 * height_pt <= b.top < 0.80 * height_pt and b.height >= 3.0
+    ]
+    if body_heights:
+        body_median_h = statistics.median(body_heights)
+    elif doc_median_h is not None and doc_median_h > 0.0:
+        body_median_h = doc_median_h
+    else:
+        all_h = [b.height for b in boxes if b.height >= 3.0]
+        body_median_h = statistics.median(all_h) if all_h else 0.0
+
+    sep_rules = _select_footnote_separator_rules(h_rules_td, width_pt, height_pt)
+    bottom_band_y = 0.80 * height_pt
+    mid_x = width_pt / 2.0
+
+    # Evaluate boxes top-to-bottom so continuation lines below a footnote attach deterministically.
+    indexed = sorted(enumerate(boxes), key=lambda pair: (pair[1].top, pair[1].x0))
+    footnote_indices: set[int] = set()
+    # Track last footnote box per column half (0=left/full, 1=right) for continuation lines.
+    last_fn_by_col: dict[int, _TextBox] = {}
+
+    for orig_idx, box in indexed:
+        text = box.text.strip()
+        if not text:
+            continue
+        if _CAPTION_LINE_RE.match(text) or _CAPTION_HEADER_ONLY_RE.match(text):
+            continue
+        is_imrad_heading = fold_tr(text.rstrip(":").strip(), ascii_fold=False) in (
+            _IMRAD_UNNUMBERED_HEADINGS
+        )
+
+        # 1. Footnote separator rule check
+        below_rule = False
+        for rx0, _rtop, rx1, rbot in sep_rules:
+            rw = rx1 - rx0
+            if box.top < rbot - 1.5:
+                continue
+            if body_median_h > 0.0 and box.height > 1.05 * body_median_h:
+                continue
+            full_width_rule = rw >= 0.55 * width_pt
+            same_col_rule = (
+                box.x0 >= rx0 - 15.0
+                and (
+                    box.x0 <= rx1 + 25.0
+                    or ((rx0 < mid_x and box.x0 < mid_x) or (rx0 >= mid_x and box.x0 >= mid_x))
+                )
+            )
+            if full_width_rule or same_col_rule:
+                below_rule = True
+                break
+
+        if is_imrad_heading and not below_rule:
+            continue
+
+        # 2. Bottom-band smaller-font check (top >= 0.80 * page.height)
+        is_small_bottom = (
+            box.top >= bottom_band_y
+            and body_median_h > 0.0
+            and box.height <= 0.88 * body_median_h
+        )
+        col_key = 1 if (box.x0 >= mid_x - 10.0 and box.width < 0.55 * width_pt) else 0
+        prev_fn = last_fn_by_col.get(col_key)
+        continues_fn = (
+            is_small_bottom
+            and prev_fn is not None
+            and 0.0 <= (box.top - prev_fn.bottom) <= max(1.6 * max(box.height, prev_fn.height), 8.0)
+            and abs(box.x0 - prev_fn.x0) <= 35.0
+        )
+
+        if below_rule or (is_small_bottom and (_FOOTNOTE_MARKER_RE.match(text) or continues_fn)):
+            footnote_indices.add(orig_idx)
+            last_fn_by_col[col_key] = box
+
+    if not footnote_indices:
+        return boxes, [], 0
+
+    kept_boxes = [b for i, b in enumerate(boxes) if i not in footnote_indices]
+    raw_fn_boxes = [b for i, b in enumerate(boxes) if i in footnote_indices]
+    footnote_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in raw_fn_boxes)
+
+    # Merge inline fragments within footnote lines (e.g. superscript number + footnote text).
+    merged_fn = _merge_inline_boxes(raw_fn_boxes, max_gap=12.0)
+
+    # Order footnotes left column then right column if 2-column footnotes exist, else top-down.
+    left_fns = [b for b in merged_fn if (b.x0 + b.x1) / 2.0 < mid_x or b.width >= 0.55 * width_pt]
+    right_fns = [b for b in merged_fn if b not in left_fns]
+    if left_fns and right_fns and all(b.width < 0.55 * width_pt for b in left_fns):
+        ordered_fn = sorted(left_fns, key=lambda b: (b.top, b.x0)) + sorted(
+            right_fns, key=lambda b: (b.top, b.x0)
+        )
+    else:
+        ordered_fn = sorted(merged_fn, key=lambda b: (b.top, b.x0))
+
+    # Group multi-line footnotes into clean logical strings.
+    grouped_lines: list[list[_TextBox]] = []
+    for box in ordered_fn:
+        if not grouped_lines:
+            grouped_lines.append([box])
+            continue
+        prev = grouped_lines[-1][-1]
+        same_col = abs(box.x0 - grouped_lines[-1][0].x0) <= 35.0
+        v_gap = box.top - prev.bottom
+        starts_new = (
+            bool(_FOOTNOTE_MARKER_RE.match(box.text))
+            or not same_col
+            or v_gap < -2.0
+            or v_gap > max(1.25 * max(prev.height, box.height), 7.0)
+        )
+        if starts_new:
+            grouped_lines.append([box])
+        else:
+            grouped_lines[-1].append(box)
+
+    footnotes: list[str] = []
+    for group in grouped_lines:
+        raw_joined = "\n".join(b.text.strip() for b in group if b.text.strip())
+        cleaned, _ = normalize_pdf_text(
+            raw_joined,
+            fold_case=False,
+            collapse_whitespace=True,
+            preserve_hyphens=None,
+            compound_lexicon=compound_lexicon,
+        )
+        if cleaned:
+            footnotes.append(cleaned)
+
+    return kept_boxes, footnotes, footnote_non_ws
+
+
+def _classify_caption_kind(prefix: str) -> Literal["table", "figure"]:
+    norm = fold_tr(prefix.rstrip("."), ascii_fold=False)
+    return "table" if norm in _TABLE_CAPTION_PREFIXES else "figure"
+
+
+def _extract_page_captions(
+    boxes: list[_TextBox],
+    *,
+    page_no: int,
+    page_text: str = "",
+    compound_lexicon: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured bilingual Table/Figure captions without modifying body reading order."""
+    captions: list[dict[str, Any]] = []
+    if boxes:
+        n = len(boxes)
+        i = 0
+        while i < n:
+            box = boxes[i]
+            cleaned_line = _clean_page_text_for_storage(
+                box.text, compound_lexicon=compound_lexicon
+            ).strip()
+            m = _CAPTION_LINE_RE.match(cleaned_line)
+            header_only = None if m else _CAPTION_HEADER_ONLY_RE.match(cleaned_line)
+
+            if m is None and header_only is None:
+                i += 1
+                continue
+
+            cap_boxes = [box]
+            if m is not None:
+                prefix = m.group("prefix")
+                number = m.group("label")
+                sep = m.group("sep")
+                title_parts = [m.group("title").strip()]
+            else:
+                assert header_only is not None
+                # Standalone "Table 1" header requires an immediately following caption title line.
+                if i + 1 >= n:
+                    i += 1
+                    continue
+                nxt = boxes[i + 1]
+                nxt_txt = _clean_page_text_for_storage(
+                    nxt.text, compound_lexicon=compound_lexicon
+                ).strip()
+                v_gap = nxt.top - box.bottom
+                if (
+                    not nxt_txt
+                    or _is_heading_like(nxt_txt)
+                    or _CAPTION_LINE_RE.match(nxt_txt)
+                    or _CAPTION_HEADER_ONLY_RE.match(nxt_txt)
+                    or v_gap < -1.0
+                    or v_gap > max(1.4 * max(box.height, nxt.height), 9.0)
+                    or abs(nxt.x0 - box.x0) > 45.0
+                ):
+                    i += 1
+                    continue
+                prefix = header_only.group("prefix")
+                number = header_only.group("label")
+                sep = header_only.group("sep") or "."
+                title_parts = [nxt_txt]
+                cap_boxes.append(nxt)
+                i += 1
+
+            # Attach up to 2 tightly spaced wrapped continuation lines (avoiding prose/table bleed).
+            cont_count = 0
+            while i + 1 < n and cont_count < 2:
+                prev_b = cap_boxes[-1]
+                nxt_b = boxes[i + 1]
+                nxt_clean = _clean_page_text_for_storage(
+                    nxt_b.text, compound_lexicon=compound_lexicon
+                ).strip()
+                v_gap = nxt_b.top - prev_b.bottom
+                if (
+                    not nxt_clean
+                    or _is_heading_like(nxt_clean)
+                    or _CAPTION_LINE_RE.match(nxt_clean)
+                    or _CAPTION_HEADER_ONLY_RE.match(nxt_clean)
+                    or v_gap < -1.0
+                    or v_gap > max(0.85 * max(prev_b.height, nxt_b.height), 5.5)
+                    or abs(nxt_b.x0 - box.x0) > 45.0
+                    or nxt_b.height > 1.15 * max(box.height, 4.0)
+                ):
+                    break
+                # Stop if previous line already finished with sentence-ending period and gap grew.
+                if title_parts[-1].endswith(".") and v_gap > max(0.55 * prev_b.height, 3.5):
+                    break
+                title_parts.append(nxt_clean)
+                cap_boxes.append(nxt_b)
+                cont_count += 1
+                i += 1
+
+            raw_title = "\n".join(title_parts)
+            norm_title, _ = normalize_pdf_text(
+                raw_title,
+                fold_case=False,
+                collapse_whitespace=True,
+                preserve_hyphens=None,
+                compound_lexicon=compound_lexicon,
+            )
+            label = f"{prefix} {number}"
+            full_caption = f"{label}{sep} {norm_title}" if norm_title else label
+            bbox = [
+                round(min(b.x0 for b in cap_boxes), 2),
+                round(min(b.top for b in cap_boxes), 2),
+                round(max(b.x1 for b in cap_boxes), 2),
+                round(max(b.bottom for b in cap_boxes), 2),
+            ]
+            captions.append(
+                {
+                    "kind": _classify_caption_kind(prefix),
+                    "label": label,
+                    "number": number,
+                    "title": norm_title,
+                    "text": full_caption,
+                    "page_no": page_no,
+                    "bbox": bbox,
+                }
+            )
+            i += 1
+        return captions
+
+    # Fallback line-based caption extraction when geometric boxes were unavailable.
+    for raw_line in page_text.splitlines():
+        stripped = raw_line.strip()
+        m = _CAPTION_LINE_RE.match(stripped)
+        if m is None:
+            continue
+        prefix = m.group("prefix")
+        number = m.group("label")
+        sep = m.group("sep")
+        title = re.sub(r"\s+", " ", m.group("title")).strip()
+        label = f"{prefix} {number}"
+        captions.append(
+            {
+                "kind": _classify_caption_kind(prefix),
+                "label": label,
+                "number": number,
+                "title": title,
+                "text": f"{label}{sep} {title}",
+                "page_no": page_no,
+                "bbox": None,
+            }
+        )
+    return captions
+
+
+def _attach_table_captions(
+    page_tables: list[ExtractedTable],
+    page_captions: list[dict[str, Any]],
+) -> None:
+    """Associate extracted table captions with their closest ``ExtractedTable`` on the page."""
+    if not page_tables or not page_captions:
+        return
+    table_caps = [cap for cap in page_captions if cap.get("kind") == "table"]
+    if not table_caps:
+        return
+
+    used_cap_indices: set[int] = set()
+    for tbl in page_tables:
+        if tbl.caption:
+            continue
+        best_idx: int | None = None
+        best_dist = float("inf")
+        if tbl.bbox is not None:
+            tx0, ttop, tx1, tbot = tbl.bbox
+            for c_idx, cap in enumerate(table_caps):
+                if c_idx in used_cap_indices:
+                    continue
+                cb = cap.get("bbox")
+                if not (isinstance(cb, list) and len(cb) == 4):
+                    continue
+                cx0, ctop, cx1, cbot = (float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3]))
+                # Require horizontal overlap (or spanning caption above table).
+                h_overlap = min(tx1, cx1) - max(tx0, cx0)
+                if h_overlap < -20.0:
+                    continue
+                if cbot <= ttop + 8.0:
+                    dist = max(0.0, ttop - cbot)
+                    if dist <= 65.0 and dist < best_dist:
+                        best_dist = dist
+                        best_idx = c_idx
+                elif ctop >= tbot - 8.0:
+                    # Slightly prefer above-table captions when equidistant.
+                    dist = max(0.0, ctop - tbot) + 12.0
+                    if dist <= 62.0 and dist < best_dist:
+                        best_dist = dist
+                        best_idx = c_idx
+        else:
+            for c_idx in range(len(table_caps)):
+                if c_idx not in used_cap_indices:
+                    best_idx = c_idx
+                    break
+
+        if best_idx is not None:
+            used_cap_indices.add(best_idx)
+            tbl.caption = str(table_caps[best_idx]["text"])
+            table_caps[best_idx]["table_index"] = tbl.table_index
+
+
+def _safe_geom_seq(obj: Any, attr: str) -> list[dict[str, Any]] | None:
+    """Return a list of geometry dicts from a pdfplumber page attribute, or ``None`` if absent."""
+    val = getattr(obj, attr, None)
+    if isinstance(val, (list, tuple)):
+        return [item for item in val if isinstance(item, dict)]
+    return None
+
+
+def _page_has_table_geometry(p_page: Any, page_width: float) -> bool:
+    """Graphical-rule fast gate (R23-050): skip slow table extraction on pure-prose pages."""
+    min_h_rule = max(20.0, 0.10 * page_width) if page_width > 0.0 else 20.0
+    lines = _safe_geom_seq(p_page, "lines")
+    rects = _safe_geom_seq(p_page, "rects")
+    edges = _safe_geom_seq(p_page, "edges")
+
+    if lines is None and rects is None and edges is None:
+        return False
+
+    for ln in lines or ():
+        try:
+            x0, x1 = float(ln["x0"]), float(ln["x1"])
+            top, bot = float(ln["top"]), float(ln["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 4.0 and (x1 - x0) >= min_h_rule:
+            return True
+        if abs(x1 - x0) <= 4.0 and (bot - top) >= 12.0:
+            return True
+
+    for rc in rects or ():
+        try:
+            x0, x1 = float(rc["x0"]), float(rc["x1"])
+            top, bot = float(rc["top"]), float(rc["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        w, h = x1 - x0, bot - top
+        if (0.0 <= h <= 4.0 and w >= min_h_rule) or (0.0 <= w <= 4.0 and h >= 12.0):
+            return True
+        if w >= 20.0 and h >= 8.0:
+            return True
+
+    for ed in edges or ():
+        try:
+            x0, x1 = float(ed["x0"]), float(ed["x1"])
+            top, bot = float(ed["top"]), float(ed["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 4.0 and (x1 - x0) >= min_h_rule:
+            return True
+        if abs(x1 - x0) <= 4.0 and (bot - top) >= 12.0:
+            return True
+
+    return False
+
+
+def _collect_wide_horizontal_rules(
+    p_page: Any,
+    page_width: float,
+    *,
+    min_width_ratio: float = 0.35,
+) -> list[tuple[float, float, float, float]]:
+    """Collect deduplicated wide horizontal rules (lines + thin rects) for booktabs detection."""
+    if page_width <= 0.0:
+        return []
+    min_w = min_width_ratio * page_width
+    rules: list[tuple[float, float, float, float]] = []
+
+    lines = _safe_geom_seq(p_page, "lines") or []
+    for ln in lines:
+        try:
+            x0, x1 = float(ln["x0"]), float(ln["x1"])
+            top, bot = float(ln["top"]), float(ln["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 2.5 and (x1 - x0) >= min_w:
+            rules.append((x0, min(top, bot), x1, max(top, bot)))
+
+    # LaTeX \toprule/\midrule/\bottomrule are frequently emitted as thin filled rectangles.
+    rects = _safe_geom_seq(p_page, "rects") or []
+    for rc in rects:
+        try:
+            x0, x1 = float(rc["x0"]), float(rc["x1"])
+            top, bot = float(rc["top"]), float(rc["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0.0 <= (bot - top) <= 4.0 and (x1 - x0) >= min_w:
+            rules.append((x0, top, x1, bot))
+
+    if not rules:
+        edges = _safe_geom_seq(p_page, "edges") or []
+        for ed in edges:
+            if ed.get("object_type") == "rect":
+                continue
+            try:
+                x0, x1 = float(ed["x0"]), float(ed["x1"])
+                top, bot = float(ed["top"]), float(ed["bottom"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if abs(bot - top) <= 2.5 and (x1 - x0) >= min_w:
+                rules.append((x0, min(top, bot), x1, max(top, bot)))
+
+    return _dedup_horizontal_rules(rules)
+
+
+def _cluster_booktabs_envelopes(
+    h_rules: list[tuple[float, float, float, float]],
+    page_width: float,
+    caption_ys: list[float] | None = None,
+) -> list[list[tuple[float, float, float, float]]]:
+    """Cluster aligned horizontal rules into per-table booktabs envelopes."""
+    if len(h_rules) < 2:
+        return []
+    x_tol = max(18.0, 0.05 * page_width)
+    cap_ys = sorted(caption_ys or [])
+
+    # First partition by compatible horizontal span [x0, x1] (e.g., left-col vs right-col vs full).
+    span_groups: list[list[tuple[float, float, float, float]]] = []
+    for rule in sorted(h_rules, key=lambda r: (r[1], r[0])):
+        rx0, _rtop, rx1, _rbot = rule
+        placed = False
+        for grp in span_groups:
+            gx0 = min(r[0] for r in grp)
+            gx1 = max(r[2] for r in grp)
+            if abs(rx0 - gx0) <= x_tol and abs(rx1 - gx1) <= x_tol:
+                grp.append(rule)
+                placed = True
+                break
+        if not placed:
+            span_groups.append([rule])
+
+    envelopes: list[list[tuple[float, float, float, float]]] = []
+    for grp in span_groups:
+        if len(grp) < 2:
+            continue
+        grp.sort(key=lambda r: r[1])
+        cur: list[tuple[float, float, float, float]] = [grp[0]]
+        for idx in range(1, len(grp)):
+            prev_bot = cur[-1][3]
+            nxt = grp[idx]
+            nxt_top = nxt[1]
+            remaining = len(grp) - idx
+            gap = nxt_top - prev_bot
+            has_caption_between = any(prev_bot + 2.0 < cy < nxt_top - 2.0 for cy in cap_ys)
+            should_split = (
+                len(cur) >= 2
+                and remaining >= 2
+                and gap >= 30.0
+                and (has_caption_between or (len(cur) >= 3 and gap >= 80.0))
+            )
+            if should_split:
+                if (cur[-1][3] - cur[0][1]) >= 12.0:
+                    envelopes.append(cur)
+                cur = [nxt]
+            else:
+                cur.append(nxt)
+        if len(cur) >= 2 and (cur[-1][3] - cur[0][1]) >= 12.0:
+            envelopes.append(cur)
+    return envelopes
+
+
+def _clean_table_matrix(raw_rows: list[list[Any]]) -> list[list[str]]:
+    """Clean cell whitespace, drop empty spacer rows, and drop all-empty spacer columns."""
+    cleaned = [
+        [_clean_cell(c) for c in row]
+        for row in raw_rows
+        if row and any(_clean_cell(c) for c in row)
+    ]
+    if not cleaned:
+        return []
+    max_cols = max(len(r) for r in cleaned)
+    padded = [r + [""] * (max_cols - len(r)) for r in cleaned]
+    keep_cols = [c for c in range(max_cols) if any(row[c] for row in padded)]
+    if not keep_cols:
+        return []
+    return [[row[c] for c in keep_cols] for row in padded]
+
+
+def _extract_booktabs_table_rows_lossless(
+    cropped: Any,
+    tbl_obj: Any,
+    env_x0: float,
+    env_x1: float,
+) -> list[tuple[float, list[str]]]:
+    """Extract rows from a Pass-2 booktabs Table, repairing clipped outer-column headers/cells.
+
+    Returns ``[(row_center_y, cleaned_cells), ...]`` for non-empty rows.
+    """
+    raw_rows = tbl_obj.extract() or []
+    tbl_rows = getattr(tbl_obj, "rows", None) or []
+    tbl_bbox = getattr(tbl_obj, "bbox", None)
+    tbl_cells = getattr(tbl_obj, "cells", None) or []
+
+    # Check if text-strategy column edges clipped any leftmost/rightmost word (e.g. wide header
+    # above narrower numeric data columns like "F1 Score" -> "F1 Sc").
+    repaired_rows: list[tuple[float, list[str]]] | None = None
+    extract_words_fn = getattr(cropped, "extract_words", None)
+    if (
+        callable(extract_words_fn)
+        and tbl_bbox is not None
+        and len(tbl_bbox) == 4
+        and tbl_rows
+        and tbl_cells
+    ):
+        words = extract_words_fn() or []
+        bx0, _btop, bx1, _bbot = (
+            float(tbl_bbox[0]),
+            float(tbl_bbox[1]),
+            float(tbl_bbox[2]),
+            float(tbl_bbox[3]),
+        )
+        has_edge_clip = any(
+            float(w["x0"]) < bx0 - 0.5 or float(w["x1"]) > bx1 + 0.5 for w in words
+        )
+        col_lefts = sorted({round(float(c[0]), 1) for c in tbl_cells if c is not None})
+        if has_edge_clip and len(col_lefts) >= 2 and words:
+            col_bounds = [
+                min(env_x0, col_lefts[0] - 2.0),
+                *[x - 1.5 for x in col_lefts[1:]],
+                max(env_x1, bx1 + 2.0),
+            ]
+            n_cols = len(col_bounds) - 1
+            rebuilt: list[tuple[float, list[str]]] = []
+            for row_obj in tbl_rows:
+                rb = getattr(row_obj, "bbox", None)
+                if not (rb and len(rb) == 4):
+                    continue
+                rtop, rbot = float(rb[1]), float(rb[3])
+                row_cy = (rtop + rbot) / 2.0
+                buckets: list[list[tuple[float, str]]] = [[] for _ in range(n_cols)]
+                for w in words:
+                    w_cy = (float(w["top"]) + float(w["bottom"])) / 2.0
+                    if not (rtop - 1.5 <= w_cy <= rbot + 1.5):
+                        continue
+                    w_x0 = float(w["x0"])
+                    col_i = bisect.bisect_right(col_bounds, w_x0) - 1
+                    col_i = max(0, min(col_i, n_cols - 1))
+                    buckets[col_i].append((w_x0, str(w["text"])))
+                cells = [
+                    _clean_cell(" ".join(txt for _, txt in sorted(bkt, key=lambda p: p[0])))
+                    for bkt in buckets
+                ]
+                if any(cells):
+                    rebuilt.append((row_cy, cells))
+            if rebuilt:
+                repaired_rows = rebuilt
+
+    if repaired_rows is not None:
+        return repaired_rows
+
+    out: list[tuple[float, list[str]]] = []
+    for idx, row in enumerate(raw_rows):
+        cells = [_clean_cell(c) for c in row] if row else []
+        if not any(cells):
+            continue
+        if idx < len(tbl_rows) and getattr(tbl_rows[idx], "bbox", None):
+            rb = tbl_rows[idx].bbox
+            row_cy = (float(rb[1]) + float(rb[3])) / 2.0
+        else:
+            row_cy = float(idx)
+        out.append((row_cy, cells))
+    return out
+
+
+def _extract_page_tables_two_pass(
+    p_page: Any,
+    *,
+    page_no: int,
+    start_table_index: int,
+    page_width: float,
+    page_height: float,
+    caption_ys: list[float] | None = None,
+) -> tuple[list[ExtractedTable], int, int]:
+    """Two-pass academic table extraction: Pass 1 gridded (`lines/lines`), Pass 2 booktabs.
+
+    Returns ``(tables, gridded_count, booktabs_count)``.
+    """
+    page_tbls: list[ExtractedTable] = []
+    table_idx = start_table_index
+    gridded_count = 0
+    booktabs_count = 0
+
+    # Pass 1: Standard gridded tables (horizontal + vertical lines).
+    find_tables_fn = getattr(p_page, "find_tables", None)
+    found_gridded = find_tables_fn() if callable(find_tables_fn) else None
+    if isinstance(found_gridded, list) and found_gridded:
+        for tbl_obj in found_gridded:
+            raw = tbl_obj.extract() or []
+            cleaned = _clean_table_matrix(raw)
+            if not cleaned:
+                continue
+            tb = getattr(tbl_obj, "bbox", None)
+            bbox_tuple: tuple[float, float, float, float] | None = None
+            if tb is not None and len(tb) == 4:
+                bbox_tuple = (
+                    round(float(tb[0]), 2),
+                    round(float(tb[1]), 2),
+                    round(float(tb[2]), 2),
+                    round(float(tb[3]), 2),
+                )
+            page_tbls.append(
+                ExtractedTable(
+                    page_no=page_no,
+                    table_index=table_idx,
+                    headers=cleaned[0],
+                    rows=cleaned[1:] if len(cleaned) > 1 else [],
+                    bbox=bbox_tuple,
+                    strategy="gridded",
+                )
+            )
+            table_idx += 1
+            gridded_count += 1
+        return page_tbls, gridded_count, booktabs_count
+
+    if found_gridded is None:
+        raw_tables = p_page.extract_tables() or []
+        if isinstance(raw_tables, list) and raw_tables:
+            for tbl in raw_tables:
+                cleaned = _clean_table_matrix(tbl)
+                if not cleaned:
+                    continue
+                page_tbls.append(
+                    ExtractedTable(
+                        page_no=page_no,
+                        table_index=table_idx,
+                        headers=cleaned[0],
+                        rows=cleaned[1:] if len(cleaned) > 1 else [],
+                        strategy="gridded",
+                    )
+                )
+                table_idx += 1
+                gridded_count += 1
+            return page_tbls, gridded_count, booktabs_count
+
+    # Pass 2: Academic 3-line / booktabs tables (>= 2 wide horizontal rules >= 35% page width).
+    wide_h_rules = _collect_wide_horizontal_rules(p_page, page_width, min_width_ratio=0.35)
+    if len(wide_h_rules) < 2:
+        return page_tbls, gridded_count, booktabs_count
+
+    within_bbox_fn = getattr(p_page, "within_bbox", None)
+    if not callable(within_bbox_fn):
+        return page_tbls, gridded_count, booktabs_count
+
+    clusters = _cluster_booktabs_envelopes(wide_h_rules, page_width, caption_ys=caption_ys)
+    for cluster in clusters:
+        env_x0 = max(0.0, min(r[0] for r in cluster) - 4.0)
+        env_top = max(0.0, min(r[1] for r in cluster) - 2.0)
+        env_x1 = min(page_width, max(r[2] for r in cluster) + 4.0)
+        env_bot = min(page_height, max(r[3] for r in cluster) + 2.0)
+        if env_x1 <= env_x0 + 10.0 or env_bot <= env_top + 10.0:
+            continue
+        cropped = within_bbox_fn((env_x0, env_top, env_x1, env_bot))
+        env_bbox = (round(env_x0, 2), round(env_top, 2), round(env_x1, 2), round(env_bot, 2))
+
+        c_find = getattr(cropped, "find_tables", None)
+        found_bt = c_find(table_settings=_BOOKTABS_TABLE_SETTINGS) if callable(c_find) else None
+
+        extracted_batches: list[list[tuple[float, list[str]]]] = []
+        if isinstance(found_bt, list) and found_bt:
+            for bt_obj in found_bt:
+                rows_y = _extract_booktabs_table_rows_lossless(cropped, bt_obj, env_x0, env_x1)
+                if rows_y:
+                    extracted_batches.append(rows_y)
+        else:
+            raw_bt = cropped.extract_tables(table_settings=_BOOKTABS_TABLE_SETTINGS) or []
+            for raw_tbl in raw_bt:
+                cleaned_m = _clean_table_matrix(raw_tbl)
+                if cleaned_m:
+                    extracted_batches.append([(float(i), r) for i, r in enumerate(cleaned_m)])
+
+        for rows_with_y in extracted_batches:
+            matrix = _clean_table_matrix([r for _, r in rows_with_y])
+            if len(matrix) < 2 or max(len(r) for r in matrix) < 2:
+                continue
+
+            # If a 3-rule booktabs table has 2-3 header lines between toprule & midrule, merge them.
+            headers = matrix[0]
+            data_rows = matrix[1:]
+            if len(cluster) >= 3 and len(rows_with_y) == len(matrix):
+                top_r_top = cluster[0][1]
+                mid_r_bot = cluster[1][3]
+                hdr_indices = [
+                    i
+                    for i, (ry, _) in enumerate(rows_with_y)
+                    if top_r_top - 1.0 <= ry <= mid_r_bot + 1.0
+                ]
+                if 2 <= len(hdr_indices) <= 3 and len(hdr_indices) < len(matrix):
+                    last_h = max(hdr_indices)
+                    merged_hdr = [
+                        _clean_cell(" ".join(matrix[hi][ci] for hi in range(last_h + 1)))
+                        for ci in range(len(matrix[0]))
+                    ]
+                    headers = merged_hdr
+                    data_rows = matrix[last_h + 1 :]
+
+            if not data_rows:
+                continue
+            page_tbls.append(
+                ExtractedTable(
+                    page_no=page_no,
+                    table_index=table_idx,
+                    headers=headers,
+                    rows=data_rows,
+                    bbox=env_bbox,
+                    strategy="booktabs",
+                )
+            )
+            table_idx += 1
+            booktabs_count += 1
+
+    return page_tbls, gridded_count, booktabs_count
+
+
 def parse_pdf(
     path: Path | str,
     *,
@@ -2230,6 +3116,8 @@ def parse_pdf(
     pages: list[DocumentPage] = []
     all_tables: list[ExtractedTable] = []
     all_sections: list[DocumentSection] = []
+    all_captions: list[dict[str, Any]] = []
+    all_footnotes: list[str] = []
     warnings: list[str] = []
     stripped_boilerplate: list[dict[str, Any]] = []
     hidden_text_stripped: list[dict[str, Any]] = []
@@ -2239,6 +3127,8 @@ def parse_pdf(
     page_sizes: list[tuple[float, float]] = []
     raw_boxes_per_page: list[list[_TextBox]] = []
     margin_stripped_per_page: list[list[dict[str, Any]]] = []
+    page_has_graphics: list[bool] = []
+    page_h_rules_td: list[list[tuple[float, float, float, float]]] = []
 
     try:
         pdf_doc = pdfium.PdfDocument(str(target))
@@ -2258,7 +3148,9 @@ def parse_pdf(
                 width_f, height_f = float(width_pt), float(height_pt)
                 page_sizes.append((width_f, height_f))
                 crop_box = _get_page_crop_box(page, width_f, height_f)
-                filled_paths = _extract_page_filled_paths(page)
+                filled_paths, has_graphics, h_rules_td = _inspect_page_graphics(page, height_f)
+                page_has_graphics.append(has_graphics)
+                page_h_rules_td.append(h_rules_td)
                 textpage = page.get_textpage()
                 try:
                     raw_text = textpage.get_text_range() or ""
@@ -2291,8 +3183,7 @@ def parse_pdf(
     compound_lexicon = _extract_compound_lexicon("\n".join(raw_pdfium_texts))
 
     # Strip cross-page boilerplate (headers, footers, verso-recto, page numbers) BEFORE
-    # _is_multicolumn_page() and _xycut_order_with_status() so centered footers / narrow
-    # headers never bridge the central column gutter (PDF-05).
+    # footnote detachment, _is_multicolumn_page(), and _xycut_order_with_status() (PDF-05).
     deboilerplate_boxes_per_page, cross_page_stripped = _strip_cross_page_boilerplate(
         raw_boxes_per_page, page_sizes
     )
@@ -2306,27 +3197,54 @@ def parse_pdf(
             re.sub(r"\s+", "", str(entry.get("text", "")))
         )
 
+    # Precompute document-wide median body line height for geometric footnote discrimination.
+    prelim_body_heights = [
+        b.height
+        for page_boxes, (_, hp) in zip(deboilerplate_boxes_per_page, page_sizes, strict=True)
+        for b in page_boxes
+        if 0.08 * hp <= b.top < 0.80 * hp and b.height >= 3.0
+    ]
+    prelim_doc_median_h = statistics.median(prelim_body_heights) if prelim_body_heights else None
+
     cleaned_boxes_per_page: list[list[_TextBox]] = []
-    for idx, (boxes, (width_f, _), norm_raw, margin_stripped) in enumerate(
+    footnotes_by_page: dict[int, list[str]] = {}
+    for idx, (boxes, (width_f, height_f), norm_raw, margin_stripped, h_rules_td) in enumerate(
         zip(
             deboilerplate_boxes_per_page,
             page_sizes,
             raw_pdfium_texts,
             margin_stripped_per_page,
+            page_h_rules_td,
             strict=True,
         ),
         start=1,
     ):
         if boxes:
-            if _is_multicolumn_page(boxes, width_f):
-                ordered, did_xcut = _xycut_order_with_status(boxes, width_f)
-                layout_modes[str(idx)] = (
-                    "xycut_multicolumn" if did_xcut else "xycut_fallback_1col"
-                )
+            # Detach bottom-band geometric footnotes BEFORE XY-Cut++ so body reading order
+            # never breaks across columns or pages (R23-062).
+            body_boxes, page_fns, fn_non_ws = _extract_page_footnotes(
+                boxes,
+                width_f,
+                height_f,
+                h_rules_td=h_rules_td,
+                doc_median_h=prelim_doc_median_h,
+                compound_lexicon=compound_lexicon,
+            )
+            if page_fns:
+                footnotes_by_page[idx] = page_fns
+            if body_boxes:
+                if _is_multicolumn_page(body_boxes, width_f):
+                    ordered, did_xcut = _xycut_order_with_status(body_boxes, width_f)
+                    layout_modes[str(idx)] = (
+                        "xycut_multicolumn" if did_xcut else "xycut_fallback_1col"
+                    )
+                else:
+                    ordered = _merge_inline_boxes(
+                        body_boxes, max_gap=_inline_merge_max_gap(body_boxes, width_f)
+                    )
+                    layout_modes[str(idx)] = "fast_1col"
             else:
-                ordered = _merge_inline_boxes(
-                    boxes, max_gap=_inline_merge_max_gap(boxes, width_f)
-                )
+                ordered = []
                 layout_modes[str(idx)] = "fast_1col"
             # Page-level pypdfium2 fallback if extraction dropped >25% of visible text
             raw_non_ws = len(re.sub(r"\s+", "", norm_raw))
@@ -2335,8 +3253,12 @@ def parse_pdf(
                 len(re.sub(r"\s+", "", str(m["text"]))) for m in margin_stripped
             )
             cross_non_ws = cross_stripped_by_page.get(idx, 0)
-            if raw_non_ws > 20 and (box_non_ws + margin_non_ws + cross_non_ws) < 0.75 * raw_non_ws:
+            if (
+                raw_non_ws > 20
+                and (box_non_ws + margin_non_ws + cross_non_ws + fn_non_ws) < 0.75 * raw_non_ws
+            ):
                 cleaned_boxes_per_page.append([])
+                footnotes_by_page.pop(idx, None)
                 layout_modes[str(idx)] = "pypdfium2_raw_fallback"
             else:
                 cleaned_boxes_per_page.append(ordered)
@@ -2346,12 +3268,28 @@ def parse_pdf(
 
     deboilerplate_boxes_per_page.clear()
     margin_stripped_per_page.clear()
+    page_h_rules_td.clear()
 
-    # Open pdfplumber ONLY when tables are requested OR a page had empty pypdfium2 text
+    # Extract structured bilingual captions from ordered boxes before pdfplumber table linking.
+    captions_by_page: dict[int, list[dict[str, Any]]] = {}
+    for idx, ordered_boxes in enumerate(cleaned_boxes_per_page, start=1):
+        if ordered_boxes:
+            caps = _extract_page_captions(
+                ordered_boxes,
+                page_no=idx,
+                compound_lexicon=compound_lexicon,
+            )
+            if caps:
+                captions_by_page[idx] = caps
+
+    # Open pdfplumber ONLY when tables are requested OR a page had empty pypdfium2 text.
     empty_pages = {i + 1 for i, t in enumerate(raw_pdfium_texts) if not t.strip()}
     plumber_tables_by_page: dict[int, list[ExtractedTable]] = {}
     plumber_fallback_texts: dict[int, str] = {}
     used_plumber_text = False
+    fast_gate_skipped_pages = 0
+    gridded_tables_count = 0
+    booktabs_tables_count = 0
 
     if extract_tables or empty_pages:
         try:
@@ -2380,28 +3318,48 @@ def parse_pdf(
                                 plumber_fallback_texts[idx] = fb
                                 used_plumber_text = True
                         if extract_tables:
-                            raw_tables = p_page.extract_tables() or []
-                            page_tbls: list[ExtractedTable] = []
-                            for tbl in raw_tables:
-                                cleaned_rows = [
-                                    [_clean_cell(c) for c in row]
-                                    for row in tbl
-                                    if row and any(_clean_cell(c) for c in row)
-                                ]
-                                if not cleaned_rows:
-                                    continue
-                                headers = cleaned_rows[0]
-                                data_rows = cleaned_rows[1:] if len(cleaned_rows) > 1 else []
-                                ext = ExtractedTable(
-                                    page_no=idx,
-                                    table_index=table_idx,
-                                    headers=headers,
-                                    rows=data_rows,
+                            pw, ph = (
+                                page_sizes[idx - 1]
+                                if idx - 1 < len(page_sizes)
+                                else (
+                                    float(getattr(p_page, "width", 0.0) or 0.0),
+                                    float(getattr(p_page, "height", 0.0) or 0.0),
                                 )
-                                page_tbls.append(ext)
-                                all_tables.append(ext)
-                                table_idx += 1
-                            plumber_tables_by_page[idx] = page_tbls
+                            )
+                            is_real_plumber = isinstance(p_page, pdfplumber.page.Page)
+                            has_pdfium_gfx = (
+                                page_has_graphics[idx - 1]
+                                if idx - 1 < len(page_has_graphics)
+                                else True
+                            )
+                            # Graphical-Rule Fast Gate (R23-050): skip pure-prose pages cleanly.
+                            if is_real_plumber and not has_pdfium_gfx:
+                                fast_gate_skipped_pages += 1
+                                plumber_tables_by_page[idx] = []
+                            elif not _page_has_table_geometry(p_page, pw):
+                                fast_gate_skipped_pages += 1
+                                plumber_tables_by_page[idx] = []
+                            else:
+                                cap_ys = [
+                                    float(c["bbox"][1])
+                                    for c in captions_by_page.get(idx, [])
+                                    if c.get("kind") == "table"
+                                    and isinstance(c.get("bbox"), list)
+                                    and len(c["bbox"]) == 4
+                                ]
+                                page_tbls, n_grid, n_bt = _extract_page_tables_two_pass(
+                                    p_page,
+                                    page_no=idx,
+                                    start_table_index=table_idx,
+                                    page_width=pw,
+                                    page_height=ph,
+                                    caption_ys=cap_ys,
+                                )
+                                table_idx += len(page_tbls)
+                                gridded_tables_count += n_grid
+                                booktabs_tables_count += n_bt
+                                all_tables.extend(page_tbls)
+                                plumber_tables_by_page[idx] = page_tbls
                     finally:
                         p_page.flush_cache()
         except Exception as exc:  # noqa: BLE001
@@ -2454,6 +3412,19 @@ def parse_pdf(
         cursor += len(page_text)
         non_ws_total += len(re.sub(r"\s+", "", page_text))
         page_tables = plumber_tables_by_page.get(idx, [])
+        page_captions = captions_by_page.get(idx)
+        if page_captions is None:
+            page_captions = _extract_page_captions(
+                [],
+                page_no=idx,
+                page_text=page_text,
+                compound_lexicon=compound_lexicon,
+            )
+        _attach_table_captions(page_tables, page_captions)
+        page_footnotes = footnotes_by_page.get(idx, [])
+        all_captions.extend(page_captions)
+        all_footnotes.extend(page_footnotes)
+
         if spans:
             page_line_spans[str(idx)] = spans
 
@@ -2467,6 +3438,8 @@ def parse_pdf(
                 width_pt=round(width_pt, 2),
                 height_pt=round(height_pt, 2),
                 tables=page_tables,
+                captions=page_captions,
+                footnotes=page_footnotes,
             )
         )
         all_sections.extend(
@@ -2522,6 +3495,12 @@ def parse_pdf(
         "stripped_boilerplate": stripped_boilerplate,
         "page_line_spans": page_line_spans,
     }
+    if extract_tables:
+        metadata["table_extraction"] = {
+            "fast_gate_skipped_pages": fast_gate_skipped_pages,
+            "gridded_tables": gridded_tables_count,
+            "booktabs_tables": booktabs_tables_count,
+        }
     if cid_count > 0:
         metadata["cid_artifact_count"] = cid_count
     if hidden_text_stripped:
@@ -2540,6 +3519,8 @@ def parse_pdf(
         full_text=full_text,
         low_text_density_warning=low_density,
         tables=all_tables,
+        captions=all_captions,
+        footnotes=all_footnotes,
         metadata=metadata,
         warnings=warnings,
     )

@@ -1,5 +1,5 @@
 """First-class CLI commands for Argument & Contradiction Synthesis Graphs:
-``ri synthesis validate|render``.
+``ri synthesis validate|render|analyze``.
 """
 
 from __future__ import annotations
@@ -349,21 +349,201 @@ def handle_synthesis_render(args: argparse.Namespace) -> int:
     )
 
 
+def handle_synthesis_analyze(args: argparse.Namespace) -> int:
+    from research_intel.knowledge.store import OrphanReferenceError
+    from research_intel.knowledge.synthesis_graph import (
+        SynthesisGraph,
+        _validate_graph_references,
+        analyze_synthesis_graph,
+        load_synthesis_graph,
+        synthesis_graph_path,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri synthesis analyze")
+    if err_code is not None or ws is None or cfg is None:
+        return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
+
+    top_n = getattr(args, "top", 10)
+    if top_n is not None and (isinstance(top_n, bool) or int(top_n) < 1):
+        return emit_result(
+            "ri synthesis analyze",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+            errors=[
+                CliMessage(
+                    code="INVALID_ARGUMENT",
+                    message=f"--top must be a positive integer >= 1 (got {top_n!r}).",
+                    remediation="Pass a positive integer such as '--top 10'.",
+                )
+            ],
+        )
+    resolved_top = int(top_n) if top_n is not None else None
+
+    graph_path = synthesis_graph_path(ws)
+    has_input = getattr(args, "input", None) is not None or bool(getattr(args, "stdin", False))
+
+    if has_input:
+        try:
+            payload = load_structured_input(
+                getattr(args, "input", None),
+                bool(getattr(args, "stdin", False)),
+            )
+            if not isinstance(payload, dict):
+                raise ValueError("SynthesisGraph payload must be a JSON object.")
+            graph = SynthesisGraph.model_validate(payload)
+        except (FileNotFoundError, ValidationError, ValueError) as exc:
+            return emit_result(
+                "ri synthesis analyze",
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+                errors=[
+                    CliMessage(
+                        code="INVALID_INPUT",
+                        message=str(exc),
+                        remediation=(
+                            "Pass a valid SynthesisGraph JSON/YAML file or omit '--input' "
+                            "to analyze the saved graph."
+                        ),
+                    )
+                ],
+            )
+    else:
+        existing = load_synthesis_graph(ws)
+        if existing is None:
+            return emit_result(
+                "ri synthesis analyze",
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+                errors=[
+                    CliMessage(
+                        code="SYNTHESIS_GRAPH_NOT_FOUND",
+                        message=f"No saved synthesis graph found at {graph_path}.",
+                        remediation=(
+                            "Run 'ri synthesis validate --input <graph.json>' first, or pass "
+                            "'--input <graph.json>' directly to 'ri synthesis analyze'."
+                        ),
+                    )
+                ],
+            )
+        graph = existing
+
+    try:
+        _validate_graph_references(ws, graph)
+    except OrphanReferenceError as exc:
+        return emit_result(
+            "ri synthesis analyze",
+            ok=False,
+            exit_code=exc.exit_code,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    remediation=(
+                        "Verify all referenced claim_id and evidence_id entries exist in "
+                        "knowledge/claims.jsonl and knowledge/evidence.jsonl and are non-retracted."
+                    ),
+                )
+            ],
+        )
+
+    analysis = analyze_synthesis_graph(graph, workspace=ws, top_n=resolved_top)
+    summary = analysis["summary"]
+    frustrated = analysis["frustrated_triangles"]
+    leaderboard = analysis["retraction_spof_leaderboard"]
+
+    cli_warnings: list[CliMessage] = []
+    if frustrated:
+        chains = ", ".join(str(t["chain"]) for t in frustrated[:3])
+        cli_warnings.append(
+            CliMessage(
+                code="UNRESOLVED_TRANSITIVE_CONFLICT",
+                message=(
+                    f"Detected {len(frustrated)} frustrated signed triangle(s) "
+                    f"(A->B->C with A CONTRADICTS C): {chains}."
+                ),
+                remediation=(
+                    "Reconcile transitive contradiction chains with explicit QUALIFIES edges "
+                    "or scope caveats before final synthesis."
+                ),
+            )
+        )
+
+    human_text: str | None = None
+    if not as_json:
+        top_spof = (
+            f"{leaderboard[0]['source_id']} (score={leaderboard[0]['blast_radius_score']}, "
+            f"collapsed={leaderboard[0]['collapsed_count']}, "
+            f"degraded={leaderboard[0]['degraded_count']})"
+            if leaderboard
+            else "-"
+        )
+        human_text = "\n".join(
+            [
+                f"[OK] ri synthesis analyze ({cfg.workspace_id})",
+                render_kv(
+                    [
+                        ("graph_path", str(graph_path)),
+                        ("nodes", summary["nodes_count"]),
+                        ("edges", summary["edges_count"]),
+                        ("contested_index", f"{summary['contested_index']:.4f}"),
+                        ("frustrated_triangles", summary["frustrated_triangles_count"]),
+                        ("sources_analyzed", summary["sources_analyzed"]),
+                        ("spof_sources", summary["spof_sources_count"]),
+                        ("top_spof", top_spof),
+                    ]
+                ),
+            ]
+        )
+
+    return emit_result(
+        "ri synthesis analyze",
+        ok=True,
+        exit_code=ExitCode.OK,
+        as_json=as_json,
+        workspace_id=cfg.workspace_id,
+        locale=cfg.locale,
+        warnings=cli_warnings,
+        human_text=human_text,
+        quiet=quiet,
+        data={
+            "graph_path": str(graph_path),
+            "top": resolved_top,
+            **analysis,
+        },
+    )
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register ``ri synthesis validate|render`` commands."""
+    """Register ``ri synthesis validate|render|analyze`` commands."""
     p_synth = subparsers.add_parser(
         "synthesis",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Validate, persist, and render Argument & Contradiction Synthesis Graphs.",
+        help="Validate, persist, render, and analyze Argument & Contradiction Synthesis Graphs.",
     )
     p_synth.set_defaults(
         handler=make_missing_subcommand_handler(
             p_synth,
             "ri synthesis",
-            valid_subcommands=("validate", "render"),
+            valid_subcommands=("validate", "render", "analyze"),
         )
     )
-    synth_sub = p_synth.add_subparsers(dest="synthesis_action", metavar="<validate|render>")
+    synth_sub = p_synth.add_subparsers(
+        dest="synthesis_action", metavar="<validate|render|analyze>"
+    )
 
     p_val = synth_sub.add_parser(
         "validate",
@@ -439,6 +619,35 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Markdown report language mode (default: bilingual).",
     )
     p_ren.set_defaults(handler=handle_synthesis_render)
+
+    p_ana = synth_sub.add_parser(
+        "analyze",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Compute Brandes betweenness, Support PageRank, contested_index, frustrated "
+            "triangles, and Retraction SPOF blast-radius rankings."
+        ),
+    )
+    p_ana.add_argument(
+        "--input",
+        default=None,
+        help=(
+            "Optional UTF-8 JSON/YAML synthesis graph file "
+            "(defaults to saved synthesis_graph.json)."
+        ),
+    )
+    p_ana.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read UTF-8 JSON/YAML synthesis graph payload from stdin.",
+    )
+    p_ana.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum entries to return in top bridge/support/SPOF leaderboards (default: 10).",
+    )
+    p_ana.set_defaults(handler=handle_synthesis_analyze)
 
 
 __all__ = ["register"]

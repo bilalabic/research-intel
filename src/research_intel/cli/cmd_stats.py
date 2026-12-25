@@ -21,7 +21,15 @@ from research_intel.core.io_utils import (
     write_json,
 )
 from research_intel.core.provenance import record_event
+from research_intel.core.security import PathEscapeError
 from research_intel.core.workspace import Workspace
+from research_intel.export.meta_analysis import (
+    MetaCiMethod,
+    MetaMeasure,
+    Tau2Estimator,
+    TrimFillSide,
+    run_meta_analysis,
+)
 from research_intel.export.stats import cohen_kappa, holm, mcnemar_test, wilson_ci
 from research_intel.export.stats_agreement import (
     KAPPA_PREVALENCE_PARADOX_WARNING,
@@ -40,6 +48,51 @@ from research_intel.export.stats_extended import (
     t_test_two_sample,
 )
 from research_intel.schemas.common import CliMessage, ExitCode
+
+
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"'{name}' must be an integer (not bool); got {value!r}.")
+    return value
+
+
+def _require_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"'{name}' must be a finite real number (not bool); got {value!r}.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"'{name}' must be finite (no NaN/Inf); got {value!r}.")
+    return fval
+
+
+def _require_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'{name}' must be a boolean; got {value!r}.")
+    return value
+
+
+def _require_numeric_list(values: Any, name: str) -> list[float]:
+    if not isinstance(values, list):
+        raise ValueError(f"'{name}' must be a JSON array of finite numbers.")
+    out: list[float] = []
+    for idx, item in enumerate(values):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(
+                f"'{name}[{idx}]' must be a numeric value (not bool); got {item!r}."
+            )
+        out.append(float(item))
+    return out
+
+
+def _require_numeric_matrix(matrix: Any, name: str) -> list[list[float]]:
+    if not isinstance(matrix, list):
+        raise ValueError(f"'{name}' must be a 2D JSON array of numbers.")
+    out: list[list[float]] = []
+    for r_idx, row in enumerate(matrix):
+        if not isinstance(row, list):
+            raise ValueError(f"'{name}[{r_idx}]' must be a JSON array of numbers.")
+        out.append(_require_numeric_list(row, f"{name}[{r_idx}]"))
+    return out
 
 
 def _parse_two_sample_alt(raw: Any) -> AlternativeTwoSample:
@@ -75,6 +128,65 @@ def _parse_power_alt(raw: Any) -> PowerAlternative:
     raise ValueError(f"Unsupported alternative {raw!r}; expected 'two-sided' or 'one-sided'.")
 
 
+def _parse_meta_measure(raw: Any) -> MetaMeasure:
+    val = str(raw).strip().lower()
+    if val == "auto":
+        return "auto"
+    if val == "generic":
+        return "generic"
+    if val == "smd":
+        return "smd"
+    if val == "md":
+        return "md"
+    if val == "log_or":
+        return "log_or"
+    if val == "log_rr":
+        return "log_rr"
+    if val == "rd":
+        return "rd"
+    if val == "fisher_z":
+        return "fisher_z"
+    raise ValueError(
+        f"Unsupported measure {raw!r}; expected one of "
+        "'auto', 'generic', 'smd', 'md', 'log_or', 'log_rr', 'rd', 'fisher_z'."
+    )
+
+
+def _parse_meta_estimator(raw: Any) -> Tau2Estimator:
+    val = str(raw).strip().lower()
+    if val == "dl":
+        return "dl"
+    if val == "pm":
+        return "pm"
+    if val == "reml":
+        return "reml"
+    if val == "sj":
+        return "sj"
+    raise ValueError(
+        f"Unsupported estimator {raw!r}; expected 'dl', 'pm', 'reml', or 'sj'."
+    )
+
+
+def _parse_meta_ci(raw: Any) -> MetaCiMethod:
+    val = str(raw).strip().lower()
+    if val == "mkh":
+        return "mkh"
+    if val == "wald":
+        return "wald"
+    raise ValueError(f"Unsupported ci method {raw!r}; expected 'mkh' or 'wald'.")
+
+
+def _parse_trimfill_side(raw: Any) -> TrimFillSide:
+    val = str(raw).strip().lower()
+    if val == "auto":
+        return "auto"
+    if val == "left":
+        return "left"
+    if val == "right":
+        return "right"
+    raise ValueError(f"Unsupported trimfill_side {raw!r}; expected 'auto', 'left', or 'right'.")
+
+
 def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | None]:
     if explicit is not None:
         try:
@@ -96,7 +208,7 @@ def _missing_subcommand(args: argparse.Namespace) -> int:
                 code="MISSING_SUBCOMMAND",
                 message=(
                     "Specify a stats subcommand: 'wilson', 'ttest', 'mannwhitney', 'anova', "
-                    "'kruskal', 'kappa', 'alpha', 'power', 'holm', or 'mcnemar'."
+                    "'kruskal', 'kappa', 'alpha', 'power', 'holm', 'mcnemar', or 'meta'."
                 ),
             )
         ],
@@ -121,14 +233,15 @@ def _pick_first(obj: dict[str, Any], *keys: str, required: bool = True) -> Any:
 
 def _extract_groups(payload: Any, test_name: str) -> tuple[list[list[float]], list[str] | None]:
     if isinstance(payload, list):
-        return payload, None
+        return _require_numeric_matrix(payload, "groups"), None
     obj = _require_dict(payload, test_name)
     raw_groups = _pick_first(obj, "groups", "samples")
     if isinstance(raw_groups, dict):
         names = [str(k) for k in raw_groups]
-        return list(raw_groups.values()), names
+        vals = [_require_numeric_list(v, f"groups[{k!r}]") for k, v in raw_groups.items()]
+        return vals, names
     if isinstance(raw_groups, list):
-        return raw_groups, None
+        return _require_numeric_matrix(raw_groups, "groups"), None
     raise ValueError(
         "'groups' must be a list of numeric arrays or an object mapping names to arrays."
     )
@@ -139,6 +252,7 @@ def _run_stat_command(
     *,
     test_name: str,
     compute_fn: Any,
+    pass_context: bool = False,
 ) -> int:
     command = f"ri stats {test_name}"
     as_json = bool(getattr(args, "json", False))
@@ -195,7 +309,28 @@ def _run_stat_command(
         )
 
     try:
-        result: dict[str, Any] = compute_fn(payload)
+        result: dict[str, Any] = (
+            compute_fn(payload, args, locale) if pass_context else compute_fn(payload)
+        )
+    except PathEscapeError as exc:
+        return emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            errors=[CliMessage(code="PLOT_PATH_ERROR", message=str(exc))],
+        )
+    except PermissionError as exc:
+        return emit_permission_error(
+            command,
+            exc,
+            path=getattr(exc, "filename", None),
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+        )
     except (ValueError, TypeError, KeyError) as exc:
         return emit_result(
             command,
@@ -318,18 +453,18 @@ def _run_stat_command(
 
 def _compute_wilson(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "wilson")
-    successes = int(_pick_first(obj, "successes", "k"))
-    n = int(_pick_first(obj, "n"))
-    confidence = float(obj.get("confidence", 0.95))
+    successes = _require_int(_pick_first(obj, "successes", "k"), "successes")
+    n = _require_int(_pick_first(obj, "n"), "n")
+    confidence = _require_float(obj.get("confidence", 0.95), "confidence")
     return asdict(wilson_ci(successes, n, confidence=confidence))
 
 
 def _compute_ttest(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "ttest")
-    a = _pick_first(obj, "a", "group_a", "x")
-    b = _pick_first(obj, "b", "group_b", "y")
-    equal_var = bool(obj.get("equal_var", False))
-    confidence = float(obj.get("confidence", 0.95))
+    a = _require_numeric_list(_pick_first(obj, "a", "group_a", "x"), "a")
+    b = _require_numeric_list(_pick_first(obj, "b", "group_b", "y"), "b")
+    equal_var = _require_bool(obj.get("equal_var", False), "equal_var")
+    confidence = _require_float(obj.get("confidence", 0.95), "confidence")
     alternative = _parse_two_sample_alt(obj.get("alternative", "two-sided"))
     return t_test_two_sample(
         a,
@@ -342,8 +477,8 @@ def _compute_ttest(payload: Any) -> dict[str, Any]:
 
 def _compute_mannwhitney(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "mannwhitney")
-    a = _pick_first(obj, "a", "group_a", "x")
-    b = _pick_first(obj, "b", "group_b", "y")
+    a = _require_numeric_list(_pick_first(obj, "a", "group_a", "x"), "a")
+    b = _require_numeric_list(_pick_first(obj, "b", "group_b", "y"), "b")
     alternative = _parse_two_sample_alt(obj.get("alternative", "two-sided"))
     method = _parse_mw_method(obj.get("method", "auto"))
     return mann_whitney_u(
@@ -374,7 +509,7 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "kappa")
     labels_a = _pick_first(obj, "labels_a", "rater_a", "a")
     labels_b = _pick_first(obj, "labels_b", "rater_b", "b")
-    confidence = float(obj.get("confidence", 0.95))
+    confidence = _require_float(obj.get("confidence", 0.95), "confidence")
     res = cohen_kappa(labels_a, labels_b, confidence=confidence)
     if isinstance(res.get("kappa_ci"), tuple):
         res["kappa_ci"] = list(res["kappa_ci"])
@@ -408,13 +543,23 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
         po_val = pab["observed_agreement"]
         kappa_val = pab["cohen_kappa"]
         ac1_val = ac1["ac1"]
+        # R23-033: Gate paradox warning on actual kappa deflation (or undefined 0/0 kappa);
+        # never flag perfect agreement (kappa == 1.000) as a "low kappa" paradox.
+        kappa_deflated = (
+            kappa_val is None
+            or (po_val - kappa_val) >= 0.25
+            or (ac1_val - kappa_val) >= 0.25
+        )
         paradox_hit = bool(ac1["warnings"]) or (
-            (pi_val is not None and abs(pi_val) >= 0.75)
-            or (po_val >= 0.75 and (kappa_val is None or (ac1_val - kappa_val) >= 0.30))
-            or (
-                pi_val is not None
-                and abs(pi_val) >= 0.50
-                and (kappa_val is None or (po_val - kappa_val) >= 0.25)
+            kappa_deflated
+            and (
+                (pi_val is not None and abs(pi_val) >= 0.75)
+                or (po_val >= 0.75 and (kappa_val is None or (ac1_val - kappa_val) >= 0.30))
+                or (
+                    pi_val is not None
+                    and abs(pi_val) >= 0.50
+                    and (kappa_val is None or (po_val - kappa_val) >= 0.25)
+                )
             )
         )
         if paradox_hit:
@@ -441,14 +586,12 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
 
 def _compute_holm(payload: Any) -> dict[str, Any]:
     if isinstance(payload, list):
-        pvalues = payload
+        pvalues = _require_numeric_list(payload, "pvalues")
         alpha = 0.05
     else:
         obj = _require_dict(payload, "holm")
-        pvalues = _pick_first(obj, "pvalues", "p_values")
-        if not isinstance(pvalues, list):
-            raise ValueError("'pvalues' must be a JSON list of probabilities in [0, 1].")
-        alpha = float(obj.get("alpha", 0.05))
+        pvalues = _require_numeric_list(_pick_first(obj, "pvalues", "p_values"), "pvalues")
+        alpha = _require_float(obj.get("alpha", 0.05), "alpha")
     rows = holm(pvalues, alpha=alpha)
     return {
         "method": "holm_bonferroni",
@@ -485,24 +628,24 @@ def _compute_mcnemar(payload: Any) -> dict[str, Any]:
 
 def _compute_alpha(payload: Any) -> dict[str, Any]:
     if isinstance(payload, list):
-        return cronbach_alpha(payload)
+        return cronbach_alpha(_require_numeric_matrix(payload, "matrix"))
     obj = _require_dict(payload, "alpha")
-    matrix = _pick_first(obj, "matrix", "items", "data")
-    confidence = float(obj.get("confidence", 0.95))
+    matrix = _require_numeric_matrix(_pick_first(obj, "matrix", "items", "data"), "matrix")
+    confidence = _require_float(obj.get("confidence", 0.95), "confidence")
     return cronbach_alpha(matrix, confidence=confidence)
 
 
 def _compute_power(payload: Any) -> dict[str, Any]:
     obj = _require_dict(payload, "power")
-    effect_size_d = float(_pick_first(obj, "effect_size_d", "d"))
-    alpha = float(obj.get("alpha", 0.05))
-    power = float(obj.get("power", 0.80))
-    ratio = float(obj.get("ratio", 1.0))
+    effect_size_d = _require_float(_pick_first(obj, "effect_size_d", "d"), "effect_size_d")
+    alpha = _require_float(obj.get("alpha", 0.05), "alpha")
+    power = _require_float(obj.get("power", 0.80), "power")
+    ratio = _require_float(obj.get("ratio", 1.0), "ratio")
     alternative = _parse_power_alt(obj.get("alternative", "two-sided"))
     raw_n1 = obj.get("n1")
     raw_n2 = obj.get("n2")
-    n1 = int(raw_n1) if raw_n1 is not None else None
-    n2 = int(raw_n2) if raw_n2 is not None else None
+    n1 = _require_int(raw_n1, "n1") if raw_n1 is not None else None
+    n2 = _require_int(raw_n2, "n2") if raw_n2 is not None else None
     return power_two_sample_t(
         effect_size_d,
         alpha=alpha,
@@ -514,9 +657,90 @@ def _compute_power(payload: Any) -> dict[str, Any]:
     )
 
 
-def _make_handler(test_name: str, compute_fn: Any):
+def _compute_meta(
+    payload: Any,
+    args: argparse.Namespace,
+    ws_locale: str | None,
+) -> dict[str, Any]:
+    if isinstance(payload, list):
+        studies: Any = payload
+        obj: dict[str, Any] = {}
+    else:
+        obj = _require_dict(payload, "meta")
+        studies = _pick_first(obj, "studies", "effects", "data")
+
+    raw_measure = (
+        args.measure
+        if getattr(args, "measure", None) is not None
+        else obj.get("measure", "auto")
+    )
+    raw_estimator = (
+        args.estimator
+        if getattr(args, "estimator", None) is not None
+        else obj.get("estimator", "reml")
+    )
+    raw_ci = (
+        args.ci
+        if getattr(args, "ci", None) is not None
+        else (obj.get("ci_method") if obj.get("ci_method") is not None else obj.get("ci", "mkh"))
+    )
+    measure = _parse_meta_measure(raw_measure)
+    estimator = _parse_meta_estimator(raw_estimator)
+    ci_method = _parse_meta_ci(raw_ci)
+    confidence = _require_float(obj.get("confidence", 0.95), "confidence")
+    continuity_correction = _require_float(
+        obj.get("continuity_correction", 0.5), "continuity_correction"
+    )
+    trimfill_side = _parse_trimfill_side(obj.get("trimfill_side", "auto"))
+
+    res = run_meta_analysis(
+        studies,
+        measure=measure,
+        estimator=estimator,
+        ci_method=ci_method,
+        confidence=confidence,
+        continuity_correction=continuity_correction,
+        trimfill_side=trimfill_side,
+    )
+
+    forest_out = getattr(args, "forest_out", None)
+    funnel_out = getattr(args, "funnel_out", None)
+    if forest_out or funnel_out:
+        from research_intel.export.meta_plots import render_forest_plot, render_funnel_plot
+
+        plot_locale = str(obj.get("locale") or ws_locale or "en")
+        is_synthetic = bool(
+            obj.get("data_origin") == "synthetic_demo" or obj.get("synthetic") is True
+        )
+        title_forest = obj.get("forest_title") or obj.get("title")
+        title_funnel = obj.get("funnel_title") or obj.get("title")
+        if forest_out:
+            res["forest_plot"] = render_forest_plot(
+                res,
+                forest_out,
+                title=str(title_forest) if title_forest is not None else None,
+                locale=plot_locale,
+                synthetic=is_synthetic,
+            )
+        if funnel_out:
+            res["funnel_plot"] = render_funnel_plot(
+                res,
+                funnel_out,
+                title=str(title_funnel) if title_funnel is not None else None,
+                locale=plot_locale,
+                synthetic=is_synthetic,
+            )
+
+    if res.get("warnings"):
+        res["_cli_warnings"] = list(res["warnings"])
+    return res
+
+
+def _make_handler(test_name: str, compute_fn: Any, *, pass_context: bool = False):
     def _handler(args: argparse.Namespace) -> int:
-        return _run_stat_command(args, test_name=test_name, compute_fn=compute_fn)
+        return _run_stat_command(
+            args, test_name=test_name, compute_fn=compute_fn, pass_context=pass_context
+        )
 
     return _handler
 
@@ -528,7 +752,7 @@ def _add_io_args(parser: argparse.ArgumentParser) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register ``ri stats`` subcommands (wilson..power, holm, mcnemar)."""
+    """Register ``ri stats`` subcommands (wilson..power, holm, mcnemar, meta)."""
     p_stats = subparsers.add_parser(
         "stats",
         parents=[GLOBAL_PARENT_PARSER],
@@ -537,7 +761,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_stats.set_defaults(handler=_missing_subcommand)
     sub = p_stats.add_subparsers(
         dest="stats_action",
-        metavar="<wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power|holm|mcnemar>",
+        metavar="<wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power|holm|mcnemar|meta>",
     )
 
     specs: tuple[tuple[str, str, Any], ...] = (
@@ -573,3 +797,48 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         p = sub.add_parser(name, parents=[GLOBAL_PARENT_PARSER], help=help_text)
         _add_io_args(p)
         p.set_defaults(handler=_make_handler(name, fn))
+
+    p_meta = sub.add_parser(
+        "meta",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Deterministic FE/RE meta-analysis (DL/PM/REML/SJ, mKH/Wald, Q-profile, PI, "
+            "Egger, Begg, Trim-and-Fill, LOO/Baujat) with Forest & Funnel plots."
+        ),
+    )
+    _add_io_args(p_meta)
+    p_meta.add_argument(
+        "--measure",
+        default=None,
+        choices=("auto", "generic", "smd", "md", "log_or", "log_rr", "rd", "fisher_z"),
+        help="Effect-size measure (default: auto-detect or payload 'measure').",
+    )
+    p_meta.add_argument(
+        "--estimator",
+        default=None,
+        choices=("dl", "pm", "reml", "sj"),
+        help="Between-study tau^2 estimator (default: reml or payload 'estimator').",
+    )
+    p_meta.add_argument(
+        "--ci",
+        default=None,
+        choices=("mkh", "wald"),
+        help="Random-effects CI method: modified Hartung-Knapp (mkh, default) or wald.",
+    )
+    p_meta.add_argument(
+        "--forest-out",
+        default=None,
+        metavar="PATH",
+        help="Optional output path/stem for Okabe-Ito Forest Plot bundle (PNG+SVG+CSV+JSON).",
+    )
+    p_meta.add_argument(
+        "--funnel-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional output path/stem for Contour-Enhanced Funnel Plot bundle "
+            "(PNG+SVG+CSV+JSON)."
+        ),
+    )
+    p_meta.set_defaults(handler=_make_handler("meta", _compute_meta, pass_context=True))
+

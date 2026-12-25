@@ -1,23 +1,23 @@
 ---
 name: synthesize-literature-claims
-description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute cross-lingual (TR↔EN) semantic reranking, build an Argument & Contradiction Knowledge Graph (`ri synthesis validate` / `ri synthesis render`), register atomic claims (`ri claim add`), and cross-check 4-class citation polarity via `fast`-tier `semantic-auditor` (`ri audit prepare-citation-context` / `ri audit record-citation-context`). Use when writing a literature synthesis, mapping contradictions, or proving gaps.
+description: Pull fast top-40 candidate evidence via `ri index query` / `ri search`, execute cross-lingual (TR↔EN) semantic reranking, build and analyze an Argument & Contradiction Knowledge Graph (`ri synthesis validate` / `ri synthesis render` / `ri synthesis analyze` — Brandes centrality, Support PageRank, `contested_index`, Retraction SPOF blast radius), register atomic claims (`ri claim add`), and cross-check 4-class citation polarity via `fast`-tier `semantic-auditor` (`ri audit prepare-citation-context` / `ri audit record-citation-context`). Use when writing a literature synthesis, mapping contradictions, or proving gaps.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.1.1"
+  version: "2.3.0"
   gates: "CG3_EVIDENCE_LINKED,CG4_CLAIMS_AUDITED"
 ---
 
-# Synthesize Literature, Rerank Semantically & Audit Citation Polarity
+# Synthesize Literature, Analyze Graph Vulnerability & Audit Citation Polarity
 
-Combine **Layer 0** lexical BM25 recall, graph validation, and 5-hop living surveillance (`ri index query`, `ri claim add`, `ri synthesis validate`, `ri check living-watch`), **Layer 1** isolated `fast`-tier 4-class citation-polarity cross-checking (`semantic-auditor`), and **Layer 2** cross-lingual semantic reranking & contradiction synthesis — delivering high-rigor synthesis with **zero vector DB overhead**.
+Combine **Layer 0** incremental lexical BM25 recall, graph validation/analytics, and 5-hop living surveillance (`ri index query`, `ri claim add`, `ri synthesis validate`, `ri synthesis analyze`, `ri check living-watch`), **Layer 1** isolated `fast`-tier 4-class citation-polarity cross-checking (`semantic-auditor`), and **Layer 2** cross-lingual semantic reranking & contradiction synthesis — delivering high-rigor synthesis with **zero vector DB overhead**.
 
 ## When to Use
 
 - Synthesizing 3+ verified studies from `knowledge/evidence.jsonl` into thematic comparisons, contradiction explanations, and evidence-backed research gaps.
 - Retrieving semantically relevant evidence across Turkish and English concepts without heavy embedding pipelines.
-- Persisting a fail-closed, ID-verified Argument & Contradiction Graph (`knowledge/synthesis_graph.json`) and Markdown Contradiction Matrix + Mermaid diagram.
+- Persisting and structurally auditing a fail-closed, ID-verified Argument & Contradiction Graph (`knowledge/synthesis_graph.json`), Markdown Contradiction Matrix + Mermaid diagram, and quantitative graph analytics (`ri synthesis analyze`: Brandes betweenness centrality, Support PageRank, `contested_index`, frustrated signed triangles, and proactive Retraction SPOF blast-radius leaderboard).
 - Auditing prose citation polarity (`supporting` | `contrasting` | `method_borrowed` | `background`) against `knowledge/synthesis_graph.json` and registering atomic `ClaimRecord` entries (`knowledge/claims.jsonl`).
 
 ## Step-by-Step Procedure
@@ -47,14 +47,17 @@ Combine **Layer 0** lexical BM25 recall, graph validation, and 5-hop living surv
    ri claim list --unverified --json
    ```
 
-4. **Validate, Persist & Render the Synthesis Graph + Check Living Impact (Layer 0):**
-   Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator, Markdown/Mermaid renderer, and 5-hop living surveillance check:
+4. **Validate, Persist, Render & Analyze the Synthesis Graph + Check Living Impact (Layer 0):**
+   Write `.research/tmp/synthesis_graph.json` linking verified `claim_id` / `evidence_id` nodes (`themes`, `edges`, `gaps`) and run the fail-closed Python graph validator, Markdown/Mermaid renderer, structural graph analytics, and 5-hop living surveillance check:
    ```powershell
    ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
    ri synthesis render --out knowledge/synthesis/contradiction-matrix.md --locale bilingual --json
+   ri synthesis analyze --top 10 --json
    ri check living-watch --json
    ```
-   - Layer 0 verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl`, saves `knowledge/synthesis_graph.json`, writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram, and confirms via `ri check living-watch` that no graph edge, theme, or gap rests on a newly retracted/corrupted source.
+   - Layer 0 verifies EVERY referenced `evidence_id` and `claim_id` against `knowledge/evidence.jsonl` and `knowledge/claims.jsonl`, saves `knowledge/synthesis_graph.json`, and writes the Contradiction & Gap Report + HTML-free Mermaid `flowchart LR` diagram.
+   - `ri synthesis analyze [--input FILE] [--stdin] [--top N]` computes deterministic pure-Python graph analytics over the persisted (or ad-hoc) graph: **Brandes Betweenness Centrality** (undirected bridge & directed flow bottlenecks), **Support PageRank** (power iteration over `SUPPORTS`/`EXTENDS` edges), **`contested_index`** (global & node-level `CONTRADICTS` ratio plus signed-graph frustrated-triangle warnings `UNRESOLVED_TRANSITIVE_CONFLICT` when `A -> B -> C` while `A CONTRADICTS C`), and a proactive **Retraction SPOF Blast-Radius Leaderboard** simulating single-source retraction through `evidence -> claims -> SUPPORTS/EXTENDS` chains.
+   - Confirm via `ri check living-watch --json` that no graph edge, theme, or gap rests on a newly retracted/corrupted source, and strengthen high-blast-radius SPOF claims with independent verified sources before manuscript handoff.
 
 5. **Cross-Check Citation Polarity via `fast`-Tier `semantic-auditor` & OpenScholar Self-Feedback:**
    Once synthesis prose is drafted, verify that in-text citation framing matches `knowledge/synthesis_graph.json`:
@@ -70,7 +73,8 @@ Combine **Layer 0** lexical BM25 recall, graph validation, and 5-hop living surv
 
 ## Fail-Closed Guardrails
 
-- **Zero orphan claims, zero fabricated graph IDs & zero polarity spin:** `ri claim add`, `ri synthesis validate`, and `ri audit record-citation-context --strict` fail closed on unknown IDs, tampered packets, or `CITATION_POLARITY_CONFLICT`.
+- **Zero orphan claims, zero fabricated graph IDs & zero polarity spin:** `ri claim add`, `ri synthesis validate`, `ri synthesis analyze`, and `ri audit record-citation-context --strict` fail closed on unknown IDs, retracted references, tampered packets, or `CITATION_POLARITY_CONFLICT`.
+- **Reconcile Transitive Conflicts & SPOF Fragility:** Address `UNRESOLVED_TRANSITIVE_CONFLICT` frustrated triangles from `ri synthesis analyze` with explicit `QUALIFIES` scope caveats and flag single-source Retraction SPOF bottlenecks before peer review.
 - **Zero overreach from `L2`/`L3`:** Never extrapolate methodological protocols (`method_borrowed`), causal effects, or subgroup parameters from `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED` entries.
 - **No "first/unique" exaggeration:** Replace *"world's first"* with bounded phrasing (*"within the reviewed corpus (N=...)"* / *"incelenen literatür kapsamında"*).
 

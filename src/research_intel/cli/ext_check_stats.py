@@ -17,6 +17,12 @@ _VALID_CHECKS: tuple[str, ...] = (
     "sums",
     "df",
     "claim_numbers",
+    "debit",
+    "bhatia_davis",
+    "group_t",
+    "anchor",
+    "tortured_phrases",
+    "duplicate_stats",
 )
 _VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 _VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
@@ -70,22 +76,30 @@ def _render_human(rep: dict[str, Any], *, label: str) -> str:
 
     summary = rep["summary"]
     status_label = "OK" if rep["ok"] else f"ERROR ({int(rep['exit_code'])})"
+    kv_rows: list[tuple[str, Any]] = [
+        ("errors", summary["errors"]),
+        ("warnings", summary["warnings"]),
+        ("infos", summary["infos"]),
+        ("statcheck_results", summary["statcheck_results"]),
+        ("grim_checked", summary["grim_checked"]),
+        ("grimmer_checked", summary["grimmer_checked"]),
+        ("tables_checked", summary["tables_checked"]),
+        ("claims_checked", summary["claims_checked"]),
+        ("claims_updated", summary["claims_updated"]),
+    ]
+    for extra_key in (
+        "debit_checked",
+        "bhatia_davis_checked",
+        "group_t_checked",
+        "anchor_checked",
+        "tortured_phrases_found",
+        "duplicate_stat_tuples_found",
+    ):
+        if summary.get(extra_key):
+            kv_rows.append((extra_key, summary[extra_key]))
     lines = [
         f"[{status_label}] ri check stats-integrity ({label})",
-        render_kv(
-            [
-                ("errors", summary["errors"]),
-                ("warnings", summary["warnings"]),
-                ("infos", summary["infos"]),
-                ("statcheck_results", summary["statcheck_results"]),
-                ("grim_checked", summary["grim_checked"]),
-                ("grimmer_checked", summary["grimmer_checked"]),
-                ("tables_checked", summary["tables_checked"]),
-                ("claims_checked", summary["claims_checked"]),
-                ("claims_updated", summary["claims_updated"]),
-            ],
-            indent="  ",
-        ),
+        render_kv(kv_rows, indent="  "),
     ]
     findings = rep.get("findings") or []
     if findings:
@@ -142,6 +156,9 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
             rounding=str(getattr(args, "rounding", "up_or_down")),
             items=getattr(args, "items", None),
             strict=bool(getattr(args, "strict", False)),
+            scale_min=getattr(args, "scale_min", None),
+            scale_max=getattr(args, "scale_max", None),
+            binary_asserted=bool(getattr(args, "binary", False)),
         )
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(
@@ -157,7 +174,8 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
                     code="STATS_INTEGRITY_INPUT_ERROR",
                     message=str(exc),
                     remediation=(
-                        "Verify '--docs', '--workspace', '--checks', '--alpha', and '--items'."
+                        "Verify '--docs', '--workspace', '--checks', '--alpha', '--items', "
+                        "'--scale-min', and '--scale-max'."
                     ),
                 )
             ],
@@ -202,8 +220,9 @@ def register_subcommands(
         "stats-integrity",
         parents=[global_parent],
         help=(
-            "Audit APA/TR statistical results (statcheck), GRIM/A-GRIMMER, "
-            "pipe-table sums, df<=N-1, and claim-vs-evidence numbers."
+            "Audit APA/TR statistical results (statcheck), GRIM/A-GRIMMER, DEBIT, "
+            "Bhatia-Davis range-bound SD, group t-recalc/SD-vs-SE, ANCHOR pooled variance, "
+            "tortured phrases, duplicate table stats, pipe-table sums, df<=N-1, and claims."
         ),
     )
     p.add_argument(
@@ -254,7 +273,7 @@ def register_subcommands(
         "--rounding",
         choices=list(_VALID_ROUNDING),
         default="up_or_down",
-        help="Rounding policy for GRIM/A-GRIMMER (default: up_or_down).",
+        help="Rounding policy for GRIM/A-GRIMMER/DEBIT/Bhatia-Davis (default: up_or_down).",
     )
     p.add_argument(
         "--items",
@@ -263,6 +282,34 @@ def register_subcommands(
         help=(
             "Scale items per respondent for GRIM/A-GRIMMER (default: 1; passing --items "
             "explicitly asserts integer-valued item data and elevates failures to ERROR)."
+        ),
+    )
+    p.add_argument(
+        "--scale-min",
+        type=float,
+        default=None,
+        metavar="LOWER",
+        help=(
+            "Explicit lower scale bound for Bhatia-Davis range-bound SD check "
+            "(must be paired with --scale-max; elevates violations to ERROR)."
+        ),
+    )
+    p.add_argument(
+        "--scale-max",
+        type=float,
+        default=None,
+        metavar="UPPER",
+        help=(
+            "Explicit upper scale bound for Bhatia-Davis range-bound SD check "
+            "(must be paired with --scale-min; elevates violations to ERROR)."
+        ),
+    )
+    p.add_argument(
+        "--binary",
+        action="store_true",
+        help=(
+            "Explicitly assert binary {0, 1} variables for DEBIT checks "
+            "(elevates inconsistencies to ERROR)."
         ),
     )
     p.add_argument(

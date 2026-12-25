@@ -85,6 +85,7 @@ _SCREEN_OUT_OVERRIDABLE: frozenset[str] = frozenset(
 )
 _AGREEMENT_CATEGORIES: tuple[str, str] = ("include", "exclude")
 _SCREENING_3CLASS_CATEGORIES: tuple[str, str, str] = ("include", "exclude", "uncertain")
+_VALID_RANKERS: tuple[str, ...] = ("auto", "cnb", "logreg", "rubric")
 
 
 class ScreeningError(Exception):
@@ -613,14 +614,28 @@ def prepare_screening(
     slot: str,
     batch_size: int | None = None,
     auto_advance_uncertain: bool = False,
+    prioritize: bool = False,
+    ranker: str = "auto",
 ) -> dict[str, Any]:
-    """Write an isolated, vote-free packet for one slot under ``.research/screening/``."""
+    """Write an isolated, vote-free packet for one slot under ``.research/screening/``.
+
+    When ``prioritize=True``, unscreened candidates are ranked by the deterministic bilingual
+    active-learning engine trained **strictly on consensus-finalized decisions**
+    (``final_decision in ("include", "exclude")``) over the full non-blocked stage pool.
+    Pending single-slot votes and unresolved conflicts never enter training, ensuring Slot A
+    and Slot B receive identical prioritized batches in identical order with 0% leakage.
+    """
     if stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
     if slot not in SLOT_INSTRUCTIONS:
         raise ScreeningError(f"Unknown screener slot {slot!r}.", code="INVALID_SLOT")
     if batch_size is not None and batch_size <= 0:
         raise ScreeningError("batch_size must be a positive integer.", code="INVALID_BATCH_SIZE")
+    if ranker not in _VALID_RANKERS:
+        raise ScreeningError(
+            f"Unknown screening ranker {ranker!r}; expected one of {', '.join(_VALID_RANKERS)}.",
+            code="INVALID_RANKER",
+        )
 
     rubric = load_rubric(ws)
     if rubric is None:
@@ -649,14 +664,105 @@ def prepare_screening(
             if sid not in blocked_ids
         ]
 
-    candidates = sorted(sid for sid in dict.fromkeys(pool) if sid not in already_voted)
-    if batch_size is not None:
-        candidates = candidates[:batch_size]
-    if not candidates:
+    unique_pool = list(dict.fromkeys(pool))
+    unvoted_candidates = sorted(sid for sid in unique_pool if sid not in already_voted)
+    if not unvoted_candidates:
         raise ScreeningError(
             f"No sources awaiting slot '{slot}' screening at stage '{stage}'.",
             code="NO_SCREENING_CANDIDATES",
             details={"stage": stage, "slot": slot},
+        )
+
+    prioritization_meta: dict[str, Any] | None = None
+    if prioritize:
+        from research_intel.audit.priority_screening import (
+            WeightedDocument,
+            rank_screening_candidates,
+        )
+
+        # Build TF-IDF documents over the full non-blocked stage pool (slot-invariant).
+        pool_docs: list[WeightedDocument] = []
+        missing_in_candidates: list[str] = []
+        unvoted_set = set(unvoted_candidates)
+        for sid in sorted(unique_pool):
+            rec = catalog.get_by_id(sid)
+            if rec is None:
+                if sid in unvoted_set:
+                    missing_in_candidates.append(sid)
+                continue
+            ft_excerpt = (
+                _extract_fulltext_screening_excerpt(ws, sid) or ""
+                if stage == "full_text"
+                else ""
+            )
+            pool_docs.append(
+                WeightedDocument(
+                    source_id=sid,
+                    title=rec.csl.title,
+                    abstract=rec.csl.abstract or "",
+                    venue=rec.csl.container_title or "",
+                    fulltext_excerpt=ft_excerpt,
+                )
+            )
+        if missing_in_candidates:
+            missing_sid = missing_in_candidates[0]
+            raise ScreeningBlockedError(
+                f"Screening candidate '{missing_sid}' is missing from sources/catalog.json.",
+                code="SOURCE_NOT_IN_CATALOG",
+                details={"source_id": missing_sid},
+            )
+
+        # CRITICAL SLOT A<->B ISOLATION INVARIANT:
+        # Train strictly on consensus-finalized decisions (both slots agreed or human resolved);
+        # single-slot pending votes and unresolved conflicts MUST NEVER enter training.
+        consensus_labels: dict[str, str] = {}
+        for sid in unique_pool:
+            st = states.get((stage, sid))
+            if st is not None and st.final_decision in ("include", "exclude"):
+                consensus_labels[sid] = st.final_decision
+
+        pos_fields: list[tuple[str, float]] = [(rubric.research_question, 2.0)]
+        if config.title:
+            pos_fields.append((config.title, 1.0))
+        neg_fields: list[tuple[str, float]] = []
+        for crit in rubric.criteria:
+            pos_fields.append((crit.include, 1.5))
+            pos_fields.append((crit.element, 0.5))
+            if crit.exclude:
+                neg_fields.append((crit.exclude, 1.0))
+
+        ranking = rank_screening_candidates(
+            pool_documents=pool_docs,
+            candidate_ids=unvoted_candidates,
+            consensus_labels=consensus_labels,
+            rubric_positive_fields=pos_fields,
+            rubric_negative_fields=neg_fields,
+            ranker=ranker,
+        )
+        selected_ranked = (
+            ranking.ranked[:batch_size] if batch_size is not None else ranking.ranked
+        )
+        candidates = [entry.source_id for entry in selected_ranked]
+        prioritization_meta = {
+            "enabled": True,
+            "requested_ranker": ranking.requested_ranker,
+            "effective_ranker": ranking.effective_ranker,
+            "phase": ranking.phase,
+            "fallback_reason": ranking.fallback_reason,
+            "leak_free_consensus_only": True,
+            "training_counts": {
+                "final_included": ranking.n_train_included,
+                "final_excluded": ranking.n_train_excluded,
+                "total_finalized": ranking.n_train_total,
+            },
+            "pool_size": ranking.pool_size,
+            "unscreened_candidates": len(unvoted_candidates),
+            "vocab_size": ranking.vocab_size,
+            "scores": {entry.source_id: entry.score for entry in selected_ranked},
+        }
+    else:
+        candidates = (
+            unvoted_candidates[:batch_size] if batch_size is not None else unvoted_candidates
         )
 
     items: list[ScreeningPacketItem] = []
@@ -691,7 +797,7 @@ def prepare_screening(
     out_dir.mkdir(parents=True, exist_ok=True)
     packet_path = resolve_safe_path(out_dir, f"{batch_id}-{slot}.json")
     write_json(packet_path, packet)
-    return {
+    out: dict[str, Any] = {
         "batch_id": batch_id,
         "batch_sha256": digest,
         "slot": slot,
@@ -701,7 +807,11 @@ def prepare_screening(
         "source_ids": candidates,
         "rubric_id": rubric.rubric_id,
         "rubric_version": rubric.rubric_version,
+        "prioritized": prioritize,
     }
+    if prioritization_meta is not None:
+        out["prioritization"] = prioritization_meta
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1111,8 +1221,62 @@ def _binary(decision: str) -> str:
     return "exclude" if decision == "exclude" else "include"
 
 
-def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any]:
-    """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1 + SE/CI) per stage."""
+def _chronological_finalized_outcomes(
+    records: Sequence[ScreeningRecord],
+    states: Mapping[tuple[str, str], SourceScreeningState],
+    *,
+    stage: str,
+    allowed_ids: set[str] | None = None,
+) -> tuple[list[int], list[str]]:
+    """Return chronological consensus outcomes (1=include, 0=exclude) and finalized include IDs."""
+    seen_votes: dict[str, dict[str, str]] = {}
+    finalized_at: dict[str, int] = {}
+    for idx, rec in enumerate(records):
+        if rec.stage != stage:
+            continue
+        sid = rec.source_id
+        if allowed_ids is not None and sid not in allowed_ids:
+            continue
+        st = states.get((stage, sid))
+        if st is None or st.final_decision not in ("include", "exclude"):
+            continue
+        if rec.record_type == "vote" and rec.slot is not None:
+            slot_map = seen_votes.setdefault(sid, {})
+            slot_map[rec.slot] = rec.decision
+            if (
+                sid not in finalized_at
+                and len(slot_map) == 2
+                and slot_map.get("a") == slot_map.get("b")
+                and slot_map.get("a") in ("include", "exclude")
+            ):
+                finalized_at[sid] = idx
+        elif rec.record_type == "resolution" and sid not in finalized_at:
+            finalized_at[sid] = idx
+
+    ordered_sids = sorted(finalized_at, key=lambda sid: (finalized_at[sid], sid))
+    outcomes: list[int] = []
+    included_ids: list[str] = []
+    for sid in ordered_sids:
+        dec = states[(stage, sid)].final_decision
+        if dec == "include":
+            outcomes.append(1)
+            included_ids.append(sid)
+        elif dec == "exclude":
+            outcomes.append(0)
+    return outcomes, included_ids
+
+
+def screening_stats(
+    ws: Workspace,
+    *,
+    stage: str | None = None,
+    target_recall: float = 0.95,
+) -> dict[str, Any]:
+    """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1) & SAFE stopping telemetry."""
+    from research_intel.audit.priority_screening import (
+        KEY_PAPER_TAGS,
+        compute_stopping_telemetry,
+    )
     from research_intel.export.stats_agreement import (
         KAPPA_PREVALENCE_PARADOX_WARNING,
         gwet_ac1,
@@ -1121,9 +1285,17 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
 
     if stage is not None and stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
+    if not math.isfinite(target_recall) or not (0.0 < target_recall < 1.0):
+        raise ScreeningError(
+            "target_recall must be finite and strictly within (0, 1).",
+            code="INVALID_TARGET_RECALL",
+        )
     rubric = load_rubric(ws)
     sample_rate = rubric.human_verification_sample_rate if rubric is not None else 0.05
-    states = screening_states(load_screening_records(ws))
+    records = load_screening_records(ws)
+    states = screening_states(records)
+    catalog = ws.load_catalog()
+    auto_adv = _auto_advance_enabled(ws, None)
     stages = [stage] if stage else list(SCREENING_STAGES)
 
     out_stages: dict[str, Any] = {}
@@ -1285,6 +1457,43 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
                     "stage": stg,
                 }
             )
+
+        blocked_stg = {
+            rec.source_id for rec in catalog.sources if _is_source_blocked(rec, stage=stg)
+        }
+        if stg == "title_abstract":
+            stage_pool = {
+                rec.source_id for rec in catalog.sources if rec.source_id not in blocked_stg
+            }
+        else:
+            stage_pool = {
+                sid
+                for sid in title_abstract_advanced_ids(states, auto_advance_uncertain=auto_adv)
+                if sid not in blocked_stg
+            }
+        decided_non_blocked = {
+            st.source_id
+            for st in decided
+            if st.source_id not in blocked_stg
+        }
+        effective_pool = stage_pool | decided_non_blocked
+        key_source_ids = sorted(
+            rec.source_id
+            for rec in catalog.sources
+            if rec.source_id in effective_pool
+            and any(tag.strip().lower() in KEY_PAPER_TAGS for tag in rec.tags)
+        )
+        chron_outcomes, chron_inc_ids = _chronological_finalized_outcomes(
+            records, states, stage=stg, allowed_ids=effective_pool
+        )
+        stopping_telemetry = compute_stopping_telemetry(
+            finalized_outcomes=chron_outcomes,
+            total_pool_size=len(effective_pool),
+            finalized_included_ids=chron_inc_ids,
+            key_source_ids=key_source_ids,
+            target_recall=target_recall,
+        )
+
         out_stages[stg] = {
             "sources_with_votes": len(stage_states),
             "status_counts": dict(sorted(status_counts.items())),
@@ -1300,11 +1509,13 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
                 "verified": verified_excl,
             },
             "agreement": agreement,
+            "stopping_telemetry": stopping_telemetry,
         }
 
     blocking = out_stages.get("full_text", {}).get("conflicts_pending", 0)
     return {
         "stages": out_stages,
+        "stopping_telemetry": {stg: out_stages[stg]["stopping_telemetry"] for stg in stages},
         "warnings": warnings,
         "full_text_conflicts_pending": blocking,
         "rubric_id": rubric.rubric_id if rubric is not None else None,

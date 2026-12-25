@@ -21,6 +21,8 @@ class ExtractedTable(BaseModel):
     rows: list[list[str]] = Field(default_factory=list)
     caption: str | None = None
     xpath: str | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    strategy: str | None = None
 
 
 class DocumentPage(BaseModel):
@@ -36,6 +38,8 @@ class DocumentPage(BaseModel):
     width_pt: float | None = None
     height_pt: float | None = None
     tables: list[ExtractedTable] = Field(default_factory=list)
+    captions: list[dict[str, Any]] = Field(default_factory=list)
+    footnotes: list[str] = Field(default_factory=list)
 
 
 class DocumentSection(BaseModel):
@@ -70,5 +74,7 @@ class CanonicalDocument(BaseModel):
     title: str | None = None
     abstract: str | None = None
     tables: list[ExtractedTable] = Field(default_factory=list)
+    captions: list[dict[str, Any]] = Field(default_factory=list)
+    footnotes: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)

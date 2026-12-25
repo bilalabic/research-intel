@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1155,6 +1156,568 @@ def render_contradiction_matrix_md(
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Pure-Python Deterministic Graph Analytics & Proactive Retraction SPOF Engine
+# ---------------------------------------------------------------------------
+
+
+def _compute_brandes_betweenness(
+    nodes: list[str],
+    adj: dict[str, list[str]],
+    *,
+    directed: bool = False,
+    normalized: bool = True,
+) -> dict[str, float]:
+    """Exact unweighted Brandes (2001) betweenness centrality in O(V(V+E))."""
+    n = len(nodes)
+    cb: dict[str, float] = {v: 0.0 for v in nodes}
+    if n <= 2:
+        return cb
+
+    for s in nodes:
+        stack: list[str] = []
+        pred: dict[str, list[str]] = {w: [] for w in nodes}
+        sigma: dict[str, int] = {w: 0 for w in nodes}
+        sigma[s] = 1
+        dist: dict[str, int] = {w: -1 for w in nodes}
+        dist[s] = 0
+        queue: deque[str] = deque([s])
+
+        while queue:
+            v = queue.popleft()
+            stack.append(v)
+            dv = dist[v]
+            for w in adj.get(v, ()):
+                if dist[w] < 0:
+                    queue.append(w)
+                    dist[w] = dv + 1
+                if dist[w] == dv + 1:
+                    sigma[w] += sigma[v]
+                    pred[w].append(v)
+
+        delta: dict[str, float] = {w: 0.0 for w in nodes}
+        while stack:
+            w = stack.pop()
+            sw = sigma[w]
+            if sw > 0:
+                coeff = (1.0 + delta[w]) / float(sw)
+                for v in pred[w]:
+                    delta[v] += float(sigma[v]) * coeff
+            if w != s:
+                cb[w] += delta[w]
+
+    if not directed:
+        # Undirected pairs {s, t} are visited twice; divide by 2.0 before normalization.
+        for v in nodes:
+            cb[v] /= 2.0
+
+    if normalized:
+        denom = float((n - 1) * (n - 2)) if directed else float((n - 1) * (n - 2)) / 2.0
+        if denom > 0.0:
+            for v in nodes:
+                cb[v] /= denom
+
+    return {v: round(cb[v], 6) for v in nodes}
+
+
+def _compute_support_pagerank(
+    nodes: list[str],
+    edges: list[SynthesisEdge],
+    *,
+    damping: float = 0.85,
+    max_iter: int = 200,
+    tol: float = 1e-10,
+) -> dict[str, float]:
+    """Deterministic power-iteration PageRank over directed ``SUPPORTS`` / ``EXTENDS`` subgraph."""
+    n = len(nodes)
+    if n == 0:
+        return {}
+
+    out_sets: dict[str, set[str]] = {v: set() for v in nodes}
+    for edge in edges:
+        if edge.relation in ("SUPPORTS", "EXTENDS"):
+            if edge.from_id in out_sets and edge.to_id in out_sets and edge.from_id != edge.to_id:
+                out_sets[edge.from_id].add(edge.to_id)
+
+    out_adj: dict[str, list[str]] = {v: sorted(targets) for v, targets in out_sets.items()}
+    dangling = [v for v in nodes if not out_adj[v]]
+    inv_n = 1.0 / float(n)
+    pr: dict[str, float] = {v: inv_n for v in nodes}
+
+    for _ in range(max_iter):
+        dangling_mass = sum(pr[v] for v in dangling)
+        base = (1.0 - damping) * inv_n + damping * dangling_mass * inv_n
+        nxt: dict[str, float] = {v: base for v in nodes}
+        for u in nodes:
+            targets = out_adj[u]
+            if targets:
+                share = damping * pr[u] / float(len(targets))
+                for w in targets:
+                    nxt[w] += share
+        l1_diff = sum(abs(nxt[v] - pr[v]) for v in nodes)
+        pr = nxt
+        if l1_diff < tol:
+            break
+
+    return {v: round(pr[v], 6) for v in nodes}
+
+
+def _detect_frustrated_triangles(
+    nodes: list[str],
+    edges: list[SynthesisEdge],
+) -> list[dict[str, Any]]:
+    """Detect signed-graph frustrated triangles: ``A SUPPORTS/EXTENDS B``, ``B SUPPORTS/EXTENDS C``,
+    and ``A CONTRADICTS C`` (or ``C CONTRADICTS A``).
+    """
+    pos_adj: dict[str, list[tuple[str, SynthesisEdge]]] = {}
+    contra_by_pair: dict[frozenset[str], list[SynthesisEdge]] = {}
+
+    for edge in sorted(edges, key=lambda e: e.edge_id):
+        if edge.relation in ("SUPPORTS", "EXTENDS"):
+            pos_adj.setdefault(edge.from_id, []).append((edge.to_id, edge))
+        elif edge.relation == "CONTRADICTS":
+            pair = frozenset((edge.from_id, edge.to_id))
+            contra_by_pair.setdefault(pair, []).append(edge)
+
+    triangles: list[dict[str, Any]] = []
+    seen_triples: set[tuple[str, str, str]] = set()
+    for a in nodes:
+        for b, e_ab in pos_adj.get(a, ()):
+            if b == a:
+                continue
+            for c, e_bc in pos_adj.get(b, ()):
+                if c == a or c == b:
+                    continue
+                contra_list = contra_by_pair.get(frozenset((a, c)))
+                if not contra_list:
+                    continue
+                triple = (a, b, c)
+                if triple in seen_triples:
+                    continue
+                seen_triples.add(triple)
+                e_ac = contra_list[0]
+                triangles.append(
+                    {
+                        "nodes": [a, b, c],
+                        "chain": f"{a} -> {b} -> {c}",
+                        "positive_edges": [e_ab.edge_id, e_bc.edge_id],
+                        "contradiction_edge": e_ac.edge_id,
+                        "relations": [e_ab.relation, e_bc.relation, e_ac.relation],
+                        "code": "UNRESOLVED_TRANSITIVE_CONFLICT",
+                    }
+                )
+
+    triangles.sort(key=lambda t: tuple(t["nodes"]))
+    return triangles
+
+
+def _collect_theme_entity_and_source_refs(
+    themes: list[dict[str, Any]],
+) -> tuple[set[str], set[str]]:
+    """Recursively collect referenced claim/evidence IDs and explicit source IDs from ``themes``."""
+    entity_ids: set[str] = set()
+    source_ids: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for key, val in obj.items():
+                if val is None:
+                    continue
+                if key in (
+                    "evidence_ids",
+                    "supporting_evidence_ids",
+                    "claim_ids",
+                    "node_ids",
+                    "from_ids",
+                    "to_ids",
+                ):
+                    if isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, str) and item.strip():
+                                entity_ids.add(item.strip())
+                elif key in ("evidence_id", "claim_id", "node_id", "from_id", "to_id"):
+                    if isinstance(val, str) and val.strip():
+                        entity_ids.add(val.strip())
+                elif key == "source_ids":
+                    if isinstance(val, list):
+                        for item in val:
+                            if isinstance(item, str) and item.strip():
+                                source_ids.add(item.strip())
+                elif key == "source_id":
+                    if isinstance(val, str) and val.strip():
+                        source_ids.add(val.strip())
+                elif isinstance(val, (dict, list)):
+                    _walk(val)
+                elif isinstance(val, str) and key not in _THEME_SKIP_LITERAL_KEYS:
+                    stripped = val.strip()
+                    if _NODE_ID_LITERAL_RE.match(stripped):
+                        entity_ids.add(stripped)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    _walk(item)
+                elif isinstance(item, str):
+                    stripped = item.strip()
+                    if _NODE_ID_LITERAL_RE.match(stripped):
+                        entity_ids.add(stripped)
+
+    for theme in themes:
+        if isinstance(theme, dict):
+            _walk(theme)
+    return entity_ids, source_ids
+
+
+def _compute_retraction_spof_leaderboard(
+    graph: SynthesisGraph,
+    workspace: Workspace,
+) -> list[dict[str, Any]]:
+    """Simulate retracting each referenced source individually to rank epistemic SPOF blast radius.
+
+    Traces ``source -> evidence -> claims -> SUPPORTS/EXTENDS chains`` via deterministic fixed-point
+    propagation, distinguishing:
+    - ``collapsed_claims``: claims left with zero surviving supporting evidence or upstream claims.
+    - ``degraded_claims``: claims that lose at least one supporting evidence/parent while keeping
+      other surviving support.
+    - ``orphaned_edges`` & ``affected_gaps``: downstream graph artifacts touched by the retraction.
+    """
+    evidence_list = load_evidence(workspace)
+    claims_list = load_claims(workspace)
+    catalog = workspace.load_catalog()
+
+    evidence_by_id = {ev.evidence_id: ev for ev in evidence_list}
+    claims_by_id = {clm.claim_id: clm for clm in claims_list}
+    sources_by_id = {src.source_id: src for src in catalog.sources}
+
+    referenced_entities, explicit_sources = _collect_theme_entity_and_source_refs(graph.themes)
+    for edge in graph.edges:
+        referenced_entities.add(edge.from_id)
+        referenced_entities.add(edge.to_id)
+        referenced_entities.update(edge.evidence_ids)
+    for gap in graph.gaps:
+        referenced_entities.update(gap.supporting_evidence_ids)
+
+    scoped_claims: set[str] = {
+        nid for nid in referenced_entities if nid in claims_by_id or nid.startswith("clm-")
+    }
+
+    referenced_sources: set[str] = set(explicit_sources)
+    for nid in referenced_entities:
+        ev = evidence_by_id.get(nid)
+        if ev is not None:
+            referenced_sources.add(ev.source_id)
+        clm = claims_by_id.get(nid)
+        if clm is not None:
+            for link in clm.evidence_links:
+                linked_ev = evidence_by_id.get(link.evidence_id)
+                if linked_ev is not None:
+                    referenced_sources.add(linked_ev.source_id)
+
+    if not referenced_sources:
+        return []
+
+    source_to_evs: dict[str, set[str]] = {}
+    for ev in evidence_list:
+        source_to_evs.setdefault(ev.source_id, set()).add(ev.evidence_id)
+
+    # Build direct supporting evidence sets and upstream claim SUPPORTS/EXTENDS parents per claim.
+    direct_sup_evs: dict[str, set[str]] = {c: set() for c in scoped_claims}
+    parent_sup_claims: dict[str, set[str]] = {c: set() for c in scoped_claims}
+
+    for clm_id in scoped_claims:
+        clm = claims_by_id.get(clm_id)
+        if clm is not None:
+            for link in clm.evidence_links:
+                if link.relation == "supports":
+                    direct_sup_evs[clm_id].add(link.evidence_id)
+
+    for edge in graph.edges:
+        if edge.relation not in ("SUPPORTS", "EXTENDS"):
+            continue
+        if edge.to_id not in scoped_claims:
+            continue
+        if edge.from_id in evidence_by_id or edge.from_id.startswith("ev-"):
+            direct_sup_evs[edge.to_id].add(edge.from_id)
+        elif edge.from_id in scoped_claims:
+            parent_sup_claims[edge.to_id].add(edge.from_id)
+
+    total_claims_denom = max(len(scoped_claims), 1)
+    leaderboard: list[dict[str, Any]] = []
+
+    for sid in sorted(referenced_sources):
+        retracted_evs = source_to_evs.get(sid, set())
+        collapsed: set[str] = set()
+        degraded: set[str] = set()
+
+        changed = True
+        while changed:
+            changed = False
+            for clm_id in sorted(scoped_claims):
+                sup_evs = direct_sup_evs[clm_id]
+                sup_parents = parent_sup_claims[clm_id]
+
+                lost_evs = sup_evs & retracted_evs
+                surviving_evs = sup_evs - retracted_evs
+                lost_parents = sup_parents & (collapsed | degraded)
+                surviving_parents = sup_parents - collapsed
+
+                if not lost_evs and not lost_parents:
+                    continue
+
+                if not surviving_evs and not surviving_parents:
+                    if clm_id not in collapsed:
+                        collapsed.add(clm_id)
+                        degraded.discard(clm_id)
+                        changed = True
+                elif clm_id not in collapsed and clm_id not in degraded:
+                    degraded.add(clm_id)
+                    changed = True
+
+        broken_nodes = retracted_evs | collapsed
+        orphaned_edges = sorted(
+            {
+                edge.edge_id
+                for edge in graph.edges
+                if edge.from_id in broken_nodes
+                or edge.to_id in broken_nodes
+                or (
+                    edge.evidence_ids
+                    and all(ev_id in retracted_evs for ev_id in edge.evidence_ids)
+                )
+            }
+        )
+        affected_gaps = sorted(
+            {
+                gap.gap_id
+                for gap in graph.gaps
+                if any(ev_id in retracted_evs for ev_id in gap.supporting_evidence_ids)
+            }
+        )
+
+        blast_radius_score = round(
+            3.0 * float(len(collapsed))
+            + 1.0 * float(len(degraded))
+            + 0.5 * float(len(orphaned_edges))
+            + 0.5 * float(len(affected_gaps)),
+            4,
+        )
+        affected_claim_ratio = round(
+            float(len(collapsed) + len(degraded)) / float(total_claims_denom), 6
+        )
+        src = sources_by_id.get(sid)
+        leaderboard.append(
+            {
+                "source_id": sid,
+                "citekey": src.citekey if src is not None else None,
+                "title": src.csl.title if src is not None else None,
+                "evidence_ids": sorted(retracted_evs),
+                "collapsed_claims": sorted(collapsed),
+                "degraded_claims": sorted(degraded),
+                "orphaned_edges": orphaned_edges,
+                "affected_gaps": affected_gaps,
+                "collapsed_count": len(collapsed),
+                "degraded_count": len(degraded),
+                "orphaned_edges_count": len(orphaned_edges),
+                "affected_gaps_count": len(affected_gaps),
+                "blast_radius_score": blast_radius_score,
+                "affected_claim_ratio": affected_claim_ratio,
+                "is_spof": len(collapsed) > 0,
+            }
+        )
+
+    leaderboard.sort(
+        key=lambda row: (
+            -float(row["blast_radius_score"]),
+            -int(row["collapsed_count"]),
+            -int(row["degraded_count"]),
+            -int(row["orphaned_edges_count"]),
+            str(row["source_id"]),
+        )
+    )
+    return leaderboard
+
+
+def analyze_synthesis_graph(
+    graph: SynthesisGraph,
+    workspace: Workspace | None = None,
+    *,
+    top_n: int | None = None,
+    damping: float = 0.85,
+    max_pagerank_iter: int = 200,
+    pagerank_tol: float = 1e-10,
+) -> dict[str, Any]:
+    """Run deterministic pure-Python graph analytics and proactive retraction SPOF simulation.
+
+    Computes:
+    - **Brandes Betweenness Centrality** (undirected structural bridge + directed flow scores)
+    - **Support PageRank** (deterministic power iteration over ``SUPPORTS``/``EXTENDS`` subgraph)
+    - **``contested_index``** (global + claim/node-level ``CONTRADICTS`` ratio) and signed-graph
+      **frustrated-triangle detection** (``A SUPPORTS/EXTENDS B``, ``B SUPPORTS/EXTENDS C``,
+      ``A CONTRADICTS C``)
+    - **Proactive Retraction SPOF Blast-Radius Leaderboard** (when ``workspace`` is supplied),
+      simulating single-source retraction through ``evidence -> claims -> SUPPORTS/EXTENDS`` chains.
+    """
+    if not (0.0 < damping < 1.0):
+        raise ValueError(f"damping must satisfy 0 < damping < 1, got {damping!r}.")
+    if top_n is not None and top_n < 1:
+        raise ValueError(f"top_n must be >= 1 when specified, got {top_n!r}.")
+
+    node_set: set[str] = set()
+    undirected_sets: dict[str, set[str]] = {}
+    directed_sets: dict[str, set[str]] = {}
+
+    for edge in graph.edges:
+        u, v = edge.from_id, edge.to_id
+        node_set.add(u)
+        node_set.add(v)
+        if u != v:
+            undirected_sets.setdefault(u, set()).add(v)
+            undirected_sets.setdefault(v, set()).add(u)
+            directed_sets.setdefault(u, set()).add(v)
+
+    nodes = sorted(node_set)
+    undirected_adj = {v: sorted(undirected_sets.get(v, set())) for v in nodes}
+    directed_adj = {v: sorted(directed_sets.get(v, set())) for v in nodes}
+
+    betweenness_undirected = _compute_brandes_betweenness(
+        nodes, undirected_adj, directed=False, normalized=True
+    )
+    betweenness_directed = _compute_brandes_betweenness(
+        nodes, directed_adj, directed=True, normalized=True
+    )
+    support_pagerank = _compute_support_pagerank(
+        nodes,
+        graph.edges,
+        damping=damping,
+        max_iter=max_pagerank_iter,
+        tol=pagerank_tol,
+    )
+
+    total_edges = len(graph.edges)
+    supports_count = sum(1 for e in graph.edges if e.relation == "SUPPORTS")
+    extends_count = sum(1 for e in graph.edges if e.relation == "EXTENDS")
+    qualifies_count = sum(1 for e in graph.edges if e.relation == "QUALIFIES")
+    contradicts_count = sum(1 for e in graph.edges if e.relation == "CONTRADICTS")
+    explained_contra = sum(
+        1 for e in graph.edges if e.relation == "CONTRADICTS" and e.difference_axis is not None
+    )
+
+    global_contested_index = (
+        round(float(contradicts_count) / float(total_edges), 6) if total_edges > 0 else 0.0
+    )
+    sup_plus_contra = supports_count + extends_count + contradicts_count
+    contra_to_support_ratio = (
+        round(float(contradicts_count) / float(sup_plus_contra), 6)
+        if sup_plus_contra > 0
+        else 0.0
+    )
+    explained_contra_ratio = (
+        round(float(explained_contra) / float(contradicts_count), 6)
+        if contradicts_count > 0
+        else 1.0
+    )
+
+    incident_total: dict[str, int] = {v: 0 for v in nodes}
+    incident_contra: dict[str, int] = {v: 0 for v in nodes}
+    for edge in graph.edges:
+        incident_total[edge.from_id] += 1
+        incident_total[edge.to_id] += 1
+        if edge.relation == "CONTRADICTS":
+            incident_contra[edge.from_id] += 1
+            incident_contra[edge.to_id] += 1
+
+    node_contested_index: dict[str, float] = {
+        v: (
+            round(float(incident_contra[v]) / float(incident_total[v]), 6)
+            if incident_total[v] > 0
+            else 0.0
+        )
+        for v in nodes
+    }
+
+    ws_claim_ids: set[str] = set()
+    if workspace is not None:
+        ws_claim_ids = {clm.claim_id for clm in load_claims(workspace)}
+    claim_nodes = [v for v in nodes if v.startswith("clm-") or v in ws_claim_ids]
+    evidence_nodes = [v for v in nodes if v not in set(claim_nodes)]
+    claim_contested_index: dict[str, float] = {v: node_contested_index[v] for v in claim_nodes}
+
+    frustrated_triangles = _detect_frustrated_triangles(nodes, graph.edges)
+
+    full_leaderboard = (
+        _compute_retraction_spof_leaderboard(graph, workspace) if workspace is not None else []
+    )
+    leaderboard = full_leaderboard[:top_n] if top_n is not None else full_leaderboard
+
+    bridge_rows: list[dict[str, Any]] = [
+        {
+            "node_id": v,
+            "betweenness_centrality": betweenness_undirected[v],
+            "directed_betweenness_centrality": betweenness_directed[v],
+            "support_pagerank": support_pagerank[v],
+            "contested_index": node_contested_index[v],
+        }
+        for v in nodes
+    ]
+    bridge_rows.sort(
+        key=lambda r: (
+            -float(r["betweenness_centrality"]),
+            -float(r["directed_betweenness_centrality"]),
+            -float(r["support_pagerank"]),
+            str(r["node_id"]),
+        )
+    )
+    top_bridge_nodes = bridge_rows[:top_n] if top_n is not None else bridge_rows
+
+    supported_rows: list[dict[str, Any]] = [
+        {
+            "node_id": v,
+            "support_pagerank": support_pagerank[v],
+            "betweenness_centrality": betweenness_undirected[v],
+            "contested_index": node_contested_index[v],
+        }
+        for v in nodes
+    ]
+    supported_rows.sort(
+        key=lambda r: (
+            -float(r["support_pagerank"]),
+            -float(r["betweenness_centrality"]),
+            str(r["node_id"]),
+        )
+    )
+    top_supported_nodes = supported_rows[:top_n] if top_n is not None else supported_rows
+
+    return {
+        "summary": {
+            "nodes_count": len(nodes),
+            "claim_nodes_count": len(claim_nodes),
+            "evidence_nodes_count": len(evidence_nodes),
+            "edges_count": total_edges,
+            "supports_count": supports_count,
+            "extends_count": extends_count,
+            "qualifies_count": qualifies_count,
+            "contradicts_count": contradicts_count,
+            "themes_count": len(graph.themes),
+            "gaps_count": len(graph.gaps),
+            "contested_index": global_contested_index,
+            "contradiction_to_support_ratio": contra_to_support_ratio,
+            "explained_contradiction_ratio": explained_contra_ratio,
+            "frustrated_triangles_count": len(frustrated_triangles),
+            "sources_analyzed": len(full_leaderboard),
+            "spof_sources_count": sum(1 for row in full_leaderboard if row["is_spof"]),
+        },
+        "contested_index": global_contested_index,
+        "claim_contested_index": claim_contested_index,
+        "node_contested_index": node_contested_index,
+        "betweenness_centrality": betweenness_undirected,
+        "directed_betweenness_centrality": betweenness_directed,
+        "support_pagerank": support_pagerank,
+        "top_bridge_nodes": top_bridge_nodes,
+        "top_supported_nodes": top_supported_nodes,
+        "frustrated_triangles": frustrated_triangles,
+        "retraction_spof_leaderboard": leaderboard,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct CLI parser for ``python -m research_intel.knowledge.synthesis_graph``."""
     parser = argparse.ArgumentParser(
@@ -1395,6 +1958,7 @@ __all__ = [
     "SYNTHESIS_GRAPH_FILENAME",
     "SynthesisEdge",
     "SynthesisGraph",
+    "analyze_synthesis_graph",
     "build_parser",
     "build_workspace_node_labels",
     "load_synthesis_graph",
