@@ -27,6 +27,7 @@ from research_intel.core.provenance import (
     export_prov_jsonld,
     load_events,
     record_event,
+    verify_provenance_chain,
 )
 from research_intel.core.security import (
     assert_clean_provenance,
@@ -752,10 +753,17 @@ def test_provenance_jsonld_and_all_four_ai_disclosure_formats(tmp_path: Path) ->
 
     events = load_events(ws)
     assert [e.prov_id for e in events] == [ev1.prov_id, ev2.prov_id, ev3.prov_id]
+    chain_rep = verify_provenance_chain(ws)
+    assert chain_rep["ok"] is True
+    assert chain_rep["chained_events"] == 3
+    assert ev2.chain_prev_sha256 == ev1.chain_event_sha256
+    assert ev3.chain_prev_sha256 == ev2.chain_event_sha256
 
     jsonld = export_prov_jsonld(ws)
     assert "@context" in jsonld and jsonld["@context"]["prov"] == "http://www.w3.org/ns/prov#"
     graph = jsonld["@graph"]
+    graph_ids = [node["@id"] for node in graph]
+    assert len(graph_ids) == len(set(graph_ids))
     types = {node["@type"] for node in graph}
     assert {"prov:Activity", "prov:Agent", "prov:Entity"}.issubset(types)
     derived_nodes = [n for n in graph if "prov:wasDerivedFrom" in n]

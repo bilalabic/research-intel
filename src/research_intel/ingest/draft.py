@@ -3,20 +3,60 @@
 from __future__ import annotations
 
 import re
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from docx import Document
 from docx.oxml.ns import qn
+from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field
 
 from research_intel.core.io_utils import read_text_utf8, sha256_file, write_text_utf8
 from research_intel.core.security import validate_ooxml_zip
-from research_intel.core.text import fold_tr, parse_pipe_tables
+from research_intel.core.text import _is_fence_close, _match_fence_open, fold_tr, parse_pipe_tables
 from research_intel.ingest.pdf_light import parse_pdf
 
-_NUMBERED_HEADING_RE = re.compile(r"^\s*((?:\d+\.)+\d*|\d+\.)\s+\S")
+_NUMBERED_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+)*\.?)\s+\S")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_UNIT_OR_COUNT_PREFIXES: frozenset[str] = frozenset(
+    {
+        "mg",
+        "ml",
+        "cm",
+        "mm",
+        "kg",
+        "hz",
+        "khz",
+        "mhz",
+        "gb",
+        "mb",
+        "ms",
+        "sec",
+        "min",
+        "%",
+        "percent",
+        "patients",
+        "participants",
+        "subjects",
+        "samples",
+        "studies",
+        "trials",
+        "days",
+        "weeks",
+        "months",
+        "years",
+        "hours",
+        "katılımcı",
+        "hasta",
+        "örnek",
+        "çalışma",
+    }
+)
+_REFERENCE_HEADINGS: frozenset[str] = frozenset(
+    {"references", "bibliography", "kaynakça", "kaynaklar"}
+)
+_APPENDIX_HEADINGS: frozenset[str] = frozenset({"appendix", "appendices", "ek", "ekler"})
 _COMMON_UNNUMBERED_HEADINGS: frozenset[str] = frozenset(
     {
         "abstract",
@@ -90,6 +130,71 @@ def _format_md_table(rows: list[list[str]]) -> list[str]:
     return lines
 
 
+def _extract_docx_table_rows(tbl: Any) -> list[list[str]]:
+    """Extract DOCX table rows deduplicating horizontally and vertically merged cells."""
+    raw_rows: list[list[str]] = []
+    seen_tc_ids: set[int] = set()
+    for row in tbl.rows:
+        row_cells: list[str] = []
+        seen_in_row: set[int] = set()
+        for cell in row.cells:
+            tc = cell._tc
+            tc_id = id(tc)
+            if tc_id in seen_in_row or tc_id in seen_tc_ids:
+                # Horizontal gridSpan or vertical vMerge continuation -> empty cell
+                row_cells.append("")
+                continue
+            # Also detect explicit OOXML <w:vMerge/> continuation without val="restart"
+            tc_pr = tc.find(qn("w:tcPr"))
+            v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
+            if v_merge is not None and (v_merge.get(qn("w:val")) or "").lower() != "restart":
+                seen_in_row.add(tc_id)
+                row_cells.append("")
+                continue
+            seen_in_row.add(tc_id)
+            seen_tc_ids.add(tc_id)
+            row_cells.append(cell.text.strip().replace("\n", " "))
+        raw_rows.append(row_cells)
+    return raw_rows
+
+
+def _extract_docx_footnotes(path: Path) -> list[str]:
+    """Extract real footnotes from ``word/footnotes.xml`` inside a validated OOXML DOCX."""
+    footnotes: list[str] = []
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            if "word/footnotes.xml" not in zf.namelist():
+                return []
+            xml_bytes = zf.read("word/footnotes.xml")
+    except (OSError, zipfile.BadZipFile):
+        return []
+
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        dtd_validation=False,
+        huge_tree=False,
+    )
+    try:
+        root = etree.fromstring(xml_bytes, parser=parser)
+    except etree.XMLSyntaxError:
+        return []
+
+    for fn in root:
+        tag_local = fn.tag.rsplit("}", 1)[-1] if isinstance(fn.tag, str) else ""
+        if tag_local != "footnote":
+            continue
+        fn_type = (fn.get(qn("w:type")) or fn.get("type") or "").strip().lower()
+        if fn_type in {"separator", "continuationseparator", "continuationnotice"}:
+            continue
+        fn_id = (fn.get(qn("w:id")) or fn.get("id") or "").strip()
+        text = re.sub(r"\s+", " ", "".join(t.text or "" for t in fn.iter(qn("w:t")))).strip()
+        if fn_id and text:
+            footnotes.append(f"[^{fn_id}]: {text}")
+    return footnotes
+
+
 def _docx_to_markdown(path: Path) -> str:
     validate_ooxml_zip(path)
     doc = Document(str(path))
@@ -119,14 +224,16 @@ def _docx_to_markdown(path: Path) -> str:
                 out.append(text)
             out.append("")
         elif child.tag == qn("w:tbl") and child in tables:
-            raw_rows = [
-                [cell.text.strip().replace("\n", " ") for cell in row.cells]
-                for row in tables[child].rows
-            ]
+            raw_rows = _extract_docx_table_rows(tables[child])
             tbl_lines = _format_md_table(raw_rows)
             if tbl_lines:
                 out.extend(tbl_lines)
                 out.append("")
+
+    footnotes = _extract_docx_footnotes(path)
+    if footnotes:
+        out.extend(footnotes)
+        out.append("")
 
     return _normalize_blank_lines("\n".join(out))
 
@@ -137,14 +244,26 @@ def _is_pdf_heading_line(line: str) -> bool:
     m = _NUMBERED_HEADING_RE.match(line)
     if not m:
         return False
-    first = int(m.group(1).split(".")[0])
+    raw_prefix = m.group(1)
+    first = int(raw_prefix.split(".")[0])
     rest = line[m.end(1) :].strip()
-    return (
+    words = rest.split()
+    if not (
         first <= 25
-        and 1 <= len(rest.split()) <= 10
+        and 1 <= len(words) <= 10
         and rest[:1].isupper()
         and "http" not in rest.lower()
-    )
+    ):
+        return False
+    # Reject dotless measurement/count phrases like "12 Patients" or "5 Studies"
+    if "." not in raw_prefix and fold_tr(words[0], ascii_fold=False) in _UNIT_OR_COUNT_PREFIXES:
+        return False
+    return True
+
+
+def _heading_tail_folded(line: str) -> str:
+    stripped = re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", line).strip()
+    return fold_tr(stripped, ascii_fold=False)
 
 
 def _pdf_to_markdown(path: Path) -> tuple[str, list[str]]:
@@ -157,17 +276,30 @@ def _pdf_to_markdown(path: Path) -> tuple[str, list[str]]:
         )
 
     out: list[str] = []
+    in_references = False
     for page in doc.pages:
         for raw_line in page.text.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
-            if _is_pdf_heading_line(line):
+            folded_full = fold_tr(line, ascii_fold=False)
+            folded_tail = _heading_tail_folded(line)
+
+            if folded_full in _APPENDIX_HEADINGS or folded_tail.startswith(("appendix", "ekler")):
+                in_references = False
+
+            if not in_references and _is_pdf_heading_line(line):
                 prefix = line.split()[0].strip(".")
                 depth = prefix.count(".") + 1
                 out.extend(["", f"{'#' * min(depth + 1, 6)} {line}", ""])
-            elif fold_tr(line, ascii_fold=False) in _COMMON_UNNUMBERED_HEADINGS:
+                if folded_tail in _REFERENCE_HEADINGS:
+                    in_references = True
+            elif folded_full in _COMMON_UNNUMBERED_HEADINGS:
                 out.extend(["", f"## {line}", ""])
+                if folded_full in _REFERENCE_HEADINGS:
+                    in_references = True
+                elif folded_full in _APPENDIX_HEADINGS:
+                    in_references = False
             else:
                 out.append(line)
         for tbl in page.tables:
@@ -186,16 +318,25 @@ def _normalize_blank_lines(text: str) -> str:
 
 
 def extract_markdown_headings(md: str) -> list[DraftHeading]:
-    """Extract ordered ATX headings with section character/word counts."""
+    """Extract ordered ATX headings with section character/word counts (CommonMark fences)."""
     lines = md.splitlines()
     raw_headings: list[tuple[int, int, str]] = []
     in_fence = False
+    fence_char = ""
+    fence_len = 0
+
     for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith(("```", "~~~")):
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
+                in_fence = True
+                fence_char, fence_len = opened
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
             continue
         m = _MD_HEADING_RE.match(line)
         if m:

@@ -18,11 +18,17 @@ in <250ms and ``ri doctor`` runs cleanly even when third-party dependencies are 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import importlib
+import io
+import json
 import sys
+import threading
+import time
 import traceback
-from collections.abc import Sequence
-from typing import Any, NoReturn
+from collections.abc import Iterator, Sequence
+from typing import Any, NoReturn, cast
 
 from research_intel import __version__
 
@@ -90,10 +96,11 @@ _COMMAND_HELP: dict[str, str] = {
     "screen": "Run PRISMA 2020 isolated dual-screener workflows and agreement statistics.",
 }
 
-# Known value-taking options across CLI subcommands so _hoist_global_flags never steals values.
+# Unconditionally value-taking options across CLI subcommands (fallback when parser isn't loaded).
 _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
     {
         "--alpha",
+        "--arxiv-id",
         "--attested-by",
         "--auth-token-env",
         "--author",
@@ -101,8 +108,8 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--batch-size",
         "--cache-dir",
         "--checks",
-        "--claims",
         "--collection",
+        "--compare-input",
         "--csl",
         "--csv",
         "--dataset",
@@ -123,6 +130,7 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--keywords",
         "--kind",
         "--lang",
+        "--launcher",
         "--limit",
         "--locale",
         "--max-failure-rate",
@@ -140,7 +148,6 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--project-type",
         "--providers",
         "--reason",
-        "--render-md",
         "--report-md",
         "--rollback",
         "--rounding",
@@ -150,6 +157,7 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--scope",
         "--set",
         "--skill-mode",
+        "--skip",
         "--slot",
         "--source-id",
         "--spec",
@@ -173,12 +181,85 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
     }
 )
 
+# Options whose value-taking polarity depends on the command path (R23-029).
+_COMMAND_SCOPED_VALUE_OPTIONS: dict[str, frozenset[tuple[str, ...]]] = {
+    "--claims": frozenset({("audit", "prepare-entailment")}),
+    "--save": frozenset({("verify", "source")}),
+}
+
 _GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
     {"--json", "-q", "--quiet", "-v", "--verbose", "--no-color"}
 )
 
-# Module-level flag toggled inside main() when --json is active so argparse errors emit JSON.
-_ARGPARSE_ERROR_AS_EXCEPTION: bool = False
+# Thread/async-safe ContextVar toggled inside main() when --json is active so argparse errors
+# emit structured JSON envelopes without mutating module-global state (R23-056).
+_ARGPARSE_ERROR_AS_EXCEPTION_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ri_argparse_error_as_exception",
+    default=False,
+)
+
+# Thread/context-isolated stdout capture used by main() to uniformly attach telemetry.duration_ms
+# and honor --quiet across all non-streaming CLI commands without modifying core/cli_envelope.py.
+_STDOUT_CAPTURE_VAR: contextvars.ContextVar[io.StringIO | None] = contextvars.ContextVar(
+    "ri_stdout_capture",
+    default=None,
+)
+_STDOUT_DISPATCH_LOCK = threading.Lock()
+_STDOUT_DISPATCH_DEPTH: int = 0
+_STDOUT_ORIG: Any = None
+_STDOUT_PROXY: _ThreadLocalStdoutProxy | None = None
+
+
+class _ThreadLocalStdoutProxy:
+    """ContextVar-backed stdout proxy preserving real stream attributes (e.g. ``encoding``)."""
+
+    def __init__(self, fallback: Any) -> None:
+        self._fallback = fallback
+
+    def _target(self) -> Any:
+        buf = _STDOUT_CAPTURE_VAR.get()
+        return buf if buf is not None else self._fallback
+
+    def write(self, data: str) -> int:
+        return int(self._target().write(data))
+
+    def writelines(self, lines: Any) -> None:
+        self._target().writelines(lines)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fallback, name)
+
+
+@contextlib.contextmanager
+def _capture_thread_stdout() -> Iterator[tuple[io.StringIO, Any]]:
+    """Capture ``sys.stdout`` strictly for the current thread/context while staying capsys-safe."""
+    global _STDOUT_DISPATCH_DEPTH, _STDOUT_ORIG, _STDOUT_PROXY
+
+    buf = io.StringIO()
+    with _STDOUT_DISPATCH_LOCK:
+        if _STDOUT_DISPATCH_DEPTH == 0:
+            _STDOUT_ORIG = sys.stdout
+            _STDOUT_PROXY = _ThreadLocalStdoutProxy(_STDOUT_ORIG)
+            sys.stdout = _STDOUT_PROXY  # type: ignore[assignment]
+        _STDOUT_DISPATCH_DEPTH += 1
+        real_stdout = _STDOUT_ORIG
+
+    token = _STDOUT_CAPTURE_VAR.set(buf)
+    try:
+        yield buf, real_stdout
+    finally:
+        _STDOUT_CAPTURE_VAR.reset(token)
+        with _STDOUT_DISPATCH_LOCK:
+            _STDOUT_DISPATCH_DEPTH -= 1
+            if _STDOUT_DISPATCH_DEPTH == 0:
+                if sys.stdout is _STDOUT_PROXY:
+                    sys.stdout = _STDOUT_ORIG
+                _STDOUT_PROXY = None
+                _STDOUT_ORIG = None
+
 
 # Read-only parser cache keyed by (eager, target_module, COMMAND_MODULES, extension_fingerprint).
 _PARSER_CACHE: dict[
@@ -222,9 +303,10 @@ class _ResearchIntelArgumentParser(argparse.ArgumentParser):
     """ArgumentParser subclass that allows ``main()`` to emit JSON envelopes on usage errors."""
 
     def error(self, message: str) -> NoReturn:
-        if _ARGPARSE_ERROR_AS_EXCEPTION:
+        if _ARGPARSE_ERROR_AS_EXCEPTION_VAR.get():
             raise _ArgparseUsageError(self.prog, message)
         super().error(message)
+
 
 
 def _configure_utf8_stdio() -> None:
@@ -283,6 +365,10 @@ def clear_parser_cache() -> None:
     _PARSER_CACHE.clear()
 
 
+def _elapsed_ms(start_perf: float) -> float:
+    return round(max(0.0, (time.perf_counter() - start_perf) * 1000.0), 3)
+
+
 def _emit_cli_error(
     command: str,
     *,
@@ -292,8 +378,13 @@ def _emit_cli_error(
     as_json: bool = False,
     remediation: str | None = None,
     details: dict[str, Any] | None = None,
+    source_id: str | None = None,
+    duration_ms: float | None = None,
 ) -> int:
     """Emit a CliEnvelope error with stdlib JSON fallback if core/pydantic is unavailable."""
+    telemetry: dict[str, Any] = {}
+    if duration_ms is not None:
+        telemetry["duration_ms"] = duration_ms
     try:
         from research_intel.core.cli_envelope import emit_result
         from research_intel.schemas.common import CliMessage
@@ -303,18 +394,18 @@ def _emit_cli_error(
             ok=False,
             exit_code=exit_code,
             as_json=as_json,
+            telemetry=telemetry,
             errors=[
                 CliMessage(
                     code=code,
                     message=message,
+                    source_id=source_id,
                     remediation=remediation,
                     details=dict(details or {}),
                 )
             ],
         )
     except Exception:  # noqa: BLE001
-        import json
-
         if as_json:
             fallback = {
                 "schema_version": "2.0.0",
@@ -330,15 +421,18 @@ def _emit_cli_error(
                     {
                         "code": code,
                         "message": message,
-                        "source_id": None,
+                        "source_id": source_id,
                         "remediation": remediation,
                         "details": dict(details or {}),
                     }
                 ],
                 "provenance_event_id": None,
-                "telemetry": {},
+                "telemetry": telemetry,
             }
-            print(json.dumps(fallback, ensure_ascii=False, indent=2), file=sys.stdout)
+            print(
+                json.dumps(fallback, ensure_ascii=False, indent=2, allow_nan=False),
+                file=sys.stdout,
+            )
             sys.stdout.flush()
         else:
             print(f"[ERROR ({exit_code})] {command}", file=sys.stdout)
@@ -389,8 +483,116 @@ def _register_stubs(
         stub_parser.set_defaults(handler=_make_stub_handler(cmd_name, module_name))
 
 
-def _hoist_global_flags(argv: Sequence[str]) -> list[str]:
-    """Allow global flags anywhere before ``--`` without stealing option argument values."""
+def _extract_command_path(argv: Sequence[str], *, max_depth: int = 2) -> tuple[str, ...]:
+    """Extract up to ``max_depth`` leading command/subcommand tokens ignoring global flags."""
+    path: list[str] = []
+    idx = 0
+    total = len(argv)
+    while idx < total and len(path) < max_depth:
+        token = argv[idx]
+        if token == "--":
+            break
+        if token in _GLOBAL_BOOL_FLAGS:
+            idx += 1
+            continue
+        if token == "--workspace" and idx + 1 < total:
+            idx += 2
+            continue
+        if token.startswith("--workspace="):
+            idx += 1
+            continue
+        if token.startswith("-"):
+            break
+        path.append(token)
+        idx += 1
+    return tuple(path)
+
+
+def _action_takes_value(action: argparse.Action) -> bool:
+    return not (
+        action.nargs == 0
+        or isinstance(
+            action,
+            (
+                argparse._StoreConstAction,
+                argparse._AppendConstAction,
+                argparse._CountAction,
+                argparse._HelpAction,
+                argparse._VersionAction,
+                argparse.BooleanOptionalAction,
+            ),
+        )
+    )
+
+
+def _is_stub_parser(parser: argparse.ArgumentParser) -> bool:
+    return any(
+        action.dest == "remainder" and action.nargs == argparse.REMAINDER
+        for action in parser._actions
+    )
+
+
+def _resolve_parser_value_options(
+    parser: argparse.ArgumentParser,
+    cmd_path: tuple[str, ...],
+) -> frozenset[str] | None:
+    """Introspect live ``argparse`` actions along ``cmd_path`` to get exact value-taking flags."""
+    if not cmd_path:
+        return None
+    cur: argparse.ArgumentParser = parser
+    matched_any = False
+    for tok in cmd_path:
+        sub_actions = [
+            a for a in cur._actions if isinstance(a, argparse._SubParsersAction)
+        ]
+        if not sub_actions:
+            break
+        choices = sub_actions[0].choices
+        if not isinstance(choices, dict) or tok not in choices:
+            break
+        nxt = choices[tok]
+        if not isinstance(nxt, argparse.ArgumentParser):
+            break
+        cur = nxt
+        matched_any = True
+    if not matched_any or _is_stub_parser(cur):
+        return None
+
+    value_opts: set[str] = set()
+    for action in cur._actions:
+        if not action.option_strings:
+            continue
+        if _action_takes_value(action):
+            for opt in action.option_strings:
+                if opt != "--workspace":
+                    value_opts.add(opt)
+    return frozenset(value_opts)
+
+
+def _static_value_options_for_path(cmd_path: tuple[str, ...]) -> frozenset[str]:
+    extras: set[str] = set()
+    for opt, paths in _COMMAND_SCOPED_VALUE_OPTIONS.items():
+        if cmd_path in paths or (cmd_path[:1] in paths):
+            extras.add(opt)
+    return _VALUE_TAKING_OPTIONS | extras if extras else _VALUE_TAKING_OPTIONS
+
+
+def _hoist_global_flags(
+    argv: Sequence[str],
+    *,
+    parser: argparse.ArgumentParser | None = None,
+) -> list[str]:
+    """Allow global flags anywhere before ``--`` without stealing option argument values.
+
+    Command-aware: resolves polarity collisions (such as ``--claims`` on
+    ``check stats-integrity`` vs ``audit prepare-entailment`` and ``--save`` on
+    ``verify source`` vs discovery commands) using either the loaded ``parser`` or
+    the command-scoped option table.
+    """
+    cmd_path = _extract_command_path(argv)
+    live_opts = _resolve_parser_value_options(parser, cmd_path) if parser is not None else None
+    value_options = live_opts if live_opts is not None else _static_value_options_for_path(cmd_path)
+
     hoisted: list[str] = []
     rest: list[str] = []
     idx = 0
@@ -413,11 +615,7 @@ def _hoist_global_flags(argv: Sequence[str]) -> list[str]:
             idx += 1
             continue
         # Preserve option values verbatim so tokens like `--title --json` are never stolen.
-        if token in _VALUE_TAKING_OPTIONS and idx + 1 < total:
-            rest.extend((token, argv[idx + 1]))
-            idx += 2
-            continue
-        if token == "--save" and idx + 1 < total and not argv[idx + 1].startswith("-"):
+        if token in value_options and idx + 1 < total:
             rest.extend((token, argv[idx + 1]))
             idx += 2
             continue
@@ -545,7 +743,10 @@ def _create_root_parser() -> tuple[
         default=False,
         help="Disable ANSI color output in human mode.",
     )
-    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
+    subparsers = cast(
+        "argparse._SubParsersAction[argparse.ArgumentParser]",
+        parser.add_subparsers(dest="command", metavar="<command>"),
+    )
     return parser, subparsers
 
 
@@ -584,10 +785,53 @@ def build_parser(
     return parser
 
 
+def _is_streaming_command(args: argparse.Namespace) -> bool:
+    return getattr(args, "command", None) == "mcp" and getattr(args, "mcp_action", None) == "serve"
+
+
+def _emit_postprocessed_stdout(
+    captured: str,
+    out_stream: Any,
+    *,
+    as_json: bool,
+    quiet: bool,
+    exit_code: int,
+    duration_ms: float,
+) -> None:
+    """Attach centralized ``telemetry.duration_ms`` (JSON) and honor ``--quiet`` (human mode)."""
+    if not captured:
+        return
+    if as_json:
+        stripped = captured.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("schema_version") == "2.0.0"
+                and isinstance(parsed.get("telemetry"), dict)
+            ):
+                parsed["telemetry"].setdefault("duration_ms", duration_ms)
+                out_stream.write(
+                    json.dumps(parsed, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+                )
+                out_stream.flush()
+                return
+        out_stream.write(captured)
+        out_stream.flush()
+        return
+
+    if quiet and exit_code == 0:
+        return
+    out_stream.write(captured)
+    out_stream.flush()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning an ``ExitCode`` integer."""
-    global _ARGPARSE_ERROR_AS_EXCEPTION
-
+    t0 = time.perf_counter()
     _configure_utf8_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -618,6 +862,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     exit_code=2,
                     as_json=True,
                     remediation="Run 'ri --help' to list available commands.",
+                    duration_ms=_elapsed_ms(t0),
                 )
             build_parser(eager=False).print_help(sys.stdout)
             sys.stdout.flush()
@@ -634,10 +879,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             exit_code=2,
             as_json=as_json_hint,
             remediation="Run 'uv sync --group dev' and verify your environment with 'ri doctor'.",
+            duration_ms=_elapsed_ms(t0),
         )
 
-    prev_capture = _ARGPARSE_ERROR_AS_EXCEPTION
-    _ARGPARSE_ERROR_AS_EXCEPTION = as_json_hint
+    # Re-hoist with live target subparser introspection so custom/new options never collide.
+    hoisted_argv = _hoist_global_flags(raw_argv, parser=parser)
+    as_json_hint = _has_hoisted_json_flag(hoisted_argv)
+
+    token = _ARGPARSE_ERROR_AS_EXCEPTION_VAR.set(as_json_hint)
     try:
         args = parser.parse_args(hoisted_argv)
     except _ArgparseUsageError as exc:
@@ -648,13 +897,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             exit_code=2,
             as_json=True,
             remediation=f"Run '{exc.prog} --help' to inspect valid subcommands and options.",
+            duration_ms=_elapsed_ms(t0),
         )
     except SystemExit as exc:
         if exc.code is None:
             return 0
         return int(exc.code) if isinstance(exc.code, int) else 1
     finally:
-        _ARGPARSE_ERROR_AS_EXCEPTION = prev_capture
+        _ARGPARSE_ERROR_AS_EXCEPTION_VAR.reset(token)
 
     handler = getattr(args, "handler", None)
     if not callable(handler):
@@ -667,19 +917,56 @@ def main(argv: Sequence[str] | None = None) -> int:
                 exit_code=2,
                 as_json=True,
                 remediation=f"Run '{cmd_label} --help' to list valid subcommands.",
+                duration_ms=_elapsed_ms(t0),
             )
         parser.print_help(sys.stdout)
         sys.stdout.flush()
         return 2
 
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    streaming = _is_streaming_command(args)
+
     try:
-        return int(handler(args))
+        if streaming:
+            return int(handler(args))
+        with _capture_thread_stdout() as (captured_buf, real_stdout):
+            rc = int(handler(args))
+        _emit_postprocessed_stdout(
+            captured_buf.getvalue(),
+            real_stdout,
+            as_json=as_json,
+            quiet=quiet,
+            exit_code=rc,
+            duration_ms=_elapsed_ms(t0),
+        )
+        return rc
     except KeyboardInterrupt:
         return 1
     except Exception as exc:  # noqa: BLE001
         cmd = f"ri {args.command}" if getattr(args, "command", None) else "ri"
-        as_json = bool(getattr(args, "json", False))
         verbose = bool(getattr(args, "verbose", False))
+
+        # Structured ResearchIntelError subclasses carry deterministic exit codes & redaction.
+        try:
+            from research_intel.core.errors import ResearchIntelError
+
+            if isinstance(exc, ResearchIntelError):
+                cli_msg = exc.to_cli_message()
+                return _emit_cli_error(
+                    cmd,
+                    code=cli_msg.code,
+                    message=cli_msg.message,
+                    exit_code=int(exc.exit_code),
+                    as_json=as_json,
+                    source_id=cli_msg.source_id,
+                    remediation=cli_msg.remediation,
+                    details=cli_msg.details or None,
+                    duration_ms=_elapsed_ms(t0),
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
         try:
             from research_intel.core.security import redact_secrets
 
@@ -701,7 +988,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             as_json=as_json,
             remediation="Re-run with '--verbose' for a traceback or run 'ri doctor'.",
             details={"traceback": tb_text} if (verbose and tb_text and as_json) else None,
+            duration_ms=_elapsed_ms(t0),
         )
+
 
 
 __all__ = [

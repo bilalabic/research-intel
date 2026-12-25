@@ -1052,17 +1052,24 @@ def test_semantic_scholar_batch_chunking_pacing_and_zero_secret_leak(
         assert first_rec.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY
         assert res1.records[1].evidence_tier == EvidenceTier.L3_METADATA_CITED
 
-        # Rotate S2_API_KEY -> repeat batch -> MUST hit keyless cache (0 extra HTTP calls!)
+        # Rotate S2_API_KEY -> repeat batch -> MUST hit per-paper keyless cache (0 HTTP calls!)
         monkeypatch.setenv("S2_API_KEY", secret_v2)
         res2 = fetch_papers_batch(input_ids, ws=ws, save=False, pacer=pacer)
         assert res2.ok
         assert res2.chunks_sent == 0
-        assert res2.cache_hits == 2
+        assert res2.cache_hits == 502
         assert route.call_count == 2  # Strictly 0 new HTTP requests!
+
+        # Reordered subset MUST also hit per-paper cache with 0 extra HTTP requests!
+        res3 = fetch_papers_batch(list(reversed(input_ids[:5])), ws=ws, save=False, pacer=pacer)
+        assert res3.ok
+        assert res3.chunks_sent == 0
+        assert res3.cache_hits == 5
+        assert route.call_count == 2
 
     # Audit EVERY cache file under .research/cache/ and logs/provenance.jsonl: ZERO secret leak!
     cache_files = list(ws.cache_dir.glob("*.json"))
-    assert len(cache_files) == 2
+    assert len(cache_files) == 1
     for cf in cache_files:
         txt = cf.read_text(encoding="utf-8")
         assert secret_v1 not in txt
@@ -1157,7 +1164,7 @@ def test_semantic_scholar_cli_and_search_fallback(
             ],
         )
         assert code_file == int(ExitCode.OK)
-        assert env_file["data"]["cache_hits"] == 1
+        assert env_file["data"]["cache_hits"] == 2
         assert batch_route.call_count == 1
 
         # Polite single search fallback

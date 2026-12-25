@@ -80,6 +80,8 @@ class ProvenanceEvent(BaseModel):
     human_verified: bool
     summary_note: str | None = Field(default=None, max_length=500)
     privacy_scrubbed: Literal[True] = True
+    chain_prev_sha256: Sha256Hex | None = None
+    chain_event_sha256: Sha256Hex | None = None
 
     @model_validator(mode="after")
     def _enforce_privacy_cleanliness(self) -> ProvenanceEvent:

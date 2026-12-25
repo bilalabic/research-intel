@@ -41,5 +41,8 @@ jobs:
       - name: Run pytest suite
         run: uv run pytest
 
-      - name: Verify 3-platform adapter parity and CI-G1..CI-G8 gates
+      - name: Verify compiled 3-host role freshness (CI-G7)
+        run: uv run ri compile-roles --check --json
+
+      - name: Verify 3-platform adapter parity and CI-G1..CI-G9 gates
         run: uv run ri sync-adapters --check --json

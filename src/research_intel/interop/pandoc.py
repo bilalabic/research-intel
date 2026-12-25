@@ -14,6 +14,7 @@ Implements ADR-008 Pandoc interoperability:
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import shutil
@@ -29,7 +30,7 @@ from research_intel.core.security import (
     redact_secrets,
     resolve_safe_path,
 )
-from research_intel.core.text import extract_citations
+from research_intel.core.text import _is_fence_close, _match_fence_open, extract_citations
 from research_intel.core.workspace import Workspace
 from research_intel.export.bib_csl import (
     export_csl_json,
@@ -47,12 +48,14 @@ SUPPORTED_CSL_STYLES: tuple[str, ...] = ("apa", "ieee", "vancouver", "tubitak")
 SUPPORTED_OUTPUT_FORMATS: tuple[str, ...] = ("docx", "pdf", "html")
 _CSL_STYLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+[^`]*?`+)")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
-_BRACKET_CITE_RE = re.compile(r"\[([^\[\]]*@[A-Za-z][A-Za-z0-9_:-]{2,64}[^\[\]]*)\]")
+# Linear-time possessive bracket/paren scanners (eliminates O(N^2) ReDoS on unclosed '['/'(')
+_BRACKET_CITE_RE = re.compile(r"\[([^\[\]]++)\]")
 _AT_CITEKEY_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(-?)@([A-Za-z][A-Za-z0-9_:-]{2,64})")
-_PAREN_GROUP_RE = re.compile(r"\(([^()]*(?:(?:18|19|20)\d{2}[a-z]?|t\.y\.|n\.d\.)[^()]*)\)")
+_PAREN_GROUP_RE = re.compile(r"\(([^()]++)\)")
+_YEAR_HINT_RE = re.compile(r"(?:(?:18|19|20)\d{2}[a-z]?|t\.y\.|n\.d\.)")
+_SEMICOLON_SEP_RE = re.compile(r"\s*+;\s*+")
 
 
 @dataclass
@@ -183,6 +186,8 @@ def _normalize_prose_chunk(
     def _replace_bracket(match: re.Match[str]) -> str:
         nonlocal changes
         inner = match.group(1)
+        if "@" not in inner or _AT_CITEKEY_RE.search(inner) is None:
+            return match.group(0)
 
         def _canon_at(at_match: re.Match[str]) -> str:
             nonlocal changes
@@ -194,7 +199,7 @@ def _normalize_prose_chunk(
             return at_match.group(0)
 
         normalized_inner = _AT_CITEKEY_RE.sub(_canon_at, inner)
-        normalized_inner = re.sub(r"\s*;\s*", "; ", normalized_inner.strip())
+        normalized_inner = _SEMICOLON_SEP_RE.sub("; ", normalized_inner.strip())
         if normalized_inner != inner:
             return f"[{normalized_inner}]"
         return match.group(0)
@@ -205,6 +210,8 @@ def _normalize_prose_chunk(
     def _replace_paren(match: re.Match[str]) -> str:
         nonlocal changes
         inner = match.group(1)
+        if _YEAR_HINT_RE.search(inner) is None:
+            return match.group(0)
         parts = [p.strip() for p in inner.split(";") if p.strip()]
         if not parts:
             return match.group(0)
@@ -227,6 +234,38 @@ def _normalize_prose_chunk(
     return out, changes
 
 
+def _collect_cited_keys_from_prose(
+    seg: str,
+    exact: dict[str, SourceRecord],
+    ci_unique: dict[str, SourceRecord],
+) -> set[str]:
+    """Extract cited Pandoc keys from prose without false-flagging bare ``@decorator`` handles."""
+    found: set[str] = set()
+    bracket_ranges: list[tuple[int, int]] = []
+    for bmatch in _BRACKET_CITE_RE.finditer(seg):
+        inner = bmatch.group(1)
+        if "@" not in inner:
+            continue
+        has_cite = False
+        for amatch in _AT_CITEKEY_RE.finditer(inner):
+            found.add(amatch.group(2))
+            has_cite = True
+        if has_cite:
+            bracket_ranges.append(bmatch.span())
+
+    for amatch in _AT_CITEKEY_RE.finditer(seg):
+        pos = amatch.start()
+        if any(lo <= pos < hi for lo, hi in bracket_ranges):
+            continue
+        key = amatch.group(2)
+        if _resolve_citekey(key, exact, ci_unique) is not None:
+            found.add(key)
+        elif any(ch.isdigit() for ch in key):
+            # Narrative citekeys like @Smith2024 are checked; bare @dataclass handles are ignored
+            found.add(key)
+    return found
+
+
 def normalize_pandoc_citations(
     markdown_text: str,
     catalog: SourceCatalog,
@@ -241,21 +280,18 @@ def normalize_pandoc_citations(
     fence_len = 0
 
     for line in markdown_text.splitlines():
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = opened
+                out_lines.append(line)
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-            out_lines.append(line)
-            continue
-
-        if in_fence:
             out_lines.append(line)
             continue
 
@@ -279,26 +315,23 @@ def normalize_pandoc_citations(
     fence_char = ""
     fence_len = 0
     for line in normalized_text.splitlines():
-        fm = _FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
+        if not in_fence:
+            opened = _match_fence_open(line)
+            if opened is not None:
                 in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = opened
+                continue
+        else:
+            if _is_fence_close(line, fence_char, fence_len):
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-            continue
-        if in_fence:
             continue
         segments = _INLINE_CODE_RE.split(line)
         for idx, seg in enumerate(segments):
             if idx % 2 == 1:
                 continue
-            for m in _AT_CITEKEY_RE.finditer(seg):
-                cited_set.add(m.group(2))
+            cited_set.update(_collect_cited_keys_from_prose(seg, exact, ci_unique))
 
     cited_sorted = sorted(cited_set)
     blocked_cited: list[str] = []
@@ -313,6 +346,27 @@ def normalize_pandoc_citations(
     return normalized_text, total_changes, cited_sorted, sorted(set(blocked_cited)), unknown_cited
 
 
+def _discover_workspace_csl_file(ws: Workspace, style_name: str) -> Path | None:
+    """Locate a matching ``<style_name>.csl`` file inside standard workspace directories."""
+    if not _CSL_STYLE_NAME_RE.fullmatch(style_name):
+        return None
+    filename = style_name if style_name.lower().endswith(".csl") else f"{style_name}.csl"
+    candidates = (
+        Path("styles") / filename,
+        Path("csl") / filename,
+        Path(filename),
+        Path("outputs") / filename,
+    )
+    for rel in candidates:
+        try:
+            cand = ws.safe_path(rel)
+        except ValueError:
+            continue
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _build_pandoc_command(
     *,
     normalized_md: Path,
@@ -323,6 +377,7 @@ def _build_pandoc_command(
     csl_style: str,
     csl_file: Path | None,
 ) -> list[str]:
+    del csl_style  # Pandoc --citeproc ignores '--metadata csl-style=...'; styling requires --csl.
     cmd: list[str] = ["pandoc"]
     if output_format in {"docx", "html"}:
         cmd.append("--sandbox")
@@ -335,8 +390,6 @@ def _build_pandoc_command(
             str(bibliography),
             "--metadata",
             f"lang={locale}",
-            "--metadata",
-            f"csl-style={csl_style}",
         ]
     )
     if csl_file is not None:
@@ -390,10 +443,19 @@ def export_pandoc_bundle(
         if not csl_candidate.is_file():
             raise FileNotFoundError(f"CSL style file not found: {csl_candidate}")
         resolved_csl_file = csl_candidate
-    elif csl_style not in SUPPORTED_CSL_STYLES:
+    elif csl_style in SUPPORTED_CSL_STYLES:
+        # Auto-discover workspace <style>.csl (e.g. styles/apa.csl) so --csl actually wires up.
+        resolved_csl_file = _discover_workspace_csl_file(ws, csl_style)
+    else:
         maybe_path = Path(csl_style)
-        if maybe_path.is_file() and maybe_path.suffix.lower() == ".csl":
-            resolved_csl_file = _resolve_pandoc_path(ws, maybe_path)
+        if maybe_path.suffix.lower() == ".csl":
+            if maybe_path.is_file():
+                resolved_csl_file = _resolve_pandoc_path(ws, maybe_path)
+            else:
+                ws_candidate = _resolve_pandoc_path(ws, maybe_path)
+                if ws_candidate.is_file():
+                    resolved_csl_file = ws_candidate
+        if resolved_csl_file is not None:
             stem_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", resolved_csl_file.stem)[:64] or "custom"
             effective_csl_style = stem_clean
         else:
@@ -401,10 +463,6 @@ def export_pandoc_bundle(
                 f"Unsupported csl_style {csl_style!r}; expected one of "
                 f"{SUPPORTED_CSL_STYLES} or an existing .csl file path."
             )
-    elif not _CSL_STYLE_NAME_RE.fullmatch(effective_csl_style):
-        raise ValueError(
-            f"Invalid csl_style {csl_style!r}; expected pattern ^[A-Za-z0-9._-]{{1,64}}$."
-        )
 
     if output_format not in SUPPORTED_OUTPUT_FORMATS:
         raise ValueError(
@@ -453,6 +511,20 @@ def export_pandoc_bundle(
     command_str = shlex.join(command)
 
     warnings: list[CliMessage] = []
+    if resolved_csl_file is None:
+        warnings.append(
+            CliMessage(
+                code="CSL_FILE_NOT_PROVIDED",
+                message=(
+                    f"No .csl file was supplied or found for style '{effective_csl_style}'; "
+                    "Pandoc --citeproc defaults to Chicago author-date without '--csl <file.csl>'."
+                ),
+                remediation=(
+                    f"Pass csl_file / '--csl <path.csl>' or place "
+                    f"'styles/{effective_csl_style}.csl' inside your workspace."
+                ),
+            )
+        )
     if blocked_citekeys:
         warnings.append(
             CliMessage(
@@ -483,7 +555,7 @@ def export_pandoc_bundle(
         bibliography_path=bibliography_path,
         manifest_path=manifest_path,
         output_path=output_path,
-        csl_style=csl_style,
+        csl_style=effective_csl_style if csl_style not in SUPPORTED_CSL_STYLES else csl_style,
         csl_file=resolved_csl_file,
         output_format=output_format,
         command=command,
@@ -501,7 +573,7 @@ def export_pandoc_bundle(
     write_json(manifest_path, manifest)
 
     safe_note = redact_secrets(
-        f"Exported Pandoc --citeproc bundle ({output_format}, style={csl_style}) "
+        f"Exported Pandoc --citeproc bundle ({output_format}, style={bundle.csl_style}) "
         f"with {len(csl_items)} CSL-JSON entries (excluded_blocked={excluded_blocked_count})."
     )[:480]
     prov = record_event(
@@ -565,16 +637,23 @@ def run_pandoc_if_available(
         )
 
     run_cmd = [pandoc_bin, *bundle.command[1:]]
+    run_kwargs: dict[str, Any] = {
+        "check": False,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if bundle.output_format == "pdf":
+        # Paranoid TeX file-access guards alongside -no-shell-escape
+        tex_env = dict(os.environ)
+        tex_env["openin_any"] = "p"
+        tex_env["openout_any"] = "p"
+        run_kwargs["env"] = tex_env
+
     try:
-        proc = subprocess.run(
-            run_cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        proc = subprocess.run(run_cmd, **run_kwargs)
     except subprocess.TimeoutExpired:
         return PandocExecutionResult(
             executed=True,

@@ -17,8 +17,10 @@ Implements v2.0 permanent ethical & legal boundaries (ADR-010, ADR-012):
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -35,6 +37,7 @@ from research_intel.core.security import (
 )
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
+from research_intel.discovery.dedup import merge_source_records_monotonic
 from research_intel.discovery.dergipark_oai import (
     OaiHarvestResult,
     OaiPacer,
@@ -364,9 +367,17 @@ def _resolve_pdf_path(
             ws.pdfs_dir.mkdir(parents=True, exist_ok=True)
             dest_name = _safe_imported_pdf_name(thesis_no or "thesis", resolved)
             dest_path = resolve_safe_path(ws.pdfs_dir, dest_name)
-            tmp_dest = dest_path.with_suffix(".pdf.tmp")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".ri_yok_",
+                suffix=".pdf.tmp",
+                dir=str(ws.pdfs_dir),
+            )
+            tmp_dest = Path(tmp_name)
             try:
-                shutil.copy2(resolved, tmp_dest)
+                with resolved.open("rb") as src_fh, os.fdopen(fd, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, length=65536)
+                    dst_fh.flush()
+                    os.fsync(dst_fh.fileno())
                 atomic_replace(tmp_dest, dest_path)
             except BaseException:
                 tmp_dest.unlink(missing_ok=True)
@@ -475,15 +486,7 @@ def import_yok_thesis(
         files = SourceFiles(ingest_method="metadata_only")
         tags = ["yok_tez", f"yok_{norm_type}", "hitl_verified", "awaiting_pdf"]
 
-    existing_citekeys: set[str] = set()
-    catalog = None
-    if ws is not None:
-        catalog = ws.load_catalog()
-        existing_citekeys = {s.citekey for s in catalog.sources}
-
     source_id = make_source_id(explicit_id=f"yok-{clean_no}")
-    citekey = make_citekey(authors, year_int, clean_title, existing=existing_citekeys)
-
     csl_extra: dict[str, Any] = {
         "publisher": clean_university,
         "genre": _THESIS_TYPE_LABELS[norm_type]["genre"],
@@ -497,40 +500,59 @@ def import_yok_thesis(
         notes=(notes.strip() if notes and notes.strip() else default_note)[:500],
     )
 
-    record = SourceRecord(
-        source_id=source_id,
-        citekey=citekey,
-        csl=CslItem(
-            id=citekey,
-            type="thesis",
-            title=clean_title,
-            author=authors,
-            issued=CslIssued(date_parts=[[year_int]]),
-            container_title=clean_university,
-            language=language.strip() or "tr",
-            abstract=clean_abstract,
-            **csl_extra,
-        ),
-        identifiers=SourceIdentifiers(yok_thesis_no=clean_no),
-        evidence_tier=evidence_tier,
-        user_attestation=attestation,
-        lifecycle_status=lifecycle,
-        verification=SourceVerification(
-            status=VerificationStatus.MANUAL_HITL_VERIFIED,
-            retraction_status="unchecked",
-            vor_status="not_applicable",
-            peer_reviewed=False,
-            sources_consulted=["manual_hitl"],
-        ),
-        files=files,
-        tags=tags,
-    )
+    def _build_record(existing_citekeys: set[str]) -> SourceRecord:
+        ck = make_citekey(authors, year_int, clean_title, existing=existing_citekeys)
+        return SourceRecord(
+            source_id=source_id,
+            citekey=ck,
+            csl=CslItem(
+                id=ck,
+                type="thesis",
+                title=clean_title,
+                author=authors,
+                issued=CslIssued(date_parts=[[year_int]]),
+                container_title=clean_university,
+                language=language.strip() or "tr",
+                abstract=clean_abstract,
+                **csl_extra,
+            ),
+            identifiers=SourceIdentifiers(yok_thesis_no=clean_no),
+            evidence_tier=evidence_tier,
+            user_attestation=attestation,
+            lifecycle_status=lifecycle,
+            verification=SourceVerification(
+                status=VerificationStatus.MANUAL_HITL_VERIFIED,
+                retraction_status="unchecked",
+                vor_status="not_applicable",
+                peer_reviewed=False,
+                sources_consulted=["manual_hitl"],
+            ),
+            files=files,
+            tags=tags,
+        )
 
     saved_flag = False
-    if save and ws is not None and catalog is not None:
-        catalog.upsert(record)
-        ws.save_catalog(catalog)
-        saved_flag = True
+    if save and ws is not None:
+        with ws.update_catalog() as catalog:
+            existing_citekeys = {s.citekey for s in catalog.sources}
+            record = _build_record(existing_citekeys)
+            existing = catalog.get_by_id(source_id) or next(
+                (s for s in catalog.sources if s.identifiers.yok_thesis_no == clean_no),
+                None,
+            )
+            if existing is not None:
+                record = merge_source_records_monotonic(
+                    existing,
+                    record,
+                    preserve_existing_identity=True,
+                )
+            catalog.upsert(record)
+            saved_flag = True
+    else:
+        existing_citekeys = (
+            {s.citekey for s in ws.load_catalog().sources} if ws is not None else set()
+        )
+        record = _build_record(existing_citekeys)
 
     prov_id: str | None = None
     if ws is not None:

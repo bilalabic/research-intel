@@ -48,6 +48,7 @@ packages = ["src/research_intel"]
 "packs" = "research_intel/_bundled/packs"
 ".agents/skills" = "research_intel/_bundled/.agents/skills"
 "specs/roles" = "research_intel/_bundled/specs/roles"
+"evals/datasets" = "research_intel/_bundled/evals/datasets"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

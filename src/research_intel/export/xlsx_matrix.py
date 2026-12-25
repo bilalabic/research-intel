@@ -24,20 +24,32 @@ from research_intel.schemas.evidence import EvidenceUnit
 _HEADER_FILL = PatternFill("solid", fgColor="1F4E79")
 _HEADER_FONT = Font(bold=True, color="FFFFFF", name="Arial", size=10)
 _BODY_FONT = Font(name="Arial", size=9)
+_META_KEY_FONT = Font(bold=True, name="Arial", size=10)
 _WARN_FILL = PatternFill("solid", fgColor="FFF2CC")
 _BLOCKED_FILL = PatternFill("solid", fgColor="F8CBAD")
+_HEADER_ALIGNMENT = Alignment(wrap_text=True, vertical="center")
+_BODY_ALIGNMENT = Alignment(wrap_text=True, vertical="top")
 
-_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+MAX_EXCEL_CELL_CHARS: int = 32_767
+_MATRIX_JOIN_CAP: int = 32_000
+_CELL_TRUNCATION_SUFFIX: str = "\n[TRUNCATED — exceeds Excel 32,767-char cell limit]"
+_MATRIX_TRUNCATION_SUFFIX: str = "\n[TRUNCATED — see Evidence Units sheet]"
+
+_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\x0b", "\x0c")
 _FORMULA_TRIGGER_CHARS: tuple[str, ...] = ("=", "+", "-", "@")
 
 
 def _safe_excel_cell(value: Any) -> Any:
-    """Neutralize Excel/CSV OOXML formula injection (CWE-1236) on untrusted strings."""
+    """Neutralize CWE-1236 formula injection and enforce Excel's 32,767-char OOXML cell cap."""
     if not isinstance(value, str) or not value:
         return value
-    if value[0] in _FORMULA_PREFIXES or value.lstrip(" \t\r\n").startswith(_FORMULA_TRIGGER_CHARS):
-        return "'" + value
-    return value
+    out = value
+    if out[0] in _FORMULA_PREFIXES or out.lstrip().startswith(_FORMULA_TRIGGER_CHARS):
+        out = "'" + out
+    if len(out) > MAX_EXCEL_CELL_CHARS:
+        keep = max(0, MAX_EXCEL_CELL_CHARS - len(_CELL_TRUNCATION_SUFFIX))
+        out = out[:keep] + _CELL_TRUNCATION_SUFFIX
+    return out
 
 
 def _validate_target_filename(target: Path) -> None:
@@ -59,6 +71,7 @@ def _write_safe_row(ws: Any, row_idx: int, values: list[Any]) -> None:
         cell = ws.cell(row=row_idx, column=col_idx, value=safe_val)
         if isinstance(safe_val, str):
             cell.data_type = "s"
+
 
 _MATRIX_COLUMNS: list[tuple[str, int]] = [
     ("Source ID", 18),
@@ -116,7 +129,11 @@ def _join_quotes(units: list[EvidenceUnit], kinds: set[str], fallback: str = "")
         if u.kind in kinds and u.verbatim_quote.strip()
     ]
     if selected:
-        return "\n---\n".join(selected)
+        joined = "\n---\n".join(selected)
+        if len(joined) > _MATRIX_JOIN_CAP:
+            keep = max(0, _MATRIX_JOIN_CAP - len(_MATRIX_TRUNCATION_SUFFIX))
+            return joined[:keep] + _MATRIX_TRUNCATION_SUFFIX
+        return joined
     return fallback
 
 
@@ -126,7 +143,7 @@ def _style_header(ws: Any, columns: list[tuple[str, int]]) -> None:
         cell = ws.cell(row=1, column=col_idx)
         cell.font = _HEADER_FONT
         cell.fill = _HEADER_FILL
-        cell.alignment = Alignment(wrap_text=True, vertical="center")
+        cell.alignment = _HEADER_ALIGNMENT
         ws.column_dimensions[cell.column_letter].width = width
     ws.freeze_panes = "B2"
     ws.auto_filter.ref = f"A1:{ws.cell(row=1, column=len(columns)).column_letter}1"
@@ -219,7 +236,7 @@ def export_matrix_xlsx(
         for col_idx in range(1, len(_MATRIX_COLUMNS) + 1):
             cell = ws_matrix.cell(row=row_idx, column=col_idx)
             cell.font = _BODY_FONT
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
+            cell.alignment = _BODY_ALIGNMENT
             if row_fill is not None and col_idx in {8, 9, 10}:
                 cell.fill = row_fill
 
@@ -251,7 +268,7 @@ def export_matrix_xlsx(
         for col_idx in range(1, len(_EVIDENCE_COLUMNS) + 1):
             cell = ws_ev.cell(row=row_idx, column=col_idx)
             cell.font = _BODY_FONT
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
+            cell.alignment = _BODY_ALIGNMENT
 
     # Sheet 3: Metadata / One-way notice
     ws_meta = wb.create_sheet("Metadata")
@@ -281,7 +298,7 @@ def export_matrix_xlsx(
             c1.data_type = "s"
         if isinstance(safe_v, str):
             c2.data_type = "s"
-        c1.font = Font(bold=True, name="Arial", size=10)
+        c1.font = _META_KEY_FONT
         c2.font = _BODY_FONT
     ws_meta.column_dimensions["A"].width = 24
     ws_meta.column_dimensions["B"].width = 92
@@ -292,7 +309,7 @@ def export_matrix_xlsx(
     try:
         wb.save(str(tmp_path))
         atomic_replace(tmp_path, target)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
     finally:

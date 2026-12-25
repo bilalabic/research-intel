@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
+from research_intel.core.io_utils import read_stdin_text, write_text_utf8
 from research_intel.core.security import redact_secrets
 from research_intel.core.workspace import Workspace
 from research_intel.interop.obsidian import export_obsidian_vault
@@ -238,11 +241,33 @@ def handle_zotero_push(args: argparse.Namespace) -> int:
 def handle_bbt_import(args: argparse.Namespace) -> int:
     cmd = "ri interop bbt-import"
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
     if ws is None:
         return err_code or int(ExitCode.USAGE_ERROR)
 
-    if not args.input:
+    stdin_flag = bool(getattr(args, "stdin", False))
+    raw_input = getattr(args, "input", None)
+    use_stdin = stdin_flag or (raw_input is not None and str(raw_input) == "-")
+
+    if raw_input is not None and stdin_flag and str(raw_input) != "-":
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="CONFLICTING_INPUT",
+                    message="Specify either --input <file.json> or --stdin, not both.",
+                )
+            ],
+        )
+
+    if not raw_input and not use_stdin:
         return emit_result(
             cmd,
             ok=False,
@@ -254,17 +279,66 @@ def handle_bbt_import(args: argparse.Namespace) -> int:
             errors=[
                 CliMessage(
                     code="MISSING_INPUT",
-                    message="Specify --input <file.json> (Better BibTeX CSL-JSON export).",
+                    message=(
+                        "Specify --input <file.json> or --stdin "
+                        "(Better BibTeX CSL-JSON export)."
+                    ),
                 )
             ],
         )
 
-    res = import_better_bibtex_csl(
-        ws,
-        args.input,
-        save=bool(args.save),
-        attested_by=args.attested_by,
-    )
+    if use_stdin:
+        try:
+            stdin_text = read_stdin_text()
+        except ValueError as exc:
+            return emit_result(
+                cmd,
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                errors=[CliMessage(code="INVALID_CSL_JSON", message=redact_secrets(str(exc)))],
+            )
+        if not stdin_text.strip():
+            return emit_result(
+                cmd,
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                errors=[
+                    CliMessage(
+                        code="INVALID_CSL_JSON",
+                        message="Better BibTeX CSL-JSON stdin payload is empty.",
+                    )
+                ],
+            )
+        tmp_parent = ws.research_dir / "tmp"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=tmp_parent, prefix="bbt-stdin-") as tmp_dir:
+            staged = Path(tmp_dir) / "stdin-bbt.json"
+            write_text_utf8(staged, stdin_text)
+            res = import_better_bibtex_csl(
+                ws,
+                staged,
+                save=bool(args.save),
+                attested_by=args.attested_by,
+            )
+        reported_input_path = "stdin"
+    else:
+        assert raw_input is not None
+        res = import_better_bibtex_csl(
+            ws,
+            str(raw_input),
+            save=bool(args.save),
+            attested_by=args.attested_by,
+        )
+        reported_input_path = res.input_path
+
     return emit_result(
         cmd,
         ok=res.ok,
@@ -276,8 +350,9 @@ def handle_bbt_import(args: argparse.Namespace) -> int:
         warnings=res.warnings,
         errors=res.errors,
         provenance_event_id=res.provenance_event_id,
+        quiet=quiet,
         data={
-            "input_path": res.input_path,
+            "input_path": reported_input_path,
             "count": len(res.records),
             "new_count": res.new_count,
             "saved_count": res.saved_count,
@@ -545,13 +620,18 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_bbt = sub.add_parser(
         "bbt-import",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Import Better BibTeX pull-exported CSL-JSON file offline.",
+        help="Import Better BibTeX pull-exported CSL-JSON file offline (or via --stdin).",
     )
     p_bbt.add_argument(
         "--input",
         default=None,
         metavar="FILE",
-        help="Path to Better BibTeX CSL-JSON file (.json).",
+        help="Path to Better BibTeX CSL-JSON file (.json), or '-' to read from stdin.",
+    )
+    p_bbt.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read Better BibTeX CSL-JSON payload from UTF-8 stdin (PowerShell 5.1 safe).",
     )
     p_bbt.add_argument(
         "--save",

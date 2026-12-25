@@ -374,10 +374,20 @@ def test_sqlite_fts_rebuild_schema_and_turkish_bm25_ranking(tmp_path: Path) -> N
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        assert {"docs_fts", "sources_meta", "evidence_meta", "claims_meta", "index_meta"} <= tables
+        assert {
+            "docs_content",
+            "docs_fts",
+            "docs_trigram",
+            "sources_meta",
+            "evidence_meta",
+            "claims_meta",
+            "index_meta",
+        } <= tables
         fts_cols = [row[1] for row in conn.execute("PRAGMA table_info(docs_fts)").fetchall()]
         assert "body_folded" in fts_cols
         assert "title_folded" in fts_cols
+        assert "title_stem" in fts_cols
+        assert "body_stem" in fts_cols
     finally:
         conn.close()
 

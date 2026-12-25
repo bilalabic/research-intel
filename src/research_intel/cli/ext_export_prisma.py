@@ -38,17 +38,20 @@ def _write_outputs(
         out_dir = default_dir
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    if fmt in ("mermaid", "both") and isinstance(res.get("mermaid"), str):
+    mermaid_text = res.get("mermaid")
+    if fmt in ("mermaid", "both") and isinstance(mermaid_text, str):
         p = out_dir / "prisma-flow.mmd"
-        write_text_utf8(p, res["mermaid"])
+        write_text_utf8(p, mermaid_text)
         written["mermaid"] = str(p)
-    if fmt in ("svg", "both") and isinstance(res.get("svg"), str):
+    svg_text = res.get("svg")
+    if fmt in ("svg", "both") and isinstance(svg_text, str):
         p = out_dir / "prisma-flow.svg"
-        write_text_utf8(p, res["svg"])
+        write_text_utf8(p, svg_text)
         written["svg"] = str(p)
-    if fmt == "json" and isinstance(res.get("json"), str):
+    json_text = res.get("json")
+    if fmt == "json" and isinstance(json_text, str):
         p = out_dir / "prisma-flow.json"
-        write_text_utf8(p, res["json"])
+        write_text_utf8(p, json_text)
         written["json"] = str(p)
     return written
 
@@ -141,6 +144,26 @@ def handle_export_prisma_flow(args: argparse.Namespace) -> int:
             f"{res['counts_sha256']}."
         ),
     )
+
+    human_text: str | None = None
+    if not as_json:
+        lines = [
+            f"[OK] {cmd}",
+            f"  workspace: {cfg.workspace_id}",
+            f"  format: {fmt}",
+            f"  locale: {res['locale']}",
+            f"  counts_sha256: {res['counts_sha256']}",
+        ]
+        if written:
+            lines.append("  output_paths:")
+            for kind, out_path in written.items():
+                lines.append(f"    {kind}: {out_path}")
+        if isinstance(res.get("mermaid"), str):
+            lines.append(f"  mermaid_bytes: {len(res['mermaid'].encode('utf-8'))}")
+        if isinstance(res.get("svg"), str):
+            lines.append(f"  svg_bytes: {len(res['svg'].encode('utf-8'))}")
+        human_text = "\n".join(lines)
+
     return emit_result(
         cmd,
         ok=True,
@@ -150,6 +173,7 @@ def handle_export_prisma_flow(args: argparse.Namespace) -> int:
         locale=cfg.locale,
         provenance_event_id=prov.prov_id,
         warnings=warnings,
+        human_text=human_text,
         quiet=quiet,
         data={
             "format": fmt,

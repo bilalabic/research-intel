@@ -140,6 +140,8 @@ def _parse_supported_flag(flag: Any) -> bool:
     if isinstance(flag, bool):
         return flag
     if isinstance(flag, (int, float)):
+        if isinstance(flag, float) and (math.isnan(flag) or math.isinf(flag)):
+            raise ValueError(f"Unsupported non-finite numeric flag value: {flag!r}")
         return bool(flag)
     if isinstance(flag, str):
         return flag.strip().lower() in _SUPPORTED_STR_VALUES
@@ -179,7 +181,8 @@ def citation_metrics(
 
     if not pred_norm:
         precision = 1.0 if not gold_set else 0.0
-        recalled_gold: set[str] = set()
+        recall = 1.0 if not gold_set else 0.0
+        effective_citations = 0
     elif aligned_with_pred:
         tp_pred = sum(
             1
@@ -190,12 +193,25 @@ def citation_metrics(
         recalled_gold = {
             cit for cit, ok in zip(pred_norm, flags, strict=True) if ok and cit in gold_set
         }
-    else:
+        recall = (len(recalled_gold) / len(gold_set)) if gold_set else 1.0
+        effective_citations = len(recalled_gold)
+    elif flags:
+        # N claims citing M papers (len(flags) != len(pred_norm)): weight citation precision
+        # and recall by the verified claim support ratio instead of ignoring supported_flags.
+        support_rate = sum(1 for ok in flags if ok) / len(flags)
         tp_pred = sum(1 for cit in pred_norm if not gold_set or cit in gold_set)
-        precision = tp_pred / len(pred_norm)
         recalled_gold = {cit for cit in pred_norm if cit in gold_set}
+        raw_precision = tp_pred / len(pred_norm)
+        raw_recall = (len(recalled_gold) / len(gold_set)) if gold_set else 1.0
+        precision = raw_precision * support_rate
+        recall = raw_recall * support_rate
+        effective_citations = round(len(recalled_gold) * support_rate)
+    else:
+        # Fail-closed: non-empty predicted citations with zero support flags cannot pass as grounded
+        precision = 0.0
+        recall = 0.0
+        effective_citations = 0
 
-    recall = (len(recalled_gold) / len(gold_set)) if gold_set else 1.0
     f1 = (
         (2.0 * precision * recall / (precision + recall))
         if (precision + recall) > 0.0
@@ -205,14 +221,19 @@ def citation_metrics(
     if flags:
         unsupported_count = sum(1 for ok in flags if not ok)
         unsupported_claim_rate = unsupported_count / len(flags)
+    elif pred_norm:
+        unsupported_count = len(pred_norm)
+        unsupported_claim_rate = 1.0
     else:
         unsupported_count = 0
         unsupported_claim_rate = 0.0
 
     # Fabricated DOI rate (zero tolerance == 0.0)
     if fabricated_count is not None:
-        if fabricated_count < 0:
-            raise ValueError(f"fabricated_count must be >= 0, got {fabricated_count}.")
+        if isinstance(fabricated_count, bool) or fabricated_count < 0:
+            raise ValueError(
+                f"fabricated_count must be a non-negative int, got {fabricated_count!r}."
+            )
         fab_count = int(fabricated_count)
         denom = max(len(pred_norm), fab_count, 1)
         fabricated_doi_rate = 0.0 if fab_count == 0 else fab_count / denom
@@ -275,7 +296,7 @@ def citation_metrics(
     return {
         "predicted_count": len(pred_norm),
         "gold_count": len(gold_set),
-        "effective_citations": len(recalled_gold),
+        "effective_citations": effective_citations,
         "claims_evaluated": len(flags),
         "unsupported_claims": unsupported_count,
         "fabricated_count": fab_count,

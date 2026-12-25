@@ -14,9 +14,10 @@ Locked ADR-013 parity gates:
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from research_intel.schemas.common import ExitCode
 
@@ -50,6 +51,8 @@ _HOST_ALIASES: dict[str, str] = {
 }
 
 DEFAULT_MAX_SCORE_SPREAD: float = 10.0
+
+SubmetricScale = Literal["auto", "ratio", "pct"]
 
 _SUB_METRIC_KEYS: tuple[str, ...] = (
     "citation_precision",
@@ -99,21 +102,57 @@ def _normalize_gate_decisions(run: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
+def _as_finite_float(raw: Any, *, field_name: str, task_id: Any = None) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"{field_name!r} for task {task_id!r} must be numeric, not boolean."
+        )
+    val = float(raw)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError(
+            f"{field_name!r} for task {task_id!r} must be finite, got {raw!r}."
+        )
+    return val
+
+
 def _extract_fabricated_dois(run: Mapping[str, Any]) -> int:
     if "fabricated_dois" in run and run["fabricated_dois"] is not None:
         val = run["fabricated_dois"]
-        return len(val) if isinstance(val, (list, tuple, set)) else int(val)
+        if isinstance(val, (list, tuple, set)):
+            return len(val)
+        if isinstance(val, bool):
+            raise ValueError(
+                f"'fabricated_dois' for task {run.get('task_id')!r} must be int or sequence, "
+                "not boolean."
+            )
+        count = int(val)
+        if count < 0:
+            raise ValueError(f"'fabricated_dois' must be >= 0, got {count}.")
+        return count
     if "fabricated_doi_count" in run and run["fabricated_doi_count"] is not None:
-        return int(run["fabricated_doi_count"])
+        raw_cnt = run["fabricated_doi_count"]
+        if isinstance(raw_cnt, bool):
+            raise ValueError("'fabricated_doi_count' must be int, not boolean.")
+        count = int(raw_cnt)
+        if count < 0:
+            raise ValueError(f"'fabricated_doi_count' must be >= 0, got {count}.")
+        return count
     if "fabricated_doi_rate" in run and run["fabricated_doi_rate"] is not None:
-        return 1 if float(run["fabricated_doi_rate"]) > 0.0 else 0
+        rate = _as_finite_float(
+            run["fabricated_doi_rate"],
+            field_name="fabricated_doi_rate",
+            task_id=run.get("task_id"),
+        )
+        if rate < 0.0:
+            raise ValueError(f"'fabricated_doi_rate' must be >= 0, got {rate}.")
+        return 1 if rate > 0.0 else 0
     return 0
 
 
 def _extract_quality_score(run: Mapping[str, Any]) -> float:
     for key in ("quality_score", "score"):
         if key in run and run[key] is not None:
-            val = float(run[key])
+            val = _as_finite_float(run[key], field_name=key, task_id=run.get("task_id"))
             if not 0.0 <= val <= 100.0:
                 raise ValueError(
                     f"Quality score {val} for task {run.get('task_id')!r} must be on 0-100 scale."
@@ -124,11 +163,84 @@ def _extract_quality_score(run: Mapping[str, Any]) -> float:
     )
 
 
-def _to_pct_scale(val: float) -> float:
+def _normalize_scale_hint(raw: Any) -> SubmetricScale | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    if cleaned in ("pct", "percent", "percentage", "0-100", "100"):
+        return "pct"
+    if cleaned in ("ratio", "unit", "0-1", "1"):
+        return "ratio"
+    if cleaned == "auto":
+        return "auto"
+    raise ValueError(
+        f"Unknown submetric_scale {raw!r}; expected 'auto', 'ratio', or 'pct'."
+    )
+
+
+def _to_pct_scale(val: float, *, scale: SubmetricScale = "auto") -> float:
+    if scale == "pct":
+        return val
+    if scale == "ratio":
+        return val * 100.0
     return val * 100.0 if 0.0 <= val <= 1.0 else val
 
 
-def _aggregate_host_task_runs(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _extract_raw_submetric(run: Mapping[str, Any], mkey: str) -> float | None:
+    raw_val = run.get(mkey)
+    if raw_val is None and isinstance(run.get("metrics"), Mapping):
+        raw_val = run["metrics"].get(mkey)
+    if raw_val is None:
+        return None
+    val = _as_finite_float(raw_val, field_name=mkey, task_id=run.get("task_id"))
+    if not 0.0 <= val <= 100.0:
+        raise ValueError(
+            f"Sub-metric {mkey!r} value {val} for task {run.get('task_id')!r} "
+            "must be within [0, 100]."
+        )
+    return val
+
+
+def _infer_metric_scales(
+    normalized_runs: Mapping[str, Sequence[Mapping[str, Any]]],
+    explicit_scale: SubmetricScale = "auto",
+) -> dict[str, Literal["ratio", "pct"]]:
+    """Infer consistent 0-1 vs 0-100 scale per sub-metric across all hosts and tasks.
+
+    Prevents a genuine low 0-100 score (e.g. ``1.0`` out of 100 alongside peer host
+    scores of ``92.0`` and ``95.0``) from being silently multiplied by 100 into ``100.0``.
+    """
+    if explicit_scale in ("ratio", "pct"):
+        return dict.fromkeys(_SUB_METRIC_KEYS, explicit_scale)
+
+    scales: dict[str, Literal["ratio", "pct"]] = {}
+    for mkey in _SUB_METRIC_KEYS:
+        vals: list[float] = []
+        run_hint: SubmetricScale | None = None
+        for runs in normalized_runs.values():
+            for r in runs:
+                raw_hint = r.get("submetric_scale") or r.get("metric_scale")
+                if raw_hint is not None and run_hint is None:
+                    parsed_hint = _normalize_scale_hint(raw_hint)
+                    if parsed_hint in ("ratio", "pct"):
+                        run_hint = parsed_hint
+                val = _extract_raw_submetric(r, mkey)
+                if val is not None:
+                    vals.append(val)
+        if run_hint in ("ratio", "pct"):
+            scales[mkey] = run_hint
+        elif any(v > 1.0 for v in vals):
+            scales[mkey] = "pct"
+        else:
+            scales[mkey] = "ratio"
+    return scales
+
+
+def _aggregate_host_task_runs(
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    metric_scales: Mapping[str, Literal["ratio", "pct"]] | None = None,
+) -> dict[str, Any]:
     """Aggregate one or more trials for a single (host, task_id) pair."""
     schema_flags = [bool(r.get("schema_valid", False)) for r in runs]
     fabricated_total = sum(_extract_fabricated_dois(r) for r in runs)
@@ -138,13 +250,14 @@ def _aggregate_host_task_runs(runs: Sequence[Mapping[str, Any]]) -> dict[str, An
 
     sub_metrics: dict[str, float] = {}
     for mkey in _SUB_METRIC_KEYS:
+        scale: SubmetricScale = (
+            metric_scales[mkey] if metric_scales and mkey in metric_scales else "auto"
+        )
         vals: list[float] = []
         for r in runs:
-            raw_val = r.get(mkey)
-            if raw_val is None and isinstance(r.get("metrics"), Mapping):
-                raw_val = r["metrics"].get(mkey)
+            raw_val = _extract_raw_submetric(r, mkey)
             if raw_val is not None:
-                vals.append(_to_pct_scale(float(raw_val)))
+                vals.append(_to_pct_scale(raw_val, scale=scale))
         if vals:
             sub_metrics[mkey] = round(sum(vals) / len(vals), 4)
 
@@ -163,6 +276,7 @@ def score_three_host_parity(
     runs_by_host: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     max_allowed_spread: float = DEFAULT_MAX_SCORE_SPREAD,
+    submetric_scale: SubmetricScale = "auto",
 ) -> dict[str, Any]:
     """Score cross-host parity across Claude Code, OpenAI Codex, and Google Antigravity.
 
@@ -176,14 +290,20 @@ def score_three_host_parity(
     max_allowed_spread:
         Maximum permitted difference between highest and lowest host score on any
         golden task (default ``10.0`` points on the 0-100 scale).
+    submetric_scale:
+        Scale for sub-metrics: ``"auto"`` (infer consistently across all hosts/tasks),
+        ``"ratio"`` (0-1 multiplied by 100), or ``"pct"`` (already 0-100).
     """
     if max_allowed_spread < 0.0:
         raise ValueError(f"max_allowed_spread must be >= 0, got {max_allowed_spread}.")
+    resolved_scale = _normalize_scale_hint(submetric_scale) or "auto"
 
     normalized_runs: dict[str, list[Mapping[str, Any]]] = {}
     for raw_host, run_list in runs_by_host.items():
         canonical = normalize_host_name(raw_host)
         normalized_runs.setdefault(canonical, []).extend(run_list)
+
+    metric_scales = _infer_metric_scales(normalized_runs, explicit_scale=resolved_scale)
 
     failures: list[dict[str, Any]] = []
     present_hosts = sorted(normalized_runs.keys())
@@ -264,7 +384,10 @@ def score_three_host_parity(
             continue
 
         agg_by_host = {
-            host: _aggregate_host_task_runs(by_host_task[host][tid]) for host in REQUIRED_HOSTS
+            host: _aggregate_host_task_runs(
+                by_host_task[host][tid], metric_scales=metric_scales
+            )
+            for host in REQUIRED_HOSTS
         }
 
         task_l1_ok = True

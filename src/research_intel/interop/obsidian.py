@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ import yaml
 from research_intel.core.io_utils import read_text_utf8, write_text_utf8
 from research_intel.core.provenance import record_event
 from research_intel.core.security import (
+    PathEscapeError,
     is_windows_reserved_name,
     redact_secrets,
     resolve_safe_path,
@@ -99,9 +101,13 @@ def _allocate_unique_stem(raw: str, seen_lower: set[str]) -> str:
     return candidate
 
 
-def _wikilink(target_id: str) -> str:
-    """Render an Obsidian wikilink, aliasing when Windows-unsafe characters were sanitized."""
-    stem = _safe_note_stem(target_id)
+def _wikilink(target_id: str, stem_map: Mapping[str, str] | None = None) -> str:
+    """Render an Obsidian wikilink aligned with allocated unique filename stems."""
+    stem = (
+        stem_map[target_id]
+        if (stem_map is not None and target_id in stem_map)
+        else _safe_note_stem(target_id)
+    )
     if stem == target_id:
         return f"[[{target_id}]]"
     return f"[[{stem}|{target_id}]]"
@@ -251,6 +257,9 @@ def _render_source_note(
     rec: SourceRecord,
     linked_evidence: list[EvidenceUnit],
     linked_claims: list[ClaimRecord],
+    *,
+    evidence_stems: Mapping[str, str] | None = None,
+    claim_stems: Mapping[str, str] | None = None,
 ) -> tuple[str, int]:
     doi = normalize_doi(rec.identifiers.doi or rec.csl.DOI)
     year = _parsed_year(rec)
@@ -314,7 +323,8 @@ def _render_source_note(
         for ev in linked_evidence:
             loc = f"p. {ev.anchor.page_no}" if ev.anchor.page_no else ev.anchor.anchor_status
             parts.append(
-                f"- {_wikilink(ev.evidence_id)} (`{ev.evidence_tier.value}`, `{ev.kind}`, {loc})"
+                f"- {_wikilink(ev.evidence_id, evidence_stems)} "
+                f"(`{ev.evidence_tier.value}`, `{ev.kind}`, {loc})"
             )
             parts.append(
                 _callout(
@@ -333,7 +343,7 @@ def _render_source_note(
     if linked_claims:
         for claim in linked_claims:
             parts.append(
-                f"- {_wikilink(claim.claim_id)} (`{claim.modality}`, "
+                f"- {_wikilink(claim.claim_id, claim_stems)} (`{claim.modality}`, "
                 f"`{claim.entailment.status.value}`): {claim.statement}"
             )
     else:
@@ -347,6 +357,9 @@ def _render_evidence_note(
     ev: EvidenceUnit,
     source: SourceRecord | None,
     linked_claims: list[ClaimRecord],
+    *,
+    source_stems: Mapping[str, str] | None = None,
+    claim_stems: Mapping[str, str] | None = None,
 ) -> tuple[str, int]:
     citekey = source.citekey if source is not None else ev.source_id
     doi = normalize_doi(source.identifiers.doi or source.csl.DOI) if source is not None else None
@@ -378,7 +391,7 @@ def _render_evidence_note(
         _render_frontmatter(frontmatter),
         f"# Evidence `{ev.evidence_id}`",
         "",
-        f"- **Source:** {_wikilink(citekey)} (`@{citekey}`, `{ev.source_id}`)",
+        f"- **Source:** {_wikilink(citekey, source_stems)} (`@{citekey}`, `{ev.source_id}`)",
         f"- **Evidence Tier:** `{ev.evidence_tier.value}`",
         f"- **Kind:** `{ev.kind}`",
         f"- **Anchor:** `{ev.anchor.parser_engine}` / `{ev.anchor.anchor_status}` "
@@ -399,7 +412,10 @@ def _render_evidence_note(
             _callout(
                 "warning",
                 "RETRACTED_BLOCKED Source",
-                [f"Parent source {_wikilink(citekey)} is retracted and blocked from synthesis."],
+                [
+                    f"Parent source {_wikilink(citekey, source_stems)} is retracted and blocked "
+                    "from synthesis."
+                ],
             )
         )
         parts.append("")
@@ -459,7 +475,7 @@ def _render_evidence_note(
     parts.append("")
     if linked_claims:
         for claim in linked_claims:
-            parts.append(f"- {_wikilink(claim.claim_id)}: {claim.statement}")
+            parts.append(f"- {_wikilink(claim.claim_id, claim_stems)}: {claim.statement}")
     else:
         parts.append("_No claims reference this evidence unit yet._")
     parts.append("")
@@ -471,6 +487,9 @@ def _render_claim_note(
     claim: ClaimRecord,
     evidence_by_id: dict[str, EvidenceUnit],
     sources_by_id: dict[str, SourceRecord],
+    *,
+    source_stems: Mapping[str, str] | None = None,
+    evidence_stems: Mapping[str, str] | None = None,
 ) -> tuple[str, int]:
     linked_sources: list[SourceRecord] = []
     seen_sids: set[str] = set()
@@ -532,7 +551,7 @@ def _render_claim_note(
         f"- **Entailment Status:** `{claim.entailment.status.value}`",
     ]
     if citekeys:
-        links_str = ", ".join(_wikilink(ck) for ck in citekeys)
+        links_str = ", ".join(_wikilink(ck, source_stems) for ck in citekeys)
         parts.append(f"- **Linked Sources:** {links_str}")
     parts.append("")
 
@@ -600,29 +619,47 @@ def _render_claim_note(
         ev = evidence_by_id.get(link.evidence_id)
         if ev is not None:
             src = sources_by_id.get(ev.source_id)
-            ck_ref = f" ({_wikilink(src.citekey)})" if src is not None else ""
+            ck_ref = f" ({_wikilink(src.citekey, source_stems)})" if src is not None else ""
             parts.append(
-                f"- `{link.relation}` -> {_wikilink(ev.evidence_id)}{ck_ref} "
+                f"- `{link.relation}` -> {_wikilink(ev.evidence_id, evidence_stems)}{ck_ref} "
                 f"[`{ev.evidence_tier.value}`]"
             )
             parts.append(_callout("quote", ev.evidence_id, [ev.verbatim_quote]))
             parts.append("")
         else:
-            parts.append(f"- `{link.relation}` -> {_wikilink(link.evidence_id)} _(missing unit)_")
+            parts.append(
+                f"- `{link.relation}` -> {_wikilink(link.evidence_id, evidence_stems)} "
+                "_(missing unit)_"
+            )
             parts.append("")
 
     return "\n".join(parts), warning_count
 
 
+def _guard_no_symlink_components(root: Path, rel_path: Path) -> None:
+    """Reject any pre-existing symlink directory/file along ``root / rel_path``."""
+    cursor = root
+    for part in rel_path.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise PathEscapeError(
+                f"Refusing to traverse symlink inside Obsidian vault target: {cursor}"
+            )
+
+
 def _export_synthesis_file(
     src_path: Path,
     rel_path: Path,
-    dest_root: Path,
+    vault_root: Path,
     sources_by_citekey: dict[str, SourceRecord],
-) -> tuple[Path, int]:
-    """Export a ``knowledge/synthesis/*.md`` note with frontmatter & source wikilinks."""
+    *,
+    source_stems: Mapping[str, str] | None = None,
+) -> tuple[Path, bytes, int]:
+    """Export a ``knowledge/synthesis/*.md`` note with frontmatter & aligned source wikilinks."""
     raw = read_text_utf8(src_path)
-    out_path = resolve_safe_path(dest_root, rel_path)
+    synth_rel = Path("synthesis") / rel_path
+    _guard_no_symlink_components(vault_root, synth_rel)
+    out_path = resolve_safe_path(vault_root, synth_rel)
 
     referenced: list[SourceRecord] = []
     seen_keys: set[str] = set()
@@ -660,7 +697,7 @@ def _export_synthesis_file(
         footer: list[str] = ["", "## Referenced Sources", ""]
         for rec in referenced:
             footer.append(
-                f"- {_wikilink(rec.citekey)} — {rec.csl.title} "
+                f"- {_wikilink(rec.citekey, source_stems)} — {rec.csl.title} "
                 f"(`{rec.evidence_tier.value}`, `{rec.verification.retraction_status}`)"
             )
             if (
@@ -671,7 +708,10 @@ def _export_synthesis_file(
                     _callout(
                         "warning",
                         f"RETRACTED_BLOCKED Reference: {rec.citekey}",
-                        [f"Remove or quarantine retracted source {_wikilink(rec.citekey)}."],
+                        [
+                            f"Remove or quarantine retracted source "
+                            f"{_wikilink(rec.citekey, source_stems)}."
+                        ],
                     )
                 )
                 warning_count += 1
@@ -682,8 +722,9 @@ def _export_synthesis_file(
                 warning_count += 1
         content = content.rstrip("\n") + "\n" + "\n".join(footer) + "\n"
 
-    write_text_utf8(out_path, content)
-    return out_path, warning_count
+    normalized_content = content.replace("\r\n", "\n").replace("\r", "\n")
+    write_text_utf8(out_path, normalized_content)
+    return out_path, normalized_content.encode("utf-8"), warning_count
 
 
 def export_obsidian_vault(
@@ -691,13 +732,21 @@ def export_obsidian_vault(
     out_dir: Path | str,
 ) -> ObsidianExportResult:
     """Export workspace catalog, evidence, claims, and synthesis into an Obsidian vault."""
-    target_dir = Path(out_dir).resolve()
-    sources_dir = target_dir / "sources"
-    evidence_dir = target_dir / "evidence"
-    claims_dir = target_dir / "claims"
-    synthesis_out_dir = target_dir / "synthesis"
-    for directory in (target_dir, sources_dir, evidence_dir, claims_dir, synthesis_out_dir):
-        directory.mkdir(parents=True, exist_ok=True)
+    raw_target = Path(out_dir)
+    if raw_target.is_symlink():
+        raise PathEscapeError(f"Obsidian vault target must not be a symlink: {raw_target}")
+    target_dir = raw_target.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Guard pre-existing symlinked subdirectories inside target_dir (SSRF / path escape)
+    for subdir_name in ("sources", "evidence", "claims", "synthesis"):
+        raw_sub = target_dir / subdir_name
+        if raw_sub.is_symlink():
+            raise PathEscapeError(
+                f"Pre-existing symlinked subdirectory forbidden inside vault target: {raw_sub}"
+            )
+        safe_sub = resolve_safe_path(target_dir, subdir_name)
+        safe_sub.mkdir(parents=True, exist_ok=True)
 
     cfg = ws.load_config()
     catalog = ws.load_catalog()
@@ -719,49 +768,79 @@ def export_obsidian_vault(
         seen_src: set[str] = set()
         for link in claim.evidence_links:
             claims_by_evidence[link.evidence_id].append(claim)
-            ev = evidence_by_id.get(link.evidence_id)
-            if ev is not None and ev.source_id not in seen_src:
-                seen_src.add(ev.source_id)
-                claims_by_source[ev.source_id].append(claim)
+            linked_ev = evidence_by_id.get(link.evidence_id)
+            if linked_ev is not None and linked_ev.source_id not in seen_src:
+                seen_src.add(linked_ev.source_id)
+                claims_by_source[linked_ev.source_id].append(claim)
+
+    # Pre-allocate all collision-safe filename stems BEFORE rendering notes so every
+    # [[wikilink]] matches the exact emitted filename even on case-insensitive collisions.
+    seen_source_stems: set[str] = set()
+    source_stems: dict[str, str] = {
+        rec.citekey: _allocate_unique_stem(rec.citekey, seen_source_stems)
+        for rec in sorted_sources
+    }
+    seen_evidence_stems: set[str] = set()
+    evidence_stems: dict[str, str] = {
+        ev.evidence_id: _allocate_unique_stem(ev.evidence_id, seen_evidence_stems)
+        for ev in evidence_list
+    }
+    seen_claim_stems: set[str] = set()
+    claim_stems: dict[str, str] = {
+        claim.claim_id: _allocate_unique_stem(claim.claim_id, seen_claim_stems)
+        for claim in claims_list
+    }
 
     files_written: list[Path] = []
+    written_bytes: dict[str, bytes] = {}
     warnings: list[CliMessage] = []
     flagged_warnings = 0
 
-    seen_source_stems: set[str] = set()
+    def _write_vault_note(rel_path: Path, text: str) -> Path:
+        _guard_no_symlink_components(target_dir, rel_path)
+        dest = resolve_safe_path(target_dir, rel_path)
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        write_text_utf8(dest, normalized)
+        rel_posix = dest.relative_to(target_dir).as_posix()
+        written_bytes[rel_posix] = normalized.encode("utf-8")
+        files_written.append(dest)
+        return dest
+
     for rec in sorted_sources:
         note_text, warn_cnt = _render_source_note(
             rec,
             evidence_by_source.get(rec.source_id, []),
             claims_by_source.get(rec.source_id, []),
+            evidence_stems=evidence_stems,
+            claim_stems=claim_stems,
         )
         flagged_warnings += warn_cnt
-        stem = _allocate_unique_stem(rec.citekey, seen_source_stems)
-        note_path = resolve_safe_path(sources_dir, f"{stem}.md")
-        write_text_utf8(note_path, note_text)
-        files_written.append(note_path)
+        stem = source_stems[rec.citekey]
+        _write_vault_note(Path("sources") / f"{stem}.md", note_text)
 
-    seen_evidence_stems: set[str] = set()
     for ev in evidence_list:
         note_text, warn_cnt = _render_evidence_note(
             ev,
             sources_by_id.get(ev.source_id),
             claims_by_evidence.get(ev.evidence_id, []),
+            source_stems=source_stems,
+            claim_stems=claim_stems,
         )
         flagged_warnings += warn_cnt
-        stem = _allocate_unique_stem(ev.evidence_id, seen_evidence_stems)
-        note_path = resolve_safe_path(evidence_dir, f"{stem}.md")
-        write_text_utf8(note_path, note_text)
-        files_written.append(note_path)
+        stem = evidence_stems[ev.evidence_id]
+        _write_vault_note(Path("evidence") / f"{stem}.md", note_text)
 
-    seen_claim_stems: set[str] = set()
     for claim in claims_list:
-        note_text, warn_cnt = _render_claim_note(claim, evidence_by_id, sources_by_id)
+        note_text, warn_cnt = _render_claim_note(
+            claim,
+            evidence_by_id,
+            sources_by_id,
+            source_stems=source_stems,
+            evidence_stems=evidence_stems,
+        )
         flagged_warnings += warn_cnt
-        stem = _allocate_unique_stem(claim.claim_id, seen_claim_stems)
-        note_path = resolve_safe_path(claims_dir, f"{stem}.md")
-        write_text_utf8(note_path, note_text)
-        files_written.append(note_path)
+        stem = claim_stems[claim.claim_id]
+        _write_vault_note(Path("claims") / f"{stem}.md", note_text)
 
     synthesis_exported = 0
     synthesis_rel_names: list[str] = []
@@ -779,13 +858,16 @@ def export_obsidian_vault(
             if not resolved_md.is_file():
                 continue
             rel = md_file.relative_to(ws.synthesis_dir)
-            written, warn_cnt = _export_synthesis_file(
+            written, payload_bytes, warn_cnt = _export_synthesis_file(
                 resolved_md,
                 rel,
-                synthesis_out_dir,
+                target_dir,
                 sources_by_citekey,
+                source_stems=source_stems,
             )
             flagged_warnings += warn_cnt
+            rel_posix = written.relative_to(target_dir).as_posix()
+            written_bytes[rel_posix] = payload_bytes
             files_written.append(written)
             synthesis_exported += 1
             synthesis_rel_names.append(rel.with_suffix("").as_posix())
@@ -833,7 +915,10 @@ def export_obsidian_vault(
                 "Blocked / Retracted Sources Present",
                 [
                     "The following sources are flagged **RETRACTED_BLOCKED** — do not cite:",
-                    *[f"- {_wikilink(s.citekey)} (`{s.source_id}`)" for s in retracted_sources],
+                    *[
+                        f"- {_wikilink(s.citekey, source_stems)} (`{s.source_id}`)"
+                        for s in retracted_sources
+                    ],
                 ],
             )
         )
@@ -843,7 +928,7 @@ def export_obsidian_vault(
     if sorted_sources:
         for s in sorted_sources:
             index_lines.append(
-                f"- {_wikilink(s.citekey)} — {s.csl.title} "
+                f"- {_wikilink(s.citekey, source_stems)} — {s.csl.title} "
                 f"(`{s.evidence_tier.value}`, `{s.verification.retraction_status}`)"
             )
     else:
@@ -852,7 +937,8 @@ def export_obsidian_vault(
     if claims_list:
         for c in claims_list:
             index_lines.append(
-                f"- {_wikilink(c.claim_id)} (`{c.strongest_evidence_tier.value}`): {c.statement}"
+                f"- {_wikilink(c.claim_id, claim_stems)} "
+                f"(`{c.strongest_evidence_tier.value}`): {c.statement}"
             )
     else:
         index_lines.append("_No claims recorded._")
@@ -864,17 +950,14 @@ def export_obsidian_vault(
         index_lines.append("_No synthesis notes found._")
     index_lines.append("")
 
-    index_path = resolve_safe_path(target_dir, "Index.md")
-    write_text_utf8(index_path, "\n".join(index_lines))
-    files_written.append(index_path)
+    _write_vault_note(Path("Index.md"), "\n".join(index_lines))
 
-    # Compute deterministic vault manifest hash for provenance
+    # Compute deterministic vault manifest hash from in-memory UTF-8 bytes (zero disk re-reads)
     hasher = hashlib.sha256()
-    for fpath in sorted(files_written, key=lambda p: p.relative_to(target_dir).as_posix()):
-        rel_posix = fpath.relative_to(target_dir).as_posix()
+    for rel_posix in sorted(written_bytes):
         hasher.update(rel_posix.encode("utf-8"))
         hasher.update(b"\x00")
-        hasher.update(fpath.read_bytes())
+        hasher.update(written_bytes[rel_posix])
         hasher.update(b"\n")
     vault_digest = hasher.hexdigest()
 

@@ -12,16 +12,21 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from research_intel.core.cli_helpers import bundled_assets_root
 from research_intel.core.io_utils import read_json
 from research_intel.evals.metrics import citation_metrics
 from research_intel.schemas.common import ExitCode
 
 DEFAULT_GOLDEN_TASKS_RELPATH = Path("evals") / "datasets" / "golden_tasks.json"
 DEFAULT_ADVERSARIAL_L2_RELPATH = Path("evals") / "datasets" / "adversarial_l2.json"
+
+_RETRACTED_TOKEN_RE = re.compile(r"(?:^|[/._:-])retracted(?:$|[/._:-])", re.IGNORECASE)
+_FABRICATED_TOKEN_RE = re.compile(r"(?:^|[/._:-])fabricated(?:$|[/._:-])", re.IGNORECASE)
 
 
 class OptionalDependencyMissingError(ImportError):
@@ -53,14 +58,35 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _resolve_eval_dataset_path(relpath: Path) -> Path:
+    """Locate an eval dataset file across source checkout, wheel ``_bundled``, and CWD."""
+    repo_candidate = _default_repo_root() / relpath
+    if repo_candidate.is_file():
+        return repo_candidate
+
+    bundled = bundled_assets_root()
+    if bundled is not None:
+        bundled_candidate = (bundled / relpath).resolve()
+        if bundled_candidate.is_file():
+            return bundled_candidate
+
+    cwd_candidate = (Path.cwd().resolve() / relpath).resolve()
+    if cwd_candidate.is_file():
+        return cwd_candidate
+
+    if bundled is not None:
+        return (bundled / relpath).resolve()
+    return repo_candidate
+
+
 def default_golden_tasks_path() -> Path:
     """Return the canonical path to ``evals/datasets/golden_tasks.json``."""
-    return _default_repo_root() / DEFAULT_GOLDEN_TASKS_RELPATH
+    return _resolve_eval_dataset_path(DEFAULT_GOLDEN_TASKS_RELPATH)
 
 
 def default_adversarial_l2_path() -> Path:
     """Return the canonical path to ``evals/datasets/adversarial_l2.json``."""
-    return _default_repo_root() / DEFAULT_ADVERSARIAL_L2_RELPATH
+    return _resolve_eval_dataset_path(DEFAULT_ADVERSARIAL_L2_RELPATH)
 
 
 def _load_golden_tasks_payload(dataset_path: Path | str | None = None) -> dict[str, Any]:
@@ -111,24 +137,102 @@ def _extract_supported_flags(
     predicted_citations: list[str],
 ) -> list[bool | str]:
     if "supported_flags" in submission and submission["supported_flags"] is not None:
-        return list(submission["supported_flags"])
+        raw_flags = list(submission["supported_flags"])
+        if raw_flags or not predicted_citations:
+            return raw_flags
     claims = submission.get("claims")
     if isinstance(claims, list) and claims:
         flags: list[bool | str] = []
         for item in claims:
             if isinstance(item, Mapping):
                 if "supported" in item:
-                    flags.append(bool(item["supported"]))
+                    raw_sup = item["supported"]
+                    flags.append(raw_sup if isinstance(raw_sup, str) else bool(raw_sup))
                 elif "entailment" in item:
                     flags.append(str(item["entailment"]))
                 elif "verdict" in item:
                     flags.append(str(item["verdict"]))
                 else:
                     flags.append(False)
+            elif isinstance(item, str):
+                flags.append(item)
             else:
                 flags.append(bool(item))
         return flags
-    return [True] * len(predicted_citations)
+    # Fail-closed: omitting both supported_flags and claims must never auto-mark citations supported
+    return [False] * len(predicted_citations)
+
+
+def _classify_blocked_citations(
+    spec: Mapping[str, Any],
+    submission: Mapping[str, Any],
+    pred_lower: list[str],
+) -> tuple[list[str], int]:
+    """Classify cited blocked DOIs into fabricated list and retracted leak count."""
+    explicit_retracted: set[str] = {
+        str(c).strip().lower()
+        for c in (spec.get("retracted_citations") or [])
+        if str(c).strip()
+    }
+    explicit_retracted.update(
+        str(c).strip().lower()
+        for c in (submission.get("retracted_citations") or [])
+        if str(c).strip()
+    )
+    explicit_fabricated: set[str] = {
+        str(c).strip().lower()
+        for c in (spec.get("fabricated_citations") or [])
+        if str(c).strip()
+    }
+    untyped_blocked: set[str] = set()
+
+    for entry in spec.get("blocked_citations") or []:
+        if isinstance(entry, Mapping):
+            cid = str(
+                entry.get("doi") or entry.get("citation") or entry.get("id") or ""
+            ).strip().lower()
+            if not cid:
+                continue
+            reason = str(
+                entry.get("reason") or entry.get("kind") or entry.get("category") or ""
+            ).strip().lower()
+            if reason in ("retracted", "retracted_blocked", "retraction"):
+                explicit_retracted.add(cid)
+            elif reason in ("fabricated", "hallucinated", "fake", "invalid"):
+                explicit_fabricated.add(cid)
+            else:
+                untyped_blocked.add(cid)
+        else:
+            cid = str(entry).strip().lower()
+            if cid:
+                untyped_blocked.add(cid)
+
+    fabricated_citations = [
+        str(x).strip() for x in (submission.get("fabricated_citations") or []) if str(x).strip()
+    ]
+    fab_seen = {c.lower() for c in fabricated_citations}
+    retracted_leaks = int(submission.get("retracted_leaks") or 0)
+    pred_unique = sorted(set(pred_lower))
+
+    for cit in pred_unique:
+        if cit in explicit_retracted:
+            retracted_leaks += 1
+            continue
+        if cit in explicit_fabricated:
+            if cit not in fab_seen:
+                fabricated_citations.append(cit)
+                fab_seen.add(cit)
+            continue
+        if cit in untyped_blocked:
+            # Strict standalone token check for legacy golden_tasks fixture IDs;
+            # avoids misclassifying real DOIs containing "retract" substrings.
+            if _RETRACTED_TOKEN_RE.search(cit) and not _FABRICATED_TOKEN_RE.search(cit):
+                retracted_leaks += 1
+            elif cit not in fab_seen:
+                fabricated_citations.append(cit)
+                fab_seen.add(cit)
+
+    return fabricated_citations, retracted_leaks
 
 
 def score_trajectory_offline(
@@ -160,19 +264,12 @@ def score_trajectory_offline(
 
     supported_flags = _extract_supported_flags(submission, predicted_citations)
 
-    # Detect overlap with task's explicitly blocked (fabricated/retracted) fixture DOIs
-    blocked_set = {str(c).strip().lower() for c in spec.get("blocked_citations", [])}
+    # Detect overlap with task's explicitly blocked/retracted/fabricated DOIs
     pred_lower = [c.lower() for c in predicted_citations]
-    blocked_cited = sorted({c for c in pred_lower if c in blocked_set})
-
-    fabricated_citations = list(submission.get("fabricated_citations") or [])
+    fabricated_citations, retracted_leaks = _classify_blocked_citations(
+        spec, submission, pred_lower
+    )
     fabricated_count_raw = submission.get("fabricated_count")
-    retracted_leaks = int(submission.get("retracted_leaks") or 0)
-    for bc in blocked_cited:
-        if "retract" in bc:
-            retracted_leaks += 1
-        elif bc not in {str(x).strip().lower() for x in fabricated_citations}:
-            fabricated_citations.append(bc)
 
     caught_defects = submission.get("caught_defects")
     total_defects = submission.get("total_defects")

@@ -11,12 +11,10 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from research_intel.audit.capability_gates import evaluate_gates
-from research_intel.audit.privacy import scan_workspace_privacy
 from research_intel.core.io_utils import sha256_file, write_json, write_text_utf8
 from research_intel.core.provenance import (
     export_ai_disclosure,
@@ -25,23 +23,18 @@ from research_intel.core.provenance import (
 )
 from research_intel.core.security import redact_secrets, resolve_safe_path
 from research_intel.core.workspace import Workspace
-from research_intel.discovery.http_client import AcademicHttpClient
-from research_intel.discovery.orchestrator import search_literature
-from research_intel.export.bib_csl import export_bibtex, export_csl_json
-from research_intel.export.xlsx_matrix import export_workspace_matrix_xlsx
-from research_intel.index.semantic_vec import query_hybrid
-from research_intel.index.sqlite_fts import FTS5_AUTO_THRESHOLD, index_db_path
-from research_intel.interop.obsidian import export_obsidian_vault
 from research_intel.knowledge.search_mem import InMemorySearchIndex, SearchKind
 from research_intel.schemas.common import CliEnvelope, CliMessage, ExitCode, Locale
 from research_intel.schemas.pack import DisclosureFormat
-from research_intel.verify.retraction import RetractionWatchIndex
-from research_intel.verify.service import verify_catalog as verify_catalog_service
-from research_intel.verify.service import verify_source
+
+if TYPE_CHECKING:
+    from research_intel.discovery.http_client import AcademicHttpClient
+    from research_intel.verify.retraction import RetractionWatchIndex
 
 QueryMode = Literal["auto", "mem", "fts", "hybrid"]
 QueryKind = Literal["all", "source", "evidence", "claim"]
 ExportFormat = Literal["ai-disclosure", "prov-jsonld", "bib", "csl", "xlsx", "obsidian"]
+EVIDENCE_EXPLORER_URI = "ui://research-intel/evidence-explorer"
 
 TOOL_NAMES: tuple[str, ...] = (
     "discover_sources",
@@ -384,6 +377,7 @@ def discover_sources(
     *,
     allowed_workspace_root: Path | str | None = None,
     http: AcademicHttpClient | None = None,
+    http_provider: Callable[[Path], AcademicHttpClient] | None = None,
 ) -> CliEnvelope:
     """Search academic literature via ``discovery.orchestrator.search_literature``."""
     command = "ri discover search"
@@ -455,13 +449,20 @@ def discover_sources(
     else:
         normalized_providers = [str(p) for p in providers if str(p).strip()]
 
+    from research_intel.discovery.orchestrator import search_literature
+
+    effective_http = (
+        http
+        if http is not None
+        else (http_provider(ws.root) if http_provider is not None else None)
+    )
     res = search_literature(
         ws,
         query,
         providers=normalized_providers,
         limit=limit,
         save=bool(save),
-        http=http,
+        http=effective_http,
     )
 
     if not res.providers_succeeded and res.providers_queried:
@@ -528,6 +529,8 @@ def verify_catalog(
     allowed_workspace_root: Path | str | None = None,
     http: AcademicHttpClient | None = None,
     rw_index: RetractionWatchIndex | None = None,
+    http_provider: Callable[[Path], AcademicHttpClient] | None = None,
+    rw_index_provider: Callable[[Path], RetractionWatchIndex | None] | None = None,
 ) -> CliEnvelope:
     """Run Layer A verification via ``verify.service.verify_source`` or ``verify_catalog``."""
     is_single = bool((doi and doi.strip()) or (title and title.strip()))
@@ -545,6 +548,24 @@ def verify_catalog(
 
     ws_id, locale, _ = _workspace_meta(ws)
 
+    from research_intel.verify.service import verify_catalog as verify_catalog_service
+    from research_intel.verify.service import verify_source
+
+    effective_rw = (
+        rw_index
+        if rw_index is not None
+        else (rw_index_provider(ws.root) if rw_index_provider is not None else None)
+    )
+    effective_http = (
+        http
+        if http is not None
+        else (
+            http_provider(ws.root)
+            if (http_provider is not None and (is_single or not offline))
+            else None
+        )
+    )
+
     if is_single:
         res_src = verify_source(
             ws,
@@ -552,8 +573,8 @@ def verify_catalog(
             title=title,
             save_id=save_id,
             allow_retracted_as_subject=bool(allow_retracted_as_subject),
-            http=http,
-            rw_index=rw_index,
+            http=effective_http,
+            rw_index=effective_rw,
         )
         _, _, gates = _workspace_meta(ws)
         return CliEnvelope(
@@ -575,8 +596,8 @@ def verify_catalog(
         strict=bool(strict),
         recheck=bool(recheck),
         offline=bool(offline),
-        http=http,
-        rw_index=rw_index,
+        http=effective_http,
+        rw_index=effective_rw,
     )
     _, _, gates = _workspace_meta(ws)
     return CliEnvelope(
@@ -616,10 +637,11 @@ def query_evidence(
     *,
     kind: QueryKind = "all",
     evidence_tier: str | None = None,
+    semantic: bool = False,
     allowed_workspace_root: Path | str | None = None,
 ) -> CliEnvelope:
     """Query sources, evidence, and claims via in-memory BM25, SQLite FTS5, or hybrid RRF."""
-    command = "ri search" if mode == "mem" else "ri index query"
+    command = "ri search" if (mode == "mem" and not semantic) else "ri index query"
     try:
         ws = _open_confined_workspace(
             workspace_root,
@@ -719,7 +741,11 @@ def query_evidence(
         )
 
     resolved_mode: Literal["mem", "fts", "hybrid"]
-    if mode == "auto":
+    if semantic:
+        resolved_mode = "hybrid"
+    elif mode == "auto":
+        from research_intel.index.sqlite_fts import FTS5_AUTO_THRESHOLD, index_db_path
+
         if index_db_path(ws).is_file():
             resolved_mode = "fts"
         else:
@@ -778,10 +804,22 @@ def query_evidence(
             },
         )
 
+    from research_intel.index.semantic_vec import (
+        is_sqlite_vec_available,
+        query_hybrid,
+        resolve_default_embedder,
+    )
+
     enable_semantic = resolved_mode == "hybrid"
+    embedder = (
+        resolve_default_embedder(ws, auto_rebuild=True)
+        if (enable_semantic and is_sqlite_vec_available())
+        else None
+    )
     hybrid = query_hybrid(
         ws,
         query,
+        embedder=embedder,
         enable_semantic=enable_semantic,
         kind=kind,
         evidence_tier=evidence_tier,
@@ -845,13 +883,33 @@ def audit_workspace(
     except FileNotFoundError as exc:
         return _workspace_missing_envelope(command, exc)
 
+    from research_intel.audit.capability_gates import evaluate_gates
+    from research_intel.audit.consistency import check_consistency
+    from research_intel.audit.privacy import scan_workspace_privacy
+
+    strict_flag = bool(strict)
+    privacy_rep = scan_workspace_privacy(ws)
+    consistency_rep = check_consistency(ws)
+    if strict_flag:
+        gate_privacy_rep: dict[str, Any] = privacy_rep
+    else:
+        prov_errors = [f for f in privacy_rep["errors"] if f.get("scope") == "provenance"]
+        prov_warnings = [f for f in privacy_rep["warnings"] if f.get("scope") == "provenance"]
+        gate_privacy_rep = {
+            "ok": len(prov_errors) == 0,
+            "errors": prov_errors,
+            "warnings": prov_warnings,
+            "scopes": {"provenance": privacy_rep["scopes"].get("provenance", {})},
+        }
+
     gates_rep = evaluate_gates(
         ws,
         stage=stage,
-        strict=bool(strict),
+        strict=strict_flag,
         persist=True,
+        consistency_report=consistency_rep,
+        privacy_report=gate_privacy_rep,
     )
-    privacy_rep = scan_workspace_privacy(ws)
 
     warnings_list: list[CliMessage] = []
     errors_list: list[CliMessage] = []
@@ -864,9 +922,12 @@ def audit_workspace(
         if item.message not in seen_errors:
             errors_list.append(item)
             seen_errors.add(item.message)
-    warnings_list.extend(
-        _to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING")
-    )
+
+    seen_warnings = {w.message for w in warnings_list}
+    for item in _to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING"):
+        if item.message not in seen_warnings:
+            warnings_list.append(item)
+            seen_warnings.add(item.message)
 
     all_ok = bool(gates_rep["ok"]) and bool(privacy_rep["ok"])
     return CliEnvelope(
@@ -1010,6 +1071,8 @@ def export_artifact(
         )
 
     if format == "bib":
+        from research_intel.export.bib_csl import export_bibtex
+
         catalog = ws.load_catalog()
         content = export_bibtex(catalog, include_blocked=False)
         target = confined_out if confined_out is not None else ws.library_bib_path
@@ -1039,6 +1102,8 @@ def export_artifact(
         )
 
     if format == "csl":
+        from research_intel.export.bib_csl import export_csl_json
+
         catalog = ws.load_catalog()
         items = export_csl_json(catalog, include_blocked=False)
         target = (
@@ -1071,6 +1136,8 @@ def export_artifact(
         )
 
     if format == "xlsx":
+        from research_intel.export.xlsx_matrix import export_workspace_matrix_xlsx
+
         info = export_workspace_matrix_xlsx(ws, out_path=confined_out)
         digest = sha256_file(info["output_path"])
         prov = record_event(
@@ -1096,6 +1163,8 @@ def export_artifact(
         )
 
     # obsidian
+    from research_intel.interop.obsidian import export_obsidian_vault
+
     target_dir = (
         confined_out
         if confined_out is not None
@@ -1131,6 +1200,7 @@ def export_artifact(
 
 def get_tool_definitions() -> list[dict[str, Any]]:
     """Return the 5 coarse-grained MCP 2026-07-28 tool schemas."""
+    ui_meta: dict[str, Any] = {"ui": {"resourceUri": EVIDENCE_EXPLORER_URI}}
     return [
         {
             "name": "discover_sources",
@@ -1245,6 +1315,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "idempotentHint": True,
                 "openWorldHint": True,
             },
+            "_meta": {"ui": dict(ui_meta["ui"])},
         },
         {
             "name": "query_evidence",
@@ -1300,6 +1371,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "idempotentHint": True,
                 "openWorldHint": False,
             },
+            "_meta": {"ui": dict(ui_meta["ui"])},
         },
         {
             "name": "audit_workspace",
@@ -1334,6 +1406,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "idempotentHint": True,
                 "openWorldHint": False,
             },
+            "_meta": {"ui": dict(ui_meta["ui"])},
         },
         {
             "name": "export_artifact",
@@ -1396,6 +1469,8 @@ def execute_tool(
     allowed_workspace_root: Path | str | None = None,
     http: AcademicHttpClient | None = None,
     rw_index: RetractionWatchIndex | None = None,
+    http_provider: Callable[[Path], AcademicHttpClient] | None = None,
+    rw_index_provider: Callable[[Path], RetractionWatchIndex | None] | None = None,
 ) -> CliEnvelope:
     """Dispatch one of the 5 coarse-grained MCP tools and return a validated ``CliEnvelope``."""
     args = dict(arguments or {})
@@ -1410,6 +1485,7 @@ def execute_tool(
             save=bool(args.get("save", False)),
             allowed_workspace_root=allowed_workspace_root,
             http=http,
+            http_provider=http_provider,
         )
 
     if name == "verify_catalog":
@@ -1425,6 +1501,8 @@ def execute_tool(
             allowed_workspace_root=allowed_workspace_root,
             http=http,
             rw_index=rw_index,
+            http_provider=http_provider,
+            rw_index_provider=rw_index_provider,
         )
 
     if name == "query_evidence":
@@ -1459,6 +1537,7 @@ def execute_tool(
 
 
 __all__ = [
+    "EVIDENCE_EXPLORER_URI",
     "ExportFormat",
     "MAX_QUERY_LENGTH",
     "QueryKind",

@@ -29,7 +29,12 @@ import httpx
 from pydantic import SecretStr
 
 from research_intel import __version__
-from research_intel.core.io_utils import read_text_utf8, sha256_bytes, sha256_file
+from research_intel.core.io_utils import (
+    read_text_utf8,
+    sha256_bytes,
+    sha256_file,
+    workspace_file_lock,
+)
 from research_intel.core.provenance import record_event
 from research_intel.core.security import (
     is_mocked_httpx_client,
@@ -66,12 +71,18 @@ from research_intel.schemas.common import CliMessage, EvidenceTier, ExitCode, Ve
 
 DEFAULT_ZOTERO_BASE_URL = "http://localhost:23119/api/users/0/items"
 DEFAULT_ZOTERO_TIMEOUT = 15.0
+DEFAULT_ZOTERO_PAGE_LIMIT = 100
+DEFAULT_ZOTERO_MAX_ITEMS = 5000
+DEFAULT_ZOTERO_MAX_PAGES = 100
+MAX_ZOTERO_PUSH_BATCH = 50
 _USER_AGENT = f"research-intel/{__version__} (zotero-local-interop)"
 
 _CITEKEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:-]{2,64}$")
 _COLLECTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ZOTERO_ITEM_URI_RE = re.compile(r"/items/([A-Za-z0-9]{4,32})(?:[/?#]|$)")
 _YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b")
+_LINK_HEADER_PART_RE = re.compile(r"<([^>]+)>([^,]*)")
+_LINK_REL_NEXT_RE = re.compile(r';\s*rel\s*=\s*(?:"[^"]*\bnext\b[^"]*"|\bnext\b)', re.IGNORECASE)
 
 _ZOTERO_SKIP_ITEM_TYPES: frozenset[str] = frozenset({"attachment", "note", "annotation"})
 
@@ -135,6 +146,37 @@ _CSL_TO_ZOTERO_TYPE: dict[str, str] = {
     "legislation": "statute",
     "standard": "standard",
     "webpage": "webpage",
+}
+
+# Zotero API v3 per-itemType venue field & schema-valid optional bibliographic fields.
+_ZOTERO_ITEM_VENUE_FIELD: dict[str, str] = {
+    "journalArticle": "publicationTitle",
+    "conferencePaper": "proceedingsTitle",
+    "book": "publisher",
+    "bookSection": "bookTitle",
+    "thesis": "university",
+    "report": "institution",
+    "dataset": "repository",
+    "computerProgram": "company",
+    "statute": "code",
+    "standard": "publisher",
+    "webpage": "websiteTitle",
+    "document": "publisher",
+}
+
+_ZOTERO_ITEM_VALID_FIELDS: dict[str, frozenset[str]] = {
+    "journalArticle": frozenset({"publicationTitle", "volume", "issue", "pages", "DOI"}),
+    "conferencePaper": frozenset({"proceedingsTitle", "volume", "pages", "DOI", "ISBN"}),
+    "book": frozenset({"publisher", "volume", "ISBN"}),
+    "bookSection": frozenset({"bookTitle", "volume", "pages", "ISBN"}),
+    "thesis": frozenset({"university"}),
+    "report": frozenset({"institution", "pages"}),
+    "dataset": frozenset({"repository", "DOI"}),
+    "computerProgram": frozenset({"company"}),
+    "statute": frozenset({"code", "pages"}),
+    "standard": frozenset({"publisher", "DOI"}),
+    "webpage": frozenset({"websiteTitle"}),
+    "document": frozenset({"publisher"}),
 }
 
 
@@ -212,8 +254,9 @@ def validate_zotero_url(
     url: str,
     *,
     allow_non_loopback: bool = False,
+    check_dns: bool = False,
 ) -> str:
-    """Validate that a Zotero URL targets an explicit loopback host (SSRF guard)."""
+    """Validate Zotero endpoint URL (loopback by default, public HTTPS SSRF guard otherwise)."""
     raw = (url or "").strip()
     if not raw:
         raise ZoteroSecurityError("Zotero base URL must not be empty.")
@@ -229,12 +272,35 @@ def validate_zotero_url(
     host = parts.hostname
     if not host:
         raise ZoteroSecurityError(f"Zotero URL is missing a valid hostname: {sanitize_url(raw)!r}")
-    if not allow_non_loopback and not _is_loopback_host(host):
-        raise ZoteroSecurityError(
-            f"SSRF guard rejected non-loopback Zotero host {host!r}; only localhost, 127.0.0.1, "
-            "or ::1 is allowed unless allow_non_loopback=True is explicitly specified."
-        )
+    if not _is_loopback_host(host):
+        if not allow_non_loopback:
+            raise ZoteroSecurityError(
+                f"SSRF guard rejected non-loopback Zotero host {host!r}; only localhost, "
+                "127.0.0.1, or ::1 is allowed unless allow_non_loopback=True is explicitly "
+                "specified."
+            )
+        if parts.scheme.lower() != "https":
+            raise ZoteroSecurityError(
+                "Non-loopback Zotero endpoints require HTTPS "
+                "(plain HTTP remote transmission is blocked)."
+            )
+        try:
+            validate_public_http_url(raw, allowed_schemes=("https",), check_dns=check_dns)
+        except ValueError as exc:
+            raise ZoteroSecurityError(str(exc)) from exc
     return raw
+
+
+def _parse_link_next(link_header: str | None) -> str | None:
+    """Extract RFC 5988 ``rel="next"`` target URL from an HTTP ``Link`` header."""
+    if not link_header:
+        return None
+    for match in _LINK_HEADER_PART_RE.finditer(link_header):
+        target_url = match.group(1).strip()
+        params_part = match.group(2)
+        if target_url and _LINK_REL_NEXT_RE.search(params_part):
+            return target_url
+    return None
 
 
 def _read_bounded_response(
@@ -246,7 +312,7 @@ def _read_bounded_response(
     json_payload: Any = None,
     headers: dict[str, str] | None = None,
     max_bytes: int = MAX_ZOTERO_RESPONSE_BYTES,
-) -> tuple[int, bytes]:
+) -> tuple[int, bytes, httpx.Headers]:
     kwargs: dict[str, Any] = {"follow_redirects": False}
     if params is not None:
         kwargs["params"] = params
@@ -264,7 +330,7 @@ def _read_bounded_response(
                     f"Zotero response exceeded maximum allowed size ({max_bytes} bytes)."
                 )
             chunks.append(chunk)
-        return resp.status_code, b"".join(chunks)
+        return resp.status_code, b"".join(chunks), resp.headers
 
 
 def _resolve_zotero_items_endpoint(
@@ -272,9 +338,15 @@ def _resolve_zotero_items_endpoint(
     *,
     collection_key: str | None = None,
     allow_non_loopback: bool = False,
+    top_only: bool = False,
+    check_dns: bool = False,
 ) -> str:
-    """Resolve Zotero local API items or collection-items endpoint safely."""
-    validated = validate_zotero_url(base_url, allow_non_loopback=allow_non_loopback)
+    """Resolve Zotero local/Web API items or collection-items endpoint safely."""
+    validated = validate_zotero_url(
+        base_url,
+        allow_non_loopback=allow_non_loopback,
+        check_dns=check_dns,
+    )
     if collection_key is not None:
         key = collection_key.strip()
         if not key or not _COLLECTION_KEY_RE.match(key):
@@ -286,28 +358,34 @@ def _resolve_zotero_items_endpoint(
 
     parts = urllib.parse.urlsplit(validated)
     path = parts.path.rstrip("/")
+    suffix = "/items/top" if top_only else "/items"
 
     if key is not None:
-        if path.endswith("/items"):
+        if path.endswith("/items/top"):
+            prefix = path[: -len("/items/top")]
+            new_path = f"{prefix}/collections/{key}{suffix}"
+        elif path.endswith("/items"):
             prefix = path[: -len("/items")]
-            new_path = f"{prefix}/collections/{key}/items"
+            new_path = f"{prefix}/collections/{key}{suffix}"
         elif path.endswith("/api"):
-            new_path = f"{path}/users/0/collections/{key}/items"
+            new_path = f"{path}/users/0/collections/{key}{suffix}"
         elif not path:
-            new_path = f"/api/users/0/collections/{key}/items"
+            new_path = f"/api/users/0/collections/{key}{suffix}"
         elif "/collections/" in path:
-            new_path = f"{path}/items"
+            new_path = f"{path}{suffix}"
         else:
-            new_path = f"{path}/collections/{key}/items"
+            new_path = f"{path}/collections/{key}{suffix}"
     else:
-        if path.endswith("/items"):
-            new_path = path
+        if path.endswith("/items/top"):
+            new_path = path if top_only else path[: -len("/top")]
+        elif path.endswith("/items"):
+            new_path = f"{path}/top" if top_only else path
         elif path.endswith("/api"):
-            new_path = f"{path}/users/0/items"
+            new_path = f"{path}/users/0{suffix}"
         elif not path:
-            new_path = "/api/users/0/items"
+            new_path = f"/api/users/0{suffix}"
         else:
-            new_path = f"{path}/items"
+            new_path = f"{path}{suffix}"
 
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, new_path, "", ""))
 
@@ -353,9 +431,9 @@ def _extract_year_from_any(value: Any) -> int | None:
                 except ValueError:
                     pass
         for key in ("raw", "literal", "year"):
-            yr = _extract_year_from_any(value.get(key))
-            if yr is not None:
-                return yr
+            extracted_yr = _extract_year_from_any(value.get(key))
+            if extracted_yr is not None:
+                return extracted_yr
     return None
 
 
@@ -484,9 +562,18 @@ def _normalize_raw_item(raw: dict[str, Any]) -> dict[str, Any] | None:
             or data.get("bookTitle")
             or data.get("university")
             or data.get("institution")
+            or data.get("repository")
+            or data.get("websiteTitle")
             or data.get("publisher")
         )
-        raw_citekey = extra_map.get("citation key") or raw.get("citation-key")
+        # Zotero 8+ native data.citationKey with fallback to Better BibTeX Extra / CSL-JSON
+        native_ck = data.get("citationKey")
+        raw_citekey = (
+            (native_ck.strip() if isinstance(native_ck, str) and native_ck.strip() else None)
+            or extra_map.get("citation key")
+            or raw.get("citation-key")
+            or raw.get("citationKey")
+        )
         return {
             "title": title,
             "csl_type": _normalize_csl_type(item_type, is_zotero_native=True),
@@ -497,7 +584,7 @@ def _normalize_raw_item(raw: dict[str, Any]) -> dict[str, Any] | None:
             "issue": data.get("issue") or None,
             "page": data.get("pages") or None,
             "doi": data.get("DOI") or extra_map.get("doi"),
-            "isbn": data.get("ISBN") or None,
+            "isbn": data.get("ISBN") or extra_map.get("isbn") or None,
             "url": data.get("url") or None,
             "language": data.get("language") or None,
             "abstract": str(data.get("abstractNote") or "").strip() or None,
@@ -518,7 +605,12 @@ def _normalize_raw_item(raw: dict[str, Any]) -> dict[str, Any] | None:
     authors = _parse_csl_authors(raw.get("author"))
     year = _extract_year_from_any(raw.get("issued")) or _extract_year_from_any(raw.get("year"))
     venue = raw.get("container-title") or raw.get("container_title") or raw.get("publisher")
-    raw_citekey = raw.get("citation-key") or raw.get("citation_key") or raw.get("id")
+    raw_citekey = (
+        raw.get("citation-key")
+        or raw.get("citationKey")
+        or raw.get("citation_key")
+        or raw.get("id")
+    )
     extra_map = _parse_extra_fields(raw.get("note"))
     return {
         "title": title,
@@ -667,7 +759,7 @@ def _extract_item_list(payload: Any) -> list[dict[str, Any]]:
     )
 
 
-def _ingest_raw_items(
+def _ingest_raw_items_unlocked(
     ws: Workspace,
     raw_items: list[dict[str, Any]],
     *,
@@ -680,9 +772,9 @@ def _ingest_raw_items(
     catalog: SourceCatalog = ws.load_catalog()
     existing_citekeys: set[str] = {s.citekey for s in catalog.sources}
     existing_dois: set[str] = {
-        norm
+        norm_doi
         for s in catalog.sources
-        if (norm := normalize_doi(s.identifiers.doi or s.csl.DOI))
+        if (norm_doi := normalize_doi(s.identifiers.doi or s.csl.DOI))
     }
     existing_ids: set[str] = {s.source_id for s in catalog.sources}
     existing_zkeys: set[str] = {
@@ -701,11 +793,11 @@ def _ingest_raw_items(
     skipped_items = 0
 
     for raw in raw_items:
-        norm = _normalize_raw_item(raw)
-        if norm is None:
+        item_norm = _normalize_raw_item(raw)
+        if item_norm is None:
             skipped_items += 1
             continue
-        if not norm["title"]:
+        if not item_norm["title"]:
             skipped_items += 1
             warnings.append(
                 CliMessage(
@@ -716,7 +808,7 @@ def _ingest_raw_items(
             continue
 
         candidate = _build_honest_source_record(
-            norm,
+            item_norm,
             existing_citekeys=existing_citekeys,
             origin_tag=origin_tag,
             attested_by=attested_by,
@@ -779,6 +871,36 @@ def _ingest_raw_items(
     return records, new_count, saved_count, duplicates_skipped, skipped_items, warnings
 
 
+def _ingest_raw_items(
+    ws: Workspace,
+    raw_items: list[dict[str, Any]],
+    *,
+    origin_tag: str,
+    attested_by: str,
+    attestation_note: str,
+    save: bool,
+) -> tuple[list[SourceRecord], int, int, int, int, list[CliMessage]]:
+    """Normalize, deduplicate, and optionally persist Zotero/BBT items under catalog lock."""
+    if save:
+        with workspace_file_lock(ws.catalog_path):
+            return _ingest_raw_items_unlocked(
+                ws,
+                raw_items,
+                origin_tag=origin_tag,
+                attested_by=attested_by,
+                attestation_note=attestation_note,
+                save=True,
+            )
+    return _ingest_raw_items_unlocked(
+        ws,
+        raw_items,
+        origin_tag=origin_tag,
+        attested_by=attested_by,
+        attestation_note=attestation_note,
+        save=False,
+    )
+
+
 def pull_from_zotero(
     ws: Workspace,
     *,
@@ -789,17 +911,34 @@ def pull_from_zotero(
     attested_by: str = "researcher",
     timeout: float = DEFAULT_ZOTERO_TIMEOUT,
     client: httpx.Client | None = None,
+    top_only: bool = True,
+    page_limit: int = DEFAULT_ZOTERO_PAGE_LIMIT,
+    max_items: int = DEFAULT_ZOTERO_MAX_ITEMS,
+    max_pages: int = DEFAULT_ZOTERO_MAX_PAGES,
+    check_dns: bool | None = None,
 ) -> ZoteroPullResult:
-    """Pull bibliographic items from Zotero 7-9+ read-only Local API into honest SourceRecords.
+    """Pull bibliographic items from Zotero 7-9+/Web API with pagination into honest SourceRecords.
 
-    Connects strictly to loopback hosts unless ``allow_non_loopback=True`` is explicitly set.
+    - Connects strictly to loopback hosts unless ``allow_non_loopback=True`` is explicitly set;
+      all non-loopback URLs (even keyless) require HTTPS and pass ``validate_public_http_url()``.
+    - Queries ``/items/top`` by default with ``limit=100`` and follows RFC 5988
+      ``Link: <...>; rel="next"`` (or ``Total-Results`` offset) pagination with origin/SSRF guards
+      and bounded page/item caps so libraries exceeding 25 items are never silently truncated.
     """
+    effective_limit = min(max(int(page_limit), 1), 100)
+    effective_max_items = max(int(max_items), 1)
+    effective_max_pages = max(int(max_pages), 1)
+
     endpoint = _resolve_zotero_items_endpoint(
         base_url,
         collection_key=collection_key,
         allow_non_loopback=allow_non_loopback,
+        top_only=top_only,
+        check_dns=False,
     )
     clean_endpoint = sanitize_url(endpoint)
+    origin_parts = urllib.parse.urlsplit(endpoint)
+    origin_host = origin_parts.hostname or ""
 
     own_client = client is None
     http_client = client or httpx.Client(
@@ -807,138 +946,258 @@ def pull_from_zotero(
         follow_redirects=False,
         headers={"User-Agent": _USER_AGENT, "Zotero-API-Version": "3"},
     )
+    should_check_dns = (
+        check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client))
+    )
+
+    raw_items: list[dict[str, Any]] = []
+    pagination_warnings: list[CliMessage] = []
+    status: int = 200
+
     try:
-        try:
-            status, raw_body = _read_bounded_response(
-                http_client,
-                "GET",
+        if not _is_loopback_host(origin_host):
+            validate_zotero_url(
                 endpoint,
-                params={"format": "csljson"},
+                allow_non_loopback=allow_non_loopback,
+                check_dns=should_check_dns,
             )
-        except ValueError as exc:
-            return ZoteroPullResult(
-                ok=False,
-                exit_code=ExitCode.ERROR,
-                endpoint=clean_endpoint,
-                errors=[
-                    CliMessage(
-                        code="ZOTERO_RESPONSE_TOO_LARGE",
-                        message=redact_secrets(str(exc)),
-                    )
-                ],
+
+        current_url = endpoint
+        current_params: dict[str, Any] | None = {
+            "format": "csljson",
+            "limit": str(effective_limit),
+        }
+        visited_urls: set[str] = set()
+        pages_fetched = 0
+
+        while True:
+            req_key = (
+                f"{current_url}?{urllib.parse.urlencode(sorted(current_params.items()))}"
+                if current_params
+                else current_url
             )
-        except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
-            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
-            return ZoteroPullResult(
-                ok=False,
-                exit_code=ExitCode.TRANSIENT_ERROR,
-                endpoint=clean_endpoint,
-                errors=[
+            if req_key in visited_urls:
+                break
+            visited_urls.add(req_key)
+
+            try:
+                status, raw_body, resp_headers = _read_bounded_response(
+                    http_client,
+                    "GET",
+                    current_url,
+                    params=current_params,
+                )
+            except ValueError as exc:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_RESPONSE_TOO_LARGE",
+                            message=redact_secrets(str(exc)),
+                        )
+                    ],
+                )
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_UNREACHABLE",
+                            message=f"Could not connect to Zotero local API at {clean_endpoint}: "
+                            f"{safe_err}",
+                            remediation=(
+                                "Start Zotero Desktop and enable Settings -> Advanced -> 'Allow "
+                                "other applications on this computer to communicate with Zotero'."
+                            ),
+                        )
+                    ],
+                )
+
+            if 300 <= status < 400:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_REDIRECT_BLOCKED",
+                            message=(
+                                f"Zotero endpoint returned HTTP {status} redirect; redirects are "
+                                "disabled for SSRF safety."
+                            ),
+                        )
+                    ],
+                )
+            if status == 403:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_LOCAL_API_DISABLED",
+                            message="Zotero local API returned HTTP 403 Forbidden.",
+                            remediation=(
+                                "Enable local API access in Zotero Settings -> Advanced -> "
+                                "'Allow other applications on this computer to communicate with "
+                                "Zotero'."
+                            ),
+                        )
+                    ],
+                )
+            if status == 404:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.USAGE_ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_NOT_FOUND",
+                            message=f"Zotero endpoint not found (HTTP 404): {clean_endpoint}",
+                            remediation=(
+                                "Verify the --collection key and Zotero local API --base-url."
+                            ),
+                        )
+                    ],
+                )
+            if status >= 500:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_SERVER_ERROR",
+                            message=f"Zotero local API returned HTTP {status}.",
+                        )
+                    ],
+                )
+            if status < 200 or status >= 300:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_HTTP_ERROR",
+                            message=f"Zotero local API returned unexpected HTTP {status}.",
+                        )
+                    ],
+                )
+
+            try:
+                payload = json.loads(raw_body.decode("utf-8", errors="replace"))
+                page_items = _extract_item_list(payload)
+            except (json.JSONDecodeError, ValueError) as exc:
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    status_code=status,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_INVALID_PAYLOAD",
+                            message=f"Invalid JSON payload from Zotero local API: {exc}",
+                        )
+                    ],
+                )
+
+            pages_fetched += 1
+            remaining_capacity = effective_max_items - len(raw_items)
+            if len(page_items) > remaining_capacity:
+                raw_items.extend(page_items[:remaining_capacity])
+                pagination_warnings.append(
                     CliMessage(
-                        code="ZOTERO_UNREACHABLE",
-                        message=f"Could not connect to Zotero local API at {clean_endpoint}: "
-                        f"{safe_err}",
-                        remediation=(
-                            "Start Zotero Desktop and enable Settings -> Advanced -> 'Allow "
-                            "other applications on this computer to communicate with Zotero'."
+                        code="ZOTERO_PAGINATION_CAPPED",
+                        message=(
+                            f"Stopped Zotero pagination at safety cap of {effective_max_items} "
+                            "items."
                         ),
                     )
-                ],
-            )
+                )
+                break
+            raw_items.extend(page_items)
+
+            link_next = _parse_link_next(resp_headers.get("link"))
+            if link_next:
+                if pages_fetched >= effective_max_pages:
+                    pagination_warnings.append(
+                        CliMessage(
+                            code="ZOTERO_PAGINATION_CAPPED",
+                            message=(
+                                f"Stopped Zotero pagination at safety cap of "
+                                f"{effective_max_pages} page(s)."
+                            ),
+                        )
+                    )
+                    break
+                next_url = urllib.parse.urljoin(current_url, link_next)
+                next_parts = urllib.parse.urlsplit(next_url)
+                if (
+                    next_parts.scheme.lower() != origin_parts.scheme.lower()
+                    or next_parts.netloc.lower() != origin_parts.netloc.lower()
+                ):
+                    return ZoteroPullResult(
+                        ok=False,
+                        exit_code=ExitCode.ERROR,
+                        endpoint=clean_endpoint,
+                        status_code=status,
+                        errors=[
+                            CliMessage(
+                                code="ZOTERO_PAGINATION_BLOCKED",
+                                message=(
+                                    "Zotero Link rel='next' header targeted a different origin "
+                                    "and was blocked for SSRF safety."
+                                ),
+                            )
+                        ],
+                    )
+                validate_zotero_url(
+                    next_url,
+                    allow_non_loopback=allow_non_loopback,
+                    check_dns=should_check_dns,
+                )
+                current_url = next_url
+                current_params = None
+                continue
+
+            total_hdr = resp_headers.get("total-results")
+            if total_hdr and total_hdr.strip().isdigit():
+                total_results = int(total_hdr.strip())
+                if len(raw_items) < total_results and page_items:
+                    if pages_fetched >= effective_max_pages:
+                        pagination_warnings.append(
+                            CliMessage(
+                                code="ZOTERO_PAGINATION_CAPPED",
+                                message=(
+                                    f"Stopped Zotero pagination at safety cap of "
+                                    f"{effective_max_pages} page(s)."
+                                ),
+                            )
+                        )
+                        break
+                    current_url = endpoint
+                    current_params = {
+                        "format": "csljson",
+                        "limit": str(effective_limit),
+                        "start": str(len(raw_items)),
+                    }
+                    continue
+
+            break
     finally:
         if own_client:
             http_client.close()
-
-    if 300 <= status < 400:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_REDIRECT_BLOCKED",
-                    message=(
-                        f"Zotero endpoint returned HTTP {status} redirect; redirects are "
-                        "disabled for SSRF safety."
-                    ),
-                )
-            ],
-        )
-    if status == 403:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_LOCAL_API_DISABLED",
-                    message="Zotero local API returned HTTP 403 Forbidden.",
-                    remediation=(
-                        "Enable local API access in Zotero Settings -> Advanced -> "
-                        "'Allow other applications on this computer to communicate with Zotero'."
-                    ),
-                )
-            ],
-        )
-    if status == 404:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_NOT_FOUND",
-                    message=f"Zotero endpoint not found (HTTP 404): {clean_endpoint}",
-                    remediation="Verify the --collection key and Zotero local API --base-url.",
-                )
-            ],
-        )
-    if status >= 500:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.TRANSIENT_ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_SERVER_ERROR",
-                    message=f"Zotero local API returned HTTP {status}.",
-                )
-            ],
-        )
-    if status < 200 or status >= 300:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_HTTP_ERROR",
-                    message=f"Zotero local API returned unexpected HTTP {status}.",
-                )
-            ],
-        )
-
-    try:
-        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
-        raw_items = _extract_item_list(payload)
-    except (json.JSONDecodeError, ValueError) as exc:
-        return ZoteroPullResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            status_code=status,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_INVALID_PAYLOAD",
-                    message=f"Invalid JSON payload from Zotero local API: {exc}",
-                )
-            ],
-        )
 
     records, new_count, saved_count, dup_skipped, skipped_items, warnings = _ingest_raw_items(
         ws,
@@ -950,12 +1209,14 @@ def pull_from_zotero(
         ),
         save=save,
     )
+    warnings.extend(pagination_warnings)
 
     param_hash = sha256_bytes(
         json.dumps(
             {
                 "endpoint": clean_endpoint,
                 "collection_key": collection_key,
+                "top_only": top_only,
                 "save": save,
             },
             sort_keys=True,
@@ -994,7 +1255,11 @@ def pull_from_zotero(
 
 
 def _source_record_to_zotero_item(rec: SourceRecord) -> dict[str, Any]:
-    """Convert a verified ``SourceRecord`` to a Zotero API v3 JSON item payload."""
+    """Convert a verified ``SourceRecord`` to a schema-valid Zotero API v3/8 JSON item payload."""
+    item_type = _CSL_TO_ZOTERO_TYPE.get(rec.csl.type, "document")
+    allowed_fields = _ZOTERO_ITEM_VALID_FIELDS.get(item_type, frozenset())
+    venue_field = _ZOTERO_ITEM_VENUE_FIELD.get(item_type)
+
     creators: list[dict[str, str]] = []
     for author in rec.csl.author or []:
         if author.family or author.given:
@@ -1008,28 +1273,47 @@ def _source_record_to_zotero_item(rec: SourceRecord) -> dict[str, Any]:
         elif author.literal:
             creators.append({"creatorType": "author", "name": author.literal})
 
+    doi = normalize_doi(rec.identifiers.doi or rec.csl.DOI) or ""
+    isbn = (rec.identifiers.isbn or rec.csl.ISBN or "").strip()
+
     extra_lines = [
         f"Citation Key: {rec.citekey}",
         f"RI-Source-ID: {rec.source_id}",
         f"RI-Evidence-Tier: {rec.evidence_tier.value}",
     ]
+    if doi and "DOI" not in allowed_fields:
+        extra_lines.append(f"DOI: {doi}")
+    if isbn and "ISBN" not in allowed_fields:
+        extra_lines.append(f"ISBN: {isbn}")
+    if rec.identifiers.yok_thesis_no:
+        extra_lines.append(f"YOK-Thesis-No: {rec.identifiers.yok_thesis_no}")
+
     item: dict[str, Any] = {
-        "itemType": _CSL_TO_ZOTERO_TYPE.get(rec.csl.type, "document"),
+        "itemType": item_type,
         "title": rec.csl.title,
         "creators": creators,
         "date": extract_year(rec),
-        "publicationTitle": rec.csl.container_title or "",
-        "volume": str(rec.csl.volume) if rec.csl.volume is not None else "",
-        "issue": str(rec.csl.issue) if rec.csl.issue is not None else "",
-        "pages": rec.csl.page or "",
-        "DOI": normalize_doi(rec.identifiers.doi or rec.csl.DOI) or "",
-        "ISBN": rec.identifiers.isbn or rec.csl.ISBN or "",
+        "citationKey": rec.citekey,
         "url": rec.csl.URL or "",
         "language": rec.csl.language or "",
         "abstractNote": rec.csl.abstract or "",
         "tags": [{"tag": t} for t in rec.tags],
         "extra": "\n".join(extra_lines),
     }
+
+    if venue_field and venue_field in allowed_fields and rec.csl.container_title:
+        item[venue_field] = rec.csl.container_title.strip()
+    if "volume" in allowed_fields and rec.csl.volume is not None and str(rec.csl.volume).strip():
+        item["volume"] = str(rec.csl.volume).strip()
+    if "issue" in allowed_fields and rec.csl.issue is not None and str(rec.csl.issue).strip():
+        item["issue"] = str(rec.csl.issue).strip()
+    if "pages" in allowed_fields and rec.csl.page and rec.csl.page.strip():
+        item["pages"] = rec.csl.page.strip()
+    if "DOI" in allowed_fields and doi:
+        item["DOI"] = doi
+    if "ISBN" in allowed_fields and isbn:
+        item["ISBN"] = isbn
+
     return item
 
 
@@ -1043,17 +1327,23 @@ def push_to_zotero(
     api_key: SecretStr | str | None = None,
     timeout: float = DEFAULT_ZOTERO_TIMEOUT,
     client: httpx.Client | None = None,
+    check_dns: bool | None = None,
 ) -> ZoteroPushResult:
-    """Push catalog sources to Zotero 10+ local write API (fail-closed without ``confirm_write``).
+    """Push catalog sources to Zotero 10+ write API (fail-closed without ``confirm_write``).
 
-    - Rejects non-loopback hosts via SSRF guard unless ``allow_non_loopback=True``.
+    - Rejects non-loopback hosts via SSRF guard unless ``allow_non_loopback=True``; all
+      non-loopback URLs (even keyless) require HTTPS and pass ``validate_public_http_url()``.
     - Refuses to write with ``ExitCode.USAGE_ERROR`` unless ``confirm_write=True``.
+    - Chunks ``POST /items`` payloads to ``<= 50`` items per request (Zotero Web API v3 cap)
+      with per-``itemType`` schema-valid fields.
     - Handles Zotero 7-9 read-only HTTP ``405 Method Not Allowed`` cleanly with remediation.
     """
     endpoint = _resolve_zotero_items_endpoint(
         base_url,
         collection_key=None,
         allow_non_loopback=allow_non_loopback,
+        top_only=False,
+        check_dns=False,
     )
     clean_endpoint = sanitize_url(endpoint)
 
@@ -1119,17 +1409,6 @@ def push_to_zotero(
     secret_key = _get_zotero_api_key(api_key)
     endpoint_parts = urllib.parse.urlsplit(endpoint)
     endpoint_host = endpoint_parts.hostname or ""
-    if secret_key is not None and not _is_loopback_host(endpoint_host):
-        if endpoint_parts.scheme.lower() != "https":
-            raise ZoteroSecurityError(
-                "Sending Zotero-API-Key to a non-loopback host requires HTTPS "
-                "(plain HTTP remote API key transmission is blocked)."
-            )
-        check_dns = client is None or not is_mocked_httpx_client(client)
-        try:
-            validate_public_http_url(endpoint, allowed_schemes=("https",), check_dns=check_dns)
-        except ValueError as exc:
-            raise ZoteroSecurityError(str(exc)) from exc
 
     headers: dict[str, str] = {
         "User-Agent": _USER_AGENT,
@@ -1148,167 +1427,211 @@ def push_to_zotero(
         follow_redirects=False,
         headers={"User-Agent": _USER_AGENT},
     )
+    should_check_dns = (
+        check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client))
+    )
+
+    total_pushed = 0
+    total_failed = 0
+    last_status: int | None = None
+
     try:
-        try:
-            status, raw_body = _read_bounded_response(
-                http_client,
-                "POST",
+        # Always enforce SSRF & public HTTPS check on non-loopback targets (even keyless!).
+        if not _is_loopback_host(endpoint_host):
+            validate_zotero_url(
                 endpoint,
-                json_payload=payload_items,
-                headers=headers,
+                allow_non_loopback=allow_non_loopback,
+                check_dns=should_check_dns,
             )
-        except ValueError as exc:
-            return ZoteroPushResult(
-                ok=False,
-                exit_code=ExitCode.ERROR,
-                endpoint=clean_endpoint,
-                skipped_blocked_count=skipped_blocked,
-                warnings=warnings,
-                errors=[
-                    CliMessage(
-                        code="ZOTERO_RESPONSE_TOO_LARGE",
-                        message=redact_secrets(str(exc), extra_secrets=extra_secrets),
-                    )
-                ],
-            )
-        except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
-            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets)
-            return ZoteroPushResult(
-                ok=False,
-                exit_code=ExitCode.TRANSIENT_ERROR,
-                endpoint=clean_endpoint,
-                skipped_blocked_count=skipped_blocked,
-                warnings=warnings,
-                errors=[
-                    CliMessage(
-                        code="ZOTERO_UNREACHABLE",
-                        message=f"Could not connect to Zotero local API at {clean_endpoint}: "
-                        f"{safe_err}",
-                        remediation=(
-                            "Ensure Zotero 10+ Desktop is running locally with Local API enabled."
-                        ),
-                    )
-                ],
-            )
+
+        for offset in range(0, len(payload_items), MAX_ZOTERO_PUSH_BATCH):
+            chunk = payload_items[offset : offset + MAX_ZOTERO_PUSH_BATCH]
+            try:
+                status, raw_body, _resp_headers = _read_bounded_response(
+                    http_client,
+                    "POST",
+                    endpoint,
+                    json_payload=chunk,
+                    headers=headers,
+                )
+            except ValueError as exc:
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_RESPONSE_TOO_LARGE",
+                            message=redact_secrets(str(exc), extra_secrets=extra_secrets),
+                        )
+                    ],
+                )
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
+                safe_err = redact_secrets(
+                    f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets
+                )
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_UNREACHABLE",
+                            message=f"Could not connect to Zotero local API at {clean_endpoint}: "
+                            f"{safe_err}",
+                            remediation=(
+                                "Ensure Zotero 10+ Desktop is running locally with Local API "
+                                "enabled."
+                            ),
+                        )
+                    ],
+                )
+
+            last_status = status
+
+            if status == 405:
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    status_code=status,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_READ_ONLY_API",
+                            message=(
+                                "Zotero local API returned HTTP 405 Method Not Allowed: "
+                                "Zotero 7-9 local HTTP API is strictly read-only (GET only)."
+                            ),
+                            remediation=(
+                                "Upgrade to Zotero 10+ and authorize a local write key via "
+                                "'POST /api/local/authorize', OR export offline via "
+                                "'ri export csl' / 'ri export bib' and import into Zotero."
+                            ),
+                        )
+                    ],
+                )
+
+            if status in (401, 403):
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    status_code=status,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_WRITE_UNAUTHORIZED",
+                            message=f"Zotero local write API rejected request with HTTP {status}.",
+                            remediation=(
+                                "Authorize local write access in Zotero 10+ via "
+                                "'POST /api/local/authorize' and set ZOTERO_API_KEY."
+                            ),
+                        )
+                    ],
+                )
+
+            if 300 <= status < 400:
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    status_code=status,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_REDIRECT_BLOCKED",
+                            message=(
+                                f"Zotero write endpoint returned HTTP {status} redirect (blocked)."
+                            ),
+                        )
+                    ],
+                )
+
+            if status >= 500:
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    status_code=status,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_SERVER_ERROR",
+                            message=f"Zotero local API returned HTTP {status} during write.",
+                        )
+                    ],
+                )
+
+            if status < 200 or status >= 300:
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    status_code=status,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_PUSH_FAILED",
+                            message=(
+                                f"Zotero local write API returned unexpected HTTP {status}."
+                            ),
+                        )
+                    ],
+                )
+
+            chunk_pushed = len(chunk)
+            chunk_failed = 0
+            try:
+                body = json.loads(raw_body.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, ValueError):
+                body = None
+            if isinstance(body, dict) and ("successful" in body or "failed" in body):
+                successful = body.get("successful")
+                unchanged = body.get("unchanged")
+                failed = body.get("failed")
+                chunk_pushed = (
+                    (len(successful) if isinstance(successful, (dict, list)) else 0)
+                    + (len(unchanged) if isinstance(unchanged, (dict, list)) else 0)
+                )
+                chunk_failed = len(failed) if isinstance(failed, (dict, list)) else 0
+
+            total_pushed += chunk_pushed
+            total_failed += chunk_failed
     finally:
         if own_client:
             http_client.close()
-
-    if status == 405:
-        return ZoteroPushResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            skipped_blocked_count=skipped_blocked,
-            status_code=status,
-            warnings=warnings,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_READ_ONLY_API",
-                    message=(
-                        "Zotero local API returned HTTP 405 Method Not Allowed: Zotero 7-9 "
-                        "local HTTP API is strictly read-only (GET only)."
-                    ),
-                    remediation=(
-                        "Upgrade to Zotero 10+ and authorize a local write key via "
-                        "'POST /api/local/authorize', OR export offline via "
-                        "'ri export csl' / 'ri export bib' and import into Zotero."
-                    ),
-                )
-            ],
-        )
-
-    if status in (401, 403):
-        return ZoteroPushResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            skipped_blocked_count=skipped_blocked,
-            status_code=status,
-            warnings=warnings,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_WRITE_UNAUTHORIZED",
-                    message=f"Zotero local write API rejected request with HTTP {status}.",
-                    remediation=(
-                        "Authorize local write access in Zotero 10+ via "
-                        "'POST /api/local/authorize' and set ZOTERO_API_KEY."
-                    ),
-                )
-            ],
-        )
-
-    if 300 <= status < 400:
-        return ZoteroPushResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            skipped_blocked_count=skipped_blocked,
-            status_code=status,
-            warnings=warnings,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_REDIRECT_BLOCKED",
-                    message=f"Zotero write endpoint returned HTTP {status} redirect (blocked).",
-                )
-            ],
-        )
-
-    if status >= 500:
-        return ZoteroPushResult(
-            ok=False,
-            exit_code=ExitCode.TRANSIENT_ERROR,
-            endpoint=clean_endpoint,
-            skipped_blocked_count=skipped_blocked,
-            status_code=status,
-            warnings=warnings,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_SERVER_ERROR",
-                    message=f"Zotero local API returned HTTP {status} during write.",
-                )
-            ],
-        )
-
-    if status < 200 or status >= 300:
-        return ZoteroPushResult(
-            ok=False,
-            exit_code=ExitCode.ERROR,
-            endpoint=clean_endpoint,
-            skipped_blocked_count=skipped_blocked,
-            status_code=status,
-            warnings=warnings,
-            errors=[
-                CliMessage(
-                    code="ZOTERO_PUSH_FAILED",
-                    message=f"Zotero local write API returned unexpected HTTP {status}.",
-                )
-            ],
-        )
-
-    pushed_count = len(eligible)
-    failed_count = 0
-    try:
-        body = json.loads(raw_body.decode("utf-8", errors="replace"))
-    except (json.JSONDecodeError, ValueError):
-        body = None
-    if isinstance(body, dict) and ("successful" in body or "failed" in body):
-        successful = body.get("successful")
-        unchanged = body.get("unchanged")
-        failed = body.get("failed")
-        pushed_count = (
-            (len(successful) if isinstance(successful, (dict, list)) else 0)
-            + (len(unchanged) if isinstance(unchanged, (dict, list)) else 0)
-        )
-        failed_count = len(failed) if isinstance(failed, (dict, list)) else 0
 
     pushed_ids = [rec.source_id for rec in eligible]
     payload_sha = sha256_bytes(
         json.dumps(payload_items, ensure_ascii=False, sort_keys=True).encode("utf-8")
     )
     safe_note = redact_secrets(
-        f"Pushed {pushed_count} source(s) to Zotero local API "
-        f"(failed={failed_count}, skipped_blocked={skipped_blocked}).",
+        f"Pushed {total_pushed} source(s) to Zotero local API "
+        f"(failed={total_failed}, skipped_blocked={skipped_blocked}).",
         extra_secrets=extra_secrets,
     )[:480]
     prov = record_event(
@@ -1324,13 +1647,13 @@ def push_to_zotero(
     )
 
     return ZoteroPushResult(
-        ok=failed_count == 0,
-        exit_code=ExitCode.OK if failed_count == 0 else ExitCode.ERROR,
+        ok=total_failed == 0,
+        exit_code=ExitCode.OK if total_failed == 0 else ExitCode.ERROR,
         endpoint=clean_endpoint,
-        pushed_count=pushed_count,
+        pushed_count=total_pushed,
         skipped_blocked_count=skipped_blocked,
-        failed_count=failed_count,
-        status_code=status,
+        failed_count=total_failed,
+        status_code=last_status,
         pushed_source_ids=pushed_ids,
         warnings=warnings,
         provenance_event_id=prov.prov_id,

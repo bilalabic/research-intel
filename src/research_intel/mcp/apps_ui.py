@@ -26,6 +26,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from research_intel.core.cli_envelope import sanitize_json_value
 from research_intel.core.io_utils import read_jsonl
 from research_intel.core.security import redact_secrets
 from research_intel.core.workspace import Workspace
@@ -38,6 +39,7 @@ from research_intel.schemas.state import WorkflowState
 
 UI_RESOURCE_URI = "ui://research-intel/evidence-explorer"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
+DEFAULT_MAX_TABLE_ROWS = 250
 
 _EMAIL_MASK_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -119,7 +121,12 @@ def _esc(value: Any, *, mask_emails: bool = False) -> str:
 
 def _safe_json_for_html(payload: Any) -> str:
     """Serialize JSON safely for inline ``<script type="application/json">`` embedding."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(
+        sanitize_json_value(payload),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
     # Escape HTML/script-breaking tokens so </script> or <script> can never appear verbatim.
     return (
         raw.replace("&", "\\u0026")
@@ -204,7 +211,8 @@ def _load_evidence_rows(ws: Workspace) -> list[dict[str, Any]]:
                 }
             )
         except ValidationError:
-            anchor = item.get("anchor") if isinstance(item.get("anchor"), dict) else {}
+            raw_anchor = item.get("anchor")
+            anchor: dict[str, Any] = raw_anchor if isinstance(raw_anchor, dict) else {}
             rows.append(
                 {
                     "evidence_id": _scrub_text(item.get("evidence_id", "ev-unknown")),
@@ -258,7 +266,8 @@ def _load_claim_rows(ws: Workspace) -> list[dict[str, Any]]:
                 }
             )
         except ValidationError:
-            ent = item.get("entailment") if isinstance(item.get("entailment"), dict) else {}
+            raw_ent = item.get("entailment")
+            ent: dict[str, Any] = raw_ent if isinstance(raw_ent, dict) else {}
             raw_links = item.get("evidence_links")
             links = raw_links if isinstance(raw_links, list) else []
             rows.append(
@@ -441,10 +450,35 @@ def _render_gate_cards(state: WorkflowState) -> tuple[str, list[dict[str, Any]]]
     return "\n".join(cards), summary
 
 
+def _render_truncation_notice(
+    section: str,
+    rendered_count: int,
+    total_count: int,
+    max_rows: int,
+    *,
+    latest_first: bool = False,
+) -> str:
+    if total_count <= rendered_count:
+        return ""
+    window_label = "latest" if latest_first else "first"
+    return (
+        f'<div class="truncation-notice" data-section="{_esc(section)}" '
+        f'data-rendered="{rendered_count}" data-total="{total_count}">'
+        f"Showing {window_label} <strong>{rendered_count}</strong> of "
+        f"<strong>{total_count}</strong> {_esc(section)} records "
+        f"(server-rendered window capped at {max_rows} rows to keep MCP Apps UI bounded; "
+        f"use <code>query_evidence</code> for full-corpus queries)."
+        "</div>"
+    )
+
+
 def _render_sources_section(
     catalog: SourceCatalog,
     evidence_count_by_source: dict[str, int],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> tuple[str, dict[str, int]]:
+    total_sources = len(catalog.sources)
     tier_counts: dict[str, int] = {tier.value: 0 for tier in _ALL_EVIDENCE_TIERS}
     for src in catalog.sources:
         tier_val = src.evidence_tier.value
@@ -452,7 +486,7 @@ def _render_sources_section(
 
     filter_buttons: list[str] = [
         f'<button type="button" class="chip active" data-tier-filter="ALL" aria-pressed="true">'
-        f'ALL <span class="chip-count">{len(catalog.sources)}</span></button>'
+        f'ALL <span class="chip-count">{total_sources}</span></button>'
     ]
     for tier in _ALL_EVIDENCE_TIERS:
         tone = _tier_tone(tier.value)
@@ -463,8 +497,9 @@ def _render_sources_section(
             f'{_esc(tier.value)} <span class="chip-count">{count}</span></button>'
         )
 
+    rendered_sources = catalog.sources[:max_rows]
     rows_html: list[str] = []
-    for src in catalog.sources:
+    for src in rendered_sources:
         tier_val = src.evidence_tier.value
         tone = _tier_tone(tier_val)
         doi = src.identifiers.doi or src.csl.DOI or ""
@@ -541,6 +576,14 @@ def _render_sources_section(
             "<code>sources/catalog.json</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_sources)
+    truncation_html = _render_truncation_notice("sources", rendered_count, total_sources, max_rows)
+    count_label = (
+        f"{rendered_count} / {total_sources} shown"
+        if total_sources <= max_rows
+        else f"{rendered_count} / {total_sources} shown (window capped)"
+    )
+
     section_html = (
         '<section class="panel" id="sources-panel" aria-labelledby="sources-heading">'
         '<div class="panel-head">'
@@ -548,8 +591,8 @@ def _render_sources_section(
         '<p class="panel-sub">Filter by verification tier (<code>L1</code>–<code>L3</code>) '
         "or fail-closed block status (<code>RETRACTED_BLOCKED</code> / "
         "<code>UNVERIFIED_BLOCKED</code>).</p></div>"
-        '<div class="count-pill" id="sources-visible-count">'
-        f"{len(catalog.sources)} / {len(catalog.sources)} shown</div>"
+        f'<div class="count-pill" id="sources-visible-count" '
+        f'data-total-count="{total_sources}">{count_label}</div>'
         "</div>"
         '<div class="toolbar">'
         f'<div class="chip-group" role="group" aria-label="Filter sources by tier">'
@@ -560,6 +603,7 @@ def _render_sources_section(
         'placeholder="Search title, citekey, author, DOI, tag…" autocomplete="off">'
         "</label>"
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table" id="sources-table">'
         "<thead><tr>"
@@ -581,9 +625,13 @@ def _render_sources_section(
 def _render_evidence_section(
     evidence_rows: list[dict[str, Any]],
     source_citekeys: dict[str, str],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> str:
+    total_evidence = len(evidence_rows)
+    rendered_evidence = evidence_rows[:max_rows]
     rows_html: list[str] = []
-    for ev in evidence_rows:
+    for ev in rendered_evidence:
         tier = str(ev["evidence_tier"])
         tone = _tier_tone(tier)
         citekey = source_citekeys.get(str(ev["source_id"]), str(ev["source_id"]))
@@ -596,7 +644,7 @@ def _render_evidence_section(
         )
         page_label = f"p.{ev['page_no']}" if ev["page_no"] is not None else "—"
         rows_html.append(
-            "<tr>"
+            '<tr class="evidence-row">'
             f'<td class="col-id"><div class="mono-primary"><code>{_esc(ev["evidence_id"])}</code>'
             f'</div><div class="mono-sub"><code>{_esc(citekey)}</code></div></td>'
             f'<td><span class="badge {tone}">{_esc(tier)}</span> '
@@ -616,14 +664,25 @@ def _render_evidence_section(
             "<code>knowledge/evidence.jsonl</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_evidence)
+    truncation_html = _render_truncation_notice(
+        "evidence", rendered_count, total_evidence, max_rows
+    )
+    count_label = (
+        f"{total_evidence} unit(s)"
+        if total_evidence <= max_rows
+        else f"{rendered_count} / {total_evidence} unit(s) shown"
+    )
+
     return (
         '<section class="panel" id="evidence-panel" aria-labelledby="evidence-heading">'
         '<div class="panel-head">'
         '<div><h2 id="evidence-heading">Anchored Evidence Units</h2>'
         '<p class="panel-sub">Deterministic quote/table spans from '
         "<code>knowledge/evidence.jsonl</code>.</p></div>"
-        f'<div class="count-pill">{len(evidence_rows)} unit(s)</div>'
+        f'<div class="count-pill">{count_label}</div>'
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table">'
         "<thead><tr>"
@@ -643,7 +702,10 @@ def _render_claims_section(
     claim_rows: list[dict[str, Any]],
     evidence_to_source: dict[str, str],
     source_citekeys: dict[str, str],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> tuple[str, dict[str, int]]:
+    total_claims = len(claim_rows)
     verdict_counts: dict[str, int] = {v: 0 for v in _VERDICT_ORDER}
     for claim in claim_rows:
         v = str(claim["verdict"])
@@ -651,7 +713,7 @@ def _render_claims_section(
 
     filter_buttons: list[str] = [
         f'<button type="button" class="chip active" data-verdict-filter="ALL" aria-pressed="true">'
-        f'ALL <span class="chip-count">{len(claim_rows)}</span></button>'
+        f'ALL <span class="chip-count">{total_claims}</span></button>'
     ]
     for verdict in _VERDICT_ORDER:
         cnt = verdict_counts.get(verdict, 0)
@@ -662,8 +724,9 @@ def _render_claims_section(
             f'{_esc(verdict)} <span class="chip-count">{cnt}</span></button>'
         )
 
+    rendered_claims = claim_rows[:max_rows]
     rows_html: list[str] = []
-    for claim in claim_rows:
+    for claim in rendered_claims:
         verdict = str(claim["verdict"])
         v_tone = _verdict_tone(verdict)
         tier = str(claim["strongest_evidence_tier"])
@@ -739,19 +802,28 @@ def _render_claims_section(
             "<code>knowledge/claims.jsonl</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_claims)
+    truncation_html = _render_truncation_notice("claims", rendered_count, total_claims, max_rows)
+    count_label = (
+        f"{rendered_count} / {total_claims} shown"
+        if total_claims <= max_rows
+        else f"{rendered_count} / {total_claims} shown (window capped)"
+    )
+
     section_html = (
         '<section class="panel" id="claims-panel" aria-labelledby="claims-heading">'
         '<div class="panel-head">'
         '<div><h2 id="claims-heading">Claims &amp; Layer B Entailment Verdicts</h2>'
         '<p class="panel-sub">Atomic claims linked to verified evidence units with '
         "overreach and entailment statuses.</p></div>"
-        '<div class="count-pill" id="claims-visible-count">'
-        f"{len(claim_rows)} / {len(claim_rows)} shown</div>"
+        f'<div class="count-pill" id="claims-visible-count" '
+        f'data-total-count="{total_claims}">{count_label}</div>'
         "</div>"
         '<div class="toolbar">'
         f'<div class="chip-group" role="group" aria-label="Filter claims by verdict">'
         f'{"".join(filter_buttons)}</div>'
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table" id="claims-table">'
         "<thead><tr>"
@@ -769,10 +841,16 @@ def _render_claims_section(
     return section_html, verdict_counts
 
 
-def _render_provenance_section(prov_rows: list[dict[str, Any]]) -> str:
+def _render_provenance_section(
+    prov_rows: list[dict[str, Any]],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
+) -> str:
+    total_prov = len(prov_rows)
+    rendered_prov = list(reversed(prov_rows[-max_rows:])) if prov_rows else []
     items_html: list[str] = []
-    # Display most recent first while preserving full scrubbed timeline
-    for ev in reversed(prov_rows):
+    # Display most recent first within the bounded render window
+    for ev in rendered_prov:
         llm_badge = (
             f'<span class="badge status-waived">LLM: {_esc(ev["disclosure_category"])}</span>'
             if ev["llm_involved"]
@@ -827,14 +905,18 @@ def _render_provenance_section(prov_rows: list[dict[str, Any]]) -> str:
         )
 
     llm_count = sum(1 for ev in prov_rows if ev["llm_involved"])
+    truncation_html = _render_truncation_notice(
+        "provenance", len(rendered_prov), total_prov, max_rows, latest_first=True
+    )
     return (
         '<section class="panel" id="provenance-panel" aria-labelledby="provenance-heading">'
         '<div class="panel-head">'
         '<div><h2 id="provenance-heading">Scrubbed PROV-O Provenance Timeline</h2>'
         '<p class="panel-sub">Privacy-scrubbed audit ledger from '
         "<code>logs/provenance.jsonl</code> (zero secrets, emails, PII, or cache reads).</p></div>"
-        f'<div class="count-pill">{len(prov_rows)} event(s) · {llm_count} LLM</div>'
+        f'<div class="count-pill">{total_prov} event(s) · {llm_count} LLM</div>'
         "</div>"
+        f"{truncation_html}"
         f'<ol class="timeline">{"".join(items_html)}</ol>'
         "</section>"
     )
@@ -1365,6 +1447,26 @@ code {
   font-size: 12px;
 }
 
+.truncation-notice {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-bd);
+}
+
+.host-tool-status {
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -1394,6 +1496,15 @@ _CLIENT_JS = """
   var tierButtons = Array.prototype.slice.call(document.querySelectorAll("[data-tier-filter]"));
   var searchInput = document.getElementById("source-search");
 
+  function formatWindowCount(visible, rendered, countEl) {
+    var rawTotal = countEl ? countEl.getAttribute("data-total-count") : null;
+    var total = rawTotal ? parseInt(rawTotal, 10) : rendered;
+    if (isNaN(total) || total <= rendered) {
+      return visible + " / " + rendered + " shown";
+    }
+    return visible + " / " + total + " shown (window: " + rendered + ")";
+  }
+
   function applySourceFilters() {
     var visible = 0;
     var needle = searchQuery.trim().toLowerCase();
@@ -1410,7 +1521,7 @@ _CLIENT_JS = """
       }
     }
     if (sourceCountEl) {
-      sourceCountEl.textContent = visible + " / " + sourceRows.length + " shown";
+      sourceCountEl.textContent = formatWindowCount(visible, sourceRows.length, sourceCountEl);
     }
   }
 
@@ -1452,7 +1563,7 @@ _CLIENT_JS = """
       }
     }
     if (claimCountEl) {
-      claimCountEl.textContent = visible + " / " + claimRows.length + " shown";
+      claimCountEl.textContent = formatWindowCount(visible, claimRows.length, claimCountEl);
     }
   }
 
@@ -1469,7 +1580,7 @@ _CLIENT_JS = """
     });
   }
 
-  // Optional MCP Apps host theme/CSS-variable synchronization (strict parent + allowlist).
+  // MCP Apps (io.modelcontextprotocol/ui) iframe handshake & theme synchronization.
   var ALLOWED_HOST_CSS_VARS = {
     "--color-background-primary": true,
     "--color-background-secondary": true,
@@ -1481,6 +1592,63 @@ _CLIENT_JS = """
     "--font-sans": true
   };
   var UNSAFE_CSS_VALUE_RE = /url\\s*\\(|expression\\s*\\(|@import|[;{}<>]/i;
+  var UI_INIT_REQUEST_ID = "ri-ui-init-1";
+  var UI_PROTOCOL_VERSION = "2026-07-28";
+  var uiInitialized = false;
+  var hostToolStatusEl = document.getElementById("host-tool-status");
+
+  function safePostToParent(payload) {
+    if (
+      window.parent &&
+      window.parent !== window &&
+      typeof window.parent.postMessage === "function"
+    ) {
+      window.parent.postMessage(payload, "*");
+    }
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") {
+      return;
+    }
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    if (ctx.styles && ctx.styles.variables && typeof ctx.styles.variables === "object") {
+      var vars = ctx.styles.variables;
+      var keys = Object.keys(vars);
+      for (var i = 0; i < keys.length; i += 1) {
+        var key = keys[i];
+        var val = vars[key];
+        if (
+          Object.prototype.hasOwnProperty.call(ALLOWED_HOST_CSS_VARS, key) &&
+          typeof val === "string" &&
+          val.length > 0 &&
+          val.length < 120 &&
+          !UNSAFE_CSS_VALUE_RE.test(val)
+        ) {
+          document.documentElement.style.setProperty(key, val);
+        }
+      }
+    }
+  }
+
+  function buildAppInitResult() {
+    return {
+      protocolVersion: UI_PROTOCOL_VERSION,
+      appInfo: {
+        name: "research-intel-evidence-explorer",
+        version: "2.0.0"
+      },
+      appCapabilities: {
+        extensions: {
+          "io.modelcontextprotocol/ui": {
+            mimeTypes: ["text/html;profile=mcp-app"]
+          }
+        }
+      }
+    };
+  }
 
   window.addEventListener("message", function (event) {
     if (!event || event.source !== window.parent) {
@@ -1490,29 +1658,76 @@ _CLIENT_JS = """
     if (!msg || typeof msg !== "object") {
       return;
     }
+
+    // 1. Host response to iframe ui/initialize -> emit ui/notifications/initialized
+    if (
+      msg.id === UI_INIT_REQUEST_ID &&
+      msg.result &&
+      typeof msg.result === "object" &&
+      !uiInitialized
+    ) {
+      uiInitialized = true;
+      if (msg.result.hostContext) {
+        applyHostContext(msg.result.hostContext);
+      }
+      safePostToParent({
+        jsonrpc: "2.0",
+        method: "ui/notifications/initialized",
+        params: {}
+      });
+      return;
+    }
+
+    // 2. Host-initiated ui/initialize request -> reply cleanly with appCapabilities
+    if (msg.method === "ui/initialize" && Object.prototype.hasOwnProperty.call(msg, "id")) {
+      uiInitialized = true;
+      if (msg.params && msg.params.hostContext) {
+        applyHostContext(msg.params.hostContext);
+      }
+      safePostToParent({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: buildAppInitResult()
+      });
+      return;
+    }
+
+    // 3. Host teardown notification/request
+    if (msg.method === "ui/resource-teardown" && Object.prototype.hasOwnProperty.call(msg, "id")) {
+      safePostToParent({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {}
+      });
+      return;
+    }
+
     var params = msg.params;
     if (msg.method === "ui/notifications/host-context-changed" && params) {
-      if (params.theme === "dark" || params.theme === "light") {
-        document.documentElement.setAttribute("data-theme", params.theme);
-      }
-      if (params.styles && params.styles.variables && typeof params.styles.variables === "object") {
-        var vars = params.styles.variables;
-        var keys = Object.keys(vars);
-        for (var i = 0; i < keys.length; i += 1) {
-          var key = keys[i];
-          var val = vars[key];
-          if (
-            Object.prototype.hasOwnProperty.call(ALLOWED_HOST_CSS_VARS, key) &&
-            typeof val === "string" &&
-            val.length > 0 &&
-            val.length < 120 &&
-            !UNSAFE_CSS_VALUE_RE.test(val)
-          ) {
-            document.documentElement.style.setProperty(key, val);
-          }
-        }
-      }
+      applyHostContext(params);
+      return;
     }
+
+    if (msg.method === "ui/notifications/tool-result" && params && hostToolStatusEl) {
+      var structured = params.structuredContent && typeof params.structuredContent === "object"
+        ? params.structuredContent
+        : null;
+      var cmd = structured && typeof structured.command === "string" ? structured.command : "tool";
+      var okFlag = structured && typeof structured.ok === "boolean"
+        ? (structured.ok ? "ok" : "blocked")
+        : (params.isError ? "error" : "ok");
+      var summary = "Host tool update: " + cmd.slice(0, 64) + " [" + okFlag + "]";
+      hostToolStatusEl.textContent = summary;
+      hostToolStatusEl.classList.remove("is-hidden");
+    }
+  });
+
+  // Initiate MCP Apps ext-apps ui/initialize handshake when hosted inside an iframe
+  safePostToParent({
+    jsonrpc: "2.0",
+    id: UI_INIT_REQUEST_ID,
+    method: "ui/initialize",
+    params: buildAppInitResult()
   });
 })();
 """
@@ -1522,8 +1737,13 @@ def render_evidence_explorer_html(
     workspace_root: Path | str,
     *,
     allowed_workspace_root: Path | str | None = None,
+    max_rows_per_section: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> str:
     """Render a self-contained offline HTML5 MCP App Evidence Explorer for ``workspace_root``."""
+    max_rows = int(max_rows_per_section)
+    if max_rows < 1:
+        raise ValueError(f"max_rows_per_section must be >= 1, got {max_rows_per_section}.")
+
     if allowed_workspace_root is not None:
         from research_intel.mcp.tools import open_confined_workspace
 
@@ -1550,12 +1770,26 @@ def render_evidence_explorer_html(
     source_citekeys = {src.source_id: src.citekey for src in catalog.sources}
 
     gate_cards_html, gates_summary = _render_gate_cards(state)
-    sources_section_html, tier_counts = _render_sources_section(catalog, evidence_count_by_source)
-    evidence_section_html = _render_evidence_section(evidence_rows, source_citekeys)
-    claims_section_html, verdict_counts = _render_claims_section(
-        claim_rows, evidence_to_source, source_citekeys
+    sources_section_html, tier_counts = _render_sources_section(
+        catalog,
+        evidence_count_by_source,
+        max_rows=max_rows,
     )
-    provenance_section_html = _render_provenance_section(provenance_rows)
+    evidence_section_html = _render_evidence_section(
+        evidence_rows,
+        source_citekeys,
+        max_rows=max_rows,
+    )
+    claims_section_html, verdict_counts = _render_claims_section(
+        claim_rows,
+        evidence_to_source,
+        source_citekeys,
+        max_rows=max_rows,
+    )
+    provenance_section_html = _render_provenance_section(
+        provenance_rows,
+        max_rows=max_rows,
+    )
 
     blocked_total = (
         tier_counts.get(EvidenceTier.RETRACTED_BLOCKED.value, 0)
@@ -1586,6 +1820,15 @@ def render_evidence_explorer_html(
             "claims": len(claim_rows),
             "verdict_counts": verdict_counts,
             "provenance_events": len(provenance_rows),
+        },
+        "render_limits": {
+            "max_rows_per_section": max_rows,
+            "truncated": {
+                "sources": len(catalog.sources) > max_rows,
+                "evidence_units": len(evidence_rows) > max_rows,
+                "claims": len(claim_rows) > max_rows,
+                "provenance_events": len(provenance_rows) > max_rows,
+            },
         },
     }
     safe_json_blob = _safe_json_for_html(embedded_summary)
@@ -1632,6 +1875,8 @@ def render_evidence_explorer_html(
         '<div class="kpi-label">Provenance</div></div>\n'
         "</div>\n"
         "</header>\n"
+        '<div id="host-tool-status" class="host-tool-status is-hidden" '
+        'role="status" aria-live="polite"></div>\n'
         '<section aria-label="Capability Gates CG1 through CG5">\n'
         f'<div class="gates-grid">\n{gate_cards_html}\n</div>\n'
         "</section>\n"
@@ -1649,6 +1894,7 @@ def render_evidence_explorer_html(
 
 
 __all__ = [
+    "DEFAULT_MAX_TABLE_ROWS",
     "UI_RESOURCE_MIME",
     "UI_RESOURCE_URI",
     "list_ui_resources",

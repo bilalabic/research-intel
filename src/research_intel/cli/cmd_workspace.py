@@ -12,7 +12,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from research_intel import __version__
 from research_intel.cli.app import GLOBAL_PARENT_PARSER, INITIAL_STDOUT_ENCODING
@@ -95,39 +95,6 @@ _DEFAULT_PROJECT_TYPE_BY_PACK: dict[str, str] = {
 }
 
 
-def _copy_localized_pack_templates(ws: Any, *, force: bool = False) -> list[str]:
-    """Copy pack starter templates, preferring ``<stem>.<locale>.md`` when available."""
-    from research_intel.core.security import resolve_safe_path
-    from research_intel.packs.registry import get_pack, pack_root
-
-    config = ws.load_config()
-    manifest = get_pack(config.active_pack.pack_id)
-    p_root = pack_root(manifest.pack_id)
-    copied: list[str] = []
-
-    for tpl in manifest.templates:
-        base_src = resolve_safe_path(p_root, tpl.path)
-        src_path = base_src
-        if config.locale != "en" and base_src.suffix.lower() == ".md":
-            tpl_rel = Path(tpl.path)
-            localized_rel = tpl_rel.with_name(f"{base_src.stem}.{config.locale}{base_src.suffix}")
-            localized_cand = resolve_safe_path(p_root, localized_rel.as_posix())
-            if localized_cand.is_file():
-                src_path = localized_cand
-        if not src_path.is_file():
-            continue
-        target_subdir = "drafts" if tpl.format == "markdown" else "templates"
-        dest_dir = ws.outputs_dir / target_subdir
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = resolve_safe_path(dest_dir, base_src.name)
-        if dest_path.exists() and not force:
-            continue
-        shutil.copy2(src_path, dest_path)
-        copied.append(dest_path.relative_to(ws.root).as_posix())
-
-    return copied
-
-
 def _build_next_steps(
     pack_id: str,
     *,
@@ -169,7 +136,13 @@ def handle_init(args: argparse.Namespace) -> int:
     from research_intel.core.io_utils import load_structured_input
     from research_intel.core.workspace import Workspace
     from research_intel.packs.registry import get_pack
-    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.schemas.common import (
+        CliMessage,
+        ExitCode,
+        Locale,
+        SkillDistributionMode,
+    )
+    from research_intel.schemas.workspace import ProjectType
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -224,13 +197,13 @@ def handle_init(args: argparse.Namespace) -> int:
         ws = Workspace.init_workspace(
             target_dir,
             pack_id=pack_id,
-            locale=locale,
+            locale=cast(Locale, locale),
             title=title,
             workspace_id=workspace_id,
-            project_type=project_type,
+            project_type=cast(ProjectType, project_type),
             pack_version=pack_version,
             rules_file=rules_file,
-            skill_distribution_mode=skill_mode,
+            skill_distribution_mode=cast(SkillDistributionMode, skill_mode),
             pack_config=pack_config,
             force=bool(args.force),
             with_templates=False,
@@ -250,8 +223,9 @@ def handle_init(args: argparse.Namespace) -> int:
         )
 
     copied_templates = (
-        _copy_localized_pack_templates(ws, force=bool(args.force)) if with_templates else []
+        ws.copy_pack_templates(force=bool(args.force)) if with_templates else []
     )
+
     config = ws.load_config()
     state = ws.load_state()
     manifest = get_pack(config.active_pack.pack_id)
@@ -645,7 +619,7 @@ def handle_doctor(args: argparse.Namespace) -> int:
         name: bool((os.environ.get(name) or "").strip()) for name in _API_KEY_ENV_VARS
     }
 
-    # 8. Global skills & installed packs diagnostics
+    # 8. Global skills, compiled 3-host roles & installed packs diagnostics
     home_dir = Path.home()
     agents_skills_dir = home_dir / ".agents" / "skills"
     claude_skills_dir = home_dir / ".claude" / "skills"
@@ -657,6 +631,24 @@ def handle_doctor(args: argparse.Namespace) -> int:
     claude_count = (
         sum(1 for p in claude_skills_dir.iterdir() if p.is_dir())
         if claude_skills_dir.is_dir()
+        else 0
+    )
+    claude_roles_dir = home_dir / ".claude" / "agents"
+    antigravity_roles_dir = home_dir / ".gemini" / "config" / "agents"
+    codex_roles_dir = home_dir / ".codex" / "agents"
+    claude_roles_count = (
+        sum(1 for p in claude_roles_dir.iterdir() if p.is_file() and p.suffix == ".md")
+        if claude_roles_dir.is_dir()
+        else 0
+    )
+    antigravity_roles_count = (
+        sum(1 for p in antigravity_roles_dir.iterdir() if p.is_file() and p.suffix == ".md")
+        if antigravity_roles_dir.is_dir()
+        else 0
+    )
+    codex_roles_count = (
+        sum(1 for p in codex_roles_dir.iterdir() if p.is_file() and p.suffix == ".toml")
+        if codex_roles_dir.is_dir()
         else 0
     )
     packs_count = 0
@@ -674,6 +666,19 @@ def handle_doctor(args: argparse.Namespace) -> int:
         "packs": packs_ids,
         "global_agents_skills_count": agents_count,
         "global_claude_skills_count": claude_count,
+        "global_roles": {
+            "claude_agents_dir": str(claude_roles_dir),
+            "claude_roles_count": claude_roles_count,
+            "antigravity_agents_dir": str(antigravity_roles_dir),
+            "antigravity_roles_count": antigravity_roles_count,
+            "codex_agents_dir": str(codex_roles_dir),
+            "codex_roles_count": codex_roles_count,
+            "all_hosts_present": (
+                claude_roles_count > 0
+                and antigravity_roles_count > 0
+                and codex_roles_count > 0
+            ),
+        },
     }
 
     # 9. Workspace checks (and safe --fix repairs when requested)
@@ -691,7 +696,8 @@ def handle_doctor(args: argparse.Namespace) -> int:
             render_table,
         )
         from research_intel.core.io_utils import read_text_utf8, write_text_utf8
-        from research_intel.core.provenance import load_events
+        from research_intel.core.provenance import load_events, verify_provenance_chain
+        from research_intel.core.security import PathEscapeError, resolve_safe_path
         from research_intel.core.workspace import (
             _WORKSPACE_GITATTRIBUTES,
             _WORKSPACE_GITIGNORE,
@@ -745,6 +751,9 @@ def handle_doctor(args: argparse.Namespace) -> int:
             ws.logs_dir,
             ws.cache_dir,
             ws.entailment_dir,
+            ws.research_dir / "screening",
+            ws.research_dir / "citation_context",
+            ws.research_dir / "drift",
             ws.traces_dir,
             ws.tmp_dir,
         )
@@ -784,23 +793,29 @@ def handle_doctor(args: argparse.Namespace) -> int:
                 }
             )
 
-        # Safe --fix step B: verify & repair active_pack.rules_file against installed pack manifest
+        # Safe --fix step B: verify & repair active_pack.rules_file (confined inside pack root)
         if config is not None:
             try:
                 from research_intel.packs.registry import get_pack, pack_root
 
                 manifest = get_pack(config.active_pack.pack_id)
                 p_root = pack_root(manifest.pack_id)
-                rules_path = (p_root / config.active_pack.rules_file).resolve()
-                rules_ok = rules_path.is_file()
+                rules_escaped = False
+                try:
+                    rules_path = resolve_safe_path(p_root, config.active_pack.rules_file)
+                    rules_ok = rules_path.is_file()
+                except (PathEscapeError, ValueError):
+                    rules_escaped = True
+                    rules_ok = False
                 if not rules_ok and do_fix:
-                    default_path = (p_root / manifest.default_rules).resolve()
+                    default_path = resolve_safe_path(p_root, manifest.default_rules)
                     if default_path.is_file():
                         old_rules = config.active_pack.rules_file
                         config.active_pack.rules_file = manifest.default_rules
                         config.updated_at = utc_now_iso()
                         ws.save_config(config)
                         rules_ok = True
+                        rules_escaped = False
                         fixes_applied.append(
                             f"Repaired active_pack.rules_file: {old_rules!r} "
                             f"-> {manifest.default_rules!r}"
@@ -809,8 +824,22 @@ def handle_doctor(args: argparse.Namespace) -> int:
                     "ok": rules_ok,
                     "pack_id": config.active_pack.pack_id,
                     "rules_file": config.active_pack.rules_file,
+                    "path_escape": rules_escaped,
                 }
-                if not rules_ok:
+                if rules_escaped:
+                    raw_errors.append(
+                        {
+                            "code": "PACK_RULES_PATH_ESCAPE",
+                            "message": (
+                                f"Configured rules_file {config.active_pack.rules_file!r} escapes "
+                                f"pack directory {config.active_pack.pack_id!r}."
+                            ),
+                            "remediation": (
+                                f"Run 'ri doctor --fix' to restore '{manifest.default_rules}'."
+                            ),
+                        }
+                    )
+                elif not rules_ok:
                     raw_warnings.append(
                         {
                             "code": "INVALID_PACK_RULES_FILE",
@@ -830,7 +859,8 @@ def handle_doctor(args: argparse.Namespace) -> int:
                         "code": "PACK_MANIFEST_UNAVAILABLE",
                         "message": str(exc),
                         "remediation": (
-                            "Run 'ri pack list' and select a valid pack via 'ri pack enable'."
+                            "Run 'ri pack list' and select a valid pack via "
+                            "'ri pack enable <pack_id>'."
                         ),
                     }
                 )
@@ -887,7 +917,22 @@ def handle_doctor(args: argparse.Namespace) -> int:
 
         try:
             events = load_events(ws)
-            ws_checks["provenance"] = {"ok": True, "events": len(events)}
+            chain_rep = verify_provenance_chain(ws)
+            ws_checks["provenance"] = {
+                "ok": bool(chain_rep["ok"]),
+                "events": len(events),
+                "chain_ok": bool(chain_rep["ok"]),
+                "chained_events": chain_rep["chained_events"],
+                "legacy_unchained_events": chain_rep["legacy_unchained_events"],
+            }
+            for cerr in chain_rep["errors"]:
+                raw_errors.append(
+                    {
+                        "code": str(cerr.get("code") or "PROVENANCE_CHAIN_ERROR"),
+                        "message": str(cerr.get("message") or "Provenance hash-chain error."),
+                        "remediation": cerr.get("remediation"),
+                    }
+                )
         except (ValidationError, ValueError) as exc:
             ws_checks["provenance"] = {"ok": False, "error": str(exc)}
             raw_errors.append(
@@ -965,8 +1010,15 @@ def handle_doctor(args: argparse.Namespace) -> int:
                     ),
                     ("packs_discovered", f"{packs_count} ({', '.join(packs_ids) or 'none'})"),
                     ("global_skills", f".agents={agents_count}, .claude={claude_count}"),
+                    (
+                        "global_roles",
+                        f"claude={claude_roles_count}, "
+                        f"antigravity(~/.gemini/config/agents)={antigravity_roles_count}, "
+                        f"codex={codex_roles_count}",
+                    ),
                 ]
             ),
+
             "  External Tools:",
             render_table(
                 ["Tool", "Available", "Path"],
@@ -1062,7 +1114,7 @@ def handle_quickstart(args: argparse.Namespace) -> int:
     )
     from research_intel.core.workspace import Workspace
     from research_intel.packs.registry import get_pack, list_packs
-    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.schemas.common import CliMessage, ExitCode, Locale
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -1365,13 +1417,14 @@ def handle_quickstart(args: argparse.Namespace) -> int:
         )
         human_text = "\n".join(lines)
 
+    resolved_locale = cast("Locale", locale) if locale in ("tr", "en") else None
     return emit_result(
         "ri quickstart",
         ok=True,
         exit_code=ExitCode.OK,
         as_json=as_json,
         workspace_id=ws_id,
-        locale=locale,  # type: ignore[arg-type]
+        locale=resolved_locale,
         capability_gates=gates,
         human_text=human_text,
         quiet=quiet,

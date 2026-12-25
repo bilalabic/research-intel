@@ -9,13 +9,14 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import yaml
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-from research_intel.core.io_utils import atomic_replace, read_text_utf8
+from research_intel.core.io_utils import atomic_replace, read_text_utf8, safe_load_yaml
 from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
@@ -46,8 +47,8 @@ from research_intel.schemas.catalog import SourceCatalog
 from research_intel.schemas.common import Locale
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
-_HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)$")
-_FIGURE_RE = re.compile(r"^!\[(.+)\]\((.+?)\)(?:\{width=([^\}]+)\})?$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_FIGURE_RE = re.compile(r"^!\[([^\]]*)\]\((.+?)\)(?:\{width=([^\}]+)\})?$")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
 _NUMBERED_RE = re.compile(r"^(\d+)\.\s+(.*)$")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -112,6 +113,20 @@ def _emit_code_block(writer: SectionWriter, code_lines: list[str]) -> None:
         run.font.size = Pt(9)
 
 
+def _emit_display_math(writer: SectionWriter, math_lines: list[str]) -> None:
+    """Render display math ``$$...$$`` centered verbatim without italic/bold mangling."""
+    body = "\n".join(line.strip() for line in math_lines if line.strip())
+    if not body:
+        return
+    p = writer._para(STYLE_BODY)
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.space_before = Pt(4)
+    p.paragraph_format.space_after = Pt(6)
+    run = p.add_run(body)
+    run.font.name = "Cambria Math"
+    run.font.size = Pt(11)
+
+
 def _add_complex_field(paragraph: Any, instr: str, placeholder: str = "") -> None:
     """Insert a Word complex field (e.g., ``TOC``, ``PAGE``)."""
     run = paragraph.add_run()
@@ -150,17 +165,25 @@ def setup_document(doc: Any, *, font: str = FONT) -> None:
 
     ensure_styles(doc, font=font)
 
-    sizes = {"Heading 1": 14, "Heading 2": 12, "Heading 3": 11}
-    for name, size in sizes.items():
+    sizes: dict[str, tuple[float, float, float, bool]] = {
+        "Heading 1": (14.0, 14.0, 6.0, False),
+        "Heading 2": (12.0, 10.0, 6.0, False),
+        "Heading 3": (11.0, 10.0, 6.0, False),
+        "Heading 4": (10.5, 8.0, 4.0, False),
+        "Heading 5": (10.0, 6.0, 3.0, True),
+        "Heading 6": (10.0, 4.0, 2.0, True),
+    }
+    for name, (size, sp_before, sp_after, is_italic) in sizes.items():
         st = doc.styles[name]
         st.font.name, st.font.size, st.font.bold = font, Pt(size), True
+        st.font.italic = is_italic
         st.font.color.rgb = RGBColor(0x1F, 0x3A, 0x5F)
         rf = st.element.get_or_add_rPr().get_or_add_rFonts()
         for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
             rf.set(qn(attr), font)
         pf = st.paragraph_format
-        pf.space_before = Pt(14 if name == "Heading 1" else 10)
-        pf.space_after = Pt(6)
+        pf.space_before = Pt(sp_before)
+        pf.space_after = Pt(sp_after)
         pf.keep_with_next = True
 
     for name in ("List Bullet", "List Number"):
@@ -206,23 +229,68 @@ def _render_cover(doc: Any, meta: dict[str, Any]) -> None:
     doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
 
 
-def parse_frontmatter(lines: list[str]) -> tuple[dict[str, Any], list[str]]:
-    """Parse optional YAML-like ``---`` cover frontmatter block."""
-    if not lines or lines[0].strip() != "---":
-        return {}, lines
+def _parse_frontmatter_legacy(fm_lines: list[str]) -> dict[str, Any]:
     meta: dict[str, Any] = {"meta": []}
-    idx = 1
-    while idx < len(lines) and lines[idx].strip() != "---":
-        key, _, val = lines[idx].partition(":")
+    for raw_ln in fm_lines:
+        if ":" not in raw_ln:
+            continue
+        key, _, val = raw_ln.partition(":")
         k = key.strip()
         if k == "meta":
             meta["meta"].append(val.strip())
         elif k:
             meta[k] = val.strip()
+    return meta
+
+
+def parse_frontmatter(lines: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Parse and strip optional YAML ``---`` frontmatter block safely."""
+    if not lines or lines[0].lstrip("\ufeff").strip() != "---":
+        return {}, lines
+    idx = 1
+    while idx < len(lines) and lines[idx].strip() not in {"---", "..."}:
         idx += 1
     if idx >= len(lines):
         return {}, lines
-    return meta, lines[idx + 1 :]
+
+    fm_lines = lines[1:idx]
+    rest = lines[idx + 1 :]
+    raw_yaml = "\n".join(fm_lines)
+    if not raw_yaml.strip():
+        return {"meta": []}, rest
+
+    # Preserve legacy repeated ``meta: ...`` lines (invalid duplicate YAML keys) cleanly
+    meta_key_count = sum(1 for ln in fm_lines if re.match(r"^\s*meta\s*:", ln))
+    if meta_key_count > 1 and "&" not in raw_yaml:
+        return _parse_frontmatter_legacy(fm_lines), rest
+
+    try:
+        parsed = safe_load_yaml(raw_yaml)
+    except yaml.YAMLError:
+        # Allow legacy unquoted Markdown values like ``meta: **Lead:** Name`` while still
+        # failing closed on YAML anchor/alias bombs containing ``&``.
+        if "&" in raw_yaml:
+            raise
+        return _parse_frontmatter_legacy(fm_lines), rest
+
+    if not isinstance(parsed, dict):
+        return {}, rest
+
+    meta: dict[str, Any] = dict(parsed)
+    raw_meta = meta.get("meta")
+    if raw_meta is None:
+        meta["meta"] = []
+    elif isinstance(raw_meta, list):
+        formatted_meta: list[str] = []
+        for item in raw_meta:
+            if isinstance(item, dict):
+                formatted_meta.append(", ".join(f"{k}: {v}" for k, v in item.items()))
+            else:
+                formatted_meta.append(str(item))
+        meta["meta"] = formatted_meta
+    else:
+        meta["meta"] = [str(raw_meta)]
+    return meta, rest
 
 
 def _parse_pipe_table_block(lines: list[str]) -> tuple[list[str], list[list[str]]]:
@@ -249,6 +317,32 @@ def _parse_pipe_table_block(lines: list[str]) -> tuple[list[str], list[list[str]
         for r in raw_rows[1:]
     ]
     return headers, rows
+
+
+def _parse_pipe_table_alignments(lines: list[str], col_count: int) -> list[Any]:
+    """Parse Markdown GFM column alignment markers (``:---``, ``:---:``, ``---:``)."""
+    for ln in lines:
+        if not _TABLE_SEP_RE.match(ln):
+            continue
+        stripped = ln.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|"):
+            stripped = stripped[:-1]
+        tokens = [tok.strip() for tok in stripped.split("|")]
+        aligns: list[Any] = []
+        for idx in range(col_count):
+            tok = tokens[idx] if idx < len(tokens) else ""
+            if tok.startswith(":") and tok.endswith(":"):
+                aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
+            elif tok.endswith(":"):
+                aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
+            elif tok.startswith(":"):
+                aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
+            else:
+                aligns.append(None)
+        return aligns
+    return [None] * col_count
 
 
 def _compute_col_widths(
@@ -342,7 +436,7 @@ def build_docx(
             title = str(meta.get("title") or "").strip()
             if title or lead or advisor:
                 fill_cover(doc, title, lead, advisor)
-            gen_info = {
+            gen_info: dict[str, str] = {
                 k: str(meta[k]).strip()
                 for k in ("subject", "lead", "advisor", "dates")
                 if k in meta and str(meta[k]).strip()
@@ -370,7 +464,7 @@ def build_docx(
     else:
         doc = Document()
         setup_document(doc)
-        if meta:
+        if meta and (meta.get("title") or meta.get("subtitle") or meta.get("meta")):
             _render_cover(doc, meta)
         if not doc.paragraphs:
             doc.add_paragraph()
@@ -423,6 +517,8 @@ def build_docx(
     fence_char = ""
     fence_len = 0
     code_buf: list[str] = []
+    in_math_block = False
+    math_buf: list[str] = []
 
     while i < total_lines:
         raw_line = lines[i]
@@ -444,6 +540,21 @@ def build_docx(
             i += 1
             continue
 
+        if in_math_block:
+            if s == "$$":
+                _emit_display_math(writer, math_buf)
+                math_buf.clear()
+                in_math_block = False
+            elif s.endswith("$$"):
+                math_buf.append(s[:-2].strip())
+                _emit_display_math(writer, math_buf)
+                math_buf.clear()
+                in_math_block = False
+            else:
+                math_buf.append(raw_line)
+            i += 1
+            continue
+
         fence_match = _FENCE_OPEN_RE.match(raw_line)
         if fence_match:
             marker = fence_match.group(1)
@@ -457,6 +568,22 @@ def build_docx(
                 code_buf.clear()
                 i += 1
                 continue
+
+        if s == "$$":
+            flush()
+            in_math_block = True
+            math_buf.clear()
+            i += 1
+            continue
+        if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+            flush()
+            _emit_display_math(writer, [s[2:-2].strip()])
+            i += 1
+            continue
+
+        is_table_start = s.startswith("|") or (
+            "|" in s and i + 1 < total_lines and bool(_TABLE_SEP_RE.match(lines[i + 1]))
+        )
 
         if not s:
             flush()
@@ -508,16 +635,22 @@ def build_docx(
         elif s.startswith("Table:"):
             flush()
             pending_caption = s[len("Table:") :].strip()
-        elif s.startswith("|"):
+        elif is_table_start:
             flush()
             block: list[str] = []
-            while i < total_lines and lines[i].strip().startswith("|"):
+            while i < total_lines and lines[i].strip() and "|" in lines[i]:
                 block.append(lines[i])
                 i += 1
             headers, rows = _parse_pipe_table_block(block)
             if headers:
                 widths = _compute_col_widths(headers, rows)
-                writer.table((headers, rows), pending_caption or "", col_widths_cm=widths)
+                aligns = _parse_pipe_table_alignments(block, len(headers))
+                writer.table(
+                    (headers, rows),
+                    pending_caption or "",
+                    col_widths_cm=widths,
+                    col_alignments=aligns,
+                )
             pending_caption = None
             continue
         elif m := _FIGURE_RE.match(s):
@@ -551,7 +684,12 @@ def build_docx(
             add_inline_runs(p, f"{m.group(1)}.\t{m.group(2)}")
         elif s.startswith(">"):
             flush()
-            writer.note(s.lstrip("> ").strip())
+            quote_lines: list[str] = []
+            while i < total_lines and lines[i].strip().startswith(">"):
+                quote_lines.append(lines[i].strip().lstrip(">").strip())
+                i += 1
+            writer.note(" ".join(ql for ql in quote_lines if ql))
+            continue
         else:
             para_buf.append(s)
         i += 1
@@ -559,6 +697,9 @@ def build_docx(
     if in_fence and code_buf:
         _emit_code_block(writer, code_buf)
         code_buf.clear()
+    if in_math_block and math_buf:
+        _emit_display_math(writer, math_buf)
+        math_buf.clear()
 
     flush()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -568,7 +709,7 @@ def build_docx(
     try:
         doc.save(str(tmp_path))
         atomic_replace(tmp_path, out)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
 

@@ -44,7 +44,7 @@ def handle_pack_list(args: argparse.Namespace) -> int:
             ],
         )
 
-    items = [
+    items: list[dict[str, Any]] = [
         {
             "pack_id": m.pack_id,
             "display_name": m.display_name,
@@ -65,13 +65,17 @@ def handle_pack_list(args: argparse.Namespace) -> int:
     if not as_json:
         rows = [
             [
-                item["pack_id"],
-                item["version"],
-                ",".join(item["supported_locales"]),
-                item["default_rules"],
-                ", ".join(item["workflow_stages"]) or "-",
+                m.pack_id,
+                m.version,
+                ",".join(m.supported_locales),
+                m.default_rules,
+                (
+                    ", ".join(s.id for s in m.workflow_stages.stages)
+                    if m.workflow_stages and m.workflow_stages.stages
+                    else "-"
+                ),
             ]
-            for item in items
+            for m in manifests
         ]
         human_text = "\n".join(
             [
