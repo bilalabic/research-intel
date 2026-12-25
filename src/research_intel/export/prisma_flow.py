@@ -73,6 +73,7 @@ VALID_FORMATS: tuple[str, ...] = ("mermaid", "svg", "both", "json")
 VALID_LOCALES: tuple[str, ...] = ("auto", "tr", "en")
 
 _BLOCKED_LIFECYCLES = frozenset({"blocked_retracted", "blocked_unverified"})
+_BLOCKED_TIERS = frozenset({"RETRACTED_BLOCKED", "UNVERIFIED_BLOCKED"})
 _XML_INVALID_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _MERMAID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9ÇĞİÖŞÜçğıöşüÂÎÛâîû _.,:()=/+\-]")
 _STUDY_TAG_PREFIX = "study:"
@@ -143,6 +144,17 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
             prov_map["manual_or_unlogged"] = prov_map.get("manual_or_unlogged", 0) + 1
 
     lifecycle = {rec.source_id: rec.lifecycle_status for rec in catalog.sources}
+    evidence_tiers = {rec.source_id: rec.evidence_tier.value for rec in catalog.sources}
+
+    def _is_blocked(sid: str, *, pre_screening: bool = False) -> bool:
+        lc = lifecycle.get(sid)
+        tier = evidence_tiers.get(sid)
+        if lc in _BLOCKED_LIFECYCLES or tier == "RETRACTED_BLOCKED":
+            return True
+        if tier in _BLOCKED_TIERS:
+            return not (pre_screening and lc == "candidate")
+        return False
+
     study_key: dict[str, str] = {}
     for rec in catalog.sources:
         key = rec.source_id
@@ -154,10 +166,19 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
 
     unique: Counter[str] = Counter(branch_of.values())
     included_studies: set[str] = set()
+    blocked_ft_included: list[str] = []
     conflicts = {"title_abstract": 0, "full_text": 0}
-    for (stage, _sid), st in states.items():
-        if st.status == STATUS_CONFLICT_PENDING:
-            conflicts[stage] += 1
+    for (stage, sid), st in states.items():
+        if st.status != STATUS_CONFLICT_PENDING:
+            continue
+        if _is_blocked(sid, pre_screening=(stage == "title_abstract")):
+            continue
+        if stage == "title_abstract" and auto_adv:
+            ft_st = states.get(("full_text", sid))
+            if ft_st is not None and ft_st.final_decision is not None:
+                # Auto-advanced to full-text and finalized there; TA conflict is superseded.
+                continue
+        conflicts[stage] += 1
 
     for sid, bname in sorted(branch_of.items()):
         b = branches[bname]
@@ -165,7 +186,7 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
         ta_final = ta.final_decision if ta is not None else None
         advanced = bool(ta is not None and auto_adv and ta.status == STATUS_CONFLICT_PENDING)
         if ta_final is None and not advanced:
-            if lifecycle.get(sid) in _BLOCKED_LIFECYCLES:
+            if _is_blocked(sid, pre_screening=True):
                 b["other_removed_before_screening"] += 1
             else:
                 b["records_awaiting_screening"] += 1
@@ -177,6 +198,25 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
         b["reports_sought"] += 1
         ft = states.get(("full_text", sid))
         ft_final = ft.final_decision if ft is not None else None
+        if _is_blocked(sid, pre_screening=False):
+            if ft_final == "exclude":
+                reason = (ft.final_reason if ft is not None else None) or "retracted_or_corrupted"
+                if reason == "full_text_not_retrieved":
+                    b["reports_not_retrieved"] += 1
+                    continue
+                b["reports_assessed"] += 1
+                b["reports_excluded_fulltext"] += 1
+                b["exclusion_reasons"][reason] = b["exclusion_reasons"].get(reason, 0) + 1
+                continue
+            # Never admit retracted/unverified sources into reports_included or awaiting FT.
+            b["reports_assessed"] += 1
+            b["reports_excluded_fulltext"] += 1
+            b["exclusion_reasons"]["retracted_or_corrupted"] = (
+                b["exclusion_reasons"].get("retracted_or_corrupted", 0) + 1
+            )
+            if ft_final == "include":
+                blocked_ft_included.append(sid)
+            continue
         if ft_final is None:
             b["reports_awaiting_assessment"] += 1
             continue
@@ -205,7 +245,7 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
         b["exclusion_reasons"] = dict(sorted(b["exclusion_reasons"].items()))
         b["per_provider_identified"] = dict(sorted(b["per_provider_identified"].items()))
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "database_register": branches["database_register"],
         "other_methods": branches["other_methods"],
@@ -214,6 +254,9 @@ def compute_prisma_counts(ws: Any, *, auto_advance_uncertain: bool | None = None
         "conflicts_pending": conflicts,
         "auto_advance_uncertain": auto_adv,
     }
+    if blocked_ft_included:
+        out["blocked_included_source_ids"] = sorted(blocked_ft_included)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +395,15 @@ def validate_prisma_flow_counts(
             warnings.append(f"PRISMA: {ta} unresolved title/abstract screening conflict(s).")
     else:
         errors.append("PRISMA conflicts_pending must be an object.")
+
+    blocked_included = counts.get("blocked_included_source_ids")
+    if isinstance(blocked_included, list) and blocked_included:
+        ids_txt = ", ".join(str(x) for x in blocked_included)
+        errors.append(
+            f"PRISMA flow blocked: {len(blocked_included)} full-text included source(s) are "
+            f"retracted or unverified in catalog ({ids_txt}). Reconcile screening ledger before "
+            "exporting."
+        )
 
     if strict and warnings:
         errors.extend(f"[strict] {w}" for w in warnings)

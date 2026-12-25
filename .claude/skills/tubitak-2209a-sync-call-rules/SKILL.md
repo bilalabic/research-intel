@@ -24,7 +24,7 @@ Verify official TÜBİTAK 2209-A documents (`T01`–`T07`) deterministically whe
 
 1. **Run Allowlisted Official Source Watcher (Layer 0 — Redirect-Safe):**
    ```powershell
-   uv run ri pack watch tubitak-2209a --json
+   ri pack watch tubitak-2209a --json
    ```
    - Checks only allowlisted `tubitak.gov.tr` domains via redirect-safe HTTP client (`url_watch.py`) and compares 16-char/64-char SHA-256 digests against `packs/tubitak-2209a/rules/2209a-<year>.json`.
    - Never bypasses domain allowlists or uses ad-hoc shell scrapers.
@@ -40,9 +40,9 @@ Verify official TÜBİTAK 2209-A documents (`T01`–`T07`) deterministically whe
 4. **Bind Workspace & Re-Validate Pack + Gates:**
    - Update the workspace config safely via `--input` (`active_pack.rules_file: "rules/2209a-<new_year>.json"`):
      ```powershell
-     uv run ri config set --input .research/tmp/set_rules.json --json
-     uv run ri pack validate tubitak-2209a --json
-     uv run ri check gates --strict --json
+     ri config set --input .research/tmp/set_rules.json --json
+     ri pack validate tubitak-2209a --json
+     ri check gates --strict --json
      ```
    - Log the call-rule update and exact SHA-256 verification dates in `logs/decisions.md`.
 

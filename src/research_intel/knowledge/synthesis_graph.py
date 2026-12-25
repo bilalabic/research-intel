@@ -39,11 +39,17 @@ from research_intel.knowledge.store import OrphanReferenceError, load_claims, lo
 from research_intel.schemas.common import (
     SCHEMA_VERSION,
     CliMessage,
+    EvidenceTier,
     ExitCode,
     IsoDatetime,
     utc_now_iso,
 )
-from research_intel.schemas.provenance import HostPlatform, ProvenanceEvent
+from research_intel.schemas.provenance import (
+    AgentKind,
+    DisclosureCategory,
+    HostPlatform,
+    ProvenanceEvent,
+)
 
 RelationType = Literal["SUPPORTS", "CONTRADICTS", "QUALIFIES", "EXTENDS"]
 
@@ -93,9 +99,29 @@ _AXIS_LABELS_TR: dict[str, str] = {
     "other": "diğer",
 }
 
-_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
+_MULTI_CHAR_HTML_TAGS = (
+    "abbr|address|article|aside|audio|bdi|bdo|blockquote|body|br|button|canvas|"
+    "caption|cite|code|col|colgroup|data|dd|del|details|dfn|dialog|div|dl|dt|em|embed|"
+    "fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|iframe|img|"
+    "input|ins|kbd|label|legend|li|link|main|map|mark|meta|meter|nav|noscript|object|"
+    "ol|optgroup|option|output|param|picture|pre|progress|rp|rt|ruby|samp|script|"
+    "section|select|small|source|span|strong|style|sub|summary|sup|svg|table|tbody|td|"
+    "template|textarea|tfoot|th|thead|time|title|tr|track|ul|var|video|wbr"
+)
+_HTML_TAG_RE = re.compile(
+    rf"</?(?:"
+    rf"(?:a|b|i|p|q|s|u)(?:\s*/|\s+[A-Za-z_:][A-Za-z0-9:._-]*\s*=[^<>]*)?"
+    rf"|(?:{_MULTI_CHAR_HTML_TAGS})\b(?:\s+[^<>]*)?/?"
+    rf"|[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9_-]+(?:\s+[^<>]*)?/?"
+    rf"|[A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z_:][A-Za-z0-9:._-]*\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+))+\s*/?"
+    rf"|[A-Za-z][A-Za-z0-9_-]*\s*/"
+    rf")>",
+    re.IGNORECASE,
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 _MERMAID_ID_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_]")
+_NODE_ID_LITERAL_RE = re.compile(r"^(?:ev|clm)-[A-Za-z0-9_-]+$")
+_THEME_SKIP_LITERAL_KEYS: frozenset[str] = frozenset({"theme_id", "id", "edge_id", "gap_id"})
 
 
 def _strip_non_empty(value: str, field_name: str) -> str:
@@ -112,6 +138,66 @@ def _strip_id_list(values: list[str], field_name: str) -> list[str]:
             raise ValueError(f"All items in {field_name} must be non-empty strings.")
         out.append(item.strip())
     return out
+
+
+def _find_support_cycles(edges: list[SynthesisEdge]) -> list[list[str]]:
+    """Detect directed cycles over SUPPORTS/EXTENDS edges via iterative Tarjan SCC."""
+    adj: dict[str, list[str]] = {}
+    nodes: set[str] = set()
+    for edge in edges:
+        if edge.relation in ("SUPPORTS", "EXTENDS"):
+            adj.setdefault(edge.from_id, []).append(edge.to_id)
+            nodes.add(edge.from_id)
+            nodes.add(edge.to_id)
+    if not nodes:
+        return []
+
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    cycles: list[list[str]] = []
+
+    for start in sorted(nodes):
+        if start in indices:
+            continue
+        call_stack: list[tuple[str, int]] = [(start, 0)]
+        indices[start] = lowlink[start] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start)
+        on_stack.add(start)
+
+        while call_stack:
+            v, child_idx = call_stack[-1]
+            neighbors = adj.get(v, [])
+            if child_idx < len(neighbors):
+                call_stack[-1] = (v, child_idx + 1)
+                w = neighbors[child_idx]
+                if w not in indices:
+                    indices[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == indices[v]:
+                    scc: list[str] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.remove(w)
+                        scc.append(w)
+                        if w == v:
+                            break
+                    if len(scc) >= 2:
+                        cycles.append(sorted(scc))
+    return sorted(cycles)
 
 
 class SynthesisEdge(BaseModel):
@@ -137,6 +223,20 @@ class SynthesisEdge(BaseModel):
     def _validate_evidence_ids(cls, values: list[str]) -> list[str]:
         return _strip_id_list(values, "evidence_ids")
 
+    @model_validator(mode="after")
+    def _validate_edge_epistemics(self) -> SynthesisEdge:
+        if self.from_id == self.to_id:
+            raise ValueError(
+                f"Self-loop is forbidden in synthesis edge {self.edge_id!r}: "
+                f"{self.from_id!r} -> {self.to_id!r}."
+            )
+        if self.from_id.startswith("clm-") and self.to_id.startswith("ev-"):
+            raise ValueError(
+                f"Inverted epistemic edge {self.edge_id!r}: claim {self.from_id!r} "
+                f"cannot point to raw evidence {self.to_id!r}."
+            )
+        return self
+
 
 class ResearchGap(BaseModel):
     """Evidence-grounded literature gap with prioritization for synthesis & study design."""
@@ -145,7 +245,7 @@ class ResearchGap(BaseModel):
 
     gap_id: str = Field(..., min_length=1, max_length=128)
     statement: str = Field(..., min_length=1, max_length=2000)
-    supporting_evidence_ids: list[str] = Field(default_factory=list)
+    supporting_evidence_ids: list[str] = Field(..., min_length=1)
     priority: GapPriority = "medium"
 
     @field_validator("gap_id", "statement")
@@ -156,7 +256,12 @@ class ResearchGap(BaseModel):
     @field_validator("supporting_evidence_ids")
     @classmethod
     def _validate_supporting_evidence_ids(cls, values: list[str]) -> list[str]:
-        return _strip_id_list(values, "supporting_evidence_ids")
+        cleaned = _strip_id_list(values, "supporting_evidence_ids")
+        if not cleaned:
+            raise ValueError(
+                "supporting_evidence_ids must contain at least one grounded evidence_id."
+            )
+        return cleaned
 
 
 class SynthesisGraph(BaseModel):
@@ -173,10 +278,26 @@ class SynthesisGraph(BaseModel):
     @model_validator(mode="after")
     def _check_unique_ids(self) -> SynthesisGraph:
         seen_edges: set[str] = set()
+        pair_relations: dict[frozenset[str], set[RelationType]] = {}
         for edge in self.edges:
             if edge.edge_id in seen_edges:
                 raise ValueError(f"Duplicate edge_id in synthesis graph: {edge.edge_id!r}")
             seen_edges.add(edge.edge_id)
+            pair = frozenset((edge.from_id, edge.to_id))
+            rels = pair_relations.setdefault(pair, set())
+            rels.add(edge.relation)
+            if "SUPPORTS" in rels and "CONTRADICTS" in rels:
+                raise ValueError(
+                    f"Contradictory parallel edges on node pair {sorted(pair)}: "
+                    "cannot contain both SUPPORTS and CONTRADICTS."
+                )
+
+        cycles = _find_support_cycles(self.edges)
+        if cycles:
+            formatted = "; ".join(" -> ".join(c) for c in cycles)
+            raise ValueError(
+                f"Circular support cycle detected in synthesis graph (Tarjan SCC): {formatted}"
+            )
 
         seen_gaps: set[str] = set()
         for gap in self.gaps:
@@ -198,6 +319,18 @@ def load_synthesis_graph(ws: Workspace) -> SynthesisGraph | None:
     if not path.is_file():
         return None
     return SynthesisGraph.model_validate(read_json(path))
+
+
+def build_workspace_node_labels(ws: Workspace) -> dict[str, str]:
+    """Build ``{node_id: human_label}`` mapping from workspace claims and evidence stores."""
+    labels: dict[str, str] = {}
+    for clm in load_claims(ws):
+        if clm.statement:
+            labels[clm.claim_id] = clm.statement
+    for ev in load_evidence(ws):
+        if ev.verbatim_quote:
+            labels[ev.evidence_id] = ev.verbatim_quote
+    return labels
 
 
 def _check_node_id(
@@ -266,11 +399,175 @@ def _check_claim_id(
     referenced_ids.add(clm_id)
 
 
+def _validate_theme_node_recursive(
+    obj: Any,
+    *,
+    path_label: str,
+    valid_claim_ids: set[str],
+    valid_evidence_ids: set[str],
+    valid_source_ids: set[str],
+    errors: list[str],
+    referenced_ids: set[str],
+) -> None:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if val is None:
+                continue
+            loc = f"{path_label}.{key}"
+            if key in ("evidence_ids", "supporting_evidence_ids"):
+                if not isinstance(val, list):
+                    errors.append(f"{loc} must be a list of strings")
+                    continue
+                for ev_id in val:
+                    if not isinstance(ev_id, str) or not ev_id.strip():
+                        errors.append(f"{loc} contains invalid ID {ev_id!r}")
+                        continue
+                    _check_evidence_id(
+                        ev_id.strip(),
+                        location=loc,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key == "evidence_id":
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{loc} contains invalid ID {val!r}")
+                else:
+                    _check_evidence_id(
+                        val.strip(),
+                        location=loc,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key == "claim_ids":
+                if not isinstance(val, list):
+                    errors.append(f"{loc} must be a list of strings")
+                    continue
+                for clm_id in val:
+                    if not isinstance(clm_id, str) or not clm_id.strip():
+                        errors.append(f"{loc} contains invalid ID {clm_id!r}")
+                        continue
+                    _check_claim_id(
+                        clm_id.strip(),
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key == "claim_id":
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{loc} contains invalid ID {val!r}")
+                else:
+                    _check_claim_id(
+                        val.strip(),
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key in ("node_ids", "from_ids", "to_ids"):
+                if not isinstance(val, list):
+                    errors.append(f"{loc} must be a list of strings")
+                    continue
+                for nid in val:
+                    if not isinstance(nid, str) or not nid.strip():
+                        errors.append(f"{loc} contains invalid ID {nid!r}")
+                        continue
+                    _check_node_id(
+                        nid.strip(),
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key in ("node_id", "from_id", "to_id"):
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{loc} contains invalid ID {val!r}")
+                else:
+                    _check_node_id(
+                        val.strip(),
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+            elif key == "source_ids":
+                if not isinstance(val, list):
+                    errors.append(f"{loc} must be a list of strings")
+                    continue
+                for sid in val:
+                    if not isinstance(sid, str) or not sid.strip():
+                        errors.append(f"{loc} contains invalid source_id {sid!r}")
+                        continue
+                    if valid_source_ids and sid.strip() not in valid_source_ids:
+                        errors.append(
+                            f"{loc} references missing source_id {sid.strip()!r} "
+                            "(not in sources/catalog.json)"
+                        )
+            elif key == "source_id":
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{loc} contains invalid source_id {val!r}")
+                elif valid_source_ids and val.strip() not in valid_source_ids:
+                    errors.append(
+                        f"{loc} references missing source_id {val.strip()!r} "
+                        "(not in sources/catalog.json)"
+                    )
+            elif isinstance(val, (dict, list)):
+                _validate_theme_node_recursive(
+                    val,
+                    path_label=loc,
+                    valid_claim_ids=valid_claim_ids,
+                    valid_evidence_ids=valid_evidence_ids,
+                    valid_source_ids=valid_source_ids,
+                    errors=errors,
+                    referenced_ids=referenced_ids,
+                )
+            elif isinstance(val, str) and key not in _THEME_SKIP_LITERAL_KEYS:
+                stripped = val.strip()
+                if _NODE_ID_LITERAL_RE.match(stripped):
+                    _check_node_id(
+                        stripped,
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            loc = f"{path_label}[{idx}]"
+            if isinstance(item, (dict, list)):
+                _validate_theme_node_recursive(
+                    item,
+                    path_label=loc,
+                    valid_claim_ids=valid_claim_ids,
+                    valid_evidence_ids=valid_evidence_ids,
+                    valid_source_ids=valid_source_ids,
+                    errors=errors,
+                    referenced_ids=referenced_ids,
+                )
+            elif isinstance(item, str):
+                stripped = item.strip()
+                if _NODE_ID_LITERAL_RE.match(stripped):
+                    _check_node_id(
+                        stripped,
+                        location=loc,
+                        valid_claim_ids=valid_claim_ids,
+                        valid_evidence_ids=valid_evidence_ids,
+                        errors=errors,
+                        referenced_ids=referenced_ids,
+                    )
+
+
 def _validate_theme_references(
     themes: list[dict[str, Any]],
     *,
     valid_claim_ids: set[str],
     valid_evidence_ids: set[str],
+    valid_source_ids: set[str],
     errors: list[str],
     referenced_ids: set[str],
 ) -> None:
@@ -279,79 +576,34 @@ def _validate_theme_references(
             errors.append(f"themes[{idx}] must be a JSON object")
             continue
         theme_label = str(theme.get("theme_id") or theme.get("id") or f"themes[{idx}]")
-
-        for key in ("evidence_ids", "supporting_evidence_ids"):
-            if key in theme and theme[key] is not None:
-                raw_ids = theme[key]
-                if not isinstance(raw_ids, list):
-                    errors.append(f"theme {theme_label!r}.{key} must be a list of strings")
-                    continue
-                for ev_id in raw_ids:
-                    if not isinstance(ev_id, str) or not ev_id.strip():
-                        errors.append(f"theme {theme_label!r}.{key} contains invalid ID {ev_id!r}")
-                        continue
-                    _check_evidence_id(
-                        ev_id.strip(),
-                        location=f"theme {theme_label!r}.{key}",
-                        valid_evidence_ids=valid_evidence_ids,
-                        errors=errors,
-                        referenced_ids=referenced_ids,
-                    )
-
-        if "evidence_id" in theme and theme["evidence_id"] is not None:
-            raw_ev = theme["evidence_id"]
-            if not isinstance(raw_ev, str) or not raw_ev.strip():
-                errors.append(f"theme {theme_label!r}.evidence_id contains invalid ID {raw_ev!r}")
-            else:
-                _check_evidence_id(
-                    raw_ev.strip(),
-                    location=f"theme {theme_label!r}.evidence_id",
-                    valid_evidence_ids=valid_evidence_ids,
-                    errors=errors,
-                    referenced_ids=referenced_ids,
-                )
-
-        if "claim_ids" in theme and theme["claim_ids"] is not None:
-            raw_claims = theme["claim_ids"]
-            if not isinstance(raw_claims, list):
-                errors.append(f"theme {theme_label!r}.claim_ids must be a list of strings")
-            else:
-                for clm_id in raw_claims:
-                    if not isinstance(clm_id, str) or not clm_id.strip():
-                        errors.append(
-                            f"theme {theme_label!r}.claim_ids contains invalid ID {clm_id!r}"
-                        )
-                        continue
-                    _check_claim_id(
-                        clm_id.strip(),
-                        location=f"theme {theme_label!r}.claim_ids",
-                        valid_claim_ids=valid_claim_ids,
-                        errors=errors,
-                        referenced_ids=referenced_ids,
-                    )
-
-        if "claim_id" in theme and theme["claim_id"] is not None:
-            raw_clm = theme["claim_id"]
-            if not isinstance(raw_clm, str) or not raw_clm.strip():
-                errors.append(f"theme {theme_label!r}.claim_id contains invalid ID {raw_clm!r}")
-            else:
-                _check_claim_id(
-                    raw_clm.strip(),
-                    location=f"theme {theme_label!r}.claim_id",
-                    valid_claim_ids=valid_claim_ids,
-                    errors=errors,
-                    referenced_ids=referenced_ids,
-                )
+        _validate_theme_node_recursive(
+            theme,
+            path_label=f"theme {theme_label!r}",
+            valid_claim_ids=valid_claim_ids,
+            valid_evidence_ids=valid_evidence_ids,
+            valid_source_ids=valid_source_ids,
+            errors=errors,
+            referenced_ids=referenced_ids,
+        )
 
 
 def _validate_graph_references(ws: Workspace, graph: SynthesisGraph) -> list[str]:
-    """Verify every referenced claim_id and evidence_id exists in the workspace stores.
+    """Verify every referenced claim/evidence ID exists, is non-retracted, and non-synthetic.
 
     Returns the sorted list of unique verified entity IDs referenced by ``graph``.
-    Raises ``OrphanReferenceError`` (a ``ValueError`` subclass) on any missing/fabricated ID.
+    Raises ``OrphanReferenceError`` (a ``ValueError`` subclass, exit code 4) on any violation.
     """
-    valid_evidence_ids = {ev.evidence_id for ev in load_evidence(ws)}
-    valid_claim_ids = {clm.claim_id for clm in load_claims(ws)}
+    evidence_list = load_evidence(ws)
+    claims_list = load_claims(ws)
+    catalog = ws.load_catalog()
+
+    evidence_by_id = {ev.evidence_id: ev for ev in evidence_list}
+    claims_by_id = {clm.claim_id: clm for clm in claims_list}
+    sources_by_id = {src.source_id: src for src in catalog.sources}
+
+    valid_evidence_ids = set(evidence_by_id)
+    valid_claim_ids = set(claims_by_id)
+    valid_source_ids = set(sources_by_id)
 
     errors: list[str] = []
     referenced_ids: set[str] = set()
@@ -373,6 +625,11 @@ def _validate_graph_references(ws: Workspace, graph: SynthesisGraph) -> list[str
             errors=errors,
             referenced_ids=referenced_ids,
         )
+        if edge.from_id in claims_by_id and edge.to_id in evidence_by_id:
+            errors.append(
+                f"edge {edge.edge_id!r}: inverted epistemic direction "
+                f"(claim {edge.from_id!r} -> evidence {edge.to_id!r})"
+            )
         for ev_id in edge.evidence_ids:
             _check_evidence_id(
                 ev_id,
@@ -383,6 +640,8 @@ def _validate_graph_references(ws: Workspace, graph: SynthesisGraph) -> list[str
             )
 
     for gap in graph.gaps:
+        if not gap.supporting_evidence_ids:
+            errors.append(f"gap {gap.gap_id!r} has empty supporting_evidence_ids")
         for ev_id in gap.supporting_evidence_ids:
             _check_evidence_id(
                 ev_id,
@@ -396,9 +655,63 @@ def _validate_graph_references(ws: Workspace, graph: SynthesisGraph) -> list[str
         graph.themes,
         valid_claim_ids=valid_claim_ids,
         valid_evidence_ids=valid_evidence_ids,
+        valid_source_ids=valid_source_ids,
         errors=errors,
         referenced_ids=referenced_ids,
     )
+
+    def _source_retracted_blocked(source_id: str) -> bool:
+        src = sources_by_id.get(source_id)
+        if src is None:
+            return False
+        if src.verification.allow_retracted_as_subject:
+            return False
+        return (
+            src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+            or src.verification.retraction_status == "retracted"
+            or src.lifecycle_status == "blocked_retracted"
+        )
+
+    def _source_is_synthetic(source_id: str) -> bool:
+        src = sources_by_id.get(source_id)
+        return src is not None and "synthetic_demo" in src.tags
+
+    # Fail-closed against retracted & synthetic_demo nodes referenced anywhere in the graph
+    for node_id in sorted(referenced_ids):
+        if node_id in evidence_by_id:
+            ev = evidence_by_id[node_id]
+            if ev.data_origin == "synthetic_demo" or _source_is_synthetic(ev.source_id):
+                errors.append(
+                    f"synthesis graph references synthetic_demo evidence {node_id!r} "
+                    f"(source {ev.source_id!r})"
+                )
+            if _source_retracted_blocked(ev.source_id):
+                errors.append(
+                    f"synthesis graph references retracted evidence {node_id!r} "
+                    f"(retracted source {ev.source_id!r})"
+                )
+        elif node_id in claims_by_id:
+            clm = claims_by_id[node_id]
+            if "synthetic_as_real" in clm.entailment.overreach_flags:
+                errors.append(
+                    f"synthesis graph references claim {node_id!r} flagged synthetic_as_real"
+                )
+            for link in clm.evidence_links:
+                ev_linked = evidence_by_id.get(link.evidence_id)
+                if ev_linked is None:
+                    continue
+                if ev_linked.data_origin == "synthetic_demo" or _source_is_synthetic(
+                    ev_linked.source_id
+                ):
+                    errors.append(
+                        f"synthesis graph references claim {node_id!r} backed by "
+                        f"synthetic_demo evidence {ev_linked.evidence_id!r}"
+                    )
+                if _source_retracted_blocked(ev_linked.source_id):
+                    errors.append(
+                        f"synthesis graph references claim {node_id!r} backed by "
+                        f"retracted source {ev_linked.source_id!r}"
+                    )
 
     if errors:
         raise OrphanReferenceError(
@@ -431,13 +744,15 @@ def _validate_and_save_graph_with_prov(
 
     contradictions_count = sum(1 for e in graph.edges if e.relation == "CONTRADICTS")
     qualifies_count = sum(1 for e in graph.edges if e.relation == "QUALIFIES")
-    resolved_agent_kind = "llm_model" if llm_involved else "deterministic_tool"
+    resolved_agent_kind: AgentKind = "llm_model" if llm_involved else "deterministic_tool"
     resolved_agent_id = (
         agent_id
         or (model_id if llm_involved and model_id else None)
         or ("host-agent" if llm_involved else "ri-cli")
     )
-    disclosure_category = "summarization_assist" if llm_involved else "none"
+    disclosure_category: DisclosureCategory = (
+        "summarization_assist" if llm_involved else "none"
+    )
     summary_note = (
         f"Saved synthesis graph (themes={len(graph.themes)}, edges={len(graph.edges)}, "
         f"contradictions={contradictions_count}, qualifies={qualifies_count}, "
@@ -535,13 +850,21 @@ def _format_axis(axis: DifferenceAxis | None, locale: RenderLocale) -> str:
 
 
 def _sanitize_mermaid_label(raw: str, *, max_len: int = 72) -> str:
-    """Produce a guaranteed HTML-free, double-quote-safe Mermaid label."""
+    """Produce a guaranteed HTML-free, quote-safe, backslash-safe Mermaid label."""
     text = _HTML_TAG_RE.sub(" ", raw)
     text = text.replace("<", " ").replace(">", " ")
-    text = text.replace('"', "'").replace("|", "/").replace(";", ",").replace("#", "")
+    text = (
+        text.replace("\\", "/")
+        .replace('"', "'")
+        .replace("`", "'")
+        .replace("|", "/")
+        .replace(";", ",")
+        .replace("#", "")
+    )
     text = _WHITESPACE_RE.sub(" ", text).strip()
     if len(text) > max_len:
-        text = text[: max_len - 3].rstrip() + "..."
+        text = text[: max_len - 3].rstrip(" \\") + "..."
+    text = text.rstrip("\\").strip()
     return text or "node"
 
 
@@ -1001,6 +1324,18 @@ def main(argv: list[str] | None = None) -> int:
                 ],
             )
         graph = existing
+        try:
+            _validate_graph_references(ws, graph)
+        except OrphanReferenceError as exc:
+            return emit_result(
+                command,
+                ok=False,
+                exit_code=exc.exit_code,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+                errors=[CliMessage(code=exc.code, message=str(exc))],
+            )
     else:
         return emit_result(
             command,
@@ -1019,7 +1354,11 @@ def main(argv: list[str] | None = None) -> int:
 
     rendered_md_path: str | None = None
     if args.render_md is not None:
-        md_content = render_contradiction_matrix_md(graph, locale=args.locale)
+        md_content = render_contradiction_matrix_md(
+            graph,
+            locale=args.locale,
+            node_labels=build_workspace_node_labels(ws),
+        )
         out_md = write_text_utf8(Path(args.render_md).resolve(), md_content)
         rendered_md_path = str(out_md)
 
@@ -1057,6 +1396,7 @@ __all__ = [
     "SynthesisEdge",
     "SynthesisGraph",
     "build_parser",
+    "build_workspace_node_labels",
     "load_synthesis_graph",
     "main",
     "render_contradiction_matrix_md",

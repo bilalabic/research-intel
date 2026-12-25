@@ -14,6 +14,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
 
 from research_intel.core.io_utils import write_json, write_text_utf8
+from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.export.docx_writer import coerce_tabular
 from research_intel.schemas.common import utc_now_iso
 
@@ -52,6 +53,8 @@ STYLE: dict[str, Any] = {
 TEXT_WIDTH_IN: float = 16.0 / 2.54
 
 DEFAULT_SYNTHETIC_WATERMARK = "SENTETİK VERİ / SYNTHETIC DATA"
+_CSV_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r", "\x0b", "\x0c")
+_CSV_FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@")
 
 
 def apply() -> None:
@@ -101,20 +104,34 @@ def add_synthetic_watermark(fig: Any, *, text: str = DEFAULT_SYNTHETIC_WATERMARK
     )
 
 
+def _safe_csv_cell(value: Any) -> Any:
+    """Neutralize CSV/spreadsheet formula injection (CWE-1236) on untrusted string cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in _CSV_FORMULA_PREFIXES or value.lstrip().startswith(_CSV_FORMULA_TRIGGERS):
+        return "'" + value
+    return value
+
+
 def _write_csv_data(csv_path: Path, data: Any) -> None:
     if hasattr(data, "to_csv") and callable(data.to_csv):
-        buf = io.StringIO()
-        data.to_csv(buf, index=False)
-        write_text_utf8(csv_path, buf.getvalue())
+        raw_buf = io.StringIO()
+        data.to_csv(raw_buf, index=False)
+        raw_buf.seek(0)
+        out_buf = io.StringIO()
+        writer = csv.writer(out_buf, lineterminator="\n")
+        for row in csv.reader(raw_buf):
+            writer.writerow([_safe_csv_cell(cell) for cell in row])
+        write_text_utf8(csv_path, out_buf.getvalue())
         return
 
     headers, rows = coerce_tabular(data)
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     if headers:
-        writer.writerow(headers)
+        writer.writerow([_safe_csv_cell(h) for h in headers])
     for row in rows:
-        writer.writerow(row)
+        writer.writerow([_safe_csv_cell(cell) for cell in row])
     write_text_utf8(csv_path, buf.getvalue())
 
 
@@ -131,25 +148,33 @@ def save(
     close: bool = True,
 ) -> dict[str, Any]:
     """Save 4-file bundle (PNG + SVG + CSV + JSON); watermark when ``synthetic=True``."""
+    cleaned_name = str(name).strip()
+    if not cleaned_name:
+        raise PathEscapeError("Figure name must not be empty.")
+    if "/" in cleaned_name or "\\" in cleaned_name:
+        raise PathEscapeError(
+            f"Figure name must be a single filename stem without path separators: {name!r}"
+        )
+
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    png_path = resolve_safe_path(out_dir, f"{cleaned_name}.png")
+    svg_path = resolve_safe_path(out_dir, f"{cleaned_name}.svg")
+    csv_path = resolve_safe_path(out_dir, f"{cleaned_name}.csv")
+    json_path = resolve_safe_path(out_dir, f"{cleaned_name}.json")
 
     watermark_applied = False
     if synthetic:
         add_synthetic_watermark(fig, text=watermark_text)
         watermark_applied = True
 
-    png_path = out_dir / f"{name}.png"
-    svg_path = out_dir / f"{name}.svg"
-    csv_path = out_dir / f"{name}.csv"
-    json_path = out_dir / f"{name}.json"
-
     fig.savefig(png_path)
     fig.savefig(svg_path)
     _write_csv_data(csv_path, data)
 
     meta: dict[str, Any] = {
-        "name": name,
+        "name": cleaned_name,
         "caption": caption,
         "script": script,
         "synthetic_data": bool(synthetic),

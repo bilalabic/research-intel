@@ -71,12 +71,13 @@ def _run_cli_json(
 
 
 def _find_ri_executable() -> Path:
-    scripts_dir = Path(sys.executable).resolve().parent
-    for name in ("ri.exe", "ri"):
-        cand = scripts_dir / name
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError(f"Could not locate 'ri' executable under {scripts_dir}")
+    candidates = [Path(sys.executable).parent, Path(sys.executable).resolve().parent]
+    for scripts_dir in candidates:
+        for name in ("ri.exe", "ri"):
+            cand = scripts_dir / name
+            if cand.is_file():
+                return cand
+    raise FileNotFoundError(f"Could not locate 'ri' executable under {candidates[0]}")
 
 
 # ---------------------------------------------------------------------------

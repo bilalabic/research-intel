@@ -6,15 +6,15 @@ import fnmatch
 import importlib
 import json
 import re
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from docx import Document
-from docx.oxml.ns import qn
-
+from research_intel.audit.privacy import _extract_docx_lines, _extract_xlsx_lines
 from research_intel.audit.writing_lint import is_generated_report, strip_noise
 from research_intel.core.io_utils import read_jsonl, read_text_utf8
+from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.text import (
     extract_citations,
     fold_tr,
@@ -121,15 +121,24 @@ _PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SYNTHETIC_MARKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("SENTETİK", re.compile(r"(?:\bSENTET[İI]K\b|\[SENTET[İI]K\])")),
+    ("SENTETİK", re.compile(r"(?:\bSENTET[İI]K(?:[_-]\w+)?\b|\[SENTET[İI]K(?:\s+\w+)?\])")),
     ("synthetic_demo", re.compile(r"\bsynthetic_demo\b", re.IGNORECASE)),
     ("mock-data.json", re.compile(r"\bmock[-_]data\.json\b", re.IGNORECASE)),
-    ("SYNTHETIC_DATA", re.compile(r"(?:\[SYNTHETIC\]|\bSYNTHETIC_DATA\b|\bMOCK_DATA\b)")),
+    (
+        "SYNTHETIC_DATA",
+        re.compile(
+            r"(?:\[SYNTHETIC(?:\s+DATA)?\]|\bSYNTHETIC_DATA\b|\bMOCK_DATA\b)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _REFERENCE_HEADINGS: frozenset[str] = frozenset(
     {"kaynaklar", "kaynakca", "references", "bibliography"}
 )
+
+_LOCALE_STEM_SUFFIX_RE = re.compile(r"\.(?:tr|en)$", re.IGNORECASE)
+_PANDOC_CITE_RE = re.compile(r"(?<![A-Za-z0-9_.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 
 _UNIT_CANONICAL: dict[str, str] = {
     "tl": "tl",
@@ -154,15 +163,21 @@ _UNIT_CANONICAL: dict[str, str] = {
     "sample": "sample",
     "samples": "sample",
 }
+_INTEGER_UNITS: frozenset[str] = frozenset(
+    {"tl", "usd", "eur", "participant", "observation", "sample", "month", "week"}
+)
 
 _PCT_PREFIX_RE = re.compile(r"%\s*(\d+(?:[.,]\d+)?)")
 _PCT_SUFFIX_RE = re.compile(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*%")
-_SAMPLE_N_RE = re.compile(r"\b[Nn]\s*(>=|<=|[=≥≤<>])\s*(\d+)\b")
+_SAMPLE_N_RE = re.compile(r"\b[Nn]\s*(>=|<=|[=≥≤<>])\s*(\d{1,3}(?:[.,]\d{3})+|\d+)\b")
 _DECIMAL_THRESH_RE = re.compile(r"(?<![\d.])(0[.,]\d+)(?!\d)")
+_APA_LEADING_DOT_RE = re.compile(r"(?:[=<>≤≥]\s*)(\.\d{2,4})(?!\d)")
 _UNIT_NUM_RE = re.compile(
-    r"\b(\d+(?:[.,]\d+)?)\s*"
-    r"(TL|USD|EUR|ay|months?|hafta|weeks?|puan|points?|kat[ıi]l[ıi]mc[ıi]|participants?|"
-    r"g[öo]zlem|observations?|[öo]rneklem|samples?)\b",
+    r"\b(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)\s*"
+    r"(TL|USD|EUR|ay(?:l[ıi]k|da|d[ıi]r)?|months?|hafta(?:l[ıi]k|da|d[ıi]r)?|weeks?|"
+    r"puan(?:l[ıi]k|[ıi]n|[ıi])?|points?|kat[ıi]l[ıi]mc[ıi](?:n[ıi]n|lar[ıi]n|lar|dan|ya|y[ıi])?|"
+    r"participants?|g[öo]zlem(?:in|ler(?:in)?|den)?|observations?|"
+    r"[öo]rneklem(?:in|ler(?:in)?|den)?|samples?)\b",
     re.IGNORECASE,
 )
 
@@ -171,11 +186,63 @@ _TEXT_LEAK_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 
-def _norm_number(raw: str) -> str:
-    cleaned = raw.strip().replace(",", ".")
+def _canonical_unit(raw_unit: str) -> str:
+    folded = fold_tr(raw_unit, ascii_fold=True)
+    if folded in _UNIT_CANONICAL:
+        return _UNIT_CANONICAL[folded]
+    for stem, canon in (
+        ("katilimci", "participant"),
+        ("gozlem", "observation"),
+        ("orneklem", "sample"),
+        ("hafta", "week"),
+        ("puan", "point"),
+        ("ay", "month"),
+    ):
+        if folded.startswith(stem):
+            return canon
+    return folded
+
+
+def _norm_number(raw: str, *, integer_unit: bool = False) -> str:
+    s = raw.strip()
+    if s.startswith("."):
+        s = "0" + s
+    if "." in s and "," in s:
+        dec_sep = "." if s.rfind(".") > s.rfind(",") else ","
+        thou = "," if dec_sep == "." else "."
+        int_part, frac = s.rsplit(dec_sep, 1)
+        cleaned = int_part.replace(thou, "") + "." + frac
+    else:
+        seps = [c for c in s if c in ".,"]
+        if len(seps) > 1:
+            sep = seps[0]
+            parts = s.split(sep)
+            if all(len(g) == 3 for g in parts[1:]):
+                cleaned = "".join(parts)
+            else:
+                cleaned = s.replace(",", ".")
+        elif len(seps) == 1:
+            sep = seps[0]
+            int_part, frac = s.split(sep, 1)
+            if integer_unit and len(frac) == 3 and 1 <= len(int_part) <= 3 and int_part != "0":
+                cleaned = int_part + frac
+            else:
+                cleaned = int_part + "." + frac
+        else:
+            cleaned = s
     if "." in cleaned:
         cleaned = cleaned.rstrip("0").rstrip(".")
     return cleaned or "0"
+
+
+def _metric_category(token: str) -> str:
+    if token.startswith("%"):
+        return "percent"
+    if token.startswith("n"):
+        return "sample_n"
+    if " " in token:
+        return "unit:" + token.split(" ", 1)[1]
+    return "decimal"
 
 
 def extract_section_metrics(text: str) -> set[str]:
@@ -190,15 +257,17 @@ def extract_section_metrics(text: str) -> set[str]:
 
     for m in _SAMPLE_N_RE.finditer(cleaned):
         op = m.group(1).replace(">=", "≥").replace("<=", "≤")
-        metrics.add(f"n{op}{int(m.group(2))}")
+        n_val = int(re.sub(r"[.,]", "", m.group(2)))
+        metrics.add(f"n{op}{n_val}")
 
     for m in _DECIMAL_THRESH_RE.finditer(cleaned):
         metrics.add(_norm_number(m.group(1)))
+    for m in _APA_LEADING_DOT_RE.finditer(cleaned):
+        metrics.add(_norm_number(m.group(1)))
 
     for m in _UNIT_NUM_RE.finditer(cleaned):
-        num = _norm_number(m.group(1))
-        unit_folded = fold_tr(m.group(2), ascii_fold=True)
-        unit = _UNIT_CANONICAL.get(unit_folded, unit_folded)
+        unit = _canonical_unit(m.group(2))
+        num = _norm_number(m.group(1), integer_unit=(unit in _INTEGER_UNITS))
         metrics.add(f"{num} {unit}")
 
     return metrics
@@ -216,7 +285,15 @@ def _load_equivalence_map(
     except Exception:  # noqa: BLE001
         return list(DEFAULT_SECTION_EQUIVALENCE_MAP)
 
-    # 1. Try lazily loading section_equivalence_map from active pack manifest
+    # 1. Workspace pack_config override takes precedence over pack manifest defaults
+    raw_cfg_rules = config.pack_config.get("section_equivalence_map")
+    if isinstance(raw_cfg_rules, list) and raw_cfg_rules:
+        try:
+            return [SectionEquivalenceRule.model_validate(item) for item in raw_cfg_rules]
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. Try lazily loading section_equivalence_map from active pack manifest
     try:
         registry_mod = importlib.import_module("research_intel.packs.registry")
         get_pack = getattr(registry_mod, "get_pack", None)
@@ -227,14 +304,6 @@ def _load_equivalence_map(
                 return list(pack_rules)
     except Exception:  # noqa: BLE001
         pass
-
-    # 2. Check workspace pack_config override
-    raw_cfg_rules = config.pack_config.get("section_equivalence_map")
-    if isinstance(raw_cfg_rules, list) and raw_cfg_rules:
-        try:
-            return [SectionEquivalenceRule.model_validate(item) for item in raw_cfg_rules]
-        except Exception:  # noqa: BLE001
-            pass
 
     return list(DEFAULT_SECTION_EQUIVALENCE_MAP)
 
@@ -302,8 +371,6 @@ def _resolve_section_role(
         for kw in rule.title_keywords:
             kw_folded = fold_tr(kw, ascii_fold=True)
             if kw_folded and kw_folded in title_folded and len(kw_folded) > best_kw_len:
-                # If document matched explicit pattern rules for other numbered sections,
-                # still allow title keywords to map clearly named sections (e.g. Abstract).
                 best_rule = rule
                 best_kw_len = len(kw_folded)
     if best_rule is not None:
@@ -365,6 +432,11 @@ def _source_citation_keys(
     else:
         years.update({"t.y.", "n.d."})
 
+    # Include disambiguated year suffix (e.g. Smith2024b -> "2024b") if encoded in citekey
+    m_ck_yr = re.search(r"((?:18|19|20)\d{2}[a-z])$", src.citekey, re.IGNORECASE)
+    if m_ck_yr:
+        years.add(m_ck_yr.group(1).lower())
+
     author_tokens: set[str] = set()
     if src.csl.author:
         first = src.csl.author[0]
@@ -412,31 +484,55 @@ def _is_source_verified_active(src: SourceRecord) -> bool:
 def _build_catalog_citation_sets(
     catalog: SourceCatalog,
     institution_aliases: dict[str, list[str]] | None = None,
-) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+) -> tuple[
+    set[tuple[str, str]],
+    set[tuple[str, str]],
+    set[str],
+    set[str],
+]:
     verified_keys: set[tuple[str, str]] = set()
     blocked_keys: set[tuple[str, str]] = set()
+    verified_citekeys: set[str] = set()
+    blocked_citekeys: set[str] = set()
     for src in catalog.sources:
         keys = _source_citation_keys(src, institution_aliases)
+        ck_low = src.citekey.lower()
         if _is_source_verified_active(src):
             verified_keys.update(keys)
+            verified_citekeys.add(ck_low)
         else:
             blocked_keys.update(keys)
-    return verified_keys, blocked_keys
+            blocked_citekeys.add(ck_low)
+    return verified_keys, blocked_keys, verified_citekeys, blocked_citekeys
 
 
-def _load_mock_data_values(ws: Workspace) -> list[dict[str, str]]:
-    candidates = (
+def _mock_data_candidate_paths(ws: Workspace) -> tuple[Path, ...]:
+    return (
         ws.analysis_dir / "mock-data.json",
         ws.root / "data" / "mock-data.json",
+        ws.outputs_dir / "mock-data.json",
         ws.research_dir / "mock-data.json",
     )
+
+
+def _load_mock_data_values(ws: Workspace) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     items: list[dict[str, str]] = []
-    for path in candidates:
+    parse_errors: list[dict[str, Any]] = []
+    for path in _mock_data_candidate_paths(ws):
         if not path.is_file():
             continue
         try:
             payload = json.loads(read_text_utf8(path))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            rel = _relative_label(ws, path)
+            parse_errors.append(
+                {
+                    "code": "AUDIT_READ_ERROR",
+                    "location": rel,
+                    "marker": type(exc).__name__,
+                    "message": f"Failed to parse mock registry '{rel}': {type(exc).__name__}.",
+                }
+            )
             continue
         if isinstance(payload, dict) and isinstance(payload.get("values"), list):
             for entry in payload["values"]:
@@ -450,16 +546,16 @@ def _load_mock_data_values(ws: Workspace) -> list[dict[str, str]]:
                                 "location": str(entry.get("location", path.name)),
                             }
                         )
-    return items
+    return items, parse_errors
 
 
 def _read_doc_plain_text(path: Path) -> str:
-    if path.suffix.lower() == ".docx":
-        doc = Document(str(path))
-        return "\n".join(
-            "".join(t.text or "" for t in p.iter(qn("w:t")))
-            for p in doc.element.body.iter(qn("w:p"))
-        )
+    suffix = path.suffix.lower()
+    if suffix == ".docx":
+        # Reuses privacy._extract_docx_lines (validate_ooxml_zip + headers/footers/comments/notes)
+        return "\n".join(_extract_docx_lines(path))
+    if suffix == ".xlsx":
+        return "\n".join(line for _, _, line in _extract_xlsx_lines(path))
     return read_text_utf8(path)
 
 
@@ -470,33 +566,57 @@ def _relative_label(ws: Workspace, path: Path) -> str:
         return path.as_posix()
 
 
+def _resolve_confined_doc(ws: Workspace, item: Path | str) -> Path:
+    raw = Path(item)
+    candidate = raw
+    if not raw.is_absolute():
+        in_ws = ws.root / raw
+        candidate = in_ws if in_ws.exists() else (Path.cwd() / raw)
+    try:
+        return resolve_safe_path(ws.root, candidate.resolve())
+    except (PathEscapeError, ValueError, OSError) as exc:
+        raise PathEscapeError(
+            f"Document must remain inside workspace root: {item} ({exc})"
+        ) from exc
+
+
 def detect_synthetic_leaks(
     ws: Workspace,
     *,
     docs: Sequence[Path | str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect synthetic/mock data markers leaking into outputs or claims."""
+    """Detect synthetic/mock markers in outputs or claims (fail-closed on I/O or JSON errors)."""
     leaks: list[dict[str, Any]] = []
-    mock_values = _load_mock_data_values(ws)
+    mock_values, mock_errors = _load_mock_data_values(ws)
+    leaks.extend(mock_errors)
 
-    # 1. Inspect outputs/ files + explicitly provided docs
+    mock_registry_resolved = {
+        p.resolve() for p in _mock_data_candidate_paths(ws) if p.is_file()
+    }
+
+    # 1. Inspect outputs/ files + explicitly provided docs (confined to workspace root)
     scan_paths: list[Path] = []
     seen_resolved: set[Path] = set()
 
     if ws.outputs_dir.is_dir():
         for path in sorted(ws.outputs_dir.rglob("*")):
             if path.is_file() and (
-                path.suffix.lower() in _TEXT_LEAK_EXTENSIONS or path.suffix.lower() == ".docx"
+                path.suffix.lower() in _TEXT_LEAK_EXTENSIONS
+                or path.suffix.lower() in {".docx", ".xlsx"}
             ):
                 resolved = path.resolve()
+                if resolved in mock_registry_resolved:
+                    continue
                 if resolved not in seen_resolved:
                     seen_resolved.add(resolved)
                     scan_paths.append(path)
 
     for raw_doc in docs or ():
-        doc_path = Path(raw_doc)
+        doc_path = _resolve_confined_doc(ws, raw_doc)
         if doc_path.is_file():
             resolved = doc_path.resolve()
+            if resolved in mock_registry_resolved:
+                continue
             if resolved not in seen_resolved:
                 seen_resolved.add(resolved)
                 scan_paths.append(doc_path)
@@ -504,9 +624,23 @@ def detect_synthetic_leaks(
     for path in scan_paths:
         rel = _relative_label(ws, path)
         try:
-            text = _read_doc_plain_text(path)
-        except Exception:  # noqa: BLE001
+            raw_text = _read_doc_plain_text(path)
+        except Exception as exc:  # noqa: BLE001
+            leaks.append(
+                {
+                    "code": "AUDIT_READ_ERROR",
+                    "location": rel,
+                    "marker": type(exc).__name__,
+                    "message": (
+                        f"Could not read '{rel}' during synthetic-leak audit: "
+                        f"{type(exc).__name__}."
+                    ),
+                }
+            )
             continue
+
+        # NFC-normalize so NFD forms like SENTETI\u0307K cannot evade marker regexes
+        text = unicodedata.normalize("NFC", raw_text)
 
         for marker_name, rx in _SYNTHETIC_MARKER_PATTERNS:
             if rx.search(text):
@@ -536,27 +670,69 @@ def detect_synthetic_leaks(
                     }
                 )
 
-    # 2. Inspect claims.jsonl -> evidence.jsonl for data_origin == "synthetic_demo"
-    if ws.claims_path.is_file() and ws.evidence_path.is_file():
-        try:
-            ev_rows = read_jsonl(ws.evidence_path)
-            clm_rows = read_jsonl(ws.claims_path)
-        except ValueError:
-            ev_rows, clm_rows = [], []
+    # 2. Inspect claims.jsonl -> evidence.jsonl for data_origin == "synthetic_demo" (fail-closed)
+    if ws.claims_path.is_file() or ws.evidence_path.is_file():
+        ev_rows: list[dict[str, Any]] = []
+        clm_rows: list[dict[str, Any]] = []
+        if ws.evidence_path.is_file():
+            try:
+                ev_rows = read_jsonl(ws.evidence_path)
+            except (OSError, ValueError) as exc:
+                leaks.append(
+                    {
+                        "code": "AUDIT_DATA_ERROR",
+                        "location": "knowledge/evidence.jsonl",
+                        "marker": type(exc).__name__,
+                        "message": f"Failed to parse knowledge/evidence.jsonl: {exc}",
+                    }
+                )
+        if ws.claims_path.is_file():
+            try:
+                clm_rows = read_jsonl(ws.claims_path)
+            except (OSError, ValueError) as exc:
+                leaks.append(
+                    {
+                        "code": "AUDIT_DATA_ERROR",
+                        "location": "knowledge/claims.jsonl",
+                        "marker": type(exc).__name__,
+                        "message": f"Failed to parse knowledge/claims.jsonl: {exc}",
+                    }
+                )
 
         synthetic_ev_ids: set[str] = set()
-        for row in ev_rows:
+        for idx, row in enumerate(ev_rows, start=1):
             try:
                 ev = EvidenceUnit.model_validate(row)
                 if ev.data_origin == "synthetic_demo":
                     synthetic_ev_ids.add(ev.evidence_id)
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception as exc:  # noqa: BLE001
+                leaks.append(
+                    {
+                        "code": "AUDIT_DATA_ERROR",
+                        "location": f"knowledge/evidence.jsonl:{idx}",
+                        "marker": type(exc).__name__,
+                        "message": (
+                            f"Malformed EvidenceUnit at knowledge/evidence.jsonl:{idx}: "
+                            f"{type(exc).__name__}."
+                        ),
+                    }
+                )
 
-        for row in clm_rows:
+        for idx, row in enumerate(clm_rows, start=1):
             try:
                 claim = ClaimRecord.model_validate(row)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                leaks.append(
+                    {
+                        "code": "AUDIT_DATA_ERROR",
+                        "location": f"knowledge/claims.jsonl:{idx}",
+                        "marker": type(exc).__name__,
+                        "message": (
+                            f"Malformed ClaimRecord at knowledge/claims.jsonl:{idx}: "
+                            f"{type(exc).__name__}."
+                        ),
+                    }
+                )
                 continue
             linked_synth = [
                 link.evidence_id
@@ -580,7 +756,10 @@ def detect_synthetic_leaks(
 
 
 def _is_protocol_vs_review_pair(name_a: str, name_b: str) -> bool:
-    stems = {Path(name_a).stem.lower(), Path(name_b).stem.lower()}
+    stems = {
+        _LOCALE_STEM_SUFFIX_RE.sub("", Path(name_a).stem.lower()),
+        _LOCALE_STEM_SUFFIX_RE.sub("", Path(name_b).stem.lower()),
+    }
     return "review-protocol" in stems and "systematic-review" in stems
 
 
@@ -588,10 +767,7 @@ def _discover_markdown_docs(ws: Workspace, docs: Sequence[Path | str] | None) ->
     if docs:
         resolved: list[Path] = []
         for item in docs:
-            p = Path(item)
-            if not p.is_absolute():
-                candidate = ws.root / p
-                p = candidate if candidate.exists() else p
+            p = _resolve_confined_doc(ws, item)
             if not p.is_file():
                 raise FileNotFoundError(f"Document not found for consistency check: {item}")
             if is_generated_report(p):
@@ -616,21 +792,40 @@ def check_consistency(
     doc_paths = _discover_markdown_docs(ws, docs)
     rules = _load_equivalence_map(ws, equivalence_map)
 
-    try:
-        config = ws.load_config()
-        institution_aliases = config.institution_aliases
-    except Exception:  # noqa: BLE001
-        institution_aliases = {}
-
-    try:
-        catalog = ws.load_catalog()
-    except Exception:  # noqa: BLE001
-        catalog = SourceCatalog()
-
-    verified_keys, blocked_keys = _build_catalog_citation_sets(catalog, institution_aliases)
-
     problems: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+
+    institution_aliases: dict[str, list[str]] = {}
+    if ws.config_path.is_file():
+        try:
+            config = ws.load_config()
+            institution_aliases = config.institution_aliases
+        except Exception as exc:  # noqa: BLE001
+            problems.append(
+                {
+                    "code": "WORKSPACE_CONFIG_LOAD_ERROR",
+                    "doc": "workspace.json",
+                    "message": f"Failed to load workspace.json for consistency audit: {exc}",
+                }
+            )
+
+    catalog = SourceCatalog()
+    if ws.catalog_path.is_file():
+        try:
+            catalog = ws.load_catalog()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(
+                {
+                    "code": "CATALOG_LOAD_ERROR",
+                    "doc": "sources/catalog.json",
+                    "message": f"Failed to load sources/catalog.json for consistency audit: {exc}",
+                }
+            )
+
+    verified_keys, blocked_keys, verified_citekeys, blocked_citekeys = (
+        _build_catalog_citation_sets(catalog, institution_aliases)
+    )
+
     numeric_comparisons: list[dict[str, Any]] = []
     citation_summary: dict[str, dict[str, Any]] = {}
 
@@ -656,22 +851,37 @@ def check_consistency(
                     }
                 )
 
-        # 2. Citations vs catalog
+        # 2. Citations vs catalog (author-year + Pandoc @citekey)
         body_no_refs = _strip_references_section(raw_text)
         extracted = extract_citations(body_no_refs, institution_aliases=institution_aliases)
+        pandoc_keys = sorted({m.group(1) for m in _PANDOC_CITE_RE.finditer(body_no_refs)})
         matched_count = 0
         uncataloged: list[str] = []
         blocked_cited: list[str] = []
 
         for author_raw, year_raw in sorted(extracted):
             author_ascii = fold_tr(author_raw, ascii_fold=True)
-            year_norm = year_raw[:4] if year_raw and year_raw[0].isdigit() else year_raw
-            key_exact = (author_ascii, year_raw)
+            year_low = year_raw.lower()
+            year_norm = year_low[:4] if year_low and year_low[0].isdigit() else year_low
+            key_exact = (author_ascii, year_low)
             key_base = (author_ascii, year_norm)
 
-            if key_exact in verified_keys or key_base in verified_keys:
+            # Check exact disambiguated blocked key (e.g. Smith 2024b) BEFORE base verified key
+            if key_exact in blocked_keys and key_exact not in verified_keys:
+                cite_str = f"{author_raw} ({year_raw})"
+                blocked_cited.append(cite_str)
+                problems.append(
+                    {
+                        "code": "CITED_BLOCKED_SOURCE",
+                        "doc": rel,
+                        "message": (
+                            f"Blocked/unverified catalog source cited in '{rel}': {cite_str}."
+                        ),
+                    }
+                )
+            elif key_exact in verified_keys or key_base in verified_keys:
                 matched_count += 1
-            elif key_exact in blocked_keys or key_base in blocked_keys:
+            elif key_base in blocked_keys:
                 cite_str = f"{author_raw} ({year_raw})"
                 blocked_cited.append(cite_str)
                 problems.append(
@@ -697,14 +907,44 @@ def check_consistency(
                     }
                 )
 
+        for ck_raw in pandoc_keys:
+            ck_low = ck_raw.lower()
+            if ck_low in verified_citekeys:
+                matched_count += 1
+            elif ck_low in blocked_citekeys:
+                cite_str = f"@{ck_raw}"
+                blocked_cited.append(cite_str)
+                problems.append(
+                    {
+                        "code": "CITED_BLOCKED_SOURCE",
+                        "doc": rel,
+                        "message": (
+                            f"Blocked/unverified catalog source cited in '{rel}': {cite_str}."
+                        ),
+                    }
+                )
+            else:
+                cite_str = f"@{ck_raw}"
+                uncataloged.append(cite_str)
+                problems.append(
+                    {
+                        "code": "UNCATALOGED_CITATION",
+                        "doc": rel,
+                        "message": (
+                            f"Citation '{cite_str}' in '{rel}' is missing from verified "
+                            "sources/catalog.json."
+                        ),
+                    }
+                )
+
         citation_summary[rel] = {
-            "total": len(extracted),
+            "total": len(extracted) + len(pandoc_keys),
             "verified_matched": matched_count,
             "uncataloged": uncataloged,
             "blocked_cited": blocked_cited,
         }
 
-    # 3. Pairwise semantic role numeric consistency (fixes BUG-07!)
+    # 3. Pairwise semantic role numeric consistency (fixes BUG-07 & disjoint-unit FPs!)
     for idx_a in range(len(doc_role_maps)):
         name_a, map_a = doc_role_maps[idx_a]
         for idx_b in range(idx_a + 1, len(doc_role_maps)):
@@ -717,6 +957,9 @@ def check_consistency(
                 metrics_b = extract_section_metrics(body_b)
                 only_a = sorted(metrics_a - metrics_b)
                 only_b = sorted(metrics_b - metrics_a)
+                cats_a = {_metric_category(tok) for tok in only_a}
+                cats_b = {_metric_category(tok) for tok in only_b}
+                shared_mismatch_cats = cats_a & cats_b
                 comparison = {
                     "role": role,
                     "label": label,
@@ -727,7 +970,7 @@ def check_consistency(
                     "consistent": not (only_a or only_b),
                 }
                 numeric_comparisons.append(comparison)
-                if only_a and only_b:
+                if only_a and only_b and shared_mismatch_cats:
                     problems.append(
                         {
                             "code": "NUMERIC_MISMATCH",

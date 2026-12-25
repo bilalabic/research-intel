@@ -50,7 +50,11 @@ DEFAULT_PLACEHOLDER_PATTERNS: tuple[str, ...] = (
 )
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
-_RELATIVE_LINK_RE = re.compile(r"\]\((?!https?://|mailto:|#)[^)]+\)")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]+\)")
+_RELATIVE_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\((?!https?://|mailto:|#)[^)\n]+\)")
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
+_ISO_YM_RE = re.compile(r"\b((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])(?:[-/.]\d{1,2})?\b")
+_YEAR_4DIGIT_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _HEADING_PREFIX_RE = re.compile(
     r"^(?:(?:chapter|section|part|bolum|kisim)\s+[0-9ivxlcdm]+[\s.:;-]*|\d+(?:\.\d+)*\.?\s+)",
     flags=re.IGNORECASE,
@@ -61,6 +65,30 @@ _BRACKET_NUMERIC_CITE_RE = re.compile(
 _IEEE_RANGE_CITE_RE = re.compile(r"\[(\d+)\]\s*[-–—]\s*\[(\d+)\]")
 _PAREN_NUMERIC_CITE_RE = re.compile(
     r"\((\d{1,3}(?:\s*[-–—]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*)\)"
+)
+_VANCOUVER_NON_CITE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:ages?|aged|yas\w*|years?|yil\w*|months?|ay|aylar\w*|weeks?|hafta\w*|"
+    r"days?|gun\w*|hours?|saat\w*|minutes?|dakika\w*|seconds?|saniye\w*|"
+    r"groups?|grup\w*|cohorts?|kohort\w*|clusters?|kume\w*|arms?|kol\w*|"
+    r"sites?|samples?|orneklem\w*|scores?|puan\w*|scales?|olcek\w*|"
+    r"ranges?|aralik\w*|items?|madde\w*|questions?|soru\w*|trials?|"
+    r"sessions?|steps?|adim\w*|phases?|stages?|asama\w*|levels?|duzey\w*|"
+    r"grades?|sinif\w*|tables?|tablo\w*|figures?|figs?\.?|sekil\w*|"
+    r"eqs?\.?|equations?|denklem\w*|sections?|bolum\w*|chapters?|appendix|ek|"
+    r"cases?|olgu\w*|patients?|hasta\w*|subjects?|katilimci\w*|models?|"
+    r"percent(?:age|ile)?s?|yuzde\w*|iqr|ci|sd|ss|mean|ortalama|median|ortanca|"
+    r"min|max|n|k|df|accuracy|rate|ratio|count|total|sum|size|number|sayi|toplam|oran|"
+    r"of|at|to|from|is|was|were|by|per)"
+    r"(?:\s+[A-Za-z0-9]{1,2})?"
+    r"|[%=<>±~]"
+    r"|\b\d+(?:\.\d+)?\s*(?:mg|kg|g|cm|mm|m|ms|s|hz|db|tl|usd|eur|gbp|%)?"
+    r")\s*$",
+    flags=re.IGNORECASE,
+)
+_VANCOUVER_LIST_PREFIX_RE = re.compile(
+    r"(?:^|\n|[:;—–]\s*|,\s*|\b(?:and|or|ve|veya)\s+)$",
+    flags=re.IGNORECASE,
 )
 _APA_PAREN_CITE_RE = re.compile(
     r"\([A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]+(?:\s+(?:et\s+al\.|vd\.|(?:and|ve|&)\s+[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]+))?,\s*(?:18|19|20)\d{2}[a-z]?\)"
@@ -218,8 +246,8 @@ def _clean_char_count(body: str) -> int:
     return len(strip_markdown(_strip_comments(body)))
 
 
-def _parse_number(raw: str) -> float | None:
-    """Parse integer/decimal numbers supporting both EN (1,200.50) and TR (1.200,50) formats."""
+def _parse_number(raw: str, *, locale: str | None = None) -> float | None:
+    """Parse integer/decimal numbers cleanly across EN (1,200.50 / 1.500) and TR (1.200,50)."""
     if not raw:
         return None
     cleaned = re.sub(r"(?:TRY|USD|EUR|GBP|TL|\$|€|£)", "", raw, flags=re.IGNORECASE).strip()
@@ -234,6 +262,8 @@ def _parse_number(raw: str) -> float | None:
     if token[0] in "+-":
         sign, token = token[0], token[1:]
 
+    norm_locale = (locale or "").strip().lower() or None
+
     if "," in token and "." in token:
         if token.rfind(",") > token.rfind("."):
             # Turkish / European style: 12.500,75
@@ -242,12 +272,17 @@ def _parse_number(raw: str) -> float | None:
             # US / UK style: 12,500.75
             token = token.replace(",", "")
     elif "," in token:
-        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", token):
+        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3}){2,}", token):
+            token = token.replace(",", "")
+        elif re.fullmatch(r"[1-9]\d{0,2},\d{3}", token) and norm_locale != "tr":
             token = token.replace(",", "")
         else:
             token = token.replace(",", ".")
-    elif "." in token and re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", token):
-        token = token.replace(".", "")
+    elif "." in token:
+        if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3}){2,}", token):
+            token = token.replace(".", "")
+        elif re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", token) and norm_locale == "tr":
+            token = token.replace(".", "")
 
     try:
         return float(sign + token)
@@ -297,7 +332,7 @@ def _check_placeholders(
 
 
 def _check_relative_links(md_text: str, errors: list[str]) -> list[str]:
-    cleaned = _strip_fences(_strip_comments(md_text))
+    cleaned = _MD_IMAGE_RE.sub("", _strip_fences(_strip_comments(md_text)))
     hits: list[str] = []
     for match in _RELATIVE_LINK_RE.finditer(cleaned):
         hits.append(match.group(0))
@@ -454,6 +489,33 @@ def _expand_numeric_list(expr: str) -> set[int]:
     return out
 
 
+def _extract_vancouver_paren_citations(body_text: str) -> set[int]:
+    """Extract parenthetical Vancouver citations while ignoring age/group/list false positives."""
+    cited: set[int] = set()
+    for m in _PAREN_NUMERIC_CITE_RE.finditer(body_text):
+        before = body_text[max(0, m.start() - 48) : m.start()]
+        after = body_text[m.end() : min(len(body_text), m.end() + 16)]
+        folded_before = fold_tr(before, ascii_fold=True)
+
+        # Skip demographic, statistical, group-label, or unit-preceded parentheticals
+        # (e.g., `ages (18-25)`, `Group A (12)`, `accuracy (95)`, `50 mg (12)`).
+        if _VANCOUVER_NON_CITE_PREFIX_RE.search(folded_before):
+            continue
+
+        # Skip inline numbered list markers like `(1) first, (2) second` or `steps: (1) plan`.
+        after_stripped = after.lstrip()
+        has_punct_after = bool(after) and after[0] in ".,;:?!\n"
+        if _VANCOUVER_LIST_PREFIX_RE.search(before) and not has_punct_after and after_stripped:
+            continue
+
+        # Require a preceding word character (>= 2 chars) so bare standalone `(95)` is skipped.
+        if not re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]{2,}\s*$", before):
+            continue
+
+        cited.update(_expand_numeric_list(m.group(1)))
+    return cited
+
+
 def _check_citations_and_references(
     secs: dict[str, str],
     rules: dict[str, Any],
@@ -472,7 +534,7 @@ def _check_citations_and_references(
     ref_heading, ref_body = ref_sec
     entries = _extract_reference_entries(ref_body)
     body_text = "\n".join(
-        _strip_fences(_strip_comments(body))
+        _INLINE_CODE_RE.sub("", _strip_fences(_strip_comments(body)))
         for heading, body in secs.items()
         if heading != ref_heading
     )
@@ -499,8 +561,7 @@ def _check_citations_and_references(
         for m in _BRACKET_NUMERIC_CITE_RE.finditer(body_text):
             cited_nums.update(_expand_numeric_list(m.group(1)))
         if citation_mode == "numeric":
-            for m in _PAREN_NUMERIC_CITE_RE.finditer(body_text):
-                cited_nums.update(_expand_numeric_list(m.group(1)))
+            cited_nums.update(_extract_vancouver_paren_citations(body_text))
 
         ref_nums: set[int] = set()
         for idx, entry in enumerate(entries, start=1):
@@ -703,35 +764,54 @@ def _check_keywords_line(
     max_kw: int | None,
     aliases: Sequence[str] = ("keywords", "anahtar kelimeler"),
     errors: list[str],
+    warnings: list[str] | None = None,
+    missing_severity: str = "ignore",
+    label: str = "keywords",
     results: list[dict[str, Any]],
-) -> None:
+) -> bool:
     if min_kw is None or max_kw is None:
-        return
+        return False
     kw_line: str | None = None
     kw_sec = _find_section(secs, aliases)
     if kw_sec is not None:
         kw_lines = strip_markdown(_strip_comments(kw_sec[1])).splitlines()
         kw_line = next((ln.strip() for ln in kw_lines if ln.strip()), None)
     else:
+        folded_doc = fold_tr(_strip_comments(md_text), ascii_fold=True)
         for alias in aliases:
             pat = re.compile(
-                rf"(?:^|\n)\s*\**{re.escape(alias)}\**\s*[:\-]\s*(.+)",
+                rf"(?:^|\n)\s*(?:[-*•]\s*)?\**{re.escape(alias)}\**\s*[:\-]\**\s*(.+)",
                 flags=re.IGNORECASE,
             )
-            m = pat.search(fold_tr(_strip_comments(md_text), ascii_fold=True))
+            m = pat.search(folded_doc)
             if m:
                 kw_line = m.group(1).strip()
                 break
     if not kw_line:
-        return
-    sep = ";" if ";" in kw_line and "," not in kw_line else ","
+        if missing_severity == "error":
+            errors.append(
+                f"Required {label} line missing (expected {min_kw}-{max_kw} keywords)"
+            )
+            results.append(
+                {"rule": f"{label} {min_kw}-{max_kw}", "value": 0, "ok": False, "missing": True}
+            )
+        elif missing_severity == "warning" and warnings is not None:
+            warnings.append(
+                f"Recommended {label} line missing (expected {min_kw}-{max_kw} keywords)"
+            )
+            results.append(
+                {"rule": f"{label} {min_kw}-{max_kw}", "value": 0, "ok": False, "missing": True}
+            )
+        return False
+    sep = ";" if ";" in kw_line else ","
     items = [p.strip() for p in strip_markdown(kw_line).split(sep) if p.strip()]
     ok = min_kw <= len(items) <= max_kw
-    results.append({"rule": f"keywords {min_kw}-{max_kw}", "value": len(items), "ok": ok})
+    results.append({"rule": f"{label} {min_kw}-{max_kw}", "value": len(items), "ok": ok})
     if not ok:
         errors.append(
-            f"Keyword count ({len(items)}) outside allowed range [{min_kw}, {max_kw}]"
+            f"Keyword count ({len(items)}) outside allowed range [{min_kw}, {max_kw}] ({label})"
         )
+    return True
 
 
 def _finalize_result(
@@ -828,34 +908,51 @@ _PRISMA_LABEL_MAP: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
 )
 
 
-def _extract_prisma_counts_from_md(md_text: str) -> dict[str, int] | None:
+def _extract_prisma_counts_from_md(
+    md_text: str,
+    *,
+    locale: str | None = None,
+) -> dict[str, int] | None:
     cleaned = _strip_comments(md_text)
     tables = parse_pipe_tables(cleaned)
     counts: dict[str, int] = {}
+    label_re = re.compile(r"(?<!\w)(?:stages?|steps?|prisma|items?|asama\w*|adim\w*)(?!\w)")
+    count_re = re.compile(r"(?<!\w)(?:counts?|n|records?|sayi\w*|adet\w*|adedi)(?!\w)")
+
     for rows in tables:
         if not rows:
             continue
         headers = list(rows[0].keys())
         label_col: str | None = None
-        count_col: str | None = None
+        count_candidates: list[str] = []
         for h in headers:
             fh = fold_tr(h, ascii_fold=True)
-            if label_col is None and any(
-                k in fh for k in ("stage", "step", "prisma", "item", "asama", "adim")
-            ):
+            if label_col is None and label_re.search(fh):
                 label_col = h
                 continue
-            if count_col is None and any(
-                k in fh for k in ("count", "n", "records", "sayi", "adet")
-            ):
-                count_col = h
-        if label_col is None or count_col is None:
+            if count_re.search(fh):
+                count_candidates.append(h)
+
+        if label_col is None or not count_candidates:
             continue
+
+        # Prefer the candidate column whose cells actually parse as numbers (tie-break rightmost).
+        count_col = max(
+            count_candidates,
+            key=lambda col: (
+                sum(
+                    1
+                    for row in rows
+                    if _parse_number(row.get(col, ""), locale=locale) is not None
+                ),
+                headers.index(col),
+            ),
+        )
 
         matched_in_table: dict[str, int] = {}
         for row in rows:
             lbl = fold_tr(row.get(label_col, ""), ascii_fold=True)
-            num = _parse_number(row.get(count_col, ""))
+            num = _parse_number(row.get(count_col, ""), locale=locale)
             if num is None or not math.isfinite(num):
                 continue
             for key, patterns in _PRISMA_LABEL_MAP:
@@ -866,6 +963,68 @@ def _extract_prisma_counts_from_md(md_text: str) -> dict[str, int] | None:
             counts.update(matched_in_table)
             break
     return counts or None
+
+
+def _flatten_dual_branch_prisma_counts(dual: dict[str, Any]) -> dict[str, int]:
+    """Sum ``database_register`` and ``other_methods`` branches into comparable totals."""
+    sum_keys = (
+        "records_identified",
+        "duplicates_removed",
+        "other_removed_before_screening",
+        "records_screened",
+        "records_excluded_title_abstract",
+        "reports_sought",
+        "reports_not_retrieved",
+        "reports_assessed",
+        "reports_excluded_fulltext",
+    )
+    branches = [
+        b
+        for bname in ("database_register", "other_methods")
+        if isinstance((b := dual.get(bname)), dict)
+    ]
+    if not branches:
+        return {}
+
+    totals: dict[str, int] = {}
+    for key in sum_keys:
+        vals: list[int] = []
+        valid = True
+        for b in branches:
+            if key not in b or b[key] is None:
+                continue
+            raw_v = b[key]
+            if (
+                isinstance(raw_v, bool)
+                or not isinstance(raw_v, (int, float))
+                or not math.isfinite(raw_v)
+                or int(raw_v) != raw_v
+            ):
+                valid = False
+                break
+            vals.append(int(raw_v))
+        if valid and vals:
+            totals[key] = sum(vals)
+
+    raw_studies = dual.get("studies_included")
+    if (
+        raw_studies is not None
+        and not isinstance(raw_studies, bool)
+        and isinstance(raw_studies, (int, float))
+        and math.isfinite(raw_studies)
+        and int(raw_studies) == raw_studies
+    ):
+        totals["studies_included"] = int(raw_studies)
+    else:
+        inc_vals = [
+            int(b["reports_included"])
+            for b in branches
+            if isinstance(b.get("reports_included"), int)
+            and not isinstance(b.get("reports_included"), bool)
+        ]
+        if inc_vals:
+            totals["studies_included"] = sum(inc_vals)
+    return totals
 
 
 def _validate_prisma_counts(
@@ -1022,6 +1181,8 @@ def validate_prisma_review(
     # 1. Always validate structured pack_config["prisma"] if present
     prisma_cfg = cfg.pack_config.get("prisma")
     cfg_counts: dict[str, int] | None = None
+    dual_cfg_totals: dict[str, int] | None = None
+    dual_cfg_ok = False
     if isinstance(prisma_cfg, dict):
         if "database_register" in prisma_cfg or "other_methods" in prisma_cfg:
             from research_intel.export.prisma_flow import validate_prisma_flow_counts
@@ -1030,12 +1191,17 @@ def validate_prisma_review(
             errors.extend(db_errs)
             warnings.extend(db_warns)
             checks["prisma_dual_branch_config"] = prisma_cfg
+            dual_cfg_totals = _flatten_dual_branch_prisma_counts(prisma_cfg)
+            dual_cfg_ok = len(db_errs) == 0 and bool(dual_cfg_totals)
         else:
             cfg_counts = _validate_prisma_counts(prisma_cfg, errors, source_label="pack_config")
             checks["prisma_config"] = cfg_counts
 
     # 1b. Dual-screener ledger (sources/screening.jsonl): CG5 fail-closed on unresolved FT conflicts
     screening_path = ws.sources_dir / "screening.jsonl"
+    ledger_totals: dict[str, int] | None = None
+    ledger_has_counts = False
+    ledger_ok = False
     if screening_path.is_file():
         from research_intel.audit.screening import summarize_screening
         from research_intel.export.prisma_flow import (
@@ -1067,6 +1233,15 @@ def validate_prisma_review(
             if lw not in warnings:
                 warnings.append(lw)
         checks["prisma_dual_branch"] = ledger_counts
+        ledger_totals = _flatten_dual_branch_prisma_counts(ledger_counts)
+        has_nonempty_ledger = screening_path.stat().st_size > 0
+        ledger_has_counts = has_nonempty_ledger and (
+            ledger_totals.get("records_identified", 0) > 0
+            or ledger_totals.get("records_screened", 0) > 0
+        )
+        ledger_ok = len(l_errs) == 0 and ledger_has_counts
+
+    has_structured_counts = bool(cfg_counts) or bool(dual_cfg_totals) or ledger_has_counts
 
     # 2. Locate protocol or systematic review deliverable
     is_protocol = norm_stage == "protocol"
@@ -1135,22 +1310,36 @@ def validate_prisma_review(
                 f"(expected keywords such as {elem.get('keywords', [])[:4]})"
             )
 
-    # 5. PRISMA flow counts in Markdown + cross-check with pack_config
-    md_counts = _extract_prisma_counts_from_md(md_text)
+    # 5. PRISMA flow counts in Markdown + cross-check with pack_config / dual-branch / ledger
+    md_counts = _extract_prisma_counts_from_md(md_text, locale=cfg.locale)
     if md_counts is not None:
         parsed_md = _validate_prisma_counts(md_counts, errors, source_label="markdown_table")
         checks["prisma_table"] = parsed_md
         if cfg_counts is not None:
-            for k in set(cfg_counts) & set(parsed_md):
+            for k in sorted(set(cfg_counts) & set(parsed_md)):
                 if cfg_counts[k] != parsed_md[k]:
                     errors.append(
                         f"PRISMA count mismatch between pack_config and Markdown table for {k!r}: "
                         f"config={cfg_counts[k]} vs markdown={parsed_md[k]}"
                     )
-    elif not is_protocol and cfg_counts is None:
+        elif dual_cfg_ok and dual_cfg_totals:
+            for k in sorted(set(dual_cfg_totals) & set(parsed_md)):
+                if dual_cfg_totals[k] != parsed_md[k]:
+                    errors.append(
+                        f"PRISMA count mismatch between dual-branch pack_config and Markdown "
+                        f"table for {k!r}: config={dual_cfg_totals[k]} vs markdown={parsed_md[k]}"
+                    )
+        elif ledger_ok and ledger_totals:
+            for k in sorted(set(ledger_totals) & set(parsed_md)):
+                if ledger_totals[k] != parsed_md[k]:
+                    errors.append(
+                        f"PRISMA count mismatch between screening.jsonl and Markdown table for "
+                        f"{k!r}: ledger={ledger_totals[k]} vs markdown={parsed_md[k]}"
+                    )
+    elif not is_protocol and not has_structured_counts:
         errors.append(
-            "PRISMA 2020 flow counts missing: provide a PRISMA flow summary table in the review "
-            "or pack_config['prisma'] counts"
+            "PRISMA 2020 flow counts missing: provide a PRISMA flow summary table in the review, "
+            "pack_config['prisma'] counts, or a populated sources/screening.jsonl ledger"
         )
 
     # 6. Placeholders, relative links, citations & catalog DOIs
@@ -1287,13 +1476,16 @@ def validate_imrad_article(
         secs, sec_specs, md_text=md_text, stage=norm_stage, errors=errors, results=results
     )
 
-    # 5. Keywords check (when present)
+    # 5. Keywords check (warn when omitted; error when out of range)
     _check_keywords_line(
         secs,
         md_text,
         min_kw=profile_cfg.get("keywords_min"),
         max_kw=profile_cfg.get("keywords_max"),
         errors=errors,
+        warnings=warnings,
+        missing_severity="warning",
+        label="journal keywords",
         results=results,
     )
 
@@ -1418,14 +1610,56 @@ def validate_thesis_workspace(
             errors.append(f"Thesis {label} exceeds word limit: {words} words (maximum {abs_max})")
 
     if tr_sec is not None and en_sec is not None:
-        tr_norm = norm_words(strip_markdown(_strip_comments(tr_sec[1])))
-        en_norm = norm_words(strip_markdown(_strip_comments(en_sec[1])))
+        kw_line_re = re.compile(
+            r"(?:^|\n)\s*(?:[-*•]\s*)?\**(?:anahtar\s+kelimeler|anahtar\s+s[oö]zc[uü]kler|"
+            r"keywords?|key\s+words?)\**\s*[:\-]\**[^\n]*",
+            flags=re.IGNORECASE,
+        )
+        tr_clean = kw_line_re.sub("", _strip_comments(tr_sec[1]))
+        en_clean = kw_line_re.sub("", _strip_comments(en_sec[1]))
+        tr_norm = norm_words(strip_markdown(tr_clean))
+        en_norm = norm_words(strip_markdown(en_clean))
         if tr_norm and tr_norm == en_norm:
             errors.append(
                 "Bilingual thesis 'Özet' and 'Abstract' contain identical text; "
                 "provide distinct Turkish and English abstracts"
             )
     checks["bilingual_abstract"] = bilingual_check
+
+    # 1b. Enforce thesis bilingual_abstract keywords_min / keywords_max bounds
+    kw_min = bi_cfg.get("keywords_min")
+    kw_max = bi_cfg.get("keywords_max")
+    if kw_min is not None and kw_max is not None:
+        tr_kw_found = _check_keywords_line(
+            secs,
+            md_text,
+            min_kw=int(kw_min),
+            max_kw=int(kw_max),
+            aliases=("anahtar kelimeler", "anahtar sozcukler"),
+            errors=errors,
+            warnings=warnings,
+            missing_severity="ignore",
+            label="thesis TR keywords",
+            results=results,
+        )
+        en_kw_found = _check_keywords_line(
+            secs,
+            md_text,
+            min_kw=int(kw_min),
+            max_kw=int(kw_max),
+            aliases=("keywords", "key words"),
+            errors=errors,
+            warnings=warnings,
+            missing_severity="ignore",
+            label="thesis EN keywords",
+            results=results,
+        )
+        bilingual_check["tr_keywords_found"] = tr_kw_found
+        bilingual_check["en_keywords_found"] = en_kw_found
+        if not tr_kw_found and not en_kw_found:
+            warnings.append(
+                f"Recommended thesis keywords line missing (expected {kw_min}-{kw_max} keywords)"
+            )
 
     # 2. Required chapters (stage-aware)
     _check_required_sections(
@@ -1486,6 +1720,8 @@ def _check_grant_work_plan(
     pack_config: dict[str, Any],
     errors: list[str],
     warnings: list[str],
+    *,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     wp_rules = rules.get("work_plan") or {}
     aliases = list(
@@ -1504,16 +1740,31 @@ def _check_grant_work_plan(
     rows = tables[0]
     headers = list(rows[0].keys())
 
-    def _pick_col(*needles: str) -> str | None:
+    def _pick_col_re(*patterns: str, exclude: set[str] | None = None) -> str | None:
+        skip = exclude or set()
         for h in headers:
+            if h in skip:
+                continue
             fh = fold_tr(h, ascii_fold=True)
-            if any(n in fh for n in needles):
+            if any(re.search(pat, fh) for pat in patterns):
                 return h
         return None
 
-    col_wp = _pick_col("wp", "work package", "package", "task", "is paketi", "faaliyet")
-    col_month = _pick_col("month", "duration", "timeline", "ay", "sure")
-    col_pct = _pick_col("weight", "contribution", "share", "katki", "%")
+    col_wp = _pick_col_re(
+        r"(?<!\w)(?:wp|work\s+package\w*|package\w*|tasks?|is\s+paket\w*|faaliyet\w*)(?!\w)"
+    )
+    used_cols: set[str] = {col_wp} if col_wp else set()
+    col_month = _pick_col_re(
+        r"(?<!\w)(?:months?|duration\w*|timeline\w*|ay|aylar\w*|sure\w*)(?!\w)",
+        exclude=used_cols,
+    )
+    if col_month:
+        used_cols.add(col_month)
+    col_pct = _pick_col_re(
+        r"(?<!\w)(?:weights?|contributions?|shares?|katki\w*)(?!\w)",
+        r"%",
+        exclude=used_cols,
+    )
 
     max_months = int(
         pack_config.get("max_months")
@@ -1527,6 +1778,7 @@ def _check_grant_work_plan(
     total_pct = 0.0
     has_pct_values = False
     observed_max_month = 0
+    iso_ym_points: list[tuple[int, int]] = []
 
     for row in rows:
         first_cell = fold_tr(next(iter(row.values()), ""), ascii_fold=True).strip()
@@ -1541,19 +1793,32 @@ def _check_grant_work_plan(
             if pct_matches:
                 has_pct_values = True
                 raw_val = pct_matches[-1][0] or pct_matches[-1][1]
-                parsed = _parse_number(raw_val)
+                parsed = _parse_number(raw_val, locale=locale)
                 if parsed is not None:
                     total_pct += parsed
             else:
-                parsed = _parse_number(cell)
+                parsed = _parse_number(cell, locale=locale)
                 if parsed is not None:
                     has_pct_values = True
                     total_pct += parsed
 
         if col_month is not None:
-            months = [int(x) for x in re.findall(r"\d+", row.get(col_month, ""))]
-            if months:
-                observed_max_month = max(observed_max_month, max(months))
+            month_cell = row.get(col_month, "")
+            ym_hits = _ISO_YM_RE.findall(month_cell)
+            if ym_hits:
+                for y_str, m_str in ym_hits:
+                    iso_ym_points.append((int(y_str), int(m_str)))
+            else:
+                cleaned_m = _YEAR_4DIGIT_RE.sub(" ", month_cell)
+                months = [int(x) for x in re.findall(r"\d+", cleaned_m)]
+                if months:
+                    observed_max_month = max(observed_max_month, max(months))
+
+    if iso_ym_points:
+        min_y, min_m = min(iso_ym_points)
+        max_y, max_m = max(iso_ym_points)
+        span_months = (max_y - min_y) * 12 + (max_m - min_m) + 1
+        observed_max_month = max(observed_max_month, span_months)
 
     if wp_count < min_wps:
         errors.append(
@@ -1593,6 +1858,8 @@ def _check_grant_budget(
     rules: dict[str, Any],
     pack_config: dict[str, Any],
     errors: list[str],
+    *,
+    locale: str | None = None,
 ) -> dict[str, Any]:
     budget_rules = rules.get("budget") or {}
     cfg_budget = pack_config.get("budget")
@@ -1667,18 +1934,47 @@ def _check_grant_budget(
 
             rows = tables[0]
             headers = list(rows[0].keys())
-            col_amount: str | None = None
+            cat_re = re.compile(
+                r"(?<!\w)(?:categor\w*|items?|lines?|kalem\w*|gider\w*|tur|turu|turler\w*)(?!\w)"
+            )
+            strong_amt_re = re.compile(
+                r"(?<!\w)(?:amounts?|costs?|tutar\w*|maliyet\w*|total|toplam)(?!\w)"
+            )
+            weak_amt_re = re.compile(r"(?<!\w)(?:budget\w*|butce\w*)(?!\w)")
+
+            # Pick category column first so "Budget Category" never collides with col_amount.
             col_cat: str | None = None
             for h in headers:
-                fh = fold_tr(h, ascii_fold=True)
-                if col_amount is None and any(
-                    k in fh for k in ("amount", "cost", "budget", "tutar", "maliyet", "total")
-                ):
-                    col_amount = h
-                if col_cat is None and any(
-                    k in fh for k in ("category", "item", "line", "kalem", "gider", "tur")
-                ):
+                if cat_re.search(fold_tr(h, ascii_fold=True)):
                     col_cat = h
+                    break
+
+            amt_candidates = [
+                (2, h)
+                for h in headers
+                if h != col_cat and strong_amt_re.search(fold_tr(h, ascii_fold=True))
+            ]
+            amt_candidates.extend(
+                (1, h)
+                for h in headers
+                if h != col_cat
+                and not strong_amt_re.search(fold_tr(h, ascii_fold=True))
+                and weak_amt_re.search(fold_tr(h, ascii_fold=True))
+            )
+            col_amount: str | None = None
+            if amt_candidates:
+                _, col_amount = max(
+                    amt_candidates,
+                    key=lambda item: (
+                        sum(
+                            1
+                            for row in rows
+                            if _parse_number(row.get(item[1], ""), locale=locale) is not None
+                        ),
+                        item[0],
+                        headers.index(item[1]),
+                    ),
+                )
 
             if col_amount is None:
                 errors.append("Grant Budget table is missing an Amount/Cost/Tutar column")
@@ -1695,7 +1991,7 @@ def _check_grant_budget(
                     if col_cat
                     else first_cell
                 )
-                amt = _parse_number(row.get(col_amount, ""))
+                amt = _parse_number(row.get(col_amount, ""), locale=locale)
                 is_total = (
                     first_cell in _SUMMARY_ROW_TOKENS
                     or cat_cell in _SUMMARY_ROW_TOKENS
@@ -1784,7 +2080,9 @@ def validate_grant_proposal(
 
     if doc_path is None:
         # Still validate workspace budget config even before the Markdown draft is written
-        checks["budget"] = _check_grant_budget(None, rules, cfg.pack_config, errors)
+        checks["budget"] = _check_grant_budget(
+            None, rules, cfg.pack_config, errors, locale=cfg.locale
+        )
         msg = "Grant proposal document (outputs/drafts/grant-proposal.md) not found"
         if norm_stage in {"budget-timeline", "review", "submission-ready"} or strict:
             errors.append(msg)
@@ -1811,11 +2109,15 @@ def validate_grant_proposal(
     # 2. Work packages & budget validation (when applicable to stage)
     if norm_stage in {None, "budget-timeline", "review", "submission-ready"}:
         checks["work_plan"] = _check_grant_work_plan(
-            secs, rules, cfg.pack_config, errors, warnings
+            secs, rules, cfg.pack_config, errors, warnings, locale=cfg.locale
         )
-        checks["budget"] = _check_grant_budget(secs, rules, cfg.pack_config, errors)
+        checks["budget"] = _check_grant_budget(
+            secs, rules, cfg.pack_config, errors, locale=cfg.locale
+        )
     else:
-        checks["budget"] = _check_grant_budget(None, rules, cfg.pack_config, errors)
+        checks["budget"] = _check_grant_budget(
+            None, rules, cfg.pack_config, errors, locale=cfg.locale
+        )
 
     # 3. Citations, placeholders, relative links
     if norm_stage not in {"concept"}:

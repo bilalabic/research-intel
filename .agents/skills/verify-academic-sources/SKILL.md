@@ -24,8 +24,8 @@ Verify every candidate citation deterministically against multi-source registrie
 
 1. **Verify individual candidate sources (Layer 0 — Zero LLM):**
    ```powershell
-   uv run ri verify source --doi "10.xxxx/xxxxx" --save src_id --json
-   uv run ri verify source --title "<exact title>" --save src_id --json
+   ri verify source --doi "10.xxxx/xxxxx" --save src_id --json
+   ri verify source --title "<exact title>" --save src_id --json
    ```
    - Layer 0 reconciles title, authors, year, venue, and DOI across Crossref, OpenAlex, Europe PMC, and `doi.org`.
    - True HTTP `404` / unresolved DOI is flagged as `UNVERIFIED_BLOCKED` (`exit_code=4`).
@@ -33,7 +33,7 @@ Verify every candidate citation deterministically against multi-source registrie
 
 2. **Check Retraction Watch & Preprint-to-VoR status:**
    ```powershell
-   uv run ri verify retractions --json
+   ri verify retractions --json
    ```
    - Checks offline Retraction Watch CSV cache (`.research/cache/retraction_watch.csv`) plus Crossref `update-to` and OpenAlex `is_retracted`.
    - Any retracted paper is classified `RETRACTED_BLOCKED` (`exit_code=4`). Remove it from active citations unless conducting meta-scientific analysis of retractions, in which case explicit human approval with `--allow-retracted-as-subject` is required.
@@ -46,16 +46,16 @@ Verify every candidate citation deterministically against multi-source registrie
 
 4. **Verify Full Catalog & Gate `CG2_SOURCES_VERIFIED`:**
    ```powershell
-   uv run ri verify catalog --strict --json
-   uv run ri check gates --gate CG2_SOURCES_VERIFIED --json
+   ri verify catalog --strict --json
+   ri check gates --gate CG2_SOURCES_VERIFIED --json
    ```
 
 5. **Monitor Post-Verification Deltas & 5-Hop Impact (`ri check living-watch`):**
    Compare `sources/catalog.json` against the PII-free baseline `state/living_watch_snapshot.json` (zero network by default with `--offline`, or live read-only registry re-check + fresh Retraction Watch download with `--online`):
    ```powershell
-   uv run ri check living-watch --sync-retractions --strict --json
-   uv run ri check living-watch --offline --all-flagged --report-md outputs/living-watch.md --json
-   uv run ri check living-watch --online --sync-retractions --report-md outputs/living-watch.md --strict --json
+   ri check living-watch --sync-retractions --strict --json
+   ri check living-watch --offline --all-flagged --report-md outputs/living-watch.md --json
+   ri check living-watch --online --sync-retractions --report-md outputs/living-watch.md --strict --json
    ```
    - **Delta Classification & Exit Policy:** `RETRACTED_NEW` / `RETRACTED_UNRESOLVED` fail closed immediately (`exit_code=4` unless `allow_retracted_as_subject`); `EOC_NEW` (expression of concern) and `VOR_PUBLISHED` (preprint superseded by published VoR) emit warnings by default and fail closed (`exit_code=4`) under `--strict`; `CORRECTION_NEW` flags numeric claims for re-verification; `--all-flagged` traces all persisting flagged records.
    - **Deterministic 5-Hop Impact Trace:** Pinpoints downstream blast radius across `sources/catalog.json` -> `knowledge/evidence.jsonl` -> `knowledge/claims.jsonl` (`CLAIM_COLLAPSED`, `CLAIM_DEGRADED`, `CLAIM_REVERIFY_NUMBERS`) -> `knowledge/synthesis_graph.json` (affected edges, gaps, themes) -> `outputs/**/*.md` (exact section heading and 1-based line numbers).

@@ -4,6 +4,7 @@ description: "Isolated SHA-256 packet semantic auditor for 4-class citation-cont
 model: flash
 subagent: true
 mainAgent: false
+commandExecutionPolicy: "sandbox"
 tools:
   - read_file
   - write_file
@@ -27,7 +28,7 @@ You are an **independent, context-isolated semantic packet auditor** (`model_tie
 
 1. Read the packet prepared by:
    ```text
-   uv run ri audit prepare-citation-context --json
+   ri audit prepare-citation-context --json
    ```
    Note the immutable `batch_id`, `batch_sha256`, `class_definitions`, and each item's `context_id`, `section_role`, `context_window`, `evidence_tier`, `full_text_available`, `synthesis_summary`, and `linked_claim_ids`.
 2. Classify every `context_id` into exactly one `citation_function`:
@@ -37,14 +38,14 @@ You are an **independent, context-isolated semantic packet auditor** (`model_tie
    - `background` — General domain framing, definition, or historical context with no directional evaluative polarity.
 3. Write `.research/citation_context/<batch_id>.labels.json` conforming to `CitationContextResultPayload` (`batch_id`, verbatim `batch_sha256`, `labeler_model`, and `labels` containing `context_id`, `citation_function`, `confidence`, and concise `rationale`) and commit (or hand back for sequential lead commit) via:
    ```text
-   uv run ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
+   ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
    ```
 
 ## Mode B — Claim-Drift Semantic Cross-Check (`.research/drift/<batch_id>.json`)
 
 1. Read the review packet prepared by:
    ```text
-   uv run ri check claim-drift --prepare-drift-packet --json
+   ri check claim-drift --prepare-drift-packet --json
    ```
    Note `batch_id`, `items_sha256`, and each flagged item's `item_id`, detector `code` / `severity`, manuscript `sentence`, `claim_id`, `claim_statement`, `claim_modality`, `scope_caveats`, `strongest_evidence_tier`, `detector_details`, and `evidence_excerpts`.
 2. Assign each `item_id` exactly one semantic `verdict`:

@@ -32,19 +32,22 @@ from research_intel.core.io_utils import (
     read_text_utf8,
     sha256_bytes,
     sha256_file,
-    write_json,
+    workspace_file_lock,
+    write_text_utf8,
 )
 from research_intel.core.provenance import record_event
 from research_intel.core.security import redact_secrets, validate_ooxml_zip
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
+    DEFAULT_SEARCH_CACHE_TTL_SECONDS,
     DEFAULT_USER_AGENT,
     AcademicHttpClient,
     FetchResult,
     cache_key_for_url,
     canonical_cache_url,
     clean_doi_for_schema,
+    is_cache_entry_fresh,
     make_citekey,
     make_source_id,
     split_author_name,
@@ -621,7 +624,12 @@ def _extract_trdizin_hits(payload: Any) -> tuple[list[dict[str, Any]], int]:
     return [], 0
 
 
-def _read_trdizin_cache(cache_dir: Path | None, clean_url: str) -> Any | None:
+def _read_trdizin_cache(
+    cache_dir: Path | None,
+    clean_url: str,
+    *,
+    ttl_seconds: float | None = DEFAULT_SEARCH_CACHE_TTL_SECONDS,
+) -> Any | None:
     if cache_dir is None:
         return None
     cache_path = cache_dir / f"{cache_key_for_url(clean_url)}.json"
@@ -631,7 +639,11 @@ def _read_trdizin_cache(cache_dir: Path | None, clean_url: str) -> Any | None:
         cached = read_json(cache_path)
     except (OSError, ValueError):
         return None
-    if isinstance(cached, dict) and cached.get("content_type") == "json":
+    if not isinstance(cached, dict):
+        return None
+    if not is_cache_entry_fresh(cached, ttl_seconds):
+        return None
+    if cached.get("content_type") == "json":
         return cached.get("body")
     return None
 
@@ -653,31 +665,33 @@ def _write_trdizin_cache(
         "content_type": "json",
         "body": payload,
     }
-    write_json(cache_path, record)
+    compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    write_text_utf8(cache_path, compact)
 
 
 def _save_records_to_workspace(ws: Workspace, records: list[SourceRecord]) -> int:
-    catalog = ws.load_catalog()
-    existing_trdizin_ids = {
-        s.identifiers.trdizin_id for s in catalog.sources if s.identifiers.trdizin_id
-    }
-    saved = 0
-    for rec in records:
-        dup = (
-            catalog.get_by_doi(rec.identifiers.doi)
-            if rec.identifiers.doi
-            else catalog.get_by_id(rec.source_id)
-        )
-        if dup is not None:
-            continue
-        if rec.identifiers.trdizin_id and rec.identifiers.trdizin_id in existing_trdizin_ids:
-            continue
-        catalog.upsert(rec)
-        if rec.identifiers.trdizin_id:
-            existing_trdizin_ids.add(rec.identifiers.trdizin_id)
-        saved += 1
-    ws.save_catalog(catalog)
-    return saved
+    with workspace_file_lock(ws.catalog_path):
+        catalog = ws.load_catalog()
+        existing_trdizin_ids = {
+            s.identifiers.trdizin_id for s in catalog.sources if s.identifiers.trdizin_id
+        }
+        saved = 0
+        for rec in records:
+            dup = (
+                catalog.get_by_doi(rec.identifiers.doi)
+                if rec.identifiers.doi
+                else catalog.get_by_id(rec.source_id)
+            )
+            if dup is not None:
+                continue
+            if rec.identifiers.trdizin_id and rec.identifiers.trdizin_id in existing_trdizin_ids:
+                continue
+            catalog.upsert(rec)
+            if rec.identifiers.trdizin_id:
+                existing_trdizin_ids.add(rec.identifiers.trdizin_id)
+            saved += 1
+        ws.save_catalog(catalog)
+        return saved
 
 
 def _fetch_trdizin_live(
@@ -689,7 +703,7 @@ def _fetch_trdizin_live(
     breaker: TrDizinCircuitBreaker,
     timeout: float = 20.0,
 ) -> FetchResult:
-    """Execute a single strictly-paced live GET with fail-closed 403/429 circuit breaker."""
+    """Execute a single strictly-paced live GET with SSRF/size caps & 403/429 circuit breaker."""
     if breaker.is_open:
         return FetchResult(
             status_code=breaker.last_status_code,
@@ -702,21 +716,28 @@ def _fetch_trdizin_live(
             url=clean_url,
         )
 
-    own_client = False
-    client: httpx.Client
+    own_http = False
+    active_http: AcademicHttpClient
     user_agent = DEFAULT_USER_AGENT
     if httpx_client is not None:
-        client = httpx_client
+        active_http = AcademicHttpClient(
+            client=httpx_client,
+            timeout=timeout,
+            max_retries=1,
+            use_cache=False,
+            emit_stderr_warnings=False,
+        )
     elif http is not None:
-        client = http._client
+        active_http = http
         user_agent = http.user_agent
     else:
-        client = httpx.Client(
+        active_http = AcademicHttpClient(
             timeout=timeout,
-            follow_redirects=True,
-            headers={"User-Agent": user_agent},
+            max_retries=1,
+            use_cache=False,
+            emit_stderr_warnings=False,
         )
-        own_client = True
+        own_http = True
 
     try:
         with pacer.request_slot():
@@ -729,12 +750,21 @@ def _fetch_trdizin_live(
                     url=clean_url,
                 )
             try:
-                resp = client.get(
+                status, _resp_headers, raw_body = active_http._get_with_safe_redirects(
                     clean_url,
-                    headers={
+                    {
                         "User-Agent": user_agent,
                         "Accept": "application/json",
                     },
+                )
+            except ValueError as exc:
+                return FetchResult(
+                    status_code=None,
+                    payload=None,
+                    not_found=False,
+                    transient_error=False,
+                    error_message=redact_secrets(str(exc)),
+                    url=clean_url,
                 )
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                 return FetchResult(
@@ -745,10 +775,9 @@ def _fetch_trdizin_live(
                     url=clean_url,
                 )
     finally:
-        if own_client:
-            client.close()
+        if own_http:
+            active_http.close()
 
-    status = resp.status_code
     if status in (403, 429):
         reason = f"HTTP {status} from TR Dizin API ({clean_url})"
         breaker.trip(status, reason)
@@ -780,7 +809,7 @@ def _fetch_trdizin_live(
         )
 
     try:
-        payload = resp.json()
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
     except (json.JSONDecodeError, ValueError) as exc:
         return FetchResult(
             status_code=status,
@@ -814,6 +843,7 @@ def search_trdizin(
     breaker: TrDizinCircuitBreaker | None = None,
     cache_dir: Path | None = None,
     use_cache: bool = True,
+    cache_ttl_seconds: float | None = None,
 ) -> TrDizinSearchResult:
     """Query TR Dizin official JSON API with strict ``>=2.0s`` pacing & fail-closed breaker."""
     cleaned_query = query.strip()
@@ -834,6 +864,15 @@ def search_trdizin(
             else (http.cache_dir if http is not None else None)
         )
     )
+    resolved_ttl = (
+        float(cache_ttl_seconds)
+        if cache_ttl_seconds is not None
+        else (
+            http.cache_ttl_seconds
+            if http is not None and http.cache_ttl_seconds is not None
+            else DEFAULT_SEARCH_CACHE_TTL_SECONDS
+        )
+    )
 
     params = {
         "q": cleaned_query,
@@ -847,7 +886,7 @@ def search_trdizin(
     payload: Any | None = None
     from_cache = False
     if use_cache:
-        payload = _read_trdizin_cache(resolved_cache_dir, clean_url)
+        payload = _read_trdizin_cache(resolved_cache_dir, clean_url, ttl_seconds=resolved_ttl)
         if payload is not None:
             from_cache = True
 
@@ -861,7 +900,16 @@ def search_trdizin(
         )
         if not fetch_res.ok:
             circuit_tripped = active_breaker.is_open or fetch_res.status_code in (403, 429)
-            err_code = "TRDIZIN_CIRCUIT_OPEN" if circuit_tripped else "TRDIZIN_UNAVAILABLE"
+            is_security_block = not fetch_res.transient_error and not fetch_res.not_found
+            if circuit_tripped:
+                err_code = "TRDIZIN_CIRCUIT_OPEN"
+                err_exit = ExitCode.TRANSIENT_ERROR
+            elif is_security_block:
+                err_code = "TRDIZIN_SECURITY_BLOCKED"
+                err_exit = ExitCode.USAGE_ERROR
+            else:
+                err_code = "TRDIZIN_UNAVAILABLE"
+                err_exit = ExitCode.TRANSIENT_ERROR
             err_msg = CliMessage(
                 code=err_code,
                 message=redact_secrets(
@@ -878,7 +926,7 @@ def search_trdizin(
                 records=[],
                 total_hits=0,
                 ok=False,
-                exit_code=ExitCode.TRANSIENT_ERROR,
+                exit_code=err_exit,
                 circuit_open=circuit_tripped,
                 from_cache=False,
                 saved_count=0,

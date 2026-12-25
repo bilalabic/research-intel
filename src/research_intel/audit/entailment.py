@@ -26,6 +26,7 @@ from research_intel.core.io_utils import (
     read_json,
     read_jsonl,
     sha256_bytes,
+    workspace_file_lock,
     write_json,
     write_jsonl,
 )
@@ -55,9 +56,18 @@ BLOCKING_ENTAILMENT_VERDICTS: frozenset[EntailmentVerdict] = frozenset(
         EntailmentVerdict.CONTRADICTED,
     }
 )
+BLOCKING_OVERREACH_FLAGS: frozenset[str] = frozenset(
+    {
+        "tier_overclaim",
+        "correlation_as_causation",
+        "unsupported_magnitude",
+        "preprint_as_peer_reviewed",
+        "synthetic_as_real",
+    }
+)
 
-_OPEN_EXCERPT_TAG_RE = re.compile(r"<\s*untrusted_source_excerpt\s*>", re.IGNORECASE)
-_CLOSE_EXCERPT_TAG_RE = re.compile(r"<\s*/\s*untrusted_source_excerpt\s*>", re.IGNORECASE)
+_OPEN_EXCERPT_TAG_RE = re.compile(r"<\s*untrusted_source_excerpt(?:\s[^>]*|/)?>", re.IGNORECASE)
+_CLOSE_EXCERPT_TAG_RE = re.compile(r"<\s*/\s*untrusted_source_excerpt(?:\s[^>]*)?>", re.IGNORECASE)
 
 
 class EntailmentError(Exception):
@@ -129,6 +139,35 @@ def _load_claims(ws: Workspace) -> list[ClaimRecord]:
     return [ClaimRecord.model_validate(row) for row in read_jsonl(ws.claims_path)]
 
 
+def _sync_workflow_claim_counters(ws: Workspace, claims: Sequence[ClaimRecord], now: str) -> None:
+    """Keep ``state/workflow.json`` claim counters synchronized under file lock."""
+    if not ws.state_path.is_file():
+        return
+    blocking_statuses = {
+        EntailmentStatus.PENDING,
+        EntailmentStatus.CONTRADICTED,
+        EntailmentStatus.OVERREACH,
+        EntailmentStatus.UNSUPPORTED_NEI,
+    }
+    blocking_count = sum(1 for c in claims if c.entailment.status in blocking_statuses)
+    try:
+        with workspace_file_lock(ws.state_path):
+            state = ws.load_state()
+            updated_counters = state.counters.model_copy(
+                update={
+                    "claims_total": len(claims),
+                    "claims_blocking_entailment": blocking_count,
+                }
+            )
+            ws.save_state(
+                state.model_copy(
+                    update={"counters": updated_counters, "updated_at": now}
+                )
+            )
+    except Exception:  # noqa: BLE001 - best-effort counter sync if state file is absent/corrupt
+        pass
+
+
 def prepare_entailment(
     ws: Workspace,
     claim_ids: Sequence[str] | None = None,
@@ -181,12 +220,12 @@ def prepare_entailment(
             )
         selected = selected[:batch_size]
 
-    # Index limitation evidence by source_id for balanced verifier context
+    # Index limitation evidence by source_id for balanced verifier context (skip synthetic_demo)
     limitations_by_source: dict[str, list[str]] = {}
-    for ev in evidence_map.values():
-        if ev.kind == "limitation":
-            limitations_by_source.setdefault(ev.source_id, []).append(
-                wrap_untrusted_excerpt(ev.verbatim_quote)
+    for lim_ev in evidence_map.values():
+        if lim_ev.kind == "limitation" and lim_ev.data_origin != "synthetic_demo":
+            limitations_by_source.setdefault(lim_ev.source_id, []).append(
+                wrap_untrusted_excerpt(lim_ev.verbatim_quote)
             )
 
     items: list[EntailmentItem] = []
@@ -301,9 +340,8 @@ def prepare_entailment(
 
 def _effective_verdict(decision: Any) -> EntailmentVerdict:
     verdict = decision.verdict
-    if (
-        not decision.tier_overclaim_ok or "tier_overclaim" in decision.overreach_flags
-    ) and verdict in {
+    has_blocking_flag = any(flag in BLOCKING_OVERREACH_FLAGS for flag in decision.overreach_flags)
+    if (not decision.tier_overclaim_ok or has_blocking_flag) and verdict in {
         EntailmentVerdict.SUPPORTED,
         EntailmentVerdict.PARTIALLY_SUPPORTED,
     }:
@@ -341,6 +379,61 @@ def _validate_decision_map(
     return decision_by_id
 
 
+def _verify_live_packet_fidelity(
+    batch_id: str,
+    packet_item: EntailmentItem,
+    live_claim: ClaimRecord,
+    evidence_map: dict[str, EvidenceUnit],
+) -> None:
+    """Fail closed if live claim fields or linked evidence quotes drifted since prepare."""
+    live_ev_ids = [link.evidence_id for link in live_claim.evidence_links]
+    if (
+        live_claim.statement != packet_item.statement
+        or live_claim.modality != packet_item.modality
+        or live_claim.strongest_evidence_tier != packet_item.strongest_evidence_tier
+        or live_ev_ids != list(packet_item.evidence_ids)
+        or list(live_claim.scope_caveats) != list(packet_item.scope_caveats)
+    ):
+        raise EntailmentBlockedError(
+            f"Claim '{live_claim.claim_id}' was modified after entailment packet '{batch_id}' "
+            "was prepared; re-run 'ri audit prepare-entailment'.",
+            code="STALE_PACKET_CLAIM_MUTATED",
+            details={"batch_id": batch_id, "claim_id": live_claim.claim_id},
+        )
+
+    for excerpt in packet_item.untrusted_source_excerpts:
+        eid = str(excerpt.get("evidence_id") or "")
+        ev = evidence_map.get(eid)
+        if ev is None:
+            raise EntailmentBlockedError(
+                f"Evidence '{eid}' referenced by sealed packet '{batch_id}' was deleted.",
+                code="ORPHAN_CLAIM_LINK",
+                details={"batch_id": batch_id, "claim_id": live_claim.claim_id, "evidence_id": eid},
+            )
+        if ev.data_origin == "synthetic_demo":
+            raise EntailmentBlockedError(
+                f"Evidence '{eid}' in claim '{live_claim.claim_id}' is synthetic_demo.",
+                code="SYNTHETIC_LEAK",
+                details={"batch_id": batch_id, "claim_id": live_claim.claim_id, "evidence_id": eid},
+            )
+        live_wrapped_quote = wrap_untrusted_excerpt(ev.verbatim_quote)
+        live_wrapped_ctx = (
+            wrap_untrusted_excerpt(ev.surrounding_context) if ev.surrounding_context else None
+        )
+        if (
+            live_wrapped_quote != excerpt.get("verbatim_quote")
+            or live_wrapped_ctx != excerpt.get("surrounding_context")
+            or ev.evidence_tier.value != excerpt.get("evidence_tier")
+            or ev.data_origin != excerpt.get("data_origin", ev.data_origin)
+        ):
+            raise EntailmentBlockedError(
+                f"Evidence '{eid}' quote/tier changed after entailment packet '{batch_id}' "
+                "was prepared; re-run 'ri audit prepare-entailment'.",
+                code="STALE_PACKET_EVIDENCE_MUTATED",
+                details={"batch_id": batch_id, "claim_id": live_claim.claim_id, "evidence_id": eid},
+            )
+
+
 def record_entailment(
     ws: Workspace,
     result_payload: EntailmentResultPayload | dict[str, Any],
@@ -348,7 +441,7 @@ def record_entailment(
     compare_payload: EntailmentResultPayload | dict[str, Any] | None = None,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Verify ``batch_sha256``, live catalog, dual-pass splits, and persist entailment verdicts."""
+    """Verify ``batch_sha256``, live catalog/claims/evidence, replay guard, and persist verdicts."""
     payload = (
         result_payload
         if isinstance(result_payload, EntailmentResultPayload)
@@ -415,9 +508,11 @@ def record_entailment(
             },
         )
 
+    packet_item_by_id = {item.claim_id: item for item in stored_packet.items}
     expected_claim_ids = [item.claim_id for item in stored_packet.items]
     expected_set = set(expected_claim_ids)
     decision_by_id = _validate_decision_map(payload, expected_set)
+    cmp_by_id: dict[str, Any] | None = None
 
     # Dual-pass split detection (V22-010): require deep adjudication on any verdict split
     if cmp_payload is not None:
@@ -490,59 +585,7 @@ def record_entailment(
                 },
             )
 
-    claims = _load_claims(ws)
-    claims_index = {c.claim_id: idx for idx, c in enumerate(claims)}
-    missing_in_store = sorted(cid for cid in expected_set if cid not in claims_index)
-    if missing_in_store:
-        raise EntailmentBlockedError(
-            f"Claim(s) from batch '{payload.batch_id}' no longer exist in knowledge/claims.jsonl: "
-            f"{missing_in_store}.",
-            code="CLAIMS_MISSING_FROM_STORE",
-        )
-
-    # Live catalog re-verification (V22-010 / ENTAIL-01): fail closed if a linked source
-    # became RETRACTED_BLOCKED or UNVERIFIED_BLOCKED after prepare-entailment ran.
-    catalog = ws.load_catalog()
-    evidence_map = _load_evidence_map(ws)
-    stale_sources: list[dict[str, Any]] = []
-    for cid in expected_claim_ids:
-        eff = _effective_verdict(decision_by_id[cid])
-        if eff not in {EntailmentVerdict.SUPPORTED, EntailmentVerdict.PARTIALLY_SUPPORTED}:
-            continue
-        existing = claims[claims_index[cid]]
-        for link in existing.evidence_links:
-            ev = evidence_map.get(link.evidence_id)
-            if ev is None:
-                continue
-            src = catalog.get_by_id(ev.source_id)
-            if src is None:
-                continue
-            is_retracted_blocked = (
-                src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
-                or src.verification.retraction_status == "retracted"
-            ) and not src.verification.allow_retracted_as_subject
-            is_unverified_blocked = src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED
-            if is_retracted_blocked or is_unverified_blocked:
-                stale_sources.append(
-                    {
-                        "claim_id": cid,
-                        "evidence_id": ev.evidence_id,
-                        "source_id": src.source_id,
-                        "evidence_tier": src.evidence_tier.value,
-                        "retraction_status": src.verification.retraction_status,
-                    }
-                )
-    if stale_sources:
-        raise EntailmentBlockedError(
-            f"Entailment packet '{payload.batch_id}' is stale: {len(stale_sources)} linked "
-            "source(s) are now RETRACTED_BLOCKED or UNVERIFIED_BLOCKED in sources/catalog.json.",
-            code="STALE_PACKET_SOURCE_RETRACTED",
-            details={
-                "batch_id": payload.batch_id,
-                "stale_sources": stale_sources,
-            },
-        )
-
+    verdict_path = resolve_safe_path(ws.entailment_dir, f"{payload.batch_id}.verdict.json")
     now = utc_now_iso()
     verdict_counts: Counter[str] = Counter()
     blocking_claims: list[dict[str, Any]] = []
@@ -551,45 +594,169 @@ def record_entailment(
         {EntailmentVerdict.PARTIALLY_SUPPORTED} if strict else frozenset()
     )
 
-    for cid in expected_claim_ids:
-        decision = decision_by_id[cid]
-        effective_verdict = _effective_verdict(decision)
-
-        idx = claims_index[cid]
-        existing = claims[idx]
-        updated_entailment = existing.entailment.model_copy(
-            update={
-                "status": EntailmentStatus(effective_verdict.value),
-                "tier_overclaim_ok": decision.tier_overclaim_ok,
-                "overreach_flags": list(decision.overreach_flags),
-                "rationale": decision.rationale,
-                "verifier_model": payload.verifier_model,
-                "checked_at": payload.checked_at,
-            }
-        )
-        claims[idx] = existing.model_copy(
-            update={
-                "entailment": updated_entailment,
-                "updated_at": now,
-            }
-        )
-        verdict_counts[effective_verdict.value] += 1
-        updated_ids.append(cid)
-
-        if effective_verdict in blocking_verdicts:
-            blocking_claims.append(
-                {
-                    "claim_id": cid,
-                    "verdict": effective_verdict.value,
-                    "overreach_flags": list(decision.overreach_flags),
-                    "rationale": decision.rationale,
-                }
+    with workspace_file_lock(ws.claims_path):
+        claims = _load_claims(ws)
+        claims_index = {c.claim_id: idx for idx, c in enumerate(claims)}
+        missing_in_store = sorted(cid for cid in expected_set if cid not in claims_index)
+        if missing_in_store:
+            raise EntailmentBlockedError(
+                f"Claim(s) from batch '{payload.batch_id}' no longer exist in "
+                f"knowledge/claims.jsonl: {missing_in_store}.",
+                code="CLAIMS_MISSING_FROM_STORE",
             )
 
-    write_jsonl(ws.claims_path, claims)
+        # Live catalog & evidence re-verification (fail-closed: never skip deleted/synthetic)
+        catalog = ws.load_catalog()
+        evidence_map = _load_evidence_map(ws)
+        stale_sources: list[dict[str, Any]] = []
+        for cid in expected_claim_ids:
+            existing = claims[claims_index[cid]]
+            decision = decision_by_id[cid]
+            eff = _effective_verdict(decision)
+            for link in existing.evidence_links:
+                ev = evidence_map.get(link.evidence_id)
+                if ev is None:
+                    raise EntailmentBlockedError(
+                        f"Claim '{cid}' references deleted/missing evidence '{link.evidence_id}'.",
+                        code="ORPHAN_CLAIM_LINK",
+                        details={
+                            "batch_id": payload.batch_id,
+                            "claim_id": cid,
+                            "evidence_id": link.evidence_id,
+                        },
+                    )
+                if ev.data_origin == "synthetic_demo":
+                    raise EntailmentBlockedError(
+                        f"Claim '{cid}' links to synthetic_demo evidence '{ev.evidence_id}'.",
+                        code="SYNTHETIC_LEAK",
+                        details={
+                            "batch_id": payload.batch_id,
+                            "claim_id": cid,
+                            "evidence_id": ev.evidence_id,
+                        },
+                    )
+                src = catalog.get_by_id(ev.source_id)
+                if src is None:
+                    raise EntailmentBlockedError(
+                        f"Evidence '{ev.evidence_id}' links to missing catalog source "
+                        f"'{ev.source_id}'.",
+                        code="STALE_PACKET_SOURCE_MISSING",
+                        details={
+                            "batch_id": payload.batch_id,
+                            "claim_id": cid,
+                            "evidence_id": ev.evidence_id,
+                            "source_id": ev.source_id,
+                        },
+                    )
+                if eff in {EntailmentVerdict.SUPPORTED, EntailmentVerdict.PARTIALLY_SUPPORTED}:
+                    is_retracted_blocked = (
+                        src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+                        or src.verification.retraction_status == "retracted"
+                    ) and not src.verification.allow_retracted_as_subject
+                    is_unverified_blocked = src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED
+                    if is_retracted_blocked or is_unverified_blocked:
+                        stale_sources.append(
+                            {
+                                "claim_id": cid,
+                                "evidence_id": ev.evidence_id,
+                                "source_id": src.source_id,
+                                "evidence_tier": src.evidence_tier.value,
+                                "retraction_status": src.verification.retraction_status,
+                            }
+                        )
+        if stale_sources:
+            raise EntailmentBlockedError(
+                f"Entailment packet '{payload.batch_id}' is stale: {len(stale_sources)} linked "
+                "source(s) are now RETRACTED_BLOCKED or UNVERIFIED_BLOCKED in "
+                "sources/catalog.json.",
+                code="STALE_PACKET_SOURCE_RETRACTED",
+                details={
+                    "batch_id": payload.batch_id,
+                    "stale_sources": stale_sources,
+                },
+            )
 
-    verdict_path = resolve_safe_path(ws.entailment_dir, f"{payload.batch_id}.verdict.json")
-    write_json(verdict_path, payload)
+        # Verify live claim statement & linked evidence quotes match sealed packet
+        for cid in expected_claim_ids:
+            _verify_live_packet_fidelity(
+                payload.batch_id,
+                packet_item_by_id[cid],
+                claims[claims_index[cid]],
+                evidence_map,
+            )
+
+        # Block replay of an already-applied verdict packet
+        if verdict_path.is_file():
+            raise EntailmentBlockedError(
+                f"Entailment batch '{payload.batch_id}' was already recorded at "
+                f"'{verdict_path.name}'; replay is blocked. Prepare a new batch first.",
+                code="BATCH_ALREADY_RECORDED",
+                details={"batch_id": payload.batch_id, "verdict_path": str(verdict_path)},
+            )
+
+        has_hard_blocking = False
+        for cid in expected_claim_ids:
+            decision = decision_by_id[cid]
+            merged_flags = list(decision.overreach_flags)
+            merged_tier_ok = bool(decision.tier_overclaim_ok)
+            if cmp_by_id is not None:
+                dec_b = cmp_by_id[cid]
+                for flag in dec_b.overreach_flags:
+                    if flag not in merged_flags:
+                        merged_flags.append(flag)
+                merged_tier_ok = merged_tier_ok and bool(dec_b.tier_overclaim_ok)
+                merged_decision = decision.model_copy(
+                    update={
+                        "overreach_flags": merged_flags,
+                        "tier_overclaim_ok": merged_tier_ok,
+                    }
+                )
+            else:
+                merged_decision = decision
+
+            effective_verdict = _effective_verdict(merged_decision)
+            if effective_verdict in BLOCKING_ENTAILMENT_VERDICTS:
+                has_hard_blocking = True
+
+            idx = claims_index[cid]
+            existing = claims[idx]
+            updated_entailment = existing.entailment.model_copy(
+                update={
+                    "status": EntailmentStatus(effective_verdict.value),
+                    "tier_overclaim_ok": merged_tier_ok,
+                    "overreach_flags": merged_flags,
+                    "rationale": decision.rationale,
+                    "verifier_model": payload.verifier_model,
+                    "checked_at": payload.checked_at,
+                }
+            )
+            claims[idx] = existing.model_copy(
+                update={
+                    "entailment": updated_entailment,
+                    "updated_at": now,
+                }
+            )
+            verdict_counts[effective_verdict.value] += 1
+            updated_ids.append(cid)
+
+            if effective_verdict in blocking_verdicts:
+                blocking_claims.append(
+                    {
+                        "claim_id": cid,
+                        "verdict": effective_verdict.value,
+                        "overreach_flags": merged_flags,
+                        "rationale": decision.rationale,
+                    }
+                )
+
+        write_jsonl(ws.claims_path, claims)
+
+        ok = len(blocking_claims) == 0
+        # Seal verdict file once batch is accepted or definitively hard-blocked (prevents replay)
+        if ok or has_hard_blocking:
+            write_json(verdict_path, payload)
+
+    _sync_workflow_claim_counters(ws, claims, now)
 
     output_digest = sha256_bytes(
         json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode(
@@ -620,7 +787,6 @@ def record_entailment(
         summary_note=summary_note,
     )
 
-    ok = len(blocking_claims) == 0
     return {
         "ok": ok,
         "exit_code": ExitCode.OK if ok else ExitCode.GATE_BLOCKED,

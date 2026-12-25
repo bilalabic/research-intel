@@ -152,9 +152,16 @@ def cohen_kappa(
     p_o = float(np.trace(probs))
     p_e = float(np.dot(row_marg, col_marg))
 
-    if math.isclose(1.0 - p_e, 0.0, abs_tol=1e-15):
-        kappa = 1.0 if math.isclose(p_o, 1.0, abs_tol=1e-15) else 0.0
-        ci = (kappa, kappa)
+    kappa: float | None
+    ci: tuple[float, float] | None
+    note: str | None = None
+    if math.isclose(1.0 - p_e, 0.0, abs_tol=1e-12):
+        kappa = None
+        ci = None
+        note = (
+            "Chance agreement p_e == 1.0 (zero rating variance / 0/0); "
+            "Cohen's kappa is undefined. Report observed agreement, PABAK, or Gwet's AC1."
+        )
     else:
         one_minus_pe = 1.0 - p_e
         kappa = (p_o - p_e) / one_minus_pe
@@ -184,13 +191,15 @@ def cohen_kappa(
         "categories": cats,
         "table": table.tolist(),
         "raw_agreement": p_o,
-        "kappa": float(kappa),
+        "kappa": None if kappa is None else float(kappa),
         "confidence": float(confidence),
         "kappa_ci": ci,
         "n": n,
     }
     if math.isclose(confidence, 0.95, abs_tol=1e-12):
         out["kappa_ci95"] = ci
+    if note is not None:
+        out["note"] = note
     return out
 
 

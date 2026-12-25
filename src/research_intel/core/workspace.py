@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from research_intel.core.io_utils import read_json, read_jsonl, write_json, write_text_utf8
+from research_intel.core.io_utils import read_text_utf8, workspace_file_lock, write_text_utf8
 from research_intel.core.security import resolve_safe_path
 from research_intel.core.text import fold_tr
 from research_intel.schemas.catalog import SourceCatalog
@@ -201,6 +203,10 @@ class Workspace:
     def tmp_dir(self) -> Path:
         return self.research_dir / "tmp"
 
+    @property
+    def parsed_dir(self) -> Path:
+        return self.research_dir / "parsed"
+
     @staticmethod
     def find_root(start: Path | str | None = None) -> Path | None:
         """Walk upward from ``start`` (or cwd) to locate the nearest ``workspace.json``."""
@@ -367,7 +373,11 @@ class Workspace:
         return ws
 
     def copy_pack_templates(self, *, force: bool = False) -> list[str]:
-        """Copy starter templates declared by the active Domain Pack into ``outputs/``."""
+        """Copy starter templates declared by the active Domain Pack into ``outputs/``.
+
+        Prefers localized ``<stem>.<locale>.md`` variants when ``locale != 'en'`` and
+        a matching localized template file exists in the pack directory (R23-030).
+        """
         from research_intel.packs.registry import get_pack, pack_root
 
         config = self.load_config()
@@ -376,13 +386,22 @@ class Workspace:
         copied: list[str] = []
 
         for tpl in manifest.templates:
-            src_path = resolve_safe_path(p_root, tpl.path)
+            base_src = resolve_safe_path(p_root, tpl.path)
+            src_path = base_src
+            if config.locale != "en" and base_src.suffix.lower() == ".md":
+                tpl_rel = Path(tpl.path)
+                localized_rel = tpl_rel.with_name(
+                    f"{base_src.stem}.{config.locale}{base_src.suffix}"
+                )
+                localized_cand = resolve_safe_path(p_root, localized_rel.as_posix())
+                if localized_cand.is_file():
+                    src_path = localized_cand
             if not src_path.is_file():
                 continue
             target_subdir = "drafts" if tpl.format == "markdown" else "templates"
             dest_dir = self.outputs_dir / target_subdir
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest_path = resolve_safe_path(dest_dir, src_path.name)
+            dest_path = resolve_safe_path(dest_dir, base_src.name)
             if dest_path.exists() and not force:
                 continue
             shutil.copy2(src_path, dest_path)
@@ -396,38 +415,73 @@ class Workspace:
 
     def load_config(self) -> WorkspaceConfig:
         """Load and validate ``workspace.json``."""
-        return WorkspaceConfig.model_validate(read_json(self.config_path))
+        return WorkspaceConfig.model_validate_json(read_text_utf8(self.config_path))
 
     def save_config(self, config: WorkspaceConfig) -> Path:
-        """Validate and atomically write ``workspace.json``."""
-        validated = WorkspaceConfig.model_validate(config.model_dump(mode="json", by_alias=True))
-        return write_json(self.config_path, validated)
+        """Validate once and atomically write ``workspace.json`` under advisory lock."""
+        raw_json = config.model_dump_json(by_alias=True, indent=2) + "\n"
+        WorkspaceConfig.model_validate_json(raw_json)
+        with workspace_file_lock(self.config_path):
+            return write_text_utf8(self.config_path, raw_json, atomic=True)
 
     def load_state(self) -> WorkflowState:
         """Load and validate ``state/workflow.json``."""
-        return WorkflowState.model_validate(read_json(self.state_path))
+        return WorkflowState.model_validate_json(read_text_utf8(self.state_path))
 
     def save_state(self, state: WorkflowState) -> Path:
-        """Validate and atomically write ``state/workflow.json``."""
-        validated = WorkflowState.model_validate(state.model_dump(mode="json", by_alias=True))
-        return write_json(self.state_path, validated)
+        """Validate once and atomically write ``state/workflow.json`` under advisory lock."""
+        raw_json = state.model_dump_json(by_alias=True, indent=2) + "\n"
+        WorkflowState.model_validate_json(raw_json)
+        with workspace_file_lock(self.state_path):
+            return write_text_utf8(self.state_path, raw_json, atomic=True)
+
+    @contextlib.contextmanager
+    def update_state(self) -> Iterator[WorkflowState]:
+        """Transactionally load, mutate, and save ``state/workflow.json`` under lock."""
+        with workspace_file_lock(self.state_path):
+            state = self.load_state()
+            yield state
+            self.save_state(state)
 
     def load_catalog(self) -> SourceCatalog:
         """Load and validate ``sources/catalog.json`` (returns empty catalog if missing)."""
         if not self.catalog_path.exists():
             return SourceCatalog()
-        return SourceCatalog.model_validate(read_json(self.catalog_path))
+        return SourceCatalog.model_validate_json(read_text_utf8(self.catalog_path))
 
     def save_catalog(self, catalog: SourceCatalog) -> Path:
-        """Validate and atomically write ``sources/catalog.json``."""
-        validated = SourceCatalog.model_validate(catalog.model_dump(mode="json", by_alias=True))
-        return write_json(self.catalog_path, validated)
+        """Validate once and atomically write ``sources/catalog.json`` under advisory lock."""
+        raw_json = catalog.model_dump_json(by_alias=True, indent=2) + "\n"
+        SourceCatalog.model_validate_json(raw_json)
+        with workspace_file_lock(self.catalog_path):
+            return write_text_utf8(self.catalog_path, raw_json, atomic=True)
+
+    @contextlib.contextmanager
+    def update_catalog(self) -> Iterator[SourceCatalog]:
+        """Transactionally load, mutate, and save ``sources/catalog.json`` under lock."""
+        with workspace_file_lock(self.catalog_path):
+            catalog = self.load_catalog()
+            yield catalog
+            self.save_catalog(catalog)
+
+    @staticmethod
+    def _count_jsonl_lines(path: Path) -> int:
+        if not path.is_file():
+            return 0
+        count = 0
+        with path.open("rb") as fh:
+            for idx, raw_line in enumerate(fh):
+                if idx == 0 and raw_line.startswith(b"\xef\xbb\xbf"):
+                    raw_line = raw_line[3:]
+                if raw_line.strip():
+                    count += 1
+        return count
 
     def count_evidence(self) -> int:
-        return len(read_jsonl(self.evidence_path))
+        return self._count_jsonl_lines(self.evidence_path)
 
     def count_claims(self) -> int:
-        return len(read_jsonl(self.claims_path))
+        return self._count_jsonl_lines(self.claims_path)
 
     def count_provenance(self) -> int:
-        return len(read_jsonl(self.provenance_path))
+        return self._count_jsonl_lines(self.provenance_path)

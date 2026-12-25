@@ -37,11 +37,12 @@ from research_intel.core.io_utils import (
     read_jsonl,
     read_text_utf8,
     sha256_bytes,
+    workspace_file_lock,
     write_json,
     write_jsonl,
 )
 from research_intel.core.provenance import record_event
-from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.knowledge.synthesis_graph import SynthesisGraph, load_synthesis_graph
@@ -54,7 +55,7 @@ from research_intel.schemas.citation_context import (
     SectionRole,
 )
 from research_intel.schemas.claims import ClaimRecord
-from research_intel.schemas.common import EvidenceTier, ExitCode, utc_now_iso
+from research_intel.schemas.common import ExitCode, utc_now_iso
 from research_intel.schemas.evidence import EvidenceUnit
 
 CITATION_CONTEXTS_FILENAME = "citation_contexts.jsonl"
@@ -65,10 +66,33 @@ CODE_ONE_SIDED_SYNTHESIS = "ONE_SIDED_SYNTHESIS"
 
 GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
 _GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md"}
+    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
+)
+_GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
+_MANUSCRIPT_PROTECTED_NAMES: frozenset[str] = frozenset(
+    {
+        "manuscript.md",
+        "paper.md",
+        "draft.md",
+        "proposal.md",
+        "report.md",
+        "thesis.md",
+        "results.md",
+        "systematic-review.md",
+        "review-protocol.md",
+        "tybs-application.md",
+        "final-report.md",
+        "article.md",
+        "dissertation.md",
+        "grant.md",
+    }
+)
+_MANUSCRIPT_PROTECTED_DIRS: frozenset[str] = frozenset(
+    {"drafts", "manuscript", "chapters", "sections", "final", "paper", "thesis", "proposal"}
 )
 _CLM_ANCHOR_RE = re.compile(r"<!--\s*clm\s*:\s*([^>]{1,400}?)\s*-->", re.IGNORECASE)
 _CLM_ID_TOKEN_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
+_COMMENT_ONLY_RE = re.compile(r"^(?:\s*<!--[^>]*-->\s*)+$")
 _PAREN_PREFIX_STOPWORDS: frozenset[str] = frozenset(
     {"see", "cf", "bkz", "krs", "eg", "ie", "orn", "e.g", "i.e"}
 )
@@ -157,21 +181,30 @@ _ABBREV_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _PANDOC_CITE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _PAREN_CITE_RE = re.compile(
     r"\(((?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?"
     r"(?:\s*;\s*(?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?)*)\)"
 )
+_TR_POSS_SUFFIX = r"(?:['’][a-zçğıöşü]{1,12})?"
+_NOBLE_PARTICLE = r"(?:(?:van|von|de|del|della|da|di|la|le|du|der|den|ten|ter|al|el|bin|ibn)\s+)"
 _NARRATIVE_CITE_RE = re.compile(
-    r"\b([A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]{1,40}"
-    r"(?:\s+(?:et\s+al\.|vd\.|and\s+[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]{1,40}"
-    r"|&\s+[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]{1,40}"
-    r"|ve\s+[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]{1,40}))?)\s*\(((?:19|20)\d{2}[a-z]?)\)"
+    rf"\b((?:{_NOBLE_PARTICLE})*[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü-]{{1,40}}{_TR_POSS_SUFFIX}"
+    rf"(?:\s+(?:et\s+al\.{_TR_POSS_SUFFIX}|vd\.{_TR_POSS_SUFFIX}"
+    rf"|and\s+(?:{_NOBLE_PARTICLE})*[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü-]{{1,40}}{_TR_POSS_SUFFIX}"
+    rf"|&\s+(?:{_NOBLE_PARTICLE})*[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü-]{{1,40}}{_TR_POSS_SUFFIX}"
+    rf"|ve\s+(?:{_NOBLE_PARTICLE})*[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü-]{{1,40}}{_TR_POSS_SUFFIX}))?)"
+    r"\s*\(((?:19|20)\d{2}[a-z]?)\)"
 )
+_TR_APOS_STRIP_RE = re.compile(r"['’][a-zçğıöşü]{1,12}$", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})[a-z]?\b")
-_SENT_END_RE = re.compile(r'([.!?]+)(?:["\')\]]*)(\s+|$)')
+_SENT_END_RE = re.compile(
+    r'([.!?]+)(?:["\')\]]*)(?:[ \t]*<!--\s*clm\s*:[^>]{1,400}-->)*(\s+|$)',
+    re.IGNORECASE,
+)
 
 _SECTION_ROLE_KEYWORDS: tuple[tuple[SectionRole, tuple[str, ...]], ...] = (
     (
@@ -428,14 +461,44 @@ def _source_author_year_index(catalog: SourceCatalog) -> tuple[
             surname = first_author.family or first_author.literal or ""
             surname_key = fold_tr(surname, ascii_fold=True).strip()
             if surname_key:
-                by_author_year.setdefault((surname_key, year), []).append(src)
+                bucket = by_author_year.setdefault((surname_key, year), [])
+                if src not in bucket:
+                    bucket.append(src)
+                # Also index trailing token for compound surnames (e.g. "van der Berg" -> "berg")
+                parts = surname_key.split()
+                if len(parts) > 1 and parts[-1]:
+                    tail_bucket = by_author_year.setdefault((parts[-1], year), [])
+                    if src not in tail_bucket:
+                        tail_bucket.append(src)
     return by_citekey, by_author_year
 
 
-def _is_generated_report(path: Path, text: str | None = None) -> bool:
-    """Return True for machine-generated system reports that must be excluded from prose scans."""
-    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
+def _is_allowlisted_generated_report(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _GENERATED_REPORT_FILENAMES:
         return True
+    return name.endswith(".md") and name.startswith(_GENERATED_REPORT_PREFIXES)
+
+
+def _is_protected_manuscript_path(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _MANUSCRIPT_PROTECTED_NAMES:
+        return True
+    parent_parts = {p.lower() for p in path.parts[:-1]}
+    return bool(parent_parts & _MANUSCRIPT_PROTECTED_DIRS)
+
+
+def _is_generated_report(
+    path: Path,
+    text: str | None = None,
+    *,
+    explicit: bool = False,
+) -> bool:
+    """Return True for allowlisted generated reports; protect explicit/manuscript drafts."""
+    if _is_allowlisted_generated_report(path):
+        return True
+    if explicit or _is_protected_manuscript_path(path):
+        return False
     if text is None:
         try:
             with path.open("rb") as fh:
@@ -458,6 +521,38 @@ def _extract_claim_anchors(text: str) -> list[str]:
     return out
 
 
+def _extract_citing_sentence_anchors(item: CitationContextItem) -> list[str]:
+    """Extract explicit ``<!-- clm:... -->`` anchors strictly from the citing sentence."""
+    raw = item.context_window
+    if raw.startswith("<untrusted_source_excerpt>"):
+        raw = raw[len("<untrusted_source_excerpt>") :]
+    if raw.endswith("</untrusted_source_excerpt>"):
+        raw = raw[: -len("</untrusted_source_excerpt>")]
+    win_sents = split_sentences(raw)
+    if not win_sents:
+        return []
+
+    # Attach comment-only trailing fragments (e.g. "Text (Yilmaz, 2024). <!-- clm:... -->")
+    # to their immediately preceding prose sentence without merging distinct prose sentences.
+    grouped: list[str] = []
+    for s in win_sents:
+        if _COMMENT_ONLY_RE.match(s) and grouped:
+            grouped[-1] = f"{grouped[-1]} {s}"
+        else:
+            grouped.append(s)
+
+    marker_low = item.cited_marker.lower()
+    ck_low = f"@{item.citekey.lower()}"
+    anchors: list[str] = []
+    for s in grouped:
+        s_low = s.lower()
+        if marker_low in s_low or ck_low in s_low:
+            for cid in _extract_claim_anchors(s):
+                if cid not in anchors:
+                    anchors.append(cid)
+    return anchors
+
+
 def _iter_paren_spans(sentence: str) -> list[str]:
     """Linear-time balanced scanner returning parenthetical spans supporting 1 nested level."""
     spans: list[str] = []
@@ -472,6 +567,11 @@ def _iter_paren_spans(sentence: str) -> list[str]:
                 if 3 <= len(inner) <= 320:
                     spans.append(inner)
     return spans
+
+
+def _clean_author_token(raw: str) -> str:
+    stripped = _TR_APOS_STRIP_RE.sub("", raw.strip())
+    return fold_tr(stripped, ascii_fold=True).strip()
 
 
 def _match_citations_in_sentence(
@@ -503,30 +603,59 @@ def _match_citations_in_sentence(
                 continue
             year = int(ym.group(1))
             prefix = part[: ym.start()]
-            tokens = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü'-]{2,}", prefix)
+            tokens = re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü'’-]{2,}", prefix)
             if not tokens:
                 continue
+            filtered = [
+                _clean_author_token(tok)
+                for tok in tokens
+                if _clean_author_token(tok)
+                and _clean_author_token(tok) not in _PAREN_PREFIX_STOPWORDS
+            ]
+            if not filtered:
+                filtered = [_clean_author_token(tokens[0])]
             cand_keys: list[str] = []
-            for tok in tokens[:3]:
-                folded = fold_tr(tok, ascii_fold=True)
-                if folded in _PAREN_PREFIX_STOPWORDS:
-                    continue
-                cand_keys.append(folded)
-                break
-            if not cand_keys:
-                cand_keys.append(fold_tr(tokens[0], ascii_fold=True))
+            # Try multi-word compound surname prefix first (e.g. "van der berg", "de la cruz")
+            if len(filtered) >= 2:
+                for span_len in range(min(4, len(filtered)), 1, -1):
+                    compound = " ".join(filtered[:span_len])
+                    if compound not in cand_keys:
+                        cand_keys.append(compound)
+            if filtered[0] and filtered[0] not in cand_keys:
+                cand_keys.append(filtered[0])
             for author_key in cand_keys:
-                for src in by_author_year.get((author_key, year), []):
-                    _add(src, f"({part.strip()})")
+                matched_here = by_author_year.get((author_key, year), [])
+                if matched_here:
+                    for src in matched_here:
+                        _add(src, f"({part.strip()})")
+                    break
 
-    # 3. Narrative Author (2024) / Author et al. (2024)
+    # 3. Narrative Author (2024) / Yılmaz'ın (2024) / van der Berg et al. (2024)
     for m in _NARRATIVE_CITE_RE.finditer(sentence):
         author_part = m.group(1)
         year = int(m.group(2)[:4])
-        first_word = author_part.split()[0]
-        surname_key = fold_tr(first_word, ascii_fold=True)
-        for src in by_author_year.get((surname_key, year), []):
-            _add(src, m.group(0))
+        # Strip trailing "et al.", "vd.", "and ...", "& ...", "ve ..."
+        lead_author = re.split(
+            r"\s+(?:et\s+al\.|vd\.|and\b|&|ve\b)",
+            author_part,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip()
+        words = [_clean_author_token(w) for w in lead_author.split() if _clean_author_token(w)]
+        cand_keys = []
+        if len(words) >= 2:
+            cand_keys.append(" ".join(words))
+        if words:
+            if words[0] not in cand_keys:
+                cand_keys.append(words[0])
+            if words[-1] not in cand_keys:
+                cand_keys.append(words[-1])
+        for surname_key in cand_keys:
+            matched_here = by_author_year.get((surname_key, year), [])
+            if matched_here:
+                for src in matched_here:
+                    _add(src, m.group(0))
+                break
 
     return found
 
@@ -610,10 +739,12 @@ def _build_source_synthesis_context(
 
 
 def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
-    """Yield ``(start_line_no, heading, paragraph_text)`` skipping fenced code blocks."""
+    """Yield ``(start_line_no, heading, paragraph_text)`` skipping CommonMark fenced blocks."""
     paragraphs: list[tuple[int, str | None, str]] = []
     heading: str | None = None
     in_fence = False
+    fence_char = ""
+    fence_len = 0
     buf: list[str] = []
     buf_start = 1
 
@@ -626,11 +757,22 @@ def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
             buf = []
 
     for line_no, line in enumerate(text.splitlines(), start=1):
-        if _FENCE_RE.match(line):
-            _flush()
-            in_fence = not in_fence
-            continue
-        if in_fence:
+        if not in_fence:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm:
+                marker, info = fm.group(1), fm.group(2)
+                # CommonMark §4.5: backtick info string with backticks is inline (e.g. ```x```)
+                if not (marker[0] == "`" and "`" in info):
+                    _flush()
+                    in_fence = True
+                    fence_char, fence_len = marker[0], len(marker)
+                    continue
+        else:
+            cm = _FENCE_CLOSE_RE.match(line)
+            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
             continue
         hm = _HEADING_RE.match(line)
         if hm:
@@ -647,12 +789,37 @@ def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
     return paragraphs
 
 
+def _has_existing_fulltext_file(ws: Workspace, src: SourceRecord) -> bool:
+    """Return True only when ``local_pdf_path`` or ``jats_xml_path`` exists inside ``ws.root``."""
+    for raw_path in (src.files.local_pdf_path, src.files.jats_xml_path):
+        if not raw_path:
+            continue
+        try:
+            resolved = resolve_safe_path(ws.root, raw_path)
+        except (PathEscapeError, ValueError, OSError):
+            continue
+        if resolved.is_file():
+            return True
+    return False
+
+
 def _resolve_doc_paths(ws: Workspace, docs: Sequence[str | Path] | None) -> list[Path]:
     if docs:
         resolved: list[Path] = []
         for raw in docs:
             p = Path(raw)
-            target = p.resolve() if p.is_absolute() else resolve_safe_path(ws.root, p)
+            candidate = p
+            if not p.is_absolute():
+                in_ws = ws.root / p
+                candidate = in_ws if in_ws.exists() else (Path.cwd() / p)
+            try:
+                target = resolve_safe_path(ws.root, candidate.resolve())
+            except (PathEscapeError, ValueError, OSError) as exc:
+                raise CitationContextError(
+                    f"Document must be inside the workspace: {raw} ({exc})",
+                    code="DOC_PATH_ESCAPE",
+                    details={"doc": str(raw)},
+                ) from exc
             if not target.is_file():
                 raise CitationContextError(
                     f"Document not found: {raw}",
@@ -692,6 +859,7 @@ def prepare_citation_context(
         _build_source_synthesis_context(ws, graph)
     )
 
+    explicit_docs = bool(docs)
     doc_paths = _resolve_doc_paths(ws, docs)
     if not doc_paths:
         raise CitationContextError(
@@ -703,7 +871,7 @@ def prepare_citation_context(
     scanned_docs: list[Path] = []
     for doc_path in doc_paths:
         raw_md = read_text_utf8(doc_path)
-        if _is_generated_report(doc_path, raw_md):
+        if _is_generated_report(doc_path, raw_md, explicit=explicit_docs):
             continue
         scanned_docs.append(doc_path)
         try:
@@ -718,7 +886,14 @@ def prepare_citation_context(
                 for tok in ("references", "bibliography", "kaynakca", "kaynaklar")
             ):
                 continue
-            sentences = split_sentences(para_text)
+            raw_sentences = split_sentences(para_text)
+            # Attach comment-only fragments immediately following a sentence without merging prose
+            sentences: list[str] = []
+            for s in raw_sentences:
+                if _COMMENT_ONLY_RE.match(s) and sentences:
+                    sentences[-1] = f"{sentences[-1]} {s}"
+                else:
+                    sentences.append(s)
             for sent_idx, sentence in enumerate(sentences):
                 matches = _match_citations_in_sentence(sentence, by_citekey, by_author_year)
                 if not matches:
@@ -727,11 +902,7 @@ def prepare_citation_context(
                 wrapped = wrap_untrusted_excerpt(window)
                 explicit_anchors = _extract_claim_anchors(sentence)
                 for src, marker in matches:
-                    full_text = bool(
-                        src.files.local_pdf_path
-                        or src.files.jats_xml_path
-                        or src.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN
-                    )
+                    full_text = _has_existing_fulltext_file(ws, src)
                     linked_claims = (
                         explicit_anchors
                         if explicit_anchors
@@ -811,7 +982,7 @@ def _run_deterministic_checks(
     strict: bool,
     item_by_id: Mapping[str, CitationContextItem] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run directional claim-aware polarity, L2 method-borrowed, and one-sided checks."""
+    """Run symmetric claim-aware polarity, fulltext method-borrowed, and one-sided checks."""
     graph = load_synthesis_graph(ws)
     (
         edge_counts,
@@ -825,12 +996,12 @@ def _run_deterministic_checks(
     errors: list[dict[str, Any]] = []
 
     for rec in batch_records:
-        # 1. CITATION_POLARITY_CONFLICT (directional + claim-aware, V22-006 / CCTX-02 / FRIC-05)
+        # 1. CITATION_POLARITY_CONFLICT (symmetric on anchored claims; sentence-scoped anchors)
         if rec.citation_function == "supporting":
             item = item_by_id.get(rec.context_id) if item_by_id else None
             linked_claims = list(item.linked_claim_ids) if item is not None else []
             explicit_claims = (
-                _extract_claim_anchors(item.context_window) if item is not None else []
+                _extract_citing_sentence_anchors(item) if item is not None else []
             )
             src_edges = edge_counts.get(rec.source_id, {})
             src_links = link_rels.get(rec.source_id, set())
@@ -842,8 +1013,9 @@ def _run_deterministic_checks(
                     directly_contradicts_anchored = True
                     break
                 if "supports" not in rels_on_claim and any(
-                    rec.source_id in from_sids and to_id == cid
-                    for from_sids, _from_id, _to_sids, to_id in contradicts_edges
+                    (rec.source_id in from_sids and to_id == cid)
+                    or (rec.source_id in to_sids and from_id == cid)
+                    for from_sids, from_id, to_sids, to_id in contradicts_edges
                 ):
                     directly_contradicts_anchored = True
                     break
@@ -884,11 +1056,8 @@ def _run_deterministic_checks(
                 else:
                     warnings.append(finding)
 
-        # 2. METHOD_BORROWED_WITHOUT_FULLTEXT
-        if rec.citation_function == "method_borrowed" and (
-            rec.evidence_tier != EvidenceTier.L1_FULLTEXT_SPAN.value
-            and not rec.full_text_available
-        ):
+        # 2. METHOD_BORROWED_WITHOUT_FULLTEXT (verified against real on-disk full-text file)
+        if rec.citation_function == "method_borrowed" and not rec.full_text_available:
             warnings.append(
                 {
                     "code": CODE_METHOD_NO_FULLTEXT,
@@ -1037,12 +1206,17 @@ def record_citation_context(
         batch_records.append(rec)
         class_counts[lbl.citation_function] += 1
 
-    existing = load_citation_contexts(ws)
-    merged_by_id = {r.context_id: r for r in existing}
-    for rec in batch_records:
-        merged_by_id[rec.context_id] = rec
-    all_records = list(merged_by_id.values())
-    write_jsonl(citation_contexts_path(ws), all_records)
+    store_path = citation_contexts_path(ws)
+    batch_docs = {rec.doc_path for rec in batch_records}
+    with workspace_file_lock(store_path):
+        existing = load_citation_contexts(ws)
+        # Drop stale ghost records from re-audited docs while preserving other documents
+        kept = [r for r in existing if r.doc_path not in batch_docs]
+        merged_by_id = {r.context_id: r for r in kept}
+        for rec in batch_records:
+            merged_by_id[rec.context_id] = rec
+        all_records = list(merged_by_id.values())
+        write_jsonl(store_path, all_records)
 
     warnings, errors = _run_deterministic_checks(
         ws, all_records, batch_records, strict=strict, item_by_id=item_by_id

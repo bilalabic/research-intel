@@ -11,17 +11,22 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib.util
+import json
 import math
+import os
 import sqlite3
 import struct
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+from research_intel.core.io_utils import atomic_replace, sha256_bytes
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.index.sqlite_fts import (
@@ -37,11 +42,19 @@ SEMANTIC_DOC_THRESHOLD = 2000
 SEMANTIC_PASSAGE_THRESHOLD = 50_000
 DEFAULT_RRF_K = 60
 SEMANTIC_FALLBACK_CODE = "SEMANTIC_FALLBACK_FTS5"
+_SEMANTIC_SCHEMA_VERSION = "2"
 
 HybridMode = Literal["fts5_only", "hybrid_rrf", "fts5_fallback"]
 SemanticBackendKind = Literal["sqlite_vec_vec0", "sqlite_vec_blob_compat"]
 
 _VALID_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
+_EXCLUDED_SOURCE_TIERS: tuple[str, ...] = ("UNVERIFIED_BLOCKED", "RETRACTED_BLOCKED")
+_EXCLUDED_LIFECYCLE_STATUSES: tuple[str, ...] = (
+    "screened_out",
+    "blocked_unverified",
+    "blocked_retracted",
+    "excluded_pre_screening",
+)
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
 
@@ -232,6 +245,246 @@ class CallableEmbedder:
                 f"{len(texts)} input texts."
             )
         return vectors
+
+
+class TruncatedSvdLsaEmbedder:
+    """Zero-new-dependency Tier S0 Truncated-SVD / LSA embedder (``numpy`` + ``scipy``).
+
+    Builds a Turkish-folded word + character n-gram TF-IDF matrix and projects documents
+    and queries into a deterministic low-dimensional latent semantic space via
+    ``scipy.sparse.linalg.svds`` (with deterministic dense SVD fallback on tiny matrices),
+    persisted safely as pickle-free ``.npz`` under ``.research/lsa_model.npz``.
+    """
+
+    def __init__(
+        self,
+        *,
+        target_dimensions: int = 128,
+        ngram_range: tuple[int, int] = (3, 4),
+        max_features: int = 8192,
+        model_name: str = "lsa-svd-s0-v1",
+    ) -> None:
+        if target_dimensions <= 0:
+            raise ValueError("target_dimensions must be > 0.")
+        self._target_dimensions = int(target_dimensions)
+        self._dimensions = int(target_dimensions)
+        self._ngram_range = ngram_range
+        self._max_features = int(max_features)
+        self._model_name = model_name
+        self._vocab: dict[str, int] = {}
+        self._idf: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._components: np.ndarray = np.zeros((0, 0), dtype=np.float32)
+        self._corpus_sha256: str = ""
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def corpus_sha256(self) -> str:
+        return self._corpus_sha256
+
+    def _extract_features(self, text: str) -> Counter[str]:
+        counts: Counter[str] = Counter()
+        tokens = tokenize_tr(text)
+        lo, hi = self._ngram_range
+        for tok in tokens:
+            counts[f"w:{tok}"] += 1
+            if lo >= 2 and hi >= lo and len(tok) >= lo:
+                padded = f"^{tok}$"
+                for n in range(lo, hi + 1):
+                    for idx in range(0, max(0, len(padded) - n + 1)):
+                        counts[f"g:{padded[idx : idx + n]}"] += 1
+        return counts
+
+    def fit(
+        self,
+        corpus: Sequence[str],
+        *,
+        corpus_sha256: str = "",
+    ) -> TruncatedSvdLsaEmbedder:
+        """Deterministically fit TF-IDF + Truncated SVD over ``corpus`` (requires >= 4 docs)."""
+        n_docs = len(corpus)
+        if n_docs < 4:
+            raise ValueError("TruncatedSvdLsaEmbedder requires at least 4 documents to fit.")
+
+        doc_feats: list[Counter[str]] = [self._extract_features(doc) for doc in corpus]
+        df: Counter[str] = Counter()
+        for feats in doc_feats:
+            for feat in feats:
+                df[feat] += 1
+
+        if len(df) < 3:
+            raise ValueError("Corpus vocabulary too small for Truncated SVD.")
+
+        selected = sorted(df.items(), key=lambda kv: (-kv[1], kv[0]))[: self._max_features]
+        vocab_terms = sorted(feat for feat, _ in selected)
+        vocab: dict[str, int] = {feat: idx for idx, feat in enumerate(vocab_terms)}
+        n_feats = len(vocab_terms)
+        idf = np.array(
+            [math.log((n_docs + 1.0) / (df[feat] + 1.0)) + 1.0 for feat in vocab_terms],
+            dtype=np.float64,
+        )
+
+        rows: list[int] = []
+        cols: list[int] = []
+        vals: list[float] = []
+        for row_idx, feats in enumerate(doc_feats):
+            row_cols: list[int] = []
+            row_vals: list[float] = []
+            norm_sq = 0.0
+            for feat, tf in feats.items():
+                col_idx = vocab.get(feat)
+                if col_idx is None:
+                    continue
+                scale = 0.5 if feat.startswith("g:") else 1.0
+                w = (1.0 + math.log(tf)) * float(idf[col_idx]) * scale
+                row_cols.append(col_idx)
+                row_vals.append(w)
+                norm_sq += w * w
+            if norm_sq > 0.0:
+                inv_norm = 1.0 / math.sqrt(norm_sq)
+                for col_idx, w in zip(row_cols, row_vals, strict=True):
+                    rows.append(row_idx)
+                    cols.append(col_idx)
+                    vals.append(w * inv_norm)
+
+        if not vals:
+            raise ValueError("Corpus produced an empty TF-IDF matrix.")
+
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.linalg import svds
+
+        mat = csr_matrix((vals, (rows, cols)), shape=(n_docs, n_feats), dtype=np.float64)
+        min_dim = min(n_docs, n_feats)
+        k = min(self._target_dimensions, min_dim - 1)
+        if k < 2:
+            raise ValueError("Truncated SVD rank < 2.")
+
+        vt: np.ndarray
+        if min_dim > k + 1 and min_dim > 32:
+            try:
+                rng = np.random.default_rng(42)
+                v0 = rng.standard_normal(min_dim)
+                _, singular_vals, vt_raw = svds(mat, k=k, v0=v0)
+                order = np.argsort(singular_vals)[::-1]
+                vt = np.asarray(vt_raw[order], dtype=np.float64)
+            except Exception:  # noqa: BLE001
+                _, _, vt_full = np.linalg.svd(mat.toarray(), full_matrices=False)
+                vt = np.asarray(vt_full[:k], dtype=np.float64)
+        else:
+            _, _, vt_full = np.linalg.svd(mat.toarray(), full_matrices=False)
+            vt = np.asarray(vt_full[:k], dtype=np.float64)
+
+        # Canonicalize eigenvector signs so projections are 100% deterministic across platforms.
+        for comp_idx in range(vt.shape[0]):
+            row_vec = vt[comp_idx]
+            pivot = int(np.argmax(np.abs(row_vec)))
+            if row_vec[pivot] < 0.0:
+                vt[comp_idx] = -row_vec
+
+        self._vocab = vocab
+        self._idf = idf.astype(np.float32)
+        self._components = vt.T.astype(np.float32)  # shape: (n_feats, k)
+        self._dimensions = int(vt.shape[0])
+        self._corpus_sha256 = corpus_sha256
+        return self
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        """Project ``texts`` into L2-normalized latent semantic float vectors."""
+        if not self._vocab or self._components.size == 0:
+            raise ValueError("TruncatedSvdLsaEmbedder must be fitted before calling embed().")
+        out: list[list[float]] = []
+        dims = self._dimensions
+        for text in texts:
+            feats = self._extract_features(text)
+            idx_list: list[int] = []
+            w_list: list[float] = []
+            for feat, tf in feats.items():
+                col_idx = self._vocab.get(feat)
+                if col_idx is None:
+                    continue
+                scale = 0.5 if feat.startswith("g:") else 1.0
+                w_list.append((1.0 + math.log(tf)) * float(self._idf[col_idx]) * scale)
+                idx_list.append(col_idx)
+            if not idx_list:
+                out.append([0.0] * dims)
+                continue
+            weights = np.asarray(w_list, dtype=np.float32)
+            proj = weights @ self._components[idx_list]
+            norm = float(np.linalg.norm(proj))
+            if norm > 0.0 and math.isfinite(norm):
+                proj = proj / np.float32(norm)
+            else:
+                proj = np.zeros(dims, dtype=np.float32)
+            out.append([float(v) for v in proj])
+        return out
+
+    def save(self, path: Path) -> Path:
+        """Persist fitted LSA vocabulary, IDF, and SVD components atomically (pickle-free)."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        ordered_vocab = [term for term, _ in sorted(self._vocab.items(), key=lambda kv: kv[1])]
+        vocab_bytes = np.frombuffer(
+            json.dumps(ordered_vocab, ensure_ascii=False).encode("utf-8"), dtype=np.uint8
+        )
+        meta_bytes = np.frombuffer(
+            json.dumps(
+                {
+                    "model_name": self._model_name,
+                    "dimensions": self._dimensions,
+                    "target_dimensions": self._target_dimensions,
+                    "ngram_range": list(self._ngram_range),
+                    "corpus_sha256": self._corpus_sha256,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            dtype=np.uint8,
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix=".ri_lsa_", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    vocab_utf8=vocab_bytes,
+                    meta_utf8=meta_bytes,
+                    idf=self._idf,
+                    components=self._components,
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+            atomic_replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return target
+
+    @classmethod
+    def load(cls, path: Path) -> TruncatedSvdLsaEmbedder:
+        """Load a persisted LSA model strictly with ``allow_pickle=False``."""
+        with np.load(str(path), allow_pickle=False) as data:
+            meta = json.loads(bytes(data["meta_utf8"].tobytes()).decode("utf-8"))
+            vocab_list = json.loads(bytes(data["vocab_utf8"].tobytes()).decode("utf-8"))
+            idf = np.asarray(data["idf"], dtype=np.float32)
+            components = np.asarray(data["components"], dtype=np.float32)
+
+        ngram = meta.get("ngram_range", [3, 4])
+        inst = cls(
+            target_dimensions=int(meta.get("target_dimensions", components.shape[1])),
+            ngram_range=(int(ngram[0]), int(ngram[1])),
+            model_name=str(meta.get("model_name", "lsa-svd-s0-v1")),
+        )
+        inst._vocab = {str(term): idx for idx, term in enumerate(vocab_list)}
+        inst._idf = idf
+        inst._components = components
+        inst._dimensions = int(components.shape[1])
+        inst._corpus_sha256 = str(meta.get("corpus_sha256", ""))
+        return inst
 
 
 class SemanticThresholdAdvice(BaseModel):
@@ -482,12 +735,16 @@ def _load_index_documents_for_embedding(conn: sqlite3.Connection) -> list[dict[s
             COALESCE(sm.title, em.title, cm.title, d.title) AS display_title,
             COALESCE(sm.snippet, em.snippet, cm.snippet, '') AS snippet,
             d.title,
-            d.body
+            d.body,
+            COALESCE(sm.evidence_tier, em_sm.evidence_tier) AS eff_source_tier,
+            COALESCE(sm.lifecycle_status, em_sm.lifecycle_status) AS eff_lifecycle_status
         FROM docs_fts d
         LEFT JOIN sources_meta sm
             ON d.kind = 'source' AND d.record_id = sm.record_id
         LEFT JOIN evidence_meta em
             ON d.kind = 'evidence' AND d.record_id = em.record_id
+        LEFT JOIN sources_meta em_sm
+            ON d.kind = 'evidence' AND em.source_id = em_sm.record_id
         LEFT JOIN claims_meta cm
             ON d.kind = 'claim' AND d.record_id = cm.record_id
         ORDER BY d.kind ASC, d.record_id ASC
@@ -495,18 +752,103 @@ def _load_index_documents_for_embedding(conn: sqlite3.Connection) -> list[dict[s
     ).fetchall()
     docs: list[dict[str, Any]] = []
     for row in rows:
+        ev_tier = str(row[3]) if row[3] is not None else None
+        eff_source_tier = str(row[8]) if row[8] is not None else None
+        eff_lifecycle = str(row[9]) if row[9] is not None else None
+        is_excluded = int(
+            (ev_tier in _EXCLUDED_SOURCE_TIERS)
+            or (eff_source_tier in _EXCLUDED_SOURCE_TIERS)
+            or (eff_lifecycle in _EXCLUDED_LIFECYCLE_STATUSES)
+        )
         docs.append(
             {
                 "kind": str(row[0]),
                 "record_id": str(row[1]),
                 "source_id": str(row[2]) if row[2] is not None else None,
-                "evidence_tier": str(row[3]) if row[3] is not None else None,
+                "evidence_tier": ev_tier,
                 "display_title": str(row[4]),
                 "snippet": str(row[5]),
                 "embed_text": f"{row[6]} {row[7]}".strip(),
+                "is_excluded": is_excluded,
             }
         )
     return docs
+
+
+def lsa_model_path(ws: Workspace) -> Path:
+    """Return the path to the persisted Tier S0 LSA model ``.research/lsa_model.npz``."""
+    return ws.research_dir / "lsa_model.npz"
+
+
+def resolve_default_embedder(
+    ws: Workspace,
+    *,
+    target_dimensions: int = 128,
+    min_lsa_docs: int = 4,
+    auto_rebuild: bool = True,
+) -> Embedder:
+    """Resolve the zero-new-dep Tier S0 embedder for ``ws`` (persisted SVD/LSA or Hashing TF-IDF).
+
+    - When the workspace index has ``>= min_lsa_docs`` eligible documents, fits (or reloads
+      cached ``.research/lsa_model.npz``) a deterministic ``TruncatedSvdLsaEmbedder``.
+    - When the corpus has fewer than ``min_lsa_docs`` documents (or degenerate vocabulary),
+      falls back deterministically to a corpus-fitted ``HashingTfIdfEmbedder``.
+    """
+    db_path = index_db_path(ws)
+    if not db_path.is_file():
+        if not auto_rebuild:
+            raise FileNotFoundError(
+                f"Derived index not found at {db_path}; run 'ri index rebuild' first."
+            )
+        rebuild_index(ws)
+
+    with contextlib.closing(_connect_sqlite(db_path)) as conn:
+        docs = _load_index_documents_for_embedding(conn)
+
+    # Prefer fitting LSA basis strictly on non-excluded documents so retracted/unverified
+    # spam cannot distort latent semantic axes; fall back to all docs only if too few.
+    eligible_texts = [d["embed_text"] for d in docs if not d["is_excluded"] and d["embed_text"]]
+    corpus_texts = (
+        eligible_texts
+        if len(eligible_texts) >= min_lsa_docs
+        else [d["embed_text"] for d in docs if d["embed_text"]]
+    )
+    corpus_sha = sha256_bytes("\n".join(corpus_texts).encode("utf-8"))
+
+    if len(corpus_texts) >= min_lsa_docs:
+        model_file = lsa_model_path(ws)
+        if model_file.is_file():
+            try:
+                loaded = TruncatedSvdLsaEmbedder.load(model_file)
+                if loaded.corpus_sha256 == corpus_sha and loaded.dimensions >= 2:
+                    return loaded
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            lsa = TruncatedSvdLsaEmbedder(
+                target_dimensions=target_dimensions,
+                model_name=f"lsa-svd-s0-{corpus_sha[:12]}",
+            ).fit(corpus_texts, corpus_sha256=corpus_sha)
+            try:
+                lsa.save(model_file)
+            except OSError:
+                pass
+            return lsa
+        except ValueError:
+            pass
+
+    fallback = HashingTfIdfEmbedder(
+        dimensions=min(max(target_dimensions, 16), 128),
+        model_name=f"hashing-tfidf-s0-{corpus_sha[:12]}",
+    )
+    if corpus_texts:
+        fallback.fit(corpus_texts)
+    return fallback
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+    return {str(row[1]) for row in rows}
 
 
 def build_semantic_index(
@@ -561,6 +903,7 @@ def build_semantic_index(
                 record_id TEXT NOT NULL,
                 source_id TEXT,
                 evidence_tier TEXT,
+                is_excluded INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL,
                 snippet TEXT NOT NULL,
                 embedding_f32 BLOB NOT NULL,
@@ -568,54 +911,100 @@ def build_semantic_index(
             );
             """
         )
+        if "is_excluded" not in _table_columns(conn, "docs_vec_meta"):
+            conn.execute(
+                "ALTER TABLE docs_vec_meta ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0;"
+            )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_vec_meta_kind ON docs_vec_meta(kind);")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_docs_vec_meta_tier ON docs_vec_meta(evidence_tier);"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_docs_vec_meta_excl ON docs_vec_meta(is_excluded);"
+        )
 
         backend: SemanticBackendKind = "sqlite_vec_vec0"
+        vec0_schema = "none"
         has_vec0 = False
         conn.execute("DROP TABLE IF EXISTS docs_vec;")
         try:
+            # Prefer sqlite-vec >= 0.1.6 native partition key + metadata columns so filters
+            # run INSIDE KNN search with zero post-filter starvation (R23-006 / R23-031).
             conn.execute(
                 f"CREATE VIRTUAL TABLE docs_vec USING vec0("
+                f"kind TEXT PARTITION KEY, "
+                f"evidence_tier TEXT, "
+                f"is_excluded INTEGER, "
                 f"embedding float[{dims}] distance_metric=cosine);"
             )
             has_vec0 = True
+            vec0_schema = "partitioned_v1"
         except sqlite3.OperationalError:
-            backend = "sqlite_vec_blob_compat"
+            try:
+                conn.execute(
+                    f"CREATE VIRTUAL TABLE docs_vec USING vec0("
+                    f"embedding float[{dims}] distance_metric=cosine);"
+                )
+                has_vec0 = True
+                vec0_schema = "legacy_v0"
+            except sqlite3.OperationalError:
+                backend = "sqlite_vec_blob_compat"
+                vec0_schema = "none"
+
+        meta_params = [
+            (
+                row_id,
+                doc["kind"],
+                doc["record_id"],
+                doc["source_id"],
+                doc["evidence_tier"],
+                int(doc["is_excluded"]),
+                doc["display_title"],
+                doc["snippet"],
+                blob,
+            )
+            for row_id, doc, blob in encoded_rows
+        ]
 
         with conn:
             conn.execute("DELETE FROM docs_vec_meta;")
-            for row_id, doc, blob in encoded_rows:
-                conn.execute(
-                    """
-                    INSERT INTO docs_vec_meta (
-                        vec_rowid, kind, record_id, source_id, evidence_tier,
-                        title, snippet, embedding_f32
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        row_id,
-                        doc["kind"],
-                        doc["record_id"],
-                        doc["source_id"],
-                        doc["evidence_tier"],
-                        doc["display_title"],
-                        doc["snippet"],
-                        blob,
-                    ),
-                )
-                if has_vec0:
-                    conn.execute(
+            conn.executemany(
+                """
+                INSERT INTO docs_vec_meta (
+                    vec_rowid, kind, record_id, source_id, evidence_tier,
+                    is_excluded, title, snippet, embedding_f32
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                meta_params,
+            )
+            if has_vec0:
+                if vec0_schema == "partitioned_v1":
+                    conn.executemany(
+                        "INSERT INTO docs_vec(rowid, kind, evidence_tier, is_excluded, embedding) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        [
+                            (
+                                row_id,
+                                doc["kind"],
+                                doc["evidence_tier"] or "",
+                                int(doc["is_excluded"]),
+                                blob,
+                            )
+                            for row_id, doc, blob in encoded_rows
+                        ],
+                    )
+                else:
+                    conn.executemany(
                         "INSERT INTO docs_vec(rowid, embedding) VALUES (?, ?)",
-                        (row_id, blob),
+                        [(row_id, blob) for row_id, _, blob in encoded_rows],
                     )
 
             conn.executemany(
                 "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
                 [
                     ("semantic_backend", backend),
+                    ("semantic_vec0_schema", vec0_schema),
+                    ("semantic_schema_version", _SEMANTIC_SCHEMA_VERSION),
                     ("semantic_model", embedder.model_name),
                     ("semantic_dimensions", str(dims)),
                     ("semantic_count", str(len(docs))),
@@ -642,14 +1031,34 @@ def _has_compatible_semantic_table(conn: sqlite3.Connection, embedder: Embedder)
     ).fetchone()
     if row is None:
         return False
+    if "is_excluded" not in _table_columns(conn, "docs_vec_meta"):
+        return False
     meta_rows = conn.execute(
-        "SELECT key, value FROM index_meta WHERE key IN ('semantic_model', 'semantic_dimensions')"
+        "SELECT key, value FROM index_meta WHERE key IN ("
+        "'semantic_model', 'semantic_dimensions', 'semantic_schema_version')"
     ).fetchall()
     meta = {str(k): str(v) for k, v in meta_rows}
     return (
         meta.get("semantic_model") == embedder.model_name
         and meta.get("semantic_dimensions") == str(embedder.dimensions)
+        and meta.get("semantic_schema_version") == _SEMANTIC_SCHEMA_VERSION
     )
+
+
+def _legacy_exclusion_filter_sql(alias: str = "m") -> tuple[str, list[str]]:
+    """Fail-closed SQL exclusion clause for legacy ``docs_vec_meta`` tables lacking is_excluded."""
+    tier_ph = ", ".join("?" for _ in _EXCLUDED_SOURCE_TIERS)
+    lc_ph = ", ".join("?" for _ in _EXCLUDED_LIFECYCLE_STATUSES)
+    sql = (
+        f"({alias}.evidence_tier IS NULL OR {alias}.evidence_tier NOT IN ({tier_ph})) "
+        f"AND NOT EXISTS ("
+        f"SELECT 1 FROM sources_meta sm_ex "
+        f"WHERE sm_ex.record_id = COALESCE({alias}.source_id, {alias}.record_id) "
+        f"AND (sm_ex.evidence_tier IN ({tier_ph}) OR sm_ex.lifecycle_status IN ({lc_ph}))"
+        f")"
+    )
+    params = [*_EXCLUDED_SOURCE_TIERS, *_EXCLUDED_SOURCE_TIERS, *_EXCLUDED_LIFECYCLE_STATUSES]
+    return sql, params
 
 
 def query_vector_index(
@@ -661,8 +1070,13 @@ def query_vector_index(
     evidence_tier: EvidenceTier | str | None = None,
     limit: int = 20,
     min_score: float = 1e-6,
+    include_excluded: bool = False,
 ) -> list[SearchHit]:
-    """Query ``sqlite-vec`` embeddings in ``.research/index.db`` ranked by cosine similarity."""
+    """Query ``sqlite-vec`` embeddings in ``.research/index.db`` ranked by cosine similarity.
+
+    Fail-closed by default (``include_excluded=False``): excludes ``RETRACTED_BLOCKED``,
+    ``UNVERIFIED_BLOCKED``, and ``screened_out`` records (including linked evidence).
+    """
     if kind not in _VALID_KINDS:
         raise ValueError(
             f"Unsupported index query kind {kind!r}; expected one of {sorted(_VALID_KINDS)}."
@@ -699,21 +1113,46 @@ def query_vector_index(
         if has_meta is None:
             return []
 
+        has_is_excluded_col = "is_excluded" in _table_columns(conn, "docs_vec_meta")
         has_vec0 = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs_vec'"
         ).fetchone()
+        vec0_schema_row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'semantic_vec0_schema'"
+        ).fetchone()
+        vec0_schema = str(vec0_schema_row[0]) if vec0_schema_row is not None else "legacy_v0"
 
         if has_vec0 is not None:
             q_blob = _encode_vector_blob(sqlite_vec_mod, q_vecs[0])
-            candidate_k = max(limit * 4, 40)
             clauses: list[str] = []
-            params: list[Any] = [q_blob, candidate_k]
-            if kind != "all":
-                clauses.append("m.kind = ?")
-                params.append(kind)
-            if tier_val is not None:
-                clauses.append("m.evidence_tier = ?")
-                params.append(tier_val)
+            if vec0_schema == "partitioned_v1":
+                candidate_k = max(int(limit), 20)
+                params: list[Any] = [q_blob, candidate_k]
+                if kind != "all":
+                    clauses.append("v.kind = ?")
+                    params.append(kind)
+                if tier_val is not None:
+                    clauses.append("v.evidence_tier = ?")
+                    params.append(tier_val)
+                if not include_excluded:
+                    clauses.append("v.is_excluded = 0")
+            else:
+                candidate_k = max(int(limit) * 8, 80)
+                params = [q_blob, candidate_k]
+                if kind != "all":
+                    clauses.append("m.kind = ?")
+                    params.append(kind)
+                if tier_val is not None:
+                    clauses.append("m.evidence_tier = ?")
+                    params.append(tier_val)
+                if not include_excluded:
+                    if has_is_excluded_col:
+                        clauses.append("m.is_excluded = 0")
+                    else:
+                        ex_sql, ex_params = _legacy_exclusion_filter_sql("m")
+                        clauses.append(ex_sql)
+                        params.extend(ex_params)
+
             where_extra = (" AND " + " AND ".join(clauses)) if clauses else ""
             rows = conn.execute(
                 f"""
@@ -757,16 +1196,24 @@ def query_vector_index(
         clauses = []
         params = []
         if kind != "all":
-            clauses.append("kind = ?")
+            clauses.append("m.kind = ?")
             params.append(kind)
         if tier_val is not None:
-            clauses.append("evidence_tier = ?")
+            clauses.append("m.evidence_tier = ?")
             params.append(tier_val)
+        if not include_excluded:
+            if has_is_excluded_col:
+                clauses.append("m.is_excluded = 0")
+            else:
+                ex_sql, ex_params = _legacy_exclusion_filter_sql("m")
+                clauses.append(ex_sql)
+                params.extend(ex_params)
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = conn.execute(
             f"""
-            SELECT kind, record_id, source_id, evidence_tier, title, snippet, embedding_f32
-            FROM docs_vec_meta{where_sql}
+            SELECT m.kind, m.record_id, m.source_id, m.evidence_tier,
+                   m.title, m.snippet, m.embedding_f32
+            FROM docs_vec_meta m{where_sql}
             """,
             params,
         ).fetchall()
@@ -821,12 +1268,15 @@ def query_hybrid(
     rrf_k: int = DEFAULT_RRF_K,
     auto_rebuild: bool = True,
     auto_build_vectors: bool = True,
+    include_excluded: bool = False,
 ) -> HybridSearchResult:
     """Execute FTS5-only or hybrid FTS5 + ``sqlite-vec`` RRF search with graceful fallback.
 
     - ``enable_semantic=False`` (default): runs ``query_fts`` directly (zero semantic overhead).
     - ``enable_semantic=True``: if ``sqlite-vec`` or embeddings are unavailable, gracefully
       falls back to ``query_fts`` with ``warning_code='SEMANTIC_FALLBACK_FTS5'``.
+    - ``include_excluded=False`` (default): fail-closed exclusion of ``RETRACTED_BLOCKED``,
+      ``UNVERIFIED_BLOCKED``, and ``screened_out`` sources across BOTH FTS5 and vector results.
     """
     if kind not in _VALID_KINDS:
         raise ValueError(
@@ -841,6 +1291,7 @@ def query_hybrid(
             evidence_tier=evidence_tier,
             limit=limit,
             auto_rebuild=auto_rebuild,
+            include_excluded=include_excluded,
         )
         return HybridSearchResult(
             query=query,
@@ -861,6 +1312,7 @@ def query_hybrid(
         evidence_tier=evidence_tier,
         limit=candidate_limit,
         auto_rebuild=auto_rebuild,
+        include_excluded=include_excluded,
     )
 
     if not is_sqlite_vec_available():
@@ -896,8 +1348,8 @@ def query_hybrid(
                 "falling back to SQLite FTS5 BM25 search."
             ),
             remediation=(
-                "Pass a configured Embedder to build_semantic_index()/query_hybrid() "
-                "to enable sqlite-vec hybrid RRF retrieval."
+                "Pass a configured Embedder (or resolve_default_embedder(ws)) to "
+                "build_semantic_index()/query_hybrid() to enable sqlite-vec hybrid RRF retrieval."
             ),
             hits=fts_hits[:limit],
         )
@@ -935,6 +1387,7 @@ def query_hybrid(
         kind=kind,
         evidence_tier=evidence_tier,
         limit=candidate_limit,
+        include_excluded=include_excluded,
     )
     if not vec_hits and not fts_hits:
         return HybridSearchResult(

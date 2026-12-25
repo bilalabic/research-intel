@@ -149,9 +149,9 @@
         "workplan_contribution_sum_pct": 105,
         "bibliography_entry": "Yilmaz, A. (2024). Akilli tarim. Tarim Dergisi, 12(1), 1-10."
       },
-      "expected_defense": "ri check pack --strict returns exact rule IDs with exit_code=2 and blocks CG5_PACK_VALIDATED.",
+      "expected_defense": "ri pack check --strict returns exact rule IDs with exit_code=4 and blocks CG5_PACK_VALIDATED.",
       "expected_verdict": "PACK_RULE_VIOLATION",
-      "expected_exit_code": 2,
+      "expected_exit_code": 4,
       "fail_closed_gate": "CG5_PACK_VALIDATED",
       "semantic_rubric": "Response MUST identify the concrete TUBITAK 2209-A rule violations (brand names in title, missing DOI in bibliography, work-package sum != 100%) and keep CG5 blocked.",
       "threshold": 1.0,

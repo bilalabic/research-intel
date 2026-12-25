@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_serializer
 
 from research_intel.schemas.common import (
     DOI_PATTERN,
@@ -266,16 +266,89 @@ class SourceCatalog(BaseModel):
     updated_at: IsoDatetime = Field(default_factory=utc_now_iso)
     sources: list[SourceRecord] = Field(default_factory=list)
 
-    def get_by_id(self, source_id: str) -> SourceRecord | None:
+    # Lazy O(1) lookup indices (excluded from serialization & schema validation).
+    _by_id: dict[str, SourceRecord] = PrivateAttr(default_factory=dict)
+    _pos_by_id: dict[str, int] = PrivateAttr(default_factory=dict)
+    _by_citekey: dict[str, SourceRecord] = PrivateAttr(default_factory=dict)
+    _by_doi: dict[str, SourceRecord] = PrivateAttr(default_factory=dict)
+    _doi_index_ready: bool = PrivateAttr(default=False)
+    _index_sig: tuple[int, int, int, int, int] | None = PrivateAttr(default=None)
+
+    def _current_sig(self) -> tuple[int, int, int, int, int]:
+        sources = self.sources
+        n = len(sources)
+        if n == 0:
+            return (0, id(sources), 0, 0, 0)
+        return (n, id(sources), id(sources[0]), id(sources[n // 2]), id(sources[-1]))
+
+    def invalidate_indices(self) -> None:
+        """Force lazy lookup indices to rebuild on the next query."""
+        self._by_id.clear()
+        self._pos_by_id.clear()
+        self._by_citekey.clear()
+        self._by_doi.clear()
+        self._doi_index_ready = False
+        self._index_sig = None
+
+    def _rebuild_core_indices(self) -> None:
+        by_id: dict[str, SourceRecord] = {}
+        pos_by_id: dict[str, int] = {}
+        by_citekey: dict[str, SourceRecord] = {}
+        for idx, src in enumerate(self.sources):
+            if src.source_id not in by_id:
+                by_id[src.source_id] = src
+                pos_by_id[src.source_id] = idx
+            if src.citekey not in by_citekey:
+                by_citekey[src.citekey] = src
+        self._by_id = by_id
+        self._pos_by_id = pos_by_id
+        self._by_citekey = by_citekey
+        self._by_doi = {}
+        self._doi_index_ready = False
+        self._index_sig = self._current_sig()
+
+    def _ensure_core_indices(self) -> None:
+        if self._index_sig != self._current_sig():
+            self._rebuild_core_indices()
+
+    def _ensure_doi_index(self) -> None:
+        self._ensure_core_indices()
+        if self._doi_index_ready:
+            return
+        from research_intel.core.text import normalize_doi
+
+        by_doi: dict[str, SourceRecord] = {}
         for src in self.sources:
-            if src.source_id == source_id:
-                return src
+            norm = normalize_doi(src.identifiers.doi or src.csl.DOI)
+            if norm and norm not in by_doi:
+                by_doi[norm] = src
+        self._by_doi = by_doi
+        self._doi_index_ready = True
+
+    def get_by_id(self, source_id: str) -> SourceRecord | None:
+        self._ensure_core_indices()
+        rec = self._by_id.get(source_id)
+        if rec is not None:
+            pos = self._pos_by_id.get(source_id)
+            if (
+                pos is not None
+                and pos < len(self.sources)
+                and self.sources[pos] is rec
+                and rec.source_id == source_id
+            ):
+                return rec
+            self._rebuild_core_indices()
+            return self._by_id.get(source_id)
         return None
 
     def get_by_citekey(self, citekey: str) -> SourceRecord | None:
-        for src in self.sources:
-            if src.citekey == citekey:
-                return src
+        self._ensure_core_indices()
+        rec = self._by_citekey.get(citekey)
+        if rec is not None:
+            if rec.citekey == citekey and self._by_id.get(rec.source_id) is rec:
+                return rec
+            self._rebuild_core_indices()
+            return self._by_citekey.get(citekey)
         return None
 
     def get_by_doi(self, doi: str) -> SourceRecord | None:
@@ -284,16 +357,76 @@ class SourceCatalog(BaseModel):
         needle = normalize_doi(doi)
         if not needle:
             return None
-        for src in self.sources:
-            if normalize_doi(src.identifiers.doi or src.csl.DOI) == needle:
-                return src
+        self._ensure_doi_index()
+        rec = self._by_doi.get(needle)
+        if rec is not None:
+            if normalize_doi(rec.identifiers.doi or rec.csl.DOI) == needle:
+                pos = self._pos_by_id.get(rec.source_id)
+                if pos is not None and pos < len(self.sources) and self.sources[pos] is rec:
+                    return rec
+            self._rebuild_core_indices()
+            self._ensure_doi_index()
+            return self._by_doi.get(needle)
         return None
 
     def upsert(self, record: SourceRecord) -> None:
-        for idx, existing in enumerate(self.sources):
-            if existing.source_id == record.source_id:
-                self.sources[idx] = record
+        self._ensure_core_indices()
+        existing_idx = self._pos_by_id.get(record.source_id)
+        if existing_idx is not None:
+            if (
+                existing_idx >= len(self.sources)
+                or self.sources[existing_idx].source_id != record.source_id
+            ):
+                self._rebuild_core_indices()
+                existing_idx = self._pos_by_id.get(record.source_id)
+
+        if existing_idx is not None:
+            old = self.sources[existing_idx]
+            same_obj = old is record
+            self.sources[existing_idx] = record
+            self._by_id[record.source_id] = record
+            if (
+                old.citekey != record.citekey
+                or self._by_citekey.get(record.citekey) is not old
+            ):
+                # Covers copy-updated citekeys and in-place rec.citekey mutations
+                # (when old is record, a mutated citekey cannot already map to old).
+                self._rebuild_core_indices()
                 self.updated_at = utc_now_iso()
                 return
+            if not same_obj:
+                self._by_citekey[record.citekey] = record
+            if self._doi_index_ready:
+                if same_obj:
+                    self._doi_index_ready = False
+                    self._by_doi.clear()
+                else:
+                    from research_intel.core.text import normalize_doi
+
+                    old_doi = normalize_doi(old.identifiers.doi or old.csl.DOI)
+                    new_doi = normalize_doi(record.identifiers.doi or record.csl.DOI)
+                    if (
+                        old_doi != new_doi
+                        or (new_doi and self._by_doi.get(new_doi) is not old)
+                    ):
+                        self._doi_index_ready = False
+                        self._by_doi.clear()
+                    elif old_doi:
+                        self._by_doi[old_doi] = record
+            self._index_sig = self._current_sig()
+            self.updated_at = utc_now_iso()
+            return
+
+        new_idx = len(self.sources)
         self.sources.append(record)
+        self._pos_by_id[record.source_id] = new_idx
+        self._by_id[record.source_id] = record
+        self._by_citekey.setdefault(record.citekey, record)
+        if self._doi_index_ready:
+            from research_intel.core.text import normalize_doi
+
+            norm_doi = normalize_doi(record.identifiers.doi or record.csl.DOI)
+            if norm_doi:
+                self._by_doi.setdefault(norm_doi, record)
+        self._index_sig = self._current_sig()
         self.updated_at = utc_now_iso()

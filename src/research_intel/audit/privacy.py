@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from docx import Document
 from docx.oxml.ns import qn
+from lxml import etree as lxml_etree
 from pydantic import ValidationError
 
 from research_intel.core.security import (
     ENV_SECRET_NAMES,
-    detect_provenance_violations,
     redact_secrets,
     validate_ooxml_zip,
 )
@@ -38,18 +40,25 @@ _TEXT_EXTENSIONS: frozenset[str] = frozenset(
         ".xml",
         ".tex",
         ".bib",
+        ".ris",
+        ".csl",
+        ".toml",
         ".log",
         ".ini",
         ".cfg",
         ".env",
         ".py",
         ".r",
+        ".sh",
+        ".ps1",
+        ".bat",
+        ".sql",
     }
 )
 
 _ENV_NAMES_GROUP = "|".join(re.escape(name) for name in ENV_SECRET_NAMES)
 _ENV_ASSIGNMENT_RE = re.compile(
-    rf"(?i)\b(?:{_ENV_NAMES_GROUP})\b\s*(?:[\"']?\s*[:=]\s*[\"']?)([^\s'\"<>}},;\]]{{6,}})"
+    rf"(?i)\b(?:{_ENV_NAMES_GROUP})\b\s*+[\"']?\s*+[:=]\s*+[\"']?([^\s'\"<>}},;\]]{{6,}})"
 )
 _SAFE_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
@@ -67,10 +76,120 @@ _SAFE_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     }
 )
 
+_URL_CRED_RE = re.compile(
+    r"([a-z][a-z0-9+.-]*://)(?!\[REDACTED\]@)([^/\s@:'\"<>]+):([^/\s@'\"<>]+)@",
+    re.IGNORECASE,
+)
+_QUERY_SECRET_RE = re.compile(
+    r"([?&#](?:api_key|apikey|token|access_token|refresh_token|id_token|session_token|"
+    r"client_secret|private_key|auth|bearer|secret|password|passwd|mailto|x-api-key|"
+    r"key|signature|sig)=)(?!\[REDACTED\])[^&#\s'\"<>]+",
+    re.IGNORECASE,
+)
+_HEADER_SECRET_RE = re.compile(
+    r"((?:(?:proxy-)?authorization\s*+:\s*+(?:bearer|basic|token|digest|api[-_]?key)[ \t]++|"
+    r"(?:zotero-api-key|x-api-key|api-key|x-auth-token|x-access-token|private-token)\s*+:[ \t]*+))"
+    r"(?![ \t]*\[REDACTED\])[^\s'\"<>]+",
+    re.IGNORECASE,
+)
+_COOKIE_HEADER_RE = re.compile(
+    r"(\b(?:set-)?cookie\s*+:[ \t]*+)(?![ \t]*\[REDACTED\](?:[\r\n'\"<>]|$))[^\r\n'\"<>]+",
+    re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(
+    r"\b(Bearer[ \t]++)(?![ \t]*\[REDACTED\])[A-Za-z0-9._~+/=-]{12,}(?![A-Za-z0-9._~+/=-])",
+    re.IGNORECASE,
+)
+_KNOWN_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN\s++(?:[A-Z0-9 ]+\s++)?PRIVATE KEY-----"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"),
+)
+_SECRET_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _URL_CRED_RE,
+    _QUERY_SECRET_RE,
+    _HEADER_SECRET_RE,
+    _COOKIE_HEADER_RE,
+    _BEARER_TOKEN_RE,
+    *_KNOWN_KEY_PATTERNS,
+)
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PROMPT_DUMP_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:system|user|assistant)\s++prompt\s*+:", re.IGNORECASE),
+    re.compile(r"</?(?:system|user_request|system_prompt)>", re.IGNORECASE),
+    re.compile(r"\b(?:BEGIN|RAW)\s++PROMPT\b", re.IGNORECASE),
+    re.compile(r"```prompt\b", re.IGNORECASE),
+)
+_USER_LINE_RE = re.compile(r"(?im)^[ \t]*+user[ \t]*+:")
+_ASSISTANT_LINE_RE = re.compile(r"(?im)^[ \t]*+assistant[ \t]*+:")
+
+_TCKN_EXPLICIT_RE = re.compile(
+    r"\b(?:tckn|tc\s++kimlik(?:\s++no)?)\s*+[:=#]?\s*+\d{11}\b",
+    re.IGNORECASE,
+)
+_ELEVEN_DIGITS_RE = re.compile(r"(?<!\d)([1-9]\d{10})(?!\d)")
+
 _MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB per file safety bound
+_CHUNK_MAX_CHARS = 256 * 1024
+_CHUNK_OVERLAP_LINES = 20
 _CACHE_SECRET_CODES: frozenset[str] = frozenset(
     {"raw_secret_detected", "env_secret_assignment_detected"}
 )
+
+
+def _snapshot_env_secrets() -> tuple[str, ...]:
+    """Snapshot active environment secrets once per scan (incl. URL-encoded forms)."""
+    values: list[str] = []
+    seen: set[str] = set()
+    for name in ENV_SECRET_NAMES:
+        val = (os.environ.get(name) or "").strip()
+        if len(val) >= 6 and val not in seen:
+            seen.add(val)
+            values.append(val)
+            encoded = urllib.parse.quote(val, safe="")
+            if len(encoded) >= 6 and encoded not in seen:
+                seen.add(encoded)
+                values.append(encoded)
+    return tuple(values)
+
+
+def _is_valid_tckn(digits: str) -> bool:
+    if len(digits) != 11 or digits[0] == "0" or not digits.isdigit():
+        return False
+    nums = [int(c) for c in digits]
+    d10 = ((sum(nums[0:9:2]) * 7) - sum(nums[1:8:2])) % 10
+    d11 = sum(nums[:10]) % 10
+    return nums[9] == d10 and nums[10] == d11
+
+
+def _has_multiline_prompt_dump(text: str) -> int | None:
+    """Return character offset of ``user: ... \\n assistant:`` prompt dump in O(N), else None."""
+    user_match = _USER_LINE_RE.search(text)
+    if user_match is None:
+        return None
+    nl_pos = text.find("\n", user_match.end())
+    if nl_pos == -1:
+        return None
+    if _ASSISTANT_LINE_RE.search(text, nl_pos + 1) is not None:
+        return user_match.start()
+    return None
+
+
+def _has_raw_secret(text: str, env_secrets: Sequence[str]) -> bool:
+    for secret in env_secrets:
+        if secret in text:
+            return True
+    for pat in _SECRET_ONLY_PATTERNS:
+        if pat.search(text):
+            return True
+    return False
 
 
 def _has_env_secret_assignment(text: str) -> bool:
@@ -85,22 +204,39 @@ def _has_env_secret_assignment(text: str) -> bool:
     return False
 
 
-def scan_text_privacy(text: str, *, secrets_only: bool = False) -> list[str]:
+def scan_text_privacy(
+    text: str,
+    *,
+    secrets_only: bool = False,
+    _env_secrets: Sequence[str] | None = None,
+) -> list[str]:
     """Return deduplicated privacy/secret violation codes detected in ``text``.
 
     Never returns raw secret or PII substrings. When ``secrets_only=True`` (used for
     third-party bibliographic API caches under ``.research/cache/``), only secret, API-key,
-    token, and env-assignment leaks are reported, ignoring published author emails.
+    token, and env-assignment leaks are reported, bypassing email/PII/prompt regexes.
     """
+    env_secrets = _snapshot_env_secrets() if _env_secrets is None else _env_secrets
     codes: list[str] = []
-    for raw in detect_provenance_violations(text):
-        code = raw.split(": ", 1)[-1] if ": " in raw else raw
-        if code not in codes:
-            codes.append(code)
-    if _has_env_secret_assignment(text) and "env_secret_assignment_detected" not in codes:
+
+    if _has_raw_secret(text, env_secrets):
+        codes.append("raw_secret_detected")
+    if _has_env_secret_assignment(text):
         codes.append("env_secret_assignment_detected")
     if secrets_only:
-        return [c for c in codes if c in _CACHE_SECRET_CODES]
+        return codes
+
+    if _EMAIL_RE.search(text):
+        codes.append("raw_email_detected")
+    if (
+        any(pat.search(text) for pat in _PROMPT_DUMP_LINE_PATTERNS)
+        or _has_multiline_prompt_dump(text) is not None
+    ):
+        codes.append("raw_prompt_dump_detected")
+    if _TCKN_EXPLICIT_RE.search(text) or any(
+        _is_valid_tckn(m.group(1)) for m in _ELEVEN_DIGITS_RE.finditer(text)
+    ):
+        codes.append("pii_tckn_detected")
     return codes
 
 
@@ -163,13 +299,49 @@ def _extract_docx_lines(path: Path) -> list[str]:
             seen_part_ids.add(id(el))
             lines.extend(_extract_xml_paragraph_texts(el))
 
-    # Inspect comments XML parts if present in the DOCX package
+    # Inspect comments, footnotes, and endnotes XML parts (both via python-docx and raw OOXML zip)
+    import zipfile
+
+    safe_xml_parser = lxml_etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        dtd_validation=False,
+        huge_tree=False,
+    )
+    seen_partnames: set[str] = set()
     for part in getattr(doc.part.package, "parts", ()):
-        partname = str(getattr(part, "partname", "")).lower()
-        if "comment" in partname:
+        partname = str(getattr(part, "partname", "")).lstrip("/").lower()
+        if any(token in partname for token in ("comment", "footnote", "endnote")):
+            seen_partnames.add(partname)
             el = getattr(part, "element", None)
-            if el is not None:
+            if el is None:
+                blob = getattr(part, "blob", None)
+                if isinstance(blob, (bytes, bytearray)) and blob:
+                    try:
+                        el = lxml_etree.fromstring(bytes(blob), parser=safe_xml_parser)
+                    except lxml_etree.XMLSyntaxError:
+                        el = None
+            if el is not None and id(el) not in seen_part_ids:
+                seen_part_ids.add(id(el))
                 lines.extend(_extract_xml_paragraph_texts(el))
+
+    with zipfile.ZipFile(path, "r") as zf:
+        for info in zf.infolist():
+            member_low = info.filename.lstrip("/").lower()
+            if (
+                member_low.endswith(".xml")
+                and member_low not in seen_partnames
+                and any(token in member_low for token in ("comment", "footnote", "endnote"))
+            ):
+                seen_partnames.add(member_low)
+                try:
+                    xml_bytes = zf.read(info)
+                    el = lxml_etree.fromstring(xml_bytes, parser=safe_xml_parser)
+                except (OSError, zipfile.BadZipFile, lxml_etree.XMLSyntaxError):
+                    el = None
+                if el is not None:
+                    lines.extend(_extract_xml_paragraph_texts(el))
 
     # Inspect core document metadata properties
     core = doc.core_properties
@@ -229,14 +401,44 @@ def _extract_xlsx_lines(path: Path) -> list[tuple[str, int, str]]:
     return entries
 
 
+def _iter_sliding_line_chunks(
+    lines: list[str],
+    *,
+    max_chars: int = _CHUNK_MAX_CHARS,
+    overlap_lines: int = _CHUNK_OVERLAP_LINES,
+) -> list[tuple[int, int]]:
+    """Partition ``lines`` into overlapping ``(start_idx, end_idx)`` chunks bounded by size."""
+    total = len(lines)
+    if total == 0:
+        return []
+    chunks: list[tuple[int, int]] = []
+    start = 0
+    while start < total:
+        end = start
+        size = 0
+        while end < total:
+            ln_len = len(lines[end]) + 1
+            if end > start and size + ln_len > max_chars:
+                break
+            size += ln_len
+            end += 1
+        chunks.append((start, end))
+        if end >= total:
+            break
+        start = max(start + 1, end - overlap_lines)
+    return chunks
+
+
 def _scan_text_lines(
     ws: Workspace,
     path: Path,
     *,
     scope: str,
+    env_secrets: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     rel_file = _relative_posix(ws, path)
     findings: list[dict[str, Any]] = []
+    active_secrets = _snapshot_env_secrets() if env_secrets is None else env_secrets
 
     try:
         file_size = path.stat().st_size
@@ -274,8 +476,12 @@ def _scan_text_lines(
                 )
             )
             return findings
+        emitted_codes: set[str] = set()
         for idx, line in enumerate(lines, start=1):
-            for code in scan_text_privacy(line, secrets_only=secrets_only):
+            for code in scan_text_privacy(
+                line, secrets_only=secrets_only, _env_secrets=active_secrets
+            ):
+                emitted_codes.add(code)
                 findings.append(
                     _finding(
                         scope=scope,
@@ -283,6 +489,23 @@ def _scan_text_lines(
                         line=idx,
                         code=code,
                         message=f"Privacy/secret violation ({code}) in {rel_file} item {idx}.",
+                    )
+                )
+        if not secrets_only and "raw_prompt_dump_detected" not in emitted_codes and lines:
+            joined = "\n".join(lines)
+            ml_offset = _has_multiline_prompt_dump(joined)
+            if ml_offset is not None:
+                ml_item = joined.count("\n", 0, ml_offset) + 1
+                findings.append(
+                    _finding(
+                        scope=scope,
+                        rel_file=rel_file,
+                        line=ml_item,
+                        code="raw_prompt_dump_detected",
+                        message=(
+                            f"Privacy/secret violation (raw_prompt_dump_detected) in "
+                            f"{rel_file} item {ml_item}."
+                        ),
                     )
                 )
         return findings
@@ -302,7 +525,9 @@ def _scan_text_lines(
             )
             return findings
         for sheet_name, row_idx, line in xlsx_entries:
-            for code in scan_text_privacy(line, secrets_only=secrets_only):
+            for code in scan_text_privacy(
+                line, secrets_only=secrets_only, _env_secrets=active_secrets
+            ):
                 findings.append(
                     _finding(
                         scope=scope,
@@ -326,27 +551,79 @@ def _scan_text_lines(
         return findings
 
     text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
+    lines = text.splitlines()
+    seen_hits: set[tuple[int, str]] = set()
+    for start_idx, end_idx in _iter_sliding_line_chunks(lines):
+        chunk_text = "\n".join(lines[start_idx:end_idx])
+        if not chunk_text.strip():
             continue
-        for code in scan_text_privacy(line, secrets_only=secrets_only):
-            findings.append(
-                _finding(
-                    scope=scope,
-                    rel_file=rel_file,
-                    line=line_no,
-                    code=code,
-                    message=f"Privacy/secret violation ({code}) in {rel_file}:{line_no}.",
+        chunk_codes = scan_text_privacy(
+            chunk_text, secrets_only=secrets_only, _env_secrets=active_secrets
+        )
+        if not chunk_codes:
+            continue
+
+        chunk_line_codes: set[str] = set()
+        for offset_i in range(start_idx, end_idx):
+            line = lines[offset_i]
+            if not line.strip():
+                continue
+            line_no = offset_i + 1
+            for code in scan_text_privacy(
+                line, secrets_only=secrets_only, _env_secrets=active_secrets
+            ):
+                chunk_line_codes.add(code)
+                hit_key = (line_no, code)
+                if hit_key in seen_hits:
+                    continue
+                seen_hits.add(hit_key)
+                findings.append(
+                    _finding(
+                        scope=scope,
+                        rel_file=rel_file,
+                        line=line_no,
+                        code=code,
+                        message=f"Privacy/secret violation ({code}) in {rel_file}:{line_no}.",
+                    )
                 )
-            )
+
+        # Catch multi-line violations (e.g. "user: ...\nassistant: ...") invisible per-line
+        if (
+            not secrets_only
+            and "raw_prompt_dump_detected" in chunk_codes
+            and "raw_prompt_dump_detected" not in chunk_line_codes
+        ):
+            ml_offset = _has_multiline_prompt_dump(chunk_text)
+            ml_line = start_idx + 1 + (chunk_text.count("\n", 0, ml_offset) if ml_offset else 0)
+            hit_key = (ml_line, "raw_prompt_dump_detected")
+            if hit_key not in seen_hits:
+                seen_hits.add(hit_key)
+                findings.append(
+                    _finding(
+                        scope=scope,
+                        rel_file=rel_file,
+                        line=ml_line,
+                        code="raw_prompt_dump_detected",
+                        message=(
+                            f"Privacy/secret violation (raw_prompt_dump_detected) in "
+                            f"{rel_file}:{ml_line}."
+                        ),
+                    )
+                )
+
     return findings
 
 
-def scan_provenance(ws: Workspace) -> dict[str, Any]:
+def scan_provenance(
+    ws: Workspace,
+    *,
+    _env_secrets: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Scan ``logs/provenance.jsonl`` for leaked secrets, PII, prompt dumps, or invalid rows."""
     prov_path = ws.provenance_path
     rel_file = _relative_posix(ws, prov_path)
     findings: list[dict[str, Any]] = []
+    active_secrets = _snapshot_env_secrets() if _env_secrets is None else _env_secrets
 
     if not prov_path.is_file():
         return {
@@ -368,7 +645,7 @@ def scan_provenance(ws: Workspace) -> dict[str, Any]:
             continue
         events_checked += 1
 
-        line_codes = scan_text_privacy(stripped)
+        line_codes = scan_text_privacy(stripped, _env_secrets=active_secrets)
         for code in line_codes:
             findings.append(
                 _finding(
@@ -476,9 +753,10 @@ def scan_workspace_privacy(
     all_findings: list[dict[str, Any]] = []
     scope_reports: dict[str, dict[str, Any]] = {}
     total_scanned = 0
+    env_secrets = _snapshot_env_secrets()
 
     if "provenance" in selected:
-        prov_res = scan_provenance(ws)
+        prov_res = scan_provenance(ws, _env_secrets=env_secrets)
         all_findings.extend(prov_res["findings"])
         total_scanned += prov_res["scanned_files"]
         scope_reports["provenance"] = {
@@ -499,7 +777,9 @@ def scan_workspace_privacy(
         files = _iter_scannable_files(target_dir)
         scope_findings: list[dict[str, Any]] = []
         for fpath in files:
-            scope_findings.extend(_scan_text_lines(ws, fpath, scope=scope_name))
+            scope_findings.extend(
+                _scan_text_lines(ws, fpath, scope=scope_name, env_secrets=env_secrets)
+            )
         all_findings.extend(scope_findings)
         total_scanned += len(files)
         scope_errors = [f for f in scope_findings if f["severity"] == "error"]

@@ -290,12 +290,36 @@ def test_http_client_retry_after_and_exponential_backoff(tmp_path: Path) -> None
             cache_dir=tmp_path / "cache",
             max_retries=3,
             backoff_base=0.5,
+            jitter=False,
             sleep_fn=sleeps.append,
         ) as client:
             res = client.get_json("https://api.crossref.org/works/10.1000/retry-test")
             assert res.ok
             assert route.call_count == 3
             assert sleeps == [2.0, 1.0]  # Retry-After=2s, then backoff 0.5 * 2^1 = 1.0s
+
+    # Default jitter=True honors Retry-After exactly and applies bounded decorrelated jitter on 503
+    jittered_sleeps: list[float] = []
+    with respx.mock(assert_all_mocked=True) as mock:
+        route2 = mock.get("https://api.crossref.org/works/10.1000/retry-jitter").mock(
+            side_effect=[
+                httpx.Response(429, headers={"Retry-After": "2"}),
+                httpx.Response(503),
+                httpx.Response(200, json=_crossref_work_payload(doi="10.1000/retry-jitter")),
+            ]
+        )
+        with AcademicHttpClient(
+            cache_dir=tmp_path / "cache-jitter",
+            max_retries=3,
+            backoff_base=0.5,
+            sleep_fn=jittered_sleeps.append,
+        ) as client2:
+            res2 = client2.get_json("https://api.crossref.org/works/10.1000/retry-jitter")
+            assert res2.ok
+            assert route2.call_count == 3
+            assert len(jittered_sleeps) == 2
+            assert jittered_sleeps[0] == 2.0
+            assert 0.5 <= jittered_sleeps[1] <= 1.5
 
 
 # ---------------------------------------------------------------------------

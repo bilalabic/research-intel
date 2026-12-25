@@ -24,6 +24,7 @@ def handle_synthesis_validate(args: argparse.Namespace) -> int:
     from research_intel.knowledge.store import OrphanReferenceError
     from research_intel.knowledge.synthesis_graph import (
         _validate_and_save_graph_with_prov,
+        build_workspace_node_labels,
         render_contradiction_matrix_md,
     )
 
@@ -121,7 +122,11 @@ def handle_synthesis_validate(args: argparse.Namespace) -> int:
     rendered_md_path: str | None = None
     out_arg = getattr(args, "out", None)
     if out_arg is not None:
-        md_content = render_contradiction_matrix_md(graph, locale=args.locale)
+        md_content = render_contradiction_matrix_md(
+            graph,
+            locale=args.locale,
+            node_labels=build_workspace_node_labels(ws),
+        )
         try:
             out_md = write_text_utf8(Path(out_arg).resolve(), md_content)
         except PermissionError as exc:
@@ -185,8 +190,11 @@ def handle_synthesis_validate(args: argparse.Namespace) -> int:
 
 
 def handle_synthesis_render(args: argparse.Namespace) -> int:
+    from research_intel.knowledge.store import OrphanReferenceError
     from research_intel.knowledge.synthesis_graph import (
         SynthesisGraph,
+        _validate_graph_references,
+        build_workspace_node_labels,
         load_synthesis_graph,
         render_contradiction_matrix_md,
         synthesis_graph_path,
@@ -252,7 +260,33 @@ def handle_synthesis_render(args: argparse.Namespace) -> int:
             )
         graph = existing
 
-    md_content = render_contradiction_matrix_md(graph, locale=args.locale)
+    try:
+        _validate_graph_references(ws, graph)
+    except OrphanReferenceError as exc:
+        return emit_result(
+            "ri synthesis render",
+            ok=False,
+            exit_code=exc.exit_code,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+            errors=[
+                CliMessage(
+                    code=exc.code,
+                    message=str(exc),
+                    remediation=(
+                        "Verify all referenced claim_id and evidence_id entries exist in "
+                        "knowledge/claims.jsonl and knowledge/evidence.jsonl and are non-retracted."
+                    ),
+                )
+            ],
+        )
+
+    md_content = render_contradiction_matrix_md(
+        graph,
+        locale=args.locale,
+        node_labels=build_workspace_node_labels(ws),
+    )
     rendered_md_path: str | None = None
     out_arg = getattr(args, "out", None)
     if out_arg is not None:

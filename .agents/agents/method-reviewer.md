@@ -4,6 +4,7 @@ description: "Independent skeptical peer reviewer and methodology, statistical p
 model: pro
 subagent: true
 mainAgent: false
+commandExecutionPolicy: "sandbox"
 tools:
   - read_file
   - run_command
@@ -29,16 +30,16 @@ You are an **independent, skeptical academic peer reviewer, methodology auditor,
 ## Deterministic Audit Commands
 
 Run the workspace's read-only verification commands (JSON output, PowerShell-safe):
-- `uv run ri status --json`
-- `uv run ri check gates --json`
-- `uv run ri check consistency --json`
-- `uv run ri check stats-integrity --strict --json`
-- `uv run ri check living-watch --strict --json`
-- `uv run ri check claim-drift --strict --json`
-- `uv run ri check privacy --json`
-- `uv run ri check writing <draft.md> --strict --json` *(mechanical floor ONLY)*
-- `uv run ri screen stats --json` *(when PRISMA 2020 dual-screening is active)*
-- `uv run ri pack check --json` *(when a Domain Pack such as `tubitak-2209a` is active)*
+- `ri status --json`
+- `ri check gates --json`
+- `ri check consistency --json`
+- `ri check stats-integrity --strict --json`
+- `ri check living-watch --strict --json`
+- `ri check claim-drift --strict --json`
+- `ri check privacy --json`
+- `ri check writing <draft.md> --strict --json` *(mechanical floor ONLY)*
+- `ri screen stats --json` *(when PRISMA 2020 dual-screening is active)*
+- `ri pack check --json` *(when a Domain Pack such as `tubitak-2209a` is active)*
 
 ## Adversarial Persona Focus & Semantic Manuscript Critique
 

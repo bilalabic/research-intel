@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import tempfile
@@ -30,7 +31,7 @@ import httpx
 from pydantic import SecretStr
 
 from research_intel import __version__
-from research_intel.core.io_utils import atomic_replace, read_json, write_json
+from research_intel.core.io_utils import atomic_replace, read_json, write_text_utf8
 from research_intel.core.security import (
     is_mocked_httpx_client,
     redact_secrets,
@@ -57,10 +58,42 @@ DEFAULT_USER_AGENT = f"research-intel/{__version__} (https://research-intel.loca
 MAX_RETRY_AFTER_SEC: float = 60.0
 MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB streaming cap
 MAX_REDIRECT_HOPS: int = 5
+DEFAULT_LOOKUP_CACHE_TTL_SECONDS: float = 7.0 * 24.0 * 3600.0  # 7 days
+DEFAULT_SEARCH_CACHE_TTL_SECONDS: float = 24.0 * 3600.0  # 24 hours
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
-    {"authorization", "proxy-authorization", "x-api-key", "api-key", "zotero-api-key", "cookie"}
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "zotero-api-key",
+        "cookie",
+        "set-cookie",
+        "x-auth-token",
+        "x-access-token",
+        "private-token",
+    }
 )
+_SECRET_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "zotero-api-key",
+        "cookie",
+        "x-auth-token",
+        "x-access-token",
+        "private-token",
+    }
+)
+_UNSAFE_RESPONSE_HEADERS: frozenset[str] = _SENSITIVE_REDIRECT_HEADERS
 _DOI_RE = re.compile(DOI_PATTERN)
+_DOI_PREFIX_HARDENED_RE = re.compile(
+    r"^(?:https?://(?:(?:dx|www)\.)?doi\.org/|urn:doi:|doi:\s*)",
+    re.IGNORECASE,
+)
+_PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 _OPENALEX_ID_RE = re.compile(r"(W[0-9]+)$")
 _PMID_RE = re.compile(r"([0-9]+)$")
 _PMCID_RE = re.compile(r"(PMC[0-9]+)", re.IGNORECASE)
@@ -195,6 +228,31 @@ class OpenAlexTelemetry:
         }
 
 
+def is_cache_entry_fresh(
+    cached: dict[str, Any],
+    ttl_seconds: float | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True if ``cached['fetched_utc']`` is within ``ttl_seconds`` of ``now``."""
+    if ttl_seconds is None:
+        return True
+    if ttl_seconds <= 0:
+        return False
+    raw_ts = cached.get("fetched_utc")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    ref_now = now if now is not None else datetime.now(UTC)
+    age_seconds = (ref_now - parsed).total_seconds()
+    return age_seconds <= ttl_seconds
+
+
 class AcademicHttpClient:
     """Synchronous ``httpx.Client`` wrapper with keyless disk cache, backoff, and secret hygiene."""
 
@@ -209,6 +267,9 @@ class AcademicHttpClient:
         user_agent: str = DEFAULT_USER_AGENT,
         client: httpx.Client | None = None,
         use_cache: bool = True,
+        cache_ttl_seconds: float | None = None,
+        jitter: bool = True,
+        jitter_fn: Callable[[float, float], float] | None = None,
         emit_stderr_warnings: bool = True,
         max_redirects: int = MAX_REDIRECT_HOPS,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
@@ -222,6 +283,11 @@ class AcademicHttpClient:
         self.sleep_fn = sleep_fn
         self.user_agent = user_agent
         self.use_cache = use_cache
+        self.cache_ttl_seconds = (
+            float(cache_ttl_seconds) if cache_ttl_seconds is not None else None
+        )
+        self.jitter = bool(jitter)
+        self._jitter_fn = jitter_fn
         self.emit_stderr_warnings = emit_stderr_warnings
         self.max_redirects = max(0, int(max_redirects))
         self.max_response_bytes = max(1024, int(max_response_bytes))
@@ -230,6 +296,11 @@ class AcademicHttpClient:
         self._client = client or httpx.Client(
             timeout=timeout,
             follow_redirects=False,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+                keepalive_expiry=30.0,
+            ),
             headers={"User-Agent": user_agent},
         )
         self._check_dns_override = check_dns
@@ -248,6 +319,31 @@ class AcademicHttpClient:
 
     def _sleep(self, delay: float) -> None:
         (self.sleep_fn or time.sleep)(min(max(0.0, float(delay)), MAX_RETRY_AFTER_SEC))
+
+    def _resolve_cache_ttl(
+        self,
+        cost_tier: str = "lookup",
+        override: float | None = None,
+    ) -> float:
+        if override is not None:
+            return float(override)
+        if self.cache_ttl_seconds is not None:
+            return self.cache_ttl_seconds
+        if cost_tier in ("search", "list"):
+            return DEFAULT_SEARCH_CACHE_TTL_SECONDS
+        return DEFAULT_LOOKUP_CACHE_TTL_SECONDS
+
+    def _compute_backoff(self, attempt: int, prev_delay: float) -> float:
+        """Compute bounded exponential or decorrelated-jitter retry delay."""
+        base = max(0.0, float(self.backoff_base))
+        if base <= 0.0:
+            return 0.0
+        exp_delay = min(base * (2**attempt), MAX_RETRY_AFTER_SEC)
+        if not self.jitter:
+            return exp_delay
+        upper = min(MAX_RETRY_AFTER_SEC, max(base, prev_delay * 3.0))
+        raw = (self._jitter_fn or random.uniform)(base, upper)
+        return min(max(0.0, float(raw)), MAX_RETRY_AFTER_SEC)
 
     def __enter__(self) -> AcademicHttpClient:
         return self
@@ -271,7 +367,13 @@ class AcademicHttpClient:
         key = cache_key_for_url(url)
         return self.cache_dir / f"{key}.json"
 
-    def _read_cache(self, url: str, expect_json: bool) -> FetchResult | None:
+    def _read_cache(
+        self,
+        url: str,
+        expect_json: bool,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> FetchResult | None:
         path = self._cache_file(url)
         if path is None or not path.is_file():
             return None
@@ -280,6 +382,13 @@ class AcademicHttpClient:
         except (OSError, ValueError):
             return None
         if not isinstance(cached, dict):
+            return None
+        effective_ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else self._resolve_cache_ttl("lookup")
+        )
+        if not is_cache_entry_fresh(cached, effective_ttl):
             return None
         content_type = cached.get("content_type")
         if expect_json and content_type != "json":
@@ -295,6 +404,24 @@ class AcademicHttpClient:
             from_cache=True,
             url=str(cached.get("url") or canonical_cache_url(url)),
         )
+
+    def has_fresh_cache(
+        self,
+        url: str,
+        *,
+        expect_json: bool = True,
+        cost_tier: str = "lookup",
+        cache_ttl_seconds: float | None = None,
+    ) -> bool:
+        """Return True if ``url`` currently has a fresh unexpired entry in disk cache."""
+        if not self.use_cache:
+            return False
+        ttl = self._resolve_cache_ttl(cost_tier, cache_ttl_seconds)
+        return self._read_cache(
+            canonical_cache_url(url),
+            expect_json=expect_json,
+            ttl_seconds=ttl,
+        ) is not None
 
     def _write_cache(
         self,
@@ -316,7 +443,8 @@ class AcademicHttpClient:
             "content_type": "json" if expect_json else "text",
             "body": payload,
         }
-        write_json(path, record)
+        compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        write_text_utf8(path, compact)
 
     def _compose_url(self, url: str, params: dict[str, Any] | None) -> str:
         if not params:
@@ -347,12 +475,23 @@ class AcademicHttpClient:
                 secrets.append(val)
         if headers:
             for k, v in headers.items():
-                if k.lower() in {"authorization", "x-api-key", "api-key"} and v:
+                kl = k.lower()
+                if kl in _SECRET_HEADER_NAMES and v:
                     raw = v.strip()
                     secrets.append(raw)
-                    if raw.lower().startswith("bearer "):
-                        secrets.append(raw[7:].strip())
-        return tuple(s for s in secrets if len(s) >= 6)
+                    lowered = raw.lower()
+                    for prefix in ("bearer ", "basic ", "digest ", "token "):
+                        if lowered.startswith(prefix):
+                            secrets.append(raw[len(prefix) :].strip())
+                            break
+                    if kl == "cookie":
+                        for pair in raw.split(";"):
+                            if "=" in pair:
+                                _, cval = pair.split("=", 1)
+                                cval_s = cval.strip()
+                                if cval_s:
+                                    secrets.append(cval_s)
+        return tuple(dict.fromkeys(s for s in secrets if len(s) >= 6))
 
     def _validate_hop(
         self,
@@ -393,8 +532,14 @@ class AcademicHttpClient:
                             f"Redirect response ({resp.status_code}) missing Location header."
                         )
                     next_url = urllib.parse.urljoin(current_url, location)
+                    self._validate_hop(next_url, url_validator=url_validator)
                     cur_parts = urllib.parse.urlsplit(current_url)
                     nxt_parts = urllib.parse.urlsplit(next_url)
+                    if cur_parts.scheme.lower() == "https" and nxt_parts.scheme.lower() == "http":
+                        raise ValueError(
+                            "Blocked insecure HTTPS-to-HTTP downgrade redirect from "
+                            f"{sanitize_url(current_url)} to {sanitize_url(next_url)}."
+                        )
                     cur_origin = (
                         cur_parts.scheme.lower(),
                         (cur_parts.hostname or "").lower(),
@@ -416,7 +561,7 @@ class AcademicHttpClient:
 
                 chunks: list[bytes] = []
                 total = 0
-                for chunk in resp.iter_bytes():
+                for chunk in resp.iter_bytes(chunk_size=65536):
                     total += len(chunk)
                     if total > self.max_response_bytes:
                         raise ValueError(
@@ -440,6 +585,7 @@ class AcademicHttpClient:
         provider: str | None = None,
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
+        cache_ttl_seconds: float | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
@@ -459,9 +605,14 @@ class AcademicHttpClient:
 
         extra_secrets = self._extract_secret_values(req_headers, bearer_secret)
         effective_cache = self.use_cache if use_cache is None else use_cache
+        effective_ttl = self._resolve_cache_ttl(cost_tier, cache_ttl_seconds)
 
         if effective_cache:
-            cached = self._read_cache(clean_url, expect_json=expect_json)
+            cached = self._read_cache(
+                clean_url,
+                expect_json=expect_json,
+                ttl_seconds=effective_ttl,
+            )
             if cached is not None:
                 if provider == "openalex":
                     with self._state_lock:
@@ -477,6 +628,7 @@ class AcademicHttpClient:
                 self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
 
         last_result: FetchResult | None = None
+        prev_backoff = max(0.0, float(self.backoff_base))
         for attempt in range(self.max_retries):
             try:
                 status, resp_headers, raw_body = self._get_with_safe_redirects(
@@ -509,7 +661,9 @@ class AcademicHttpClient:
                     url=clean_url,
                 )
                 if attempt < self.max_retries - 1:
-                    self._sleep(self.backoff_base * (2**attempt))
+                    delay = self._compute_backoff(attempt, prev_backoff)
+                    prev_backoff = delay
+                    self._sleep(delay)
                     continue
                 self._warn(f"{clean_url} -> {safe_err}", extra_secrets=extra_secrets)
                 return last_result
@@ -541,11 +695,11 @@ class AcademicHttpClient:
 
             if status == 429 or 500 <= status < 600:
                 retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
-                delay = (
-                    retry_after
-                    if retry_after is not None
-                    else min(self.backoff_base * (2**attempt), MAX_RETRY_AFTER_SEC)
-                )
+                if retry_after is not None:
+                    delay = retry_after
+                else:
+                    delay = self._compute_backoff(attempt, prev_backoff)
+                    prev_backoff = delay
                 msg = redact_secrets(
                     f"HTTP {status} (transient) for {clean_url}",
                     extra_secrets=extra_secrets,
@@ -618,7 +772,7 @@ class AcademicHttpClient:
             safe_headers = {
                 k.lower(): v
                 for k, v in resp_headers.items()
-                if k.lower() not in {"authorization", "set-cookie", "x-api-key"}
+                if k.lower() not in _UNSAFE_RESPONSE_HEADERS
             }
             return FetchResult(
                 status_code=status,
@@ -649,6 +803,7 @@ class AcademicHttpClient:
         provider: str | None = None,
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
+        cache_ttl_seconds: float | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
@@ -660,6 +815,7 @@ class AcademicHttpClient:
             provider=provider,
             cost_tier=cost_tier,
             use_cache=use_cache,
+            cache_ttl_seconds=cache_ttl_seconds,
             bearer_secret=bearer_secret,
             url_validator=url_validator,
         )
@@ -673,6 +829,7 @@ class AcademicHttpClient:
         provider: str | None = None,
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
+        cache_ttl_seconds: float | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
@@ -684,6 +841,7 @@ class AcademicHttpClient:
             provider=provider,
             cost_tier=cost_tier,
             use_cache=use_cache,
+            cache_ttl_seconds=cache_ttl_seconds,
             bearer_secret=bearer_secret,
             url_validator=url_validator,
         )
@@ -725,6 +883,7 @@ class AcademicHttpClient:
                 self.provider_requests[provider] = self.provider_requests.get(provider, 0) + 1
 
         last_err: str | None = None
+        prev_backoff = max(0.0, float(self.backoff_base))
         for attempt in range(self.max_retries):
             current_url = url
             current_headers = dict(req_headers)
@@ -746,8 +905,17 @@ class AcademicHttpClient:
                                     f"Redirect response ({status}) missing Location header."
                                 )
                             next_url = urllib.parse.urljoin(current_url, location)
+                            self._validate_hop(next_url, url_validator=url_validator)
                             cur_parts = urllib.parse.urlsplit(current_url)
                             nxt_parts = urllib.parse.urlsplit(next_url)
+                            if (
+                                cur_parts.scheme.lower() == "https"
+                                and nxt_parts.scheme.lower() == "http"
+                            ):
+                                raise ValueError(
+                                    "Blocked insecure HTTPS-to-HTTP downgrade redirect from "
+                                    f"{sanitize_url(current_url)} to {sanitize_url(next_url)}."
+                                )
                             cur_origin = (
                                 cur_parts.scheme.lower(),
                                 (cur_parts.hostname or "").lower(),
@@ -773,11 +941,11 @@ class AcademicHttpClient:
 
                         if status == 429 or 500 <= status < 600:
                             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-                            retry_delay = (
-                                retry_after
-                                if retry_after is not None
-                                else min(self.backoff_base * (2**attempt), MAX_RETRY_AFTER_SEC)
-                            )
+                            if retry_after is not None:
+                                retry_delay = retry_after
+                            else:
+                                retry_delay = self._compute_backoff(attempt, prev_backoff)
+                                prev_backoff = retry_delay
                             last_err = redact_secrets(
                                 f"HTTP {status} (transient) downloading {clean_url}",
                                 extra_secrets=extra_secrets,
@@ -835,7 +1003,9 @@ class AcademicHttpClient:
                     extra_secrets=extra_secrets,
                 )
                 if attempt < self.max_retries - 1:
-                    self._sleep(self.backoff_base * (2**attempt))
+                    delay = self._compute_backoff(attempt, prev_backoff)
+                    prev_backoff = delay
+                    self._sleep(delay)
                     continue
                 self._warn(f"{clean_url} -> {last_err}", extra_secrets=extra_secrets)
                 raise RuntimeError(last_err) from exc
@@ -909,9 +1079,65 @@ class ProviderRecord:
         return names
 
 
+def normalize_doi_strict(raw: str | None) -> str | None:
+    """Normalize a DOI (``www.doi.org``, ``urn:doi:``, ``%2F``, ``?utm_``, balanced parens)."""
+    if not raw:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    # Strip enclosing angle brackets, quotes, and spaces (preserve inner parens until balance check)
+    cleaned = cleaned.strip("<>\"' ")
+    if not cleaned:
+        return None
+    # Strip resolver URL / URN / doi: prefixes (repeated in case of nested prefixes)
+    for _ in range(3):
+        updated = _DOI_PREFIX_HARDENED_RE.sub("", cleaned).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    if not cleaned:
+        return None
+    # Drop URL query strings (?utm_source=...) and fragments (#...)
+    cleaned = re.split(r"[?#]", cleaned, maxsplit=1)[0].strip()
+    if not cleaned:
+        return None
+    # Percent-decode encoded slashes / punctuation such as %2F, %3A, %28, %29
+    if _PCT_ENCODED_RE.search(cleaned):
+        cleaned = urllib.parse.unquote(cleaned).strip()
+        cleaned = re.split(r"[?#]", cleaned, maxsplit=1)[0].strip()
+    # Converge: strip trailing punctuation, unbalanced trailing )], and enclosing (...) wrappers
+    while cleaned:
+        before = cleaned
+        if cleaned[-1] in ".,;":
+            cleaned = cleaned[:-1].rstrip()
+        elif cleaned[-1] == ")" and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1].rstrip()
+        elif cleaned[-1] == "]" and cleaned.count("]") > cleaned.count("["):
+            cleaned = cleaned[:-1].rstrip()
+        elif (
+            cleaned.startswith("(")
+            and cleaned.endswith(")")
+            and cleaned.count("(") == cleaned.count(")")
+        ):
+            inner = cleaned[1:-1].strip()
+            if inner.lower().startswith(("10.", "http://", "https://", "doi:", "urn:doi:")):
+                cleaned = inner
+                for _ in range(3):
+                    updated = _DOI_PREFIX_HARDENED_RE.sub("", cleaned).strip()
+                    if updated == cleaned:
+                        break
+                    cleaned = updated
+        if cleaned == before:
+            break
+    if not cleaned:
+        return None
+    return cleaned.lower()
+
+
 def clean_doi_for_schema(raw: str | None) -> str | None:
     """Normalize a DOI and return it only if it satisfies the locked ``DOI_PATTERN``."""
-    norm = normalize_doi(raw)
+    norm = normalize_doi_strict(raw) or normalize_doi(raw)
     if norm and _DOI_RE.match(norm):
         return norm
     return None

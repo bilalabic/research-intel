@@ -24,8 +24,8 @@ Guide a student research team through drafting a TÜBİTAK 2209-A proposal, buil
 
 1. **Confirm Active Pack, Locale (`tr`), and Call Rules:**
    ```powershell
-   uv run ri status --json
-   uv run ri pack validate tubitak-2209a --json
+   ri status --json
+   ri pack validate tubitak-2209a --json
    ```
    Read numeric limits (budget cap, duration cap, abstract word bounds, minimum section characters, deadlines, banned brands) strictly from `packs/tubitak-2209a/rules/2209a-<year>.json` — never hardcode prior-year limits from memory.
 2. **Verify Eligibility & Upstream Capability Gates (`CG1`..`CG4`):**
@@ -44,10 +44,10 @@ Guide a student research team through drafting a TÜBİTAK 2209-A proposal, buil
    - **Bütçe (TYBS Budget Screen Only):** Within `rules.budget.max_tl` (`12.000 TL` in 2026), strictly inside the 4 allowed items (`Makine Teçhizat`, `Hizmet Alımı`, `Sarf Malzemesi`, `Ulaşım`), ZERO excluded items (conference registration, publication fee, patent, accommodation, daily per diem/meals), student coordinator IBAN only, VAT-included quotes tied to specific work packages.
 5. **Convert to TYBS Format & Run Fail-Closed Pack Validation:**
    ```powershell
-   uv run ri check writing outputs/tybs/tybs-application.md --lang tr --strict --json
-   uv run ri check consistency --docs outputs/drafts/proposal.md outputs/tybs/tybs-application.md --json
-   uv run ri pack check --stage tybs --strict --json
-   uv run ri export ai-disclosure --format tubitak-uyz --out outputs/tybs/uyz-beyani.md --json
+   ri check writing outputs/tybs/tybs-application.md --lang tr --strict --json
+   ri check consistency --docs outputs/drafts/proposal.md outputs/tybs/tybs-application.md --json
+   ri pack check --stage tybs --strict --json
+   ri export ai-disclosure --format tubitak-uyz --out outputs/tybs/uyz-beyani.md --json
    ```
    Confirm zero brand-ban hits (including Title), dual TÜBİTAK/APA DOI completeness, 1:1 citation-reference match, and zero semantic cross-doc numeric mismatches (`section_equivalence_map`).
 6. **Complete TYBS Portal Entry & Advisor Approval Checklist:**

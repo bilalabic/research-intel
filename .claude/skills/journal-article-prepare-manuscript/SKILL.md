@@ -24,10 +24,10 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
 
 1. **Stage 1 — Scoping & Style Profile (`scoping`):**
    ```powershell
-   uv run ri status --json
-   uv run ri pack validate journal-article --require-skills --json
+   ri status --json
+   ri pack validate journal-article --require-skills --json
    ```
-   Set `pack_config.style_profile` in `workspace.json` (`apa7`, `ieee`, or `vancouver`) using `uv run ri config set --input <file.json> --json` and verify abstract/keyword bounds in `packs/journal-article/rules/imrad-styles.json`.
+   Set `pack_config.style_profile` in `workspace.json` (`apa7`, `ieee`, or `vancouver`) using `ri config set --input <file.json> --json` and verify abstract/keyword bounds in `packs/journal-article/rules/imrad-styles.json`.
 2. **Stage 2 — IMRaD Drafting (`draft`):**
    - Delegate upstream literature discovery, verification, extraction, synthesis, and data analysis to core skills (`discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, `synthesize-literature-claims`, `analyze-and-visualize-data`).
    - Draft `outputs/drafts/imrad-manuscript.md` covering `Abstract`, `Introduction`, `Methods`, `Results`, `Discussion`, `Declarations`, and `References`; delegate general academic prose revision, semantic critique, and DOCX/PDF formatting to `write-and-publish-manuscript`.
@@ -37,14 +37,14 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
    - Include explicit **Ethics Statement** and **Data Availability** declarations (standalone headings or labeled items inside `## Declarations`).
    - Generate the journal-compliant AI disclosure statement:
      ```powershell
-     uv run ri export ai-disclosure --format ieee --out outputs/ai-disclosure.md --json
+     ri export ai-disclosure --format ieee --out outputs/ai-disclosure.md --json
      ```
      (Use `--format elsevier` or `--format generic` when required by the target publisher.)
 4. **Stage 3–4 — Audit & Submission Package (`audit`, `submit`):**
    ```powershell
-   uv run ri check writing outputs/drafts/imrad-manuscript.md --lang en --strict --json
-   uv run ri pack check --stage submit --strict --json
-   uv run ri check gates --strict --json
+   ri check writing outputs/drafts/imrad-manuscript.md --lang en --strict --json
+   ri pack check --stage submit --strict --json
+   ri check gates --strict --json
    ```
    Hand off to `audit-and-review-research` for Layer B entailment and 3-persona adversarial review, and complete `packs/journal-article/checklists/submission-checklist.md` (including double-blind anonymization when applicable).
 5. **Stage 5 — Cyclic Peer-Review Revision (`revise-and-resubmit`):**

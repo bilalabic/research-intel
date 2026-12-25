@@ -9,7 +9,8 @@ Canonical files:
 - ``.research/screening/<batch_id>-<slot>.json``: git-ignored, SHA-256 tamper-checked
   :class:`ScreeningPacket` handed to exactly one isolated screener slot.
 
-RAISE 2025 / PRISMA-trAIce 2025 guards encoded in the schema layer:
+PRISMA 2020 + RAISE (2025/2026) + Cochrane/Campbell/JBI/CEE 2025 Joint Position Statement
+guards encoded in the schema layer:
 
 - Slot ``a`` (high sensitivity) and slot ``b`` (strict criteria) packets never contain votes.
 - :class:`TieBreakerDecision.resolver_kind` is ``Literal["human"]``: AI-only tie-breaks are
@@ -245,7 +246,7 @@ class ScreeningVotePayload(BaseModel):
 
 
 class TieBreakerDecision(BaseModel):
-    """Mandatory human tie-break (RAISE 2025 / PRISMA-trAIce 2025)."""
+    """Mandatory human tie-break (PRISMA 2020 + RAISE 2025/2026 + Cochrane/JBI/CEE 2025)."""
 
     model_config = ConfigDict(extra="forbid")
 

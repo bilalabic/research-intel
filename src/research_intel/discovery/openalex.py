@@ -10,12 +10,12 @@ Implements ADR-010 & ADR-012 (BUG-02 fix):
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from typing import Any
 
 from pydantic import SecretStr
 
-from research_intel.core.text import normalize_doi
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
     FetchResult,
@@ -25,6 +25,7 @@ from research_intel.discovery.http_client import (
     clean_pmcid,
     clean_pmid,
     get_openalex_api_key,
+    normalize_doi_strict,
     split_author_name,
 )
 from research_intel.schemas.catalog import CslAuthor, CslType, RetractionStatus, VorStatus
@@ -51,6 +52,86 @@ _OPENALEX_TYPE_MAP: dict[str, CslType] = {
     "standard": "standard",
 }
 
+_ARXIV_URL_RE = re.compile(
+    r"arxiv\.org/(?:abs|pdf)/"
+    r"([0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?|[a-z-]+/[0-9]{7}(?:v[0-9]+)?)",
+    re.IGNORECASE,
+)
+_ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
+_DOI_IN_URL_RE = re.compile(
+    r"https?://(?:(?:dx|www)\.)?doi\.org/(10\.[0-9]{4,9}/[^\s\"'<>?#]+)",
+    re.IGNORECASE,
+)
+_PREPRINT_DOI_PREFIXES: tuple[str, ...] = (
+    "10.48550/arxiv.",
+    "10.1101/",
+    "10.21203/",
+    "10.31219/",
+    "10.31234/",
+    "10.2139/ssrn.",
+    "10.20944/preprints",
+    "10.26434/chemrxiv",
+    "10.31222/osf.io/",
+)
+_PREPRINT_VENUE_MARKERS: tuple[str, ...] = (
+    "arxiv",
+    "biorxiv",
+    "medrxiv",
+    "chemrxiv",
+    "psyarxiv",
+    "socarxiv",
+    "osf preprints",
+    "ssrn",
+    "research square",
+    "preprints.org",
+)
+
+
+def _extract_arxiv_from_text(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    m_url = _ARXIV_URL_RE.search(s)
+    if m_url:
+        return m_url.group(1)
+    norm_d = clean_doi_for_schema(s)
+    if norm_d:
+        m_doi = _ARXIV_DOI_RE.match(norm_d)
+        if m_doi:
+            return m_doi.group(1)
+    if s.lower().startswith("arxiv:"):
+        return s[6:].strip() or None
+    return None
+
+
+def _extract_doi_from_location(loc: dict[str, Any]) -> str | None:
+    direct = clean_doi_for_schema(loc.get("doi"))
+    if direct:
+        return direct
+    for url_key in ("landing_page_url", "pdf_url"):
+        u = loc.get(url_key)
+        if isinstance(u, str) and u.strip():
+            m = _DOI_IN_URL_RE.search(u)
+            if m:
+                parsed = clean_doi_for_schema(m.group(1))
+                if parsed:
+                    return parsed
+    return None
+
+
+def _is_preprint_doi(doi: str | None) -> bool:
+    if not doi:
+        return False
+    low = doi.lower()
+    return any(low.startswith(pref) for pref in _PREPRINT_DOI_PREFIXES)
+
+
+def _is_preprint_venue(name: str | None) -> bool:
+    if not name:
+        return False
+    low = name.strip().lower()
+    return any(marker in low for marker in _PREPRINT_VENUE_MARKERS)
+
 
 def reconstruct_abstract(inverted_index: dict[str, list[int]] | None) -> str | None:
     """Reconstruct plain-text abstract from OpenAlex ``abstract_inverted_index``."""
@@ -75,11 +156,9 @@ def _extract_authors(item: dict[str, Any]) -> list[CslAuthor]:
     for authorship in item.get("authorships") or []:
         if not isinstance(authorship, dict):
             continue
-        author_obj = authorship.get("author") or {}
-        name = (
-            (author_obj.get("display_name") if isinstance(author_obj, dict) else None)
-            or authorship.get("raw_author_name")
-        )
+        raw_author = authorship.get("author")
+        author_obj: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+        name = author_obj.get("display_name") or authorship.get("raw_author_name")
         if isinstance(name, str) and name.strip():
             authors.append(split_author_name(name))
     return authors
@@ -88,41 +167,99 @@ def _extract_authors(item: dict[str, Any]) -> list[CslAuthor]:
 def _detect_vor_and_preprint(
     item: dict[str, Any],
     doi: str | None,
-) -> tuple[bool, VorStatus, str | None, bool | None]:
+) -> tuple[bool, VorStatus, str | None, bool | None, str | None, list[str]]:
     raw_type = str(item.get("type") or "").strip().lower()
-    primary = item.get("primary_location") if isinstance(item.get("primary_location"), dict) else {}
-    primary_source = primary.get("source") if isinstance(primary.get("source"), dict) else {}
+    raw_primary = item.get("primary_location")
+    primary: dict[str, Any] = raw_primary if isinstance(raw_primary, dict) else {}
+    raw_primary_source = primary.get("source")
+    primary_source: dict[str, Any] = (
+        raw_primary_source if isinstance(raw_primary_source, dict) else {}
+    )
     primary_src_type = str(primary_source.get("type") or "").strip().lower()
+    primary_src_name = str(primary_source.get("display_name") or "").strip()
     primary_version = str(primary.get("version") or "").strip().lower()
 
-    is_preprint = raw_type == "preprint" or primary_src_type == "repository" and (
-        primary_version in ("submittedversion", "")
+    raw_ids = item.get("ids")
+    ids: dict[str, Any] = raw_ids if isinstance(raw_ids, dict) else {}
+    arxiv_id: str | None = _extract_arxiv_from_text(ids.get("arxiv")) or _extract_arxiv_from_text(
+        doi
     )
+    preprint_dois: list[str] = []
 
-    # Check locations for a published Version of Record
+    all_locations: list[dict[str, Any]] = []
+    for key in ("primary_location", "best_oa_location"):
+        cand = item.get(key)
+        if isinstance(cand, dict):
+            all_locations.append(cand)
+    raw_locs = item.get("locations")
+    if isinstance(raw_locs, list):
+        all_locations.extend(loc for loc in raw_locs if isinstance(loc, dict))
+
+    # Check locations for arXiv IDs, preprint DOIs, and published Version of Record
     published_doi: str | None = None
     has_published_journal = False
-    for loc in item.get("locations") or []:
-        if not isinstance(loc, dict):
-            continue
+    for loc in all_locations:
         loc_version = str(loc.get("version") or "").strip().lower()
-        loc_src = loc.get("source") if isinstance(loc.get("source"), dict) else {}
+        raw_loc_src = loc.get("source")
+        loc_src: dict[str, Any] = raw_loc_src if isinstance(raw_loc_src, dict) else {}
         loc_src_type = str(loc_src.get("type") or "").strip().lower()
-        loc_doi = clean_doi_for_schema(loc.get("doi"))
-        if loc_version == "publishedversion" or loc_src_type == "journal":
+        loc_src_name = str(loc_src.get("display_name") or "").strip()
+        loc_doi = _extract_doi_from_location(loc)
+
+        for url_key in ("landing_page_url", "pdf_url"):
+            if arxiv_id is None:
+                arxiv_id = _extract_arxiv_from_text(loc.get(url_key))
+        if arxiv_id is None and loc_doi:
+            arxiv_id = _extract_arxiv_from_text(loc_doi)
+
+        loc_is_preprint = (
+            loc_src_type == "repository"
+            or _is_preprint_venue(loc_src_name)
+            or _is_preprint_doi(loc_doi)
+            or loc_version == "submittedversion"
+        )
+        if loc_is_preprint and loc_doi and loc_doi != doi and loc_doi not in preprint_dois:
+            preprint_dois.append(loc_doi)
+
+        if (
+            not loc_is_preprint
+            and (loc_version == "publishedversion" or loc_src_type == "journal")
+        ):
             has_published_journal = True
-            if loc_doi and loc_doi != doi:
+            if loc_doi and loc_doi != doi and not _is_preprint_doi(loc_doi):
                 published_doi = loc_doi
 
+    if arxiv_id:
+        arx_base = re.sub(r"v[0-9]+$", "", arxiv_id, flags=re.IGNORECASE)
+        arx_doi = f"10.48550/arxiv.{arx_base.lower()}"
+        if arx_doi != doi and arx_doi not in preprint_dois:
+            preprint_dois.append(arx_doi)
+
+    primary_is_preprint_repo = (
+        primary_src_type == "repository"
+        or _is_preprint_venue(primary_src_name)
+        or _is_preprint_doi(doi)
+    )
+    is_preprint = (
+        raw_type == "preprint"
+        or (primary_is_preprint_repo and not has_published_journal)
+        or (
+            primary_src_type == "repository"
+            and primary_version in ("submittedversion", "")
+        )
+    )
+
     if is_preprint and published_doi:
-        return True, "superseded_by_vor", published_doi, False
+        return True, "superseded_by_vor", published_doi, False, arxiv_id, preprint_dois
     if is_preprint:
-        return True, "preprint_only", None, False
-    if has_published_journal or raw_type in ("article", "journal-article", "review"):
-        return False, "vor", None, True
+        return True, "preprint_only", None, False, arxiv_id, preprint_dois
+    if has_published_journal or (
+        raw_type in ("article", "journal-article", "review") and not primary_is_preprint_repo
+    ):
+        return False, "vor", None, True, arxiv_id, preprint_dois
     if raw_type in ("book", "dissertation", "report", "dataset", "standard"):
-        return False, "not_applicable", None, None
-    return False, "unknown", None, None
+        return False, "not_applicable", None, None, arxiv_id, preprint_dois
+    return False, "unknown", None, None, arxiv_id, preprint_dois
 
 
 def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
@@ -131,25 +268,32 @@ def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
     if not title:
         return None
 
-    ids = item.get("ids") if isinstance(item.get("ids"), dict) else {}
+    raw_ids = item.get("ids")
+    ids: dict[str, Any] = raw_ids if isinstance(raw_ids, dict) else {}
     doi = clean_doi_for_schema(item.get("doi") or ids.get("doi"))
     openalex_id = clean_openalex_id(item.get("id") or ids.get("openalex"))
     pmid = clean_pmid(ids.get("pmid"))
     pmcid = clean_pmcid(ids.get("pmcid"))
 
-    primary = item.get("primary_location") if isinstance(item.get("primary_location"), dict) else {}
-    primary_source = primary.get("source") if isinstance(primary.get("source"), dict) else {}
+    raw_primary = item.get("primary_location")
+    primary: dict[str, Any] = raw_primary if isinstance(raw_primary, dict) else {}
+    raw_primary_source = primary.get("source")
+    primary_source: dict[str, Any] = (
+        raw_primary_source if isinstance(raw_primary_source, dict) else {}
+    )
     venue = (
         str(primary_source.get("display_name")).strip()
         if primary_source.get("display_name")
         else None
     )
 
-    best_oa = item.get("best_oa_location") if isinstance(item.get("best_oa_location"), dict) else {}
+    raw_best_oa = item.get("best_oa_location")
+    best_oa: dict[str, Any] = raw_best_oa if isinstance(raw_best_oa, dict) else {}
     oa_pdf_url = best_oa.get("pdf_url") or primary.get("pdf_url")
     content_license = best_oa.get("license") or primary.get("license")
 
-    biblio = item.get("biblio") if isinstance(item.get("biblio"), dict) else {}
+    raw_biblio = item.get("biblio")
+    biblio: dict[str, Any] = raw_biblio if isinstance(raw_biblio, dict) else {}
     first_page = biblio.get("first_page")
     last_page = biblio.get("last_page")
     page: str | None = None
@@ -161,7 +305,14 @@ def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
     raw_type = str(item.get("type") or "").strip().lower()
     csl_type: CslType = _OPENALEX_TYPE_MAP.get(raw_type, "article-journal")
 
-    is_preprint, vor_status, vor_doi, peer_reviewed = _detect_vor_and_preprint(item, doi)
+    (
+        is_preprint,
+        vor_status,
+        vor_doi,
+        peer_reviewed,
+        arxiv_id,
+        preprint_dois,
+    ) = _detect_vor_and_preprint(item, doi)
 
     is_retracted = bool(item.get("is_retracted", False))
     retraction_status: RetractionStatus = "retracted" if is_retracted else "clean"
@@ -200,11 +351,13 @@ def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
         openalex_id=openalex_id,
         pmid=pmid,
         pmcid=pmcid,
+        arxiv_id=arxiv_id,
         oa_pdf_url=oa_pdf_url,
         content_license=content_license,
         is_preprint=is_preprint,
         vor_status=vor_status,
         vor_doi=vor_doi,
+        preprint_dois=preprint_dois,
         peer_reviewed=peer_reviewed,
         retraction_status=retraction_status,
         retraction_reason=retraction_reason,
@@ -222,9 +375,10 @@ def lookup_doi(
     doi: str,
     *,
     api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[ProviderRecord | None, FetchResult]:
     """Singleton OpenAlex DOI lookup ($0 credit cost; Bearer header if key present)."""
-    norm = normalize_doi(doi)
+    norm = normalize_doi_strict(doi)
     if not norm:
         return None, FetchResult(
             status_code=None,
@@ -239,6 +393,7 @@ def lookup_doi(
         params={"include_pulled": "true"},
         provider="openalex",
         cost_tier="lookup",
+        use_cache=use_cache,
         bearer_secret=secret,
     )
     if not res.ok or not isinstance(res.payload, dict):
@@ -251,6 +406,7 @@ def lookup_work_id(
     openalex_id: str,
     *,
     api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[ProviderRecord | None, FetchResult]:
     """Singleton OpenAlex Work ID lookup (e.g. ``W2100000001``, $0 credit cost)."""
     clean_id = clean_openalex_id(openalex_id)
@@ -268,6 +424,7 @@ def lookup_work_id(
         params={"include_pulled": "true"},
         provider="openalex",
         cost_tier="lookup",
+        use_cache=use_cache,
         bearer_secret=secret,
     )
     if not res.ok or not isinstance(res.payload, dict):
@@ -283,6 +440,7 @@ def search_works(
     per_page: int = 100,
     select: str = DEFAULT_SELECT_FIELDS,
     api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
     """Search OpenAlex works with ``per_page=100``, ``select=...``, and Bearer auth when keyed."""
     secret = _resolve_secret(api_key)
@@ -297,6 +455,7 @@ def search_works(
         params=params,
         provider="openalex",
         cost_tier="search",
+        use_cache=use_cache,
         bearer_secret=secret,
     )
     if not res.ok or not isinstance(res.payload, dict):
@@ -319,6 +478,7 @@ def get_cited_by(
     per_page: int = 100,
     select: str = DEFAULT_SELECT_FIELDS,
     api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
     """Fetch works citing ``openalex_id`` (forward snowballing)."""
     clean_id = clean_openalex_id(openalex_id)
@@ -336,6 +496,7 @@ def get_cited_by(
         params=params,
         provider="openalex",
         cost_tier="list",
+        use_cache=use_cache,
         bearer_secret=secret,
     )
     if not res.ok or not isinstance(res.payload, dict):
@@ -356,6 +517,7 @@ def get_works_by_ids(
     limit: int = 25,
     select: str = DEFAULT_SELECT_FIELDS,
     api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
     """Batch-fetch OpenAlex works by ID list (used for backward reference snowballing)."""
     clean_ids = [cid for rid in openalex_ids if (cid := clean_openalex_id(rid))][: min(limit, 50)]
@@ -373,6 +535,7 @@ def get_works_by_ids(
         params=params,
         provider="openalex",
         cost_tier="list",
+        use_cache=use_cache,
         bearer_secret=secret,
     )
     if not res.ok or not isinstance(res.payload, dict):

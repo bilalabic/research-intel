@@ -17,7 +17,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_intel.core.io_utils import read_text_utf8, sha256_bytes
+from research_intel.core.io_utils import read_text_utf8, safe_load_yaml, sha256_bytes
 from research_intel.schemas.common import (
     SCHEMA_VERSION,
     CapabilityGateId,
@@ -252,7 +252,7 @@ def load_batch_spec(path: Path | str) -> BatchSpec:
             raise ValueError(f"Invalid JSON in batch spec {spec_path}: {exc}") from exc
     elif suffix in {".yaml", ".yml"}:
         try:
-            payload = yaml.safe_load(raw_text)
+            payload = safe_load_yaml(raw_text, max_bytes=MAX_BATCH_SPEC_BYTES)
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in batch spec {spec_path}: {exc}") from exc
     else:
@@ -260,7 +260,7 @@ def load_batch_spec(path: Path | str) -> BatchSpec:
             payload = json.loads(raw_text)
         except json.JSONDecodeError:
             try:
-                payload = yaml.safe_load(raw_text)
+                payload = safe_load_yaml(raw_text, max_bytes=MAX_BATCH_SPEC_BYTES)
             except yaml.YAMLError as exc:
                 raise ValueError(
                     f"Batch spec {spec_path} could not be parsed as JSON or YAML: {exc}"

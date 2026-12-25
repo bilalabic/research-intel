@@ -30,16 +30,16 @@ Produce fully reproducible, script-driven statistical analyses, run clean-room M
 2. **Run Deterministic `ri stats` CLI or Reproducible Scripts under `analysis/` (Layer 0):**
    - For standard single-test calculations with automatic provenance logging, call `ri stats` via UTF-8 `--input <file.json>` or `--stdin` (PowerShell 5.1 safe):
      ```powershell
-     uv run ri stats wilson --input .research/tmp/wilson.json --out analysis/wilson.json --json
-     uv run ri stats ttest --input .research/tmp/ttest.json --out analysis/ttest.json --json
-     uv run ri stats mannwhitney --input .research/tmp/mw.json --out analysis/mw.json --json
-     uv run ri stats anova --input .research/tmp/anova.json --out analysis/anova.json --json
-     uv run ri stats kruskal --input .research/tmp/kruskal.json --out analysis/kruskal.json --json
-     uv run ri stats kappa --input .research/tmp/kappa.json --out analysis/kappa.json --json
-     uv run ri stats alpha --input .research/tmp/alpha.json --out analysis/alpha.json --json
-     uv run ri stats power --input .research/tmp/power.json --out analysis/power.json --json
-     uv run ri stats holm --input .research/tmp/holm.json --out analysis/holm.json --json
-     uv run ri stats mcnemar --input .research/tmp/mcnemar.json --out analysis/mcnemar.json --json
+     ri stats wilson --input .research/tmp/wilson.json --out analysis/wilson.json --json
+     ri stats ttest --input .research/tmp/ttest.json --out analysis/ttest.json --json
+     ri stats mannwhitney --input .research/tmp/mw.json --out analysis/mw.json --json
+     ri stats anova --input .research/tmp/anova.json --out analysis/anova.json --json
+     ri stats kruskal --input .research/tmp/kruskal.json --out analysis/kruskal.json --json
+     ri stats kappa --input .research/tmp/kappa.json --out analysis/kappa.json --json
+     ri stats alpha --input .research/tmp/alpha.json --out analysis/alpha.json --json
+     ri stats power --input .research/tmp/power.json --out analysis/power.json --json
+     ri stats holm --input .research/tmp/holm.json --out analysis/holm.json --json
+     ri stats mcnemar --input .research/tmp/mcnemar.json --out analysis/mcnemar.json --json
      ```
    - For multi-step pipelines, save a clean Python script in `analysis/<study_analysis>.py` with fixed random seeds and deterministic sorting using validated primitives from `research_intel.export` (`research_intel.export.stats` and `research_intel.export.stats_agreement`):
      - `wilson_ci(successes, n, confidence=0.95)` for proportions and classification rates.
@@ -57,10 +57,10 @@ Produce fully reproducible, script-driven statistical analyses, run clean-room M
 
 4. **Audit Statistical Integrity, Synthetic Isolation & Cross-Document Consistency:**
    ```powershell
-   uv run ri check stats-integrity --strict --json
-   uv run ri check stats-integrity --docs outputs/drafts/manuscript.md --items 1 --rounding up_or_down --strict --json
-   uv run ri check consistency --json
-   uv run ri check privacy --json
+   ri check stats-integrity --strict --json
+   ri check stats-integrity --docs outputs/drafts/manuscript.md --items 1 --rounding up_or_down --strict --json
+   ri check consistency --json
+   ri check privacy --json
    ```
    - Clean-room MIT `ri check stats-integrity` deterministically recalculates p-values across 6 test families (`t`, `F`, `chi2`, `r`, `z`, `Q`) with structural TR decimal-comma (`digit,digit`) and EN APA grammar plus half-ULP `Decimal` rounding intervals, runs exact `Decimal` **GRIM** and 3-stage **A-GRIMMER** integer-granularity checks (pass `--items 1` or multi-item scale count `k` and `--rounding up_or_down|half_up|half_even|half_down`), verifies Markdown pipe-table totals and `n (%)` percentages, checks `df <= N-1`, and reconciles claim-vs-evidence numbers.
    - Every number quoted in prose or tables MUST match `analysis/results_<name>.json` and `outputs/figures/<fig_id>.csv`. Hand verified tables and figures off to **`write-and-publish-manuscript`** and **`audit-and-review-research`**.

@@ -7,7 +7,7 @@
 
 1. **Layer 0 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):**
    - **Zero LLM API calls inside Python.** Discovery, TR connectors, Layer A verification/retractions/VoR, MIT-clean XY-Cut++ PDF/JATS ingestion (`pypdfium2` + `pdfplumber`), Turkish-folded & SQLite FTS5 search, synthesis graph validation, extended statistics, MIT `statcheck`/GRIM/A-GRIMMER (`ri check stats-integrity`), 5-hop `living-watch` (`ri check living-watch`), zero-LLM `claim-drift` (`ri check claim-drift`), SHA-256 tamper-sealed review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`), Capability Gates (`CG1`..`CG5`), 5 Domain Packs, interop, MCP `2026-07-28`, headless batch, evals, and exports (`ri export prisma-flow`, DOCX/PDF/BibTeX/CSL) run deterministically via `ri <cmd> --json` (or `uv run ri <cmd> --json` inside the engine checkout).
-   - **Standard Exit Codes:** `0` OK · `1` Unexpected Error · `2` Schema/Usage/Pack Rule Error · `3` Transient Network/429 Error (never misclassified as conflict) · `4` Fail-Closed Scientific Integrity or CI Gate Block.
+   - **Standard Exit Codes:** `0` OK · `1` Unexpected Error · `2` Schema/Usage Error · `3` Transient Network/429 Error (never misclassified as conflict) · `4` Fail-Closed Scientific Integrity, Pack Check, or CI Gate Block.
 2. **Layer 1 — Parallel `fast` / `balanced` Host Subagents (16 Consolidated Skills + Compiled Roles):**
    - High-volume isolated PRISMA dual-screening (`prisma-screener`, `fast`), PDF/JATS PaperQA2 RCS extraction (`paper-reader`, `fast`), Layer B claim entailment (`evidence-verifier`, `fast`), 4-class citation context & `claim-drift` semantic cross-check (`semantic-auditor`, `fast`), and STORM TR/EN multi-perspective discovery (`lit-scout`, `balanced`) execute inside host subagents via portable 5-field `SKILL.md` + `references/*.md` + compiled roles (`specs/roles/*.yaml`).
 3. **Layer 2 — High-Reasoning `deep` Referee & Lead Synthesis:**
@@ -58,7 +58,7 @@
 
 ## 5. Skill Authoring & Repository Maintenance (`CI-G1`..`CI-G9`)
 
-- **Default User Install:** `ri install-skills --global --include-roles --json` (preview with `--dry-run`) copies all **16 flat skills** into `~/.agents/skills/` and `~/.claude/skills/` and compiles all **6 roles** (18 targets) into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/` with zero symlinks.
+- **Default User Install:** `ri install-skills --global --include-roles --json` (preview with `--dry-run`) copies all **16 flat skills** into `~/.agents/skills/` and `~/.claude/skills/` and compiles all **6 roles** (18 targets) into `~/.claude/agents/`, `~/.gemini/config/agents/`, and `~/.codex/agents/` with zero symlinks.
 - **Engine Repo Editing Rule:** Edit Core skills ONLY under `.agents/skills/`, Pack skills ONLY under `packs/<pack_id>/skills/`, and Role specs ONLY under `specs/roles/`. NEVER hand-edit `.claude/skills/` or compiled agent files! After edits, run:
   ```powershell
   uv run ri compile-roles --json

@@ -28,15 +28,15 @@ Combine **3-Layer Tiered Orchestration** (`Layer 0: Python ri` · `Layer 1: para
 2. **Ingest Full Text via MIT-Clean Layer 0 Parsers (XY-Cut++ & `bbox`):**
    - **Tier 0 (Preferred when open JATS XML exists):**
      ```powershell
-     uv run ri ingest jats <path/to/article.xml> --source-id <source_id> --out .research/tmp/<source_id>.doc.json --json
+     ri ingest jats <path/to/article.xml> --source-id <source_id> --out .research/tmp/<source_id>.doc.json --json
      ```
    - **Tier 1 (Local PDF in `sources/pdfs/` via `pypdfium2` + `pdfplumber`):**
      ```powershell
-     uv run ri ingest pdf sources/pdfs/<file>.pdf --source-id <source_id> --out .research/tmp/<source_id>.doc.json --json
+     ri ingest pdf sources/pdfs/<file>.pdf --source-id <source_id> --out .research/tmp/<source_id>.doc.json --json
      ```
    - **Parallel Fan-Out Race Safety (`--no-catalog-update`):** When spawning multiple parallel `paper-reader` workers, pass `--no-catalog-update` to `ri ingest jats` / `ri ingest pdf` so parallel workers never race on `sources/catalog.json` (the lead agent reconciles catalog status sequentially upon `ri evidence add`):
      ```powershell
-     uv run ri ingest pdf sources/pdfs/<file>.pdf --source-id <source_id> --out .research/tmp/<source_id>.doc.json --no-catalog-update --json
+     ri ingest pdf sources/pdfs/<file>.pdf --source-id <source_id> --out .research/tmp/<source_id>.doc.json --no-catalog-update --json
      ```
    - The Layer 0 PDF engine deterministically applies an adaptive 1-column gate plus geometric **XY-Cut++** 2/3-column reading-order reconstruction, selective ligature and Turkish OT1 diacritic/EOL-hyphen repair (preserving superscripts/exponents), running header/footer stripping, and compact line-span tracking that populates `SourceSpan.bbox`.
    - Inspect `low_text_density_warning`: if a PDF is a scanned image without selectable text, NEVER guess unreadable text — log the limitation and keep the source at `L2_ABSTRACT_ONLY` or `L3_METADATA_CITED`.
@@ -53,7 +53,7 @@ Combine **3-Layer Tiered Orchestration** (`Layer 0: Python ri` · `Layer 1: para
 
 4. **Sequential Lead Commit via `--input` + `--doc` & Targeted Layer 2 `deep` Escalation:**
    ```powershell
-   uv run ri evidence add --input .research/tmp/worker_<source_id>.json --doc .research/tmp/<source_id>.doc.json --json
+   ri evidence add --input .research/tmp/worker_<source_id>.json --doc .research/tmp/<source_id>.doc.json --json
    ```
    - **Sequential Lead Commit Only:** The lead agent commits each `.research/tmp/worker_<source_id>.json` sequentially so `knowledge/evidence.jsonl` never suffers concurrent write races.
    - **Deterministic Span & `bbox` Locking:** Passing `--doc` runs Layer 0 `anchor_quote()`, locking `page_no`, `char_start`/`char_end` (`charspan`), `bbox`, `doc_sha256`, `anchor_status` (`exact_match` or `normalized_match`), and `anchor_verified: true`.
@@ -62,10 +62,10 @@ Combine **3-Layer Tiered Orchestration** (`Layer 0: Python ri` · `Layer 1: para
 
 5. **Verify Gate `CG3_EVIDENCE_LINKED`, Export Optional Matrix & Hand Off:**
    ```powershell
-   uv run ri evidence list --source-id <source_id> --json
-   uv run ri check gates --gate CG3_EVIDENCE_LINKED --json
+   ri evidence list --source-id <source_id> --json
+   ri check gates --gate CG3_EVIDENCE_LINKED --json
    ```
-   Generate a one-way derived spreadsheet view only if requested (`uv run ri export table --format xlsx --json`); `knowledge/evidence.jsonl` remains the sole canonical store. Once `CG3_EVIDENCE_LINKED` passes, hand anchored evidence off to **`synthesize-literature-claims`**.
+   Generate a one-way derived spreadsheet view only if requested (`ri export table --format xlsx --json`); `knowledge/evidence.jsonl` remains the sole canonical store. Once `CG3_EVIDENCE_LINKED` passes, hand anchored evidence off to **`synthesize-literature-claims`**.
 
 ## Fail-Closed Guardrails
 

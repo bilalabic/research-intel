@@ -24,8 +24,8 @@ Transform an unrefined idea into a coherent, falsifiable, feasible research desi
 
 1. **Load current workspace context:**
    ```powershell
-   uv run ri status --json
-   uv run ri config show --json
+   ri status --json
+   ri config show --json
    ```
    Respect `locale` (`tr` or `en`) and `active_pack` constraints (e.g., if `tubitak-2209a` is active, undergraduate duration/budget realism applies, while specific TYBS rules live in `tubitak-2209a-prepare-proposal`).
 2. **Co-design the research framing (HITL dialogue — never dictate unilaterally):**
@@ -42,9 +42,9 @@ Transform an unrefined idea into a coherent, falsifiable, feasible research desi
 5. **Persist Decisions, Verify Gate & Hand Off:**
    - Record finalized design choices and rejected alternatives in `logs/decisions.md`.
    - Record open methodological questions (e.g., advisor sign-off on sample frame or IRB exemption) in `logs/open-questions.md`.
-   - Update `workspace.json` metadata via `uv run ri config set --input <patch.json> --json` and check:
+   - Update `workspace.json` metadata via `ri config set --input <patch.json> --json` and check:
      ```powershell
-     uv run ri check gates --gate CG1_WORKSPACE_VALID --json
+     ri check gates --gate CG1_WORKSPACE_VALID --json
      ```
    - Hand off literature gap testing to **`discover-academic-sources`** and quantitative power calculations (`ri stats power`), statistical tests, and figure generation to **`analyze-and-visualize-data`**.
 

@@ -1,4 +1,4 @@
-# PRISMA 2020, RAISE 2025 & PRISMA-trAIce 2025 Reference Guide
+# PRISMA 2020, RAISE (2025/2026) & Cochrane/Campbell/JBI/CEE 2025 Reference Guide
 
 > Declarative rule source: `packs/literature-review/rules/prisma-2020.json`
 
@@ -16,7 +16,7 @@
 
 ## 2. Example `workspace.json` `pack_config.prisma` Payload & Agreement Reporting (`ri screen stats`)
 
-Pass this exact structure to `uv run ri config set --input .research/tmp/prisma_patch.json --json` (outer `pack_config` key is required by `WorkspaceConfig` with `extra="forbid"`):
+Pass this exact structure to `ri config set --input .research/tmp/prisma_patch.json --json` (outer `pack_config` key is required by `WorkspaceConfig` with `extra="forbid"`):
 
 ```json
 {
@@ -42,7 +42,7 @@ Pass this exact structure to `uv run ri config set --input .research/tmp/prisma_
 }
 ```
 
-- Always report **observed agreement (`p_o`)**, **Cohen's kappa**, **PABAK** (with Prevalence Index `PI` and Bias Index `BI`), and **Gwet's AC1 (95% CI)** from `uv run ri screen stats --json` in the Methods/Results screening reliability paragraph — especially when `KAPPA_PREVALENCE_PARADOX_WARNING` fires due to low inclusion prevalence.
+- Always report **observed agreement (`p_o`)**, **Cohen's kappa**, **PABAK** (with Prevalence Index `PI` and Bias Index `BI`), and **Gwet's AC1 (95% CI)** from `ri screen stats --json` in the Methods/Results screening reliability paragraph — especially when `KAPPA_PREVALENCE_PARADOX_WARNING` fires due to low inclusion prevalence.
 
 ## 3. Canonical 12-Code `ExclusionReasonCode` Taxonomy (`ri screen`)
 
@@ -115,7 +115,7 @@ Every `"exclude"` vote or tie-break in `sources/screening.jsonl` MUST specify ex
 
 ### 4.3 Mandatory Human Tie-Break & `agreed_exclude` Spot-Checks (`.research/tmp/resolutions.json` -> `ri screen resolve`)
 
-`resolver_kind` MUST be `"human"` (RAISE 2025 / PRISMA-trAIce 2025; non-human tie-breaks fail closed with `exit_code=4`):
+`resolver_kind` MUST be `"human"` (RAISE 2025/2026 & Cochrane/Campbell/JBI/CEE 2025 Joint Position Statement; non-human tie-breaks fail closed with `exit_code=4`):
 
 ```json
 {

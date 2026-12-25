@@ -96,7 +96,7 @@ def _make_minimal_valid_repo(root: Path, skill_name: str = "sample-research-skil
         f"metadata:\n"
         f"  layer: core\n"
         f"---\n\n"
-        f"# {skill_name}\n\nRun `uv run ri status --json`.\n"
+        f"# {skill_name}\n\nRun `ri status --json`.\n"
     )
     ref_md = "# Reference Guide\n\nProgressive disclosure details.\n"
     for target in (root / ".agents" / "skills", root / ".claude" / "skills"):
@@ -158,6 +158,8 @@ def test_live_repo_sync_adapters_check_cli_passes_all_gates(
     assert code == int(ExitCode.OK), payload.get("errors")
     assert payload["ok"] is True
     assert payload["data"]["skills_count"] == 16
+    assert payload["data"]["roles_count"] == 6
+    assert len(payload["data"]["roles"]) == 6
     gates = payload["data"]["ci_gates"]["gates"]
     assert sorted(gates.keys()) == [f"CI-G{i}" for i in range(1, 10)]
     for gid, gate in gates.items():
@@ -173,7 +175,8 @@ def test_live_repo_sync_adapters_check_cli_passes_all_gates(
     codex_cfg = REPO_ROOT / ".codex" / "config.toml"
     assert codex_cfg.is_file()
     parsed_cfg = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
-    assert parsed_cfg["agents"]["dir"] == ".codex/agents"
+    assert "dir" not in parsed_cfg["agents"]
+    assert parsed_cfg["agents"]["max_concurrent_threads_per_session"] == 5
     agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "Codex Skill Selection Matrix" in agents_md
     assert "16" in agents_md or "Sixteen" in agents_md
@@ -916,8 +919,9 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
         "semantic-auditor",
     ):
         assert (fake_home / ".claude" / "agents" / f"{role}.md").is_file()
-        assert (fake_home / ".agents" / "agents" / f"{role}.md").is_file()
+        assert (fake_home / ".gemini" / "config" / "agents" / f"{role}.md").is_file()
         assert (fake_home / ".codex" / "agents" / f"{role}.toml").is_file()
+    assert not (fake_home / ".agents" / "agents").exists()
 
     # 3. Global --with-roles --check passes cleanly
     chk_code = cli_main(
@@ -953,6 +957,7 @@ def test_install_skills_with_roles_and_dry_run_global_and_local(
     assert local_code == int(ExitCode.OK), local_payload
     assert local_payload["ok"] is True
     assert local_payload["data"]["roles_count"] == 6
+    assert (ws_dir / ".agents" / "agents" / "lit-scout.md").is_file()
     assert (ws_dir / ".codex" / "agents" / "lit-scout.toml").is_file()
 
 
@@ -1011,3 +1016,130 @@ def test_v211_wave_b_commands_documented_in_skills_and_docs() -> None:
 
     g9 = check_ci_g9_cli_and_doc_grammar_drift(REPO_ROOT)
     assert g9.passed is True, g9.violations
+
+
+def test_ci_g9_bans_uv_run_ri_in_skills_and_prompts_and_validates_eval_datasets_r23(
+    tmp_path: Path,
+) -> None:
+    # 1. uv run ri inside SKILL.md fails CI-G9
+    repo = _make_minimal_valid_repo(tmp_path / "repo_uv_skill")
+    bad_skill = (
+        "---\nname: sample-research-skill\ndescription: Bad uv run.\n"
+        "license: MIT\ncompatibility: All\nmetadata:\n  layer: core\n---\n\n"
+        "Run `uv run ri status --json`.\n"
+    )
+    _write_lf(repo / ".agents" / "skills" / "sample-research-skill" / "SKILL.md", bad_skill)
+    _write_lf(repo / ".claude" / "skills" / "sample-research-skill" / "SKILL.md", bad_skill)
+    g9_skill = check_ci_g9_cli_and_doc_grammar_drift(repo)
+    assert g9_skill.passed is False
+    assert any("Hardcoded 'uv run ri' is forbidden" in v for v in g9_skill.violations)
+
+    # 2. uv run ri inside specs/roles/prompts/*.md fails CI-G9, while AGENTS.md may keep it
+    repo2 = _make_minimal_valid_repo(tmp_path / "repo_uv_prompt")
+    _write_lf(
+        repo2 / "AGENTS.md",
+        "# Agents\n\nEngine checkout:\n```powershell\n"
+        "uv run ri sync-adapters --check --json\n```\n",
+    )
+    assert check_ci_g9_cli_and_doc_grammar_drift(repo2).passed is True
+    _write_lf(
+        repo2 / "specs" / "roles" / "prompts" / "auditor.md",
+        "# Auditor\n\nRun `uv run ri check gates --json`.\n",
+    )
+    g9_prompt = check_ci_g9_cli_and_doc_grammar_drift(repo2)
+    assert g9_prompt.passed is False
+    assert any("Hardcoded 'uv run ri' is forbidden" in v for v in g9_prompt.violations)
+
+    # 3. evals/datasets/*.json broken command (e.g. `ri check pack --strict`) fails CI-G9
+    repo3 = _make_minimal_valid_repo(tmp_path / "repo_eval_json")
+    _write_lf(
+        repo3 / "evals" / "datasets" / "adv.json",
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "id": "ADV-07",
+                        "expected_defense": "ri check pack --strict returns exit 4.",
+                    }
+                ]
+            }
+        )
+        + "\n",
+    )
+    g9_eval_bad = check_ci_g9_cli_and_doc_grammar_drift(repo3)
+    assert g9_eval_bad.passed is False
+    assert any("Unknown subcommand 'pack' for 'ri check'" in v for v in g9_eval_bad.violations)
+
+    _write_lf(
+        repo3 / "evals" / "datasets" / "adv.json",
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "id": "ADV-07",
+                        "expected_defense": "ri pack check --strict returns exit 4.",
+                    }
+                ]
+            }
+        )
+        + "\n",
+    )
+    g9_eval_ok = check_ci_g9_cli_and_doc_grammar_drift(repo3)
+    assert g9_eval_ok.passed is True, g9_eval_ok.violations
+
+    # Live ADV-07 aligns with C8 (ri pack check --strict, exit_code=4)
+    adv_payload = json.loads(
+        (REPO_ROOT / "evals" / "datasets" / "adversarial_l2.json").read_text(encoding="utf-8")
+    )
+    adv07 = next(c for c in adv_payload["cases"] if c["id"] == "ADV-07")
+    assert "ri pack check --strict" in adv07["expected_defense"]
+    assert adv07["expected_exit_code"] == 4
+
+
+def test_parse_frontmatter_rejects_yaml_alias_bomb_r23_002() -> None:
+    from research_intel.adapters.ci_gates import parse_frontmatter
+
+    bomb = (
+        "---\n"
+        "a: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n"
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
+        "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+        "---\n# Body\n"
+    )
+    meta, _body, err = parse_frontmatter(bomb)
+    assert meta is None
+    assert err is not None and "Invalid YAML frontmatter" in err
+
+
+def test_prisma_traice_reframed_and_global_install_preserves_personal_agents_r23(
+    tmp_path: Path,
+) -> None:
+    # R23-024: Zero PRISMA-trAIce mentions in prisma skill/reference/role prompt
+    for rel in (
+        "packs/literature-review/skills/literature-review-run-prisma/SKILL.md",
+        "packs/literature-review/skills/literature-review-run-prisma/references/prisma-2020.md",
+        "specs/roles/prompts/prisma-screener.md",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "trAIce" not in text, f"Stale PRISMA-trAIce mention in {rel}"
+        assert "RAISE" in text
+        assert "Cochrane" in text
+
+    # R23-023 + R23-038: Global install keeps personal agents and prunes stale ri-compiled ones
+    fake_home = tmp_path / "global_home_agents"
+    personal_agent = fake_home / ".gemini" / "config" / "agents" / "my-personal-agent.md"
+    stale_ri_agent = fake_home / ".gemini" / "config" / "agents" / "old-ri-role.md"
+    _write_lf(personal_agent, "---\nname: my-personal-agent\n---\nPersonal helper.\n")
+    _write_lf(
+        stale_ri_agent,
+        "---\nname: old-ri-role\n---\n\n"
+        "<!-- Generated by `ri compile-roles` from specs/roles/old-ri-role.yaml -->\n",
+    )
+
+    rep = install_skills_global(home_dir=fake_home, include_roles=True)
+    assert rep.ok is True
+    assert personal_agent.is_file()
+    assert not stale_ri_agent.exists()
+    assert any("removed:.gemini/config/agents/old-ri-role.md" in c for c in rep.changes)

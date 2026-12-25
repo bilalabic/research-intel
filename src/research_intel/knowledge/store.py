@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from research_intel import __version__
 from research_intel.core.io_utils import (
     read_json,
     read_jsonl,
+    read_text_utf8,
+    sha256_file,
     workspace_file_lock,
     write_jsonl,
+    write_text_utf8,
 )
-from research_intel.core.provenance import record_event
+from research_intel.core.provenance import generate_prov_id
 from research_intel.core.workspace import Workspace
 from research_intel.ingest.models import CanonicalDocument
 from research_intel.schemas.catalog import SourceCatalog, SourceRecord
@@ -153,6 +159,124 @@ def _assert_source_usable(source: SourceRecord) -> None:
         )
 
 
+_BLOCKING_ENTAILMENT_VALUES: frozenset[str] = frozenset(
+    s.value for s in _BLOCKING_ENTAILMENT_STATUSES
+)
+
+
+def _file_stat_sig(path: Path) -> tuple[bool, int, int]:
+    """Return lightweight ``(exists, size_bytes, mtime_ns)`` signature for TOCTOU checks."""
+    try:
+        st = path.stat()
+    except OSError:
+        return (False, 0, 0)
+    return (True, int(st.st_size), int(st.st_mtime_ns))
+
+
+def _append_serialized_jsonl_lines(target: Path, json_lines: Sequence[str]) -> None:
+    """Append pre-serialized compact UTF-8 LF JSONL lines with flush + fsync (caller holds lock)."""
+    if not json_lines:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = ("\n".join(json_lines) + "\n").encode("utf-8")
+    with target.open("a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() > 0:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+            fh.seek(0, os.SEEK_END)
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _scan_jsonl_ids(
+    path: Path,
+    *,
+    id_key: str,
+    count_blocking_entailment: bool = False,
+) -> tuple[set[str], int, int]:
+    """Stream existing record IDs (and optional blocking entailment count) without Pydantic."""
+    if not path.is_file():
+        return set(), 0, 0
+    seen_ids: set[str] = set()
+    total = 0
+    blocking = 0
+    with path.open("r", encoding="utf-8-sig") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSONL in {path} at line {line_no}: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"JSONL line {line_no} in {path} must be a JSON object")
+            rec_id = obj.get(id_key)
+            if isinstance(rec_id, str):
+                seen_ids.add(rec_id)
+            total += 1
+            if count_blocking_entailment:
+                ent = obj.get("entailment")
+                if isinstance(ent, dict) and ent.get("status") in _BLOCKING_ENTAILMENT_VALUES:
+                    blocking += 1
+    return seen_ids, total, blocking
+
+
+def _record_provenance_batch(
+    ws: Workspace,
+    events: Sequence[ProvenanceEvent],
+) -> None:
+    """Persist a batch of validated ``ProvenanceEvent`` rows in a single locked fsync append."""
+    if not events:
+        return
+    serialized = [ev.model_dump_json(by_alias=True) for ev in events]
+    with workspace_file_lock(ws.provenance_path):
+        _append_serialized_jsonl_lines(ws.provenance_path, serialized)
+
+
+def _parsed_doc_cache_path(ws: Workspace, file_sha256: str) -> Path:
+    return ws.parsed_dir / f"{file_sha256}.doc.json"
+
+
+def _load_cached_parsed_document(
+    ws: Workspace,
+    *,
+    file_sha256: str,
+    source_id: str,
+) -> CanonicalDocument | None:
+    cache_path = _parsed_doc_cache_path(ws, file_sha256)
+    if not cache_path.is_file():
+        return None
+    try:
+        cached = CanonicalDocument.model_validate_json(read_text_utf8(cache_path))
+    except Exception:  # noqa: BLE001
+        return None
+    if cached.doc_sha256 != file_sha256:
+        return None
+    if cached.source_id != source_id:
+        cached = cached.model_copy(update={"source_id": source_id})
+    return cached
+
+
+def _save_cached_parsed_document(
+    ws: Workspace,
+    *,
+    file_sha256: str,
+    doc: CanonicalDocument,
+) -> None:
+    if doc.doc_sha256 != file_sha256:
+        return
+    try:
+        cache_path = _parsed_doc_cache_path(ws, file_sha256)
+        write_text_utf8(cache_path, doc.model_dump_json(by_alias=True) + "\n", atomic=True)
+    except OSError:
+        # .research/parsed/ is a disposable cache; never fail canonical writes on cache IO error.
+        return
+
+
 def _load_local_document(
     ws: Workspace,
     source: SourceRecord,
@@ -190,13 +314,29 @@ def _load_local_document(
     if suffix == ".json":
         return CanonicalDocument.model_validate(read_json(target))
     if suffix in {".xml", ".nxml", ".jats"}:
+        file_sha = sha256_file(target)
+        cached = _load_cached_parsed_document(
+            ws, file_sha256=file_sha, source_id=source.source_id
+        )
+        if cached is not None:
+            return cached
         from research_intel.ingest.jats import parse_jats_file
 
-        return parse_jats_file(target, source_id=source.source_id)
+        parsed = parse_jats_file(target, source_id=source.source_id)
+        _save_cached_parsed_document(ws, file_sha256=file_sha, doc=parsed)
+        return parsed
     if suffix == ".pdf":
+        file_sha = sha256_file(target)
+        cached = _load_cached_parsed_document(
+            ws, file_sha256=file_sha, source_id=source.source_id
+        )
+        if cached is not None:
+            return cached
         from research_intel.ingest.pdf_light import parse_pdf
 
-        return parse_pdf(target, source_id=source.source_id, extract_tables=False)
+        parsed = parse_pdf(target, source_id=source.source_id, extract_tables=False)
+        _save_cached_parsed_document(ws, file_sha256=file_sha, doc=parsed)
+        return parsed
     raise ValueError(f"Unsupported local document format for anchoring: {suffix!r}")
 
 
@@ -205,26 +345,34 @@ def _sync_workflow_counters(
     *,
     evidence_count: int | None = None,
     claims: list[ClaimRecord] | None = None,
+    claims_count: int | None = None,
+    claims_blocking: int | None = None,
 ) -> None:
     if not ws.state_path.is_file():
         return
-    try:
-        state = ws.load_state()
-    except Exception:  # noqa: BLE001
-        return
-    changed = False
-    if evidence_count is not None:
-        state.counters.evidence_units = evidence_count
-        changed = True
-    if claims is not None:
-        state.counters.claims_total = len(claims)
-        state.counters.claims_blocking_entailment = sum(
-            1 for c in claims if c.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
-        )
-        changed = True
-    if changed:
-        state.updated_at = utc_now_iso()
-        ws.save_state(state)
+    with workspace_file_lock(ws.state_path):
+        try:
+            state = ws.load_state()
+        except Exception:  # noqa: BLE001
+            return
+        changed = False
+        if evidence_count is not None:
+            state.counters.evidence_units = evidence_count
+            changed = True
+        if claims is not None:
+            state.counters.claims_total = len(claims)
+            state.counters.claims_blocking_entailment = sum(
+                1 for c in claims if c.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
+            )
+            changed = True
+        elif claims_count is not None:
+            state.counters.claims_total = claims_count
+            if claims_blocking is not None:
+                state.counters.claims_blocking_entailment = claims_blocking
+            changed = True
+        if changed:
+            state.updated_at = utc_now_iso()
+            ws.save_state(state)
 
 
 def load_evidence(ws: Workspace) -> list[EvidenceUnit]:
@@ -233,10 +381,23 @@ def load_evidence(ws: Workspace) -> list[EvidenceUnit]:
 
 
 def get_evidence(ws: Workspace, evidence_id: str) -> EvidenceUnit | None:
-    """Return a single ``EvidenceUnit`` by ID, or ``None`` if absent."""
-    for unit in load_evidence(ws):
-        if unit.evidence_id == evidence_id:
-            return unit
+    """Return a single ``EvidenceUnit`` by ID via streaming scan, or ``None`` if absent."""
+    if not ws.evidence_path.is_file():
+        return None
+    needle = f'"{evidence_id}"'
+    with ws.evidence_path.open("r", encoding="utf-8-sig") as fh:
+        for raw_line in fh:
+            if needle not in raw_line:
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("evidence_id") == evidence_id:
+                return EvidenceUnit.model_validate(obj)
     return None
 
 
@@ -417,6 +578,53 @@ def _prepare_evidence_unit(
     return ev, warnings
 
 
+def _reverify_evidence_against_catalog(
+    ev: EvidenceUnit,
+    catalog: SourceCatalog,
+) -> None:
+    """Fast fail-closed source usability & tier-ceiling re-check inside write lock (TOCTOU)."""
+    source = catalog.get_by_id(ev.source_id)
+    if source is None:
+        raise OrphanReferenceError(
+            f"Source {ev.source_id!r} does not exist in sources/catalog.json.",
+            code="SOURCE_NOT_FOUND",
+            exit_code=ExitCode.GATE_BLOCKED,
+            source_id=ev.source_id,
+            details={"evidence_id": ev.evidence_id},
+        )
+    _assert_source_usable(source)
+    if source.evidence_tier in _TIER_RANK and ev.evidence_tier in _TIER_RANK:
+        if _TIER_RANK[ev.evidence_tier] > _TIER_RANK[source.evidence_tier]:
+            raise TierTransparencyError(
+                f"Evidence unit {ev.evidence_id!r} declares tier {ev.evidence_tier.value!r}, "
+                f"exceeding catalog source {source.source_id!r} tier "
+                f"{source.evidence_tier.value!r}.",
+                code="TIER_ESCALATION_BLOCKED",
+                exit_code=ExitCode.GATE_BLOCKED,
+                source_id=ev.source_id,
+                details={"evidence_id": ev.evidence_id},
+            )
+
+
+def _load_catalog_for_ids(ws: Workspace, needed_source_ids: set[str]) -> SourceCatalog:
+    """Load only referenced ``SourceRecord`` entries from ``sources/catalog.json`` (fast path)."""
+    if not ws.catalog_path.is_file():
+        return SourceCatalog()
+    if not needed_source_ids:
+        return SourceCatalog()
+    raw = json.loads(read_text_utf8(ws.catalog_path))
+    if not isinstance(raw, dict) or raw.get("schema_version") != "2.0.0":
+        return ws.load_catalog()
+    raw_sources = raw.get("sources")
+    if not isinstance(raw_sources, list):
+        return ws.load_catalog()
+    matched: list[SourceRecord] = []
+    for item in raw_sources:
+        if isinstance(item, dict) and item.get("source_id") in needed_source_ids:
+            matched.append(SourceRecord.model_validate(item))
+    return SourceCatalog(sources=matched)
+
+
 def record_evidence_batch(
     ws: Workspace,
     units: Sequence[EvidenceUnit | dict[str, Any]],
@@ -425,58 +633,100 @@ def record_evidence_batch(
     local_file: Path | str | None = None,
     update: bool = False,
 ) -> list[EvidenceWriteResult]:
-    """Validate and anchor ALL ``EvidenceUnit`` items in memory, then commit atomically."""
+    """Validate and anchor ALL ``EvidenceUnit`` items outside lock, then commit atomically."""
     if not units:
         return []
 
-    catalog = ws.load_catalog()
+    # Step 1: Run slow document loading, PDF parsing, and quote anchoring OUTSIDE file lock.
+    needed_ids: set[str] = set()
+    for raw_unit in units:
+        sid = (
+            raw_unit.source_id
+            if isinstance(raw_unit, EvidenceUnit)
+            else raw_unit.get("source_id") if isinstance(raw_unit, dict) else None
+        )
+        if isinstance(sid, str) and sid:
+            needed_ids.add(sid)
+
+    cat_sig_before = _file_stat_sig(ws.catalog_path)
+    catalog = _load_catalog_for_ids(ws, needed_ids)
     doc_cache: dict[str, CanonicalDocument] = {}
     prepared: list[tuple[EvidenceUnit, list[str]]] = []
+    seen_in_batch: set[str] = set()
 
-    with workspace_file_lock(ws.evidence_path):
-        existing = load_evidence(ws)
-        idx_by_id: dict[str, int] = {item.evidence_id: idx for idx, item in enumerate(existing)}
-        seen_in_batch: set[str] = set()
-
-        for raw_unit in units:
-            ev, warnings = _prepare_evidence_unit(
-                ws,
-                raw_unit,
-                catalog=catalog,
-                doc_cache=doc_cache,
-                document=document,
-                local_file=local_file,
+    for raw_unit in units:
+        ev, warnings = _prepare_evidence_unit(
+            ws,
+            raw_unit,
+            catalog=catalog,
+            doc_cache=doc_cache,
+            document=document,
+            local_file=local_file,
+        )
+        if ev.evidence_id in seen_in_batch and not update:
+            raise DuplicateRecordError(
+                f"Evidence unit {ev.evidence_id!r} already exists; pass --update to replace.",
+                code="DUPLICATE_EVIDENCE_ID",
+                source_id=ev.source_id,
+                details={"evidence_id": ev.evidence_id},
             )
-            if (ev.evidence_id in idx_by_id or ev.evidence_id in seen_in_batch) and not update:
-                raise DuplicateRecordError(
-                    f"Evidence unit {ev.evidence_id!r} already exists; pass --update to replace.",
-                    code="DUPLICATE_EVIDENCE_ID",
-                    source_id=ev.source_id,
-                    details={"evidence_id": ev.evidence_id},
-                )
-            seen_in_batch.add(ev.evidence_id)
-            prepared.append((ev, warnings))
+        seen_in_batch.add(ev.evidence_id)
+        prepared.append((ev, warnings))
 
-        merged = list(existing)
-        for ev, _ in prepared:
-            existing_idx = idx_by_id.get(ev.evidence_id)
-            if existing_idx is not None:
-                merged[existing_idx] = ev
-            else:
-                idx_by_id[ev.evidence_id] = len(merged)
-                merged.append(ev)
+    # Step 2: Acquire evidence.jsonl.lock ONLY for brief TOCTOU check + read-check-write.
+    total_evidence: int
+    with workspace_file_lock(ws.evidence_path):
+        if _file_stat_sig(ws.catalog_path) != cat_sig_before:
+            fresh_catalog = _load_catalog_for_ids(ws, {ev.source_id for ev, _ in prepared})
+            for ev, _ in prepared:
+                _reverify_evidence_against_catalog(ev, fresh_catalog)
 
-        write_jsonl(ws.evidence_path, merged, atomic=True)
-        _sync_workflow_counters(ws, evidence_count=len(merged))
+        if not update:
+            existing_ids, existing_count, _ = _scan_jsonl_ids(
+                ws.evidence_path, id_key="evidence_id"
+            )
+            for ev, _ in prepared:
+                if ev.evidence_id in existing_ids:
+                    raise DuplicateRecordError(
+                        f"Evidence unit {ev.evidence_id!r} already exists; "
+                        "pass --update to replace.",
+                        code="DUPLICATE_EVIDENCE_ID",
+                        source_id=ev.source_id,
+                        details={"evidence_id": ev.evidence_id},
+                    )
+            serialized = [ev.model_dump_json(by_alias=True) for ev, _ in prepared]
+            _append_serialized_jsonl_lines(ws.evidence_path, serialized)
+            total_evidence = existing_count + len(prepared)
+        else:
+            existing = load_evidence(ws)
+            idx_by_id: dict[str, int] = {
+                item.evidence_id: idx for idx, item in enumerate(existing)
+            }
+            merged = list(existing)
+            for ev, _ in prepared:
+                existing_idx = idx_by_id.get(ev.evidence_id)
+                if existing_idx is not None:
+                    merged[existing_idx] = ev
+                else:
+                    idx_by_id[ev.evidence_id] = len(merged)
+                    merged.append(ev)
+            write_jsonl(ws.evidence_path, merged, atomic=True)
+            total_evidence = len(merged)
 
+    # Step 3: Sync workflow counters & append provenance under their own locks (no nested locks).
+    _sync_workflow_counters(ws, evidence_count=total_evidence)
+
+    prov_events: list[ProvenanceEvent] = []
     results: list[EvidenceWriteResult] = []
     for ev, warnings in prepared:
-        prov = record_event(
-            ws,
+        prov = ProvenanceEvent(
+            prov_id=generate_prov_id(),
             activity_type="evidence_extract",
             tool_name="ri evidence add",
+            tool_version=__version__,
             agent_kind="deterministic_tool",
             agent_id="ri-cli",
+            host_platform="cli_local",
             used_entity_ids=[ev.source_id],
             generated_entity_ids=[ev.evidence_id],
             was_derived_from=[ev.source_id],
@@ -488,7 +738,9 @@ def record_evidence_batch(
                 f"anchor_status={ev.anchor.anchor_status}, verified={ev.anchor_verified}."
             ),
         )
+        prov_events.append(prov)
         results.append(EvidenceWriteResult(evidence=ev, provenance=prov, warnings=warnings))
+    _record_provenance_batch(ws, prov_events)
     return results
 
 
@@ -534,10 +786,23 @@ def load_claims(ws: Workspace) -> list[ClaimRecord]:
 
 
 def get_claim(ws: Workspace, claim_id: str) -> ClaimRecord | None:
-    """Return a single ``ClaimRecord`` by ID, or ``None`` if absent."""
-    for claim in load_claims(ws):
-        if claim.claim_id == claim_id:
-            return claim
+    """Return a single ``ClaimRecord`` by ID via streaming scan, or ``None`` if absent."""
+    if not ws.claims_path.is_file():
+        return None
+    needle = f'"{claim_id}"'
+    with ws.claims_path.open("r", encoding="utf-8-sig") as fh:
+        for raw_line in fh:
+            if needle not in raw_line:
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("claim_id") == claim_id:
+                return ClaimRecord.model_validate(obj)
     return None
 
 
@@ -666,55 +931,108 @@ def record_claims_batch(
     *,
     update: bool = False,
 ) -> list[ClaimWriteResult]:
-    """Validate ALL ``ClaimRecord`` items in memory, then commit atomically."""
+    """Validate ALL ``ClaimRecord`` items outside lock, then commit atomically."""
     if not claims:
         return []
 
+    ev_sig_before = _file_stat_sig(ws.evidence_path)
+    cat_sig_before = _file_stat_sig(ws.catalog_path)
     evidence_by_id = {ev.evidence_id: ev for ev in load_evidence(ws)}
     catalog = ws.load_catalog()
-    prepared: list[tuple[ClaimRecord, list[str]]] = []
 
-    with workspace_file_lock(ws.claims_path):
-        existing = load_claims(ws)
-        idx_by_id: dict[str, int] = {item.claim_id: idx for idx, item in enumerate(existing)}
+    def _prepare_all(
+        ev_map: dict[str, EvidenceUnit],
+        cat: SourceCatalog,
+    ) -> list[tuple[ClaimRecord, list[str]]]:
+        out: list[tuple[ClaimRecord, list[str]]] = []
         seen_in_batch: set[str] = set()
-
         for raw_claim in claims:
             rec, warnings = _prepare_claim_record(
                 raw_claim,
-                evidence_by_id=evidence_by_id,
-                catalog=catalog,
+                evidence_by_id=ev_map,
+                catalog=cat,
             )
-            if (rec.claim_id in idx_by_id or rec.claim_id in seen_in_batch) and not update:
+            if rec.claim_id in seen_in_batch and not update:
                 raise DuplicateRecordError(
                     f"Claim {rec.claim_id!r} already exists; pass --update to replace.",
                     code="DUPLICATE_CLAIM_ID",
                     details={"claim_id": rec.claim_id},
                 )
             seen_in_batch.add(rec.claim_id)
-            prepared.append((rec, warnings))
+            out.append((rec, warnings))
+        return out
 
-        merged = list(existing)
-        for rec, _ in prepared:
-            existing_idx = idx_by_id.get(rec.claim_id)
-            if existing_idx is not None:
-                merged[existing_idx] = rec
-            else:
-                idx_by_id[rec.claim_id] = len(merged)
-                merged.append(rec)
+    prepared = _prepare_all(evidence_by_id, catalog)
 
-        write_jsonl(ws.claims_path, merged, atomic=True)
-        _sync_workflow_counters(ws, claims=merged)
+    total_claims: int
+    total_blocking: int
+    with workspace_file_lock(ws.claims_path):
+        if (
+            _file_stat_sig(ws.evidence_path) != ev_sig_before
+            or _file_stat_sig(ws.catalog_path) != cat_sig_before
+        ):
+            fresh_ev = {ev.evidence_id: ev for ev in load_evidence(ws)}
+            fresh_cat = ws.load_catalog()
+            prepared = _prepare_all(fresh_ev, fresh_cat)
 
+        if not update:
+            existing_ids, existing_count, existing_blocking = _scan_jsonl_ids(
+                ws.claims_path,
+                id_key="claim_id",
+                count_blocking_entailment=True,
+            )
+            for rec, _ in prepared:
+                if rec.claim_id in existing_ids:
+                    raise DuplicateRecordError(
+                        f"Claim {rec.claim_id!r} already exists; pass --update to replace.",
+                        code="DUPLICATE_CLAIM_ID",
+                        details={"claim_id": rec.claim_id},
+                    )
+            serialized = [rec.model_dump_json(by_alias=True) for rec, _ in prepared]
+            _append_serialized_jsonl_lines(ws.claims_path, serialized)
+            total_claims = existing_count + len(prepared)
+            total_blocking = existing_blocking + sum(
+                1
+                for rec, _ in prepared
+                if rec.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
+            )
+        else:
+            existing = load_claims(ws)
+            idx_by_id: dict[str, int] = {
+                item.claim_id: idx for idx, item in enumerate(existing)
+            }
+            merged = list(existing)
+            for rec, _ in prepared:
+                existing_idx = idx_by_id.get(rec.claim_id)
+                if existing_idx is not None:
+                    merged[existing_idx] = rec
+                else:
+                    idx_by_id[rec.claim_id] = len(merged)
+                    merged.append(rec)
+            write_jsonl(ws.claims_path, merged, atomic=True)
+            total_claims = len(merged)
+            total_blocking = sum(
+                1 for c in merged if c.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
+            )
+
+    _sync_workflow_counters(
+        ws,
+        claims_count=total_claims,
+        claims_blocking=total_blocking,
+    )
+
+    prov_events: list[ProvenanceEvent] = []
     results: list[ClaimWriteResult] = []
     for rec, warnings in prepared:
         ev_ids = [link.evidence_id for link in rec.evidence_links]
-        prov = record_event(
-            ws,
+        prov = ProvenanceEvent(
+            prov_id=generate_prov_id(),
             activity_type="claim_synthesize",
             tool_name="ri claim add",
+            tool_version=__version__,
             agent_kind="deterministic_tool",
             agent_id="ri-cli",
+            host_platform="cli_local",
             used_entity_ids=ev_ids,
             generated_entity_ids=[rec.claim_id],
             was_derived_from=ev_ids,
@@ -726,7 +1044,9 @@ def record_claims_batch(
                 f"(strongest_tier={rec.strongest_evidence_tier.value}, links={len(ev_ids)})."
             ),
         )
+        prov_events.append(prov)
         results.append(ClaimWriteResult(claim=rec, provenance=prov, warnings=warnings))
+    _record_provenance_batch(ws, prov_events)
     return results
 
 

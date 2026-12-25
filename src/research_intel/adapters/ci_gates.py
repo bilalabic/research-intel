@@ -213,14 +213,16 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str | None
 
     Returns ``(metadata_dict, body_text, error_message)``.
     """
+    from research_intel.core.io_utils import safe_load_yaml
+
     match = _FRONTMATTER_RE.match(text)
     if match is None:
         return None, text, "Missing or unclosed YAML frontmatter delimited by '---'."
     raw_yaml = match.group(1)
     body = text[match.end() :]
     try:
-        loaded = yaml.safe_load(raw_yaml)
-    except yaml.YAMLError as exc:
+        loaded = safe_load_yaml(raw_yaml)
+    except (yaml.YAMLError, ValueError) as exc:
         return None, body, f"Invalid YAML frontmatter: {exc}"
     if not isinstance(loaded, dict):
         return None, body, "YAML frontmatter must parse to a key-value mapping."
@@ -972,7 +974,11 @@ _DEAD_STATS_API_RE: re.Pattern[str] = re.compile(
     r"\b(chi2_or_fisher|holm_adjust|classification_metrics)\b"
 )
 _BAD_WILSON_ALPHA_RE: re.Pattern[str] = re.compile(r"\bwilson_ci\s*\([^)]*\balpha\s*=")
-_RI_CMD_PREFIX_RE: re.Pattern[str] = re.compile(r"^(?:uv\s+run\s+)?ri(?:\s+|$)")
+_RI_CMD_PREFIX_RE: re.Pattern[str] = re.compile(r"^(?:uv\s+run\s+(?:--frozen\s+)?)?ri(?:\s+|$)")
+_UV_RUN_RI_RE: re.Pattern[str] = re.compile(r"\buv\s+run\s+(?:--frozen\s+)?ri(?:\s+|$)")
+_EVAL_RI_START_RE: re.Pattern[str] = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:uv\s+run\s+(?:--frozen\s+)?)?ri(?=[ \t]+[a-z0-9-])"
+)
 _PROMPT_PREFIX_RE: re.Pattern[str] = re.compile(r"^(?:\$|PS(?: [^>]+)?>)\s+")
 _METAVAR_RE: re.Pattern[str] = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _SUBCMD_WORD_RE: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -1486,6 +1492,8 @@ def _validate_ri_snippet(
         return []
     if cleaned.startswith("uv run "):
         cleaned = cleaned[len("uv run ") :].strip()
+        if cleaned.startswith("--frozen "):
+            cleaned = cleaned[len("--frozen ") :].strip()
     if cleaned == "ri":
         return []
     rest = cleaned[2:].strip()
@@ -1506,6 +1514,117 @@ def _validate_ri_snippet(
             )
         )
     return violations
+
+
+def _is_portable_skill_or_prompt(rel: str, path: Path) -> bool:
+    """Return True for installed SKILL.md files and role prompt specs that must use bare ``ri``."""
+    if path.name == "SKILL.md" and (
+        rel.startswith(".agents/skills/") or rel.startswith("packs/")
+    ):
+        return True
+    return rel.startswith("specs/roles/prompts/") and path.suffix.lower() == ".md"
+
+
+def _iter_json_strings(obj: Any, prefix: str = "") -> Iterable[tuple[str, str]]:
+    if isinstance(obj, str):
+        yield prefix or "$", obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            yield from _iter_json_strings(v, sub)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            sub = f"{prefix}[{idx}]"
+            yield from _iter_json_strings(item, sub)
+
+
+def _validate_prose_ri_commands(
+    text: str,
+    root_node: _ParserNode,
+) -> tuple[int, list[str]]:
+    """Validate ``ri <cmd> ...`` invocations embedded in JSON eval dataset prose strings."""
+    checked = 0
+    violations: list[str] = []
+    for match in _EVAL_RI_START_RE.finditer(text):
+        tail = text[match.end() :].lstrip()
+        raw_words = [
+            w.rstrip(".:!?'\"")
+            for w in re.split(r"[\s,;()\[\]{}]+", tail)
+            if w.rstrip(".:!?'\"")
+        ]
+        if not raw_words:
+            continue
+        checked += 1
+        cur = root_node
+        idx = 0
+        n = len(raw_words)
+        failed = False
+
+        while cur.subcommands and idx < n:
+            w = raw_words[idx]
+            if w.startswith("-") and w != "-":
+                opt_name, has_eq, _ = w.partition("=")
+                spec = cur.options.get(opt_name) or root_node.options.get(opt_name)
+                if spec is None:
+                    violations.append(
+                        f"Unknown flag '{opt_name}' for '{' '.join(cur.path)}'."
+                    )
+                    failed = True
+                    break
+                idx += 1
+                if spec.takes_value and not has_eq and idx < n:
+                    idx += 1
+                continue
+            if w not in cur.subcommands:
+                violations.append(
+                    f"Unknown subcommand '{w}' for '{' '.join(cur.path)}' "
+                    f"(valid: {sorted(cur.subcommands.keys())})."
+                )
+                failed = True
+                break
+            cur = cur.subcommands[w]
+            idx += 1
+
+        if failed or cur.subcommands:
+            continue
+
+        allowed_opts = {**root_node.options, **cur.options}
+        cmd_label = " ".join(cur.path)
+        while idx < n:
+            w = raw_words[idx]
+            if not (w.startswith("-") and w != "-" and not _is_negative_number(w)):
+                break
+            opt_name, has_eq, inline_val = w.partition("=")
+            if opt_name in ("-h", "--help", "-V", "--version"):
+                idx += 1
+                continue
+            spec = allowed_opts.get(opt_name)
+            if spec is None:
+                violations.append(f"Unknown flag '{opt_name}' for '{cmd_label}'.")
+                idx += 1
+                continue
+            idx += 1
+            if spec.takes_value and has_eq and spec.choices is not None:
+                err = _validate_choice_value(
+                    _CmdToken(text=inline_val, quoted=False, is_placeholder=False),
+                    spec.choices,
+                    opt_name,
+                    cmd_label,
+                )
+                if err:
+                    violations.append(err)
+            elif spec.takes_value and not has_eq and idx < n and not raw_words[idx].startswith("-"):
+                if spec.choices is not None:
+                    err = _validate_choice_value(
+                        _CmdToken(text=raw_words[idx], quoted=False, is_placeholder=False),
+                        spec.choices,
+                        opt_name,
+                        cmd_label,
+                    )
+                    if err:
+                        violations.append(err)
+                idx += 1
+    return checked, violations
 
 
 def _collect_ci_g9_files(
@@ -1559,11 +1678,12 @@ def check_ci_g9_cli_and_doc_grammar_drift(
     pack_ids: Sequence[str] | None = None,
     parser: argparse.ArgumentParser | None = None,
 ) -> CiGateResult:
-    """CI-G9: Mechanical CLI-vs-Skills/Checklists/Templates/Docs grammar & legacy-script gate.
+    """CI-G9: Mechanical CLI-vs-Skills/Checklists/Templates/Docs/Evals grammar & legacy gate.
 
     Introspects ``research_intel.cli.app.build_parser(eager=True)`` and fails closed whenever
-    any skill, reference, checklist, template, role prompt, or root doc cites a non-existent
-    ``ri`` command/subcommand/flag/choice, legacy v0.1 ``tools/*.py`` script, or removed
+    any skill, reference, checklist, template, role prompt, root doc, or eval dataset JSON
+    cites a non-existent ``ri`` command/subcommand/flag/choice, hardcoded ``uv run ri`` in
+    portable skills/role prompts, legacy v0.1 ``tools/*.py`` script, or removed
     ``research_intel.export.stats`` symbol.
     """
     if parser is None:
@@ -1575,9 +1695,11 @@ def check_ci_g9_cli_and_doc_grammar_drift(
     files = _collect_ci_g9_files(repo_root, pack_ids=pack_ids)
     violations: list[str] = []
     commands_checked = 0
+    checked_files = len(files)
 
     for md_path in files:
         rel = md_path.relative_to(repo_root).as_posix()
+        is_portable = _is_portable_skill_or_prompt(rel, md_path)
         try:
             text = md_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -1647,6 +1769,13 @@ def check_ci_g9_cli_and_doc_grammar_drift(
             if ignore_block or (in_fence and ignore_this_fence) or "ci-g9:ignore" in raw_line:
                 continue
 
+            # Ban hardcoded `uv run ri` inside portable SKILL.md files and role prompts.
+            if is_portable and _UV_RUN_RI_RE.search(raw_line):
+                violations.append(
+                    f"{rel}:{line_no}: Hardcoded 'uv run ri' is forbidden in portable "
+                    "skills and role prompts; use bare 'ri' instead."
+                )
+
             # Check dead legacy v0.1 tools/*.py and broken export.stats symbols everywhere.
             for legacy_m in _LEGACY_TOOLS_RE.finditer(raw_line):
                 violations.append(
@@ -1698,6 +1827,35 @@ def check_ci_g9_cli_and_doc_grammar_drift(
                 for msg in _validate_ri_snippet(snippet, root_node, is_code_block=False):
                     violations.append(f"{rel}:{line_no}: {msg} [{snippet}]")
 
+    # Also validate CLI commands embedded in evals/datasets/*.json.
+    evals_datasets_dir = repo_root / "evals" / "datasets"
+    if evals_datasets_dir.is_dir() and not evals_datasets_dir.is_symlink():
+        for json_path in sorted(evals_datasets_dir.glob("*.json")):
+            if json_path.is_symlink() or not json_path.is_file():
+                continue
+            checked_files += 1
+            rel = json_path.relative_to(repo_root).as_posix()
+            try:
+                payload = json.loads(json_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                violations.append(f"{rel}: unreadable eval dataset JSON ({exc})")
+                continue
+            for jpath, text_val in _iter_json_strings(payload):
+                for legacy_m in _LEGACY_TOOLS_RE.finditer(text_val):
+                    violations.append(
+                        f"{rel}:{jpath}: Legacy v0.1 script reference '{legacy_m.group(0)}' "
+                        "is forbidden; use deterministic 'ri' CLI."
+                    )
+                for api_m in _DEAD_STATS_API_RE.finditer(text_val):
+                    violations.append(
+                        f"{rel}:{jpath}: Non-existent research_intel.export.stats symbol "
+                        f"'{api_m.group(1)}' (use association_test, holm, or prf1)."
+                    )
+                n_checked, cmd_errs = _validate_prose_ri_commands(text_val, root_node)
+                commands_checked += n_checked
+                for msg in cmd_errs:
+                    violations.append(f"{rel}:{jpath}: {msg}")
+
     passed = len(violations) == 0
     return CiGateResult(
         gate_id="CI-G9",
@@ -1706,7 +1864,7 @@ def check_ci_g9_cli_and_doc_grammar_drift(
         status="passed" if passed else "failed",
         violations=violations,
         details={
-            "checked_files": len(files),
+            "checked_files": checked_files,
             "commands_checked": commands_checked,
         },
     )

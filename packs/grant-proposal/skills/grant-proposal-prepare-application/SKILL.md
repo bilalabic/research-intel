@@ -24,10 +24,10 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
 
 1. **Stage 1 — Concept & Funder Constraints (`concept`):**
    ```powershell
-   uv run ri status --json
-   uv run ri pack validate grant-proposal --require-skills --json
+   ri status --json
+   ri pack validate grant-proposal --require-skills --json
    ```
-   Record funder-specific limits in `workspace.json` (`pack_config.max_months`, `pack_config.budget.max_amount`, `pack_config.budget.excluded_items`) via `uv run ri config set --input <file.json> --json`.
+   Record funder-specific limits in `workspace.json` (`pack_config.max_months`, `pack_config.budget.max_amount`, `pack_config.budget.excluded_items`) via `ri config set --input <file.json> --json`.
 2. **Stages 2–3 — State of the Art & Methodology (`literature`, `methodology`):**
    - Delegate literature search, verification, extraction, and synthesis to `discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, and `synthesize-literature-claims`, and study design checks to `design-research-study`.
    - Start from `packs/grant-proposal/templates/grant-proposal.md` to author `outputs/drafts/grant-proposal.md` (delegating prose polish and DOCX/PDF export to `write-and-publish-manuscript`).
@@ -39,9 +39,9 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
    - Link every line item in `## Budget Justification` to a specific work package; verify line items sum strictly to the `Total` row, match `pack_config.budget.total` (if configured), stay within `max_amount`, and exclude ineligible categories.
 4. **Stages 5–6 — Mock Panel Review & Submission Readiness (`review`, `submission-ready`):**
    ```powershell
-   uv run ri pack check --stage submission-ready --strict --json
-   uv run ri check gates --strict --json
-   uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
+   ri pack check --stage submission-ready --strict --json
+   ri check gates --strict --json
+   ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
    ```
    Hand off to `audit-and-review-research` for Layer B entailment and 3-persona mock panel review, and verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
 

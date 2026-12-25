@@ -8,19 +8,19 @@ import urllib.parse
 from typing import Any
 
 from research_intel import __version__
-from research_intel.core.text import normalize_doi
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
     FetchResult,
     ProviderRecord,
     clean_doi_for_schema,
+    normalize_doi_strict,
     split_author_name,
 )
 from research_intel.schemas.catalog import CslAuthor, CslType, RetractionStatus, VorStatus
 
 CROSSREF_API_BASE = "https://api.crossref.org"
 
-_TAG_RE = re.compile(r"<[^>]+>")
+_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*(?:\s+[^<>]*)?/?>")
 _JATS_ABSTRACT_TITLE_RE = re.compile(
     r"<\s*(?:[A-Za-z0-9_-]+:)?title\b[^>]*>\s*(?:abstract|summary|özet)\s*:?\s*</\s*(?:[A-Za-z0-9_-]+:)?title\s*>",
     re.IGNORECASE,
@@ -123,24 +123,29 @@ def _extract_retraction_signals(item: dict[str, Any]) -> tuple[RetractionStatus,
     status: RetractionStatus = "clean"
     reasons: list[str] = []
 
-    relation = item.get("relation") if isinstance(item.get("relation"), dict) else {}
+    raw_rel = item.get("relation")
+    relation: dict[str, Any] = raw_rel if isinstance(raw_rel, dict) else {}
     retracted_by = _extract_relation_dois(relation, "is-retracted-by")
     if retracted_by:
         status = "retracted"
         reasons.append(f"Crossref is-retracted-by: {', '.join(retracted_by)}")
 
     for upd in updates:
-        upd_type = str(upd.get("type") or upd.get("label") or "").strip().lower()
+        upd_type = str(upd.get("type") or "").strip().lower()
+        upd_label = str(upd.get("label") or "").strip().lower()
+        # Inspect BOTH type and label so {"type": "update", "label": "Retraction"} is never missed.
+        combined = f"{upd_type} {upd_label}".strip()
+        display_kind = upd_label or upd_type or "update"
         upd_doi = clean_doi_for_schema(upd.get("DOI"))
-        detail = f"Crossref {upd_type}" + (f" ({upd_doi})" if upd_doi else "")
-        if "retract" in upd_type or "withdraw" in upd_type:
+        detail = f"Crossref {display_kind}" + (f" ({upd_doi})" if upd_doi else "")
+        if "retract" in combined or "withdraw" in combined:
             status = "retracted"
             reasons.append(detail)
-        elif "concern" in upd_type:
+        elif "concern" in combined:
             if status != "retracted":
                 status = "expression_of_concern"
             reasons.append(detail)
-        elif any(tok in upd_type for tok in ("correct", "errat", "corrigend")):
+        elif any(tok in combined for tok in ("correct", "errat", "corrigend")):
             if status not in ("retracted", "expression_of_concern"):
                 status = "corrected_notice"
             reasons.append(detail)
@@ -165,7 +170,8 @@ def parse_crossref_item(item: dict[str, Any]) -> ProviderRecord | None:
     csl_type: CslType = _CROSSREF_TYPE_MAP.get(raw_type, "article")
 
     is_preprint = raw_type == "posted-content" or subtype == "preprint"
-    relation = item.get("relation") if isinstance(item.get("relation"), dict) else {}
+    raw_rel = item.get("relation")
+    relation: dict[str, Any] = raw_rel if isinstance(raw_rel, dict) else {}
     is_preprint_of = _extract_relation_dois(relation, "is-preprint-of")
     has_preprint = _extract_relation_dois(relation, "has-preprint")
 
@@ -257,9 +263,10 @@ def lookup_doi(
     doi: str,
     *,
     mailto: str | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[ProviderRecord | None, FetchResult]:
     """Fetch a single work from Crossref by DOI using Polite Pool headers."""
-    norm = normalize_doi(doi)
+    norm = normalize_doi_strict(doi)
     if not norm:
         return None, FetchResult(
             status_code=None,
@@ -269,7 +276,13 @@ def lookup_doi(
         )
     resolved_mailto = resolve_crossref_mailto(mailto)
     url = f"{CROSSREF_API_BASE}/works/{urllib.parse.quote(norm, safe='/')}"
-    res = http.get_json(url, headers=_polite_headers(resolved_mailto), provider="crossref")
+    res = http.get_json(
+        url,
+        headers=_polite_headers(resolved_mailto),
+        provider="crossref",
+        cost_tier="lookup",
+        use_cache=use_cache,
+    )
     if not res.ok or not isinstance(res.payload, dict):
         return None, res
     message = res.payload.get("message")
@@ -285,6 +298,7 @@ def search_works(
     limit: int = 10,
     bibliographic: bool = False,
     mailto: str | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
     """Search Crossref works using ``query`` or ``query.bibliographic``."""
     resolved_mailto = resolve_crossref_mailto(mailto)
@@ -295,6 +309,8 @@ def search_works(
         params=params,
         headers=_polite_headers(resolved_mailto),
         provider="crossref",
+        cost_tier="search",
+        use_cache=use_cache,
     )
     if not res.ok or not isinstance(res.payload, dict):
         return [], res
@@ -314,14 +330,21 @@ def get_references(
     *,
     limit: int = 25,
     mailto: str | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
     """Extract backward references from Crossref work metadata for snowballing."""
-    norm = normalize_doi(doi)
+    norm = normalize_doi_strict(doi)
     if not norm:
         return [], FetchResult(status_code=None, payload=None, not_found=True)
     resolved_mailto = resolve_crossref_mailto(mailto)
     url = f"{CROSSREF_API_BASE}/works/{urllib.parse.quote(norm, safe='/')}"
-    res = http.get_json(url, headers=_polite_headers(resolved_mailto), provider="crossref")
+    res = http.get_json(
+        url,
+        headers=_polite_headers(resolved_mailto),
+        provider="crossref",
+        cost_tier="lookup",
+        use_cache=use_cache,
+    )
     if not res.ok or not isinstance(res.payload, dict):
         return [], res
     message = res.payload.get("message")

@@ -24,8 +24,8 @@ Guide the graduate researcher through the linear 6-stage dissertation lifecycle 
 
 1. **Confirm Active Pack, Locale (`tr` or `en`), and Rules:**
    ```powershell
-   uv run ri status --json
-   uv run ri pack validate thesis --require-skills --json
+   ri status --json
+   ri pack validate thesis --require-skills --json
    ```
    Review chapter requirements, bilingual abstract bounds (`50-350` words each), and ethics declaration rules in `packs/thesis/rules/thesis-structure.json`.
 2. **Stages 1–3 — Proposal, Literature & Methodology (`proposal`, `literature`, `methodology`):**
@@ -40,12 +40,12 @@ Guide the graduate researcher through the linear 6-stage dissertation lifecycle 
    - Complete Chapter 5 (`Discussion and Conclusion` / `Tartışma ve Sonuç`), explicit study limitations, and the Declaration of Originality and Ethics.
    - Generate the institutional AI disclosure statement:
      ```powershell
-     uv run ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
+     ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
      ```
 5. **Stage 6 — Defense Readiness Audit (`defense-ready`):**
    ```powershell
-   uv run ri pack check --stage defense-ready --strict --json
-   uv run ri check gates --strict --json
+   ri pack check --stage defense-ready --strict --json
+   ri check gates --strict --json
    ```
    Hand off to `audit-and-review-research` for Layer B entailment and mock jury review, and review every line of `packs/thesis/checklists/defense-checklist.md` with the thesis advisor prior to similarity reporting and jury distribution.
 

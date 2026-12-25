@@ -6,12 +6,14 @@ Contains zero hardcoded legacy style names (e.g., no ``KL Body``/``KL Caption``/
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from docx import Document
 from docx.oxml.ns import qn
 
+from research_intel.audit.privacy import _extract_docx_lines
 from research_intel.core.security import validate_ooxml_zip
 from research_intel.core.text import extract_citations, fold_tr
 from research_intel.core.workspace import Workspace
@@ -33,9 +35,16 @@ _DOCX_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SYNTHETIC_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("SENTETİK", re.compile(r"(?:\bSENTET[İI]K\b|\[SENTET[İI]K\])")),
+    ("SENTETİK", re.compile(r"(?:\bSENTET[İI]K(?:[_-]\w+)?\b|\[SENTET[İI]K(?:\s+\w+)?\])")),
     ("synthetic_demo", re.compile(r"\bsynthetic_demo\b", re.IGNORECASE)),
     ("mock-data.json", re.compile(r"\bmock[-_]data\.json\b", re.IGNORECASE)),
+    (
+        "SYNTHETIC_DATA",
+        re.compile(
+            r"(?:\[SYNTHETIC(?:\s+DATA)?\]|\bSYNTHETIC_DATA\b|\bMOCK_DATA\b)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 _CAPTION_PREFIX_RE = re.compile(
@@ -283,7 +292,12 @@ def check_docx_report(
         )
 
     full_body = "\n".join(body_lines)
-    all_text = "\n".join(t for t, _, _, _ in all_paragraphs if t.strip())
+    # Include body + headers/footers/comments/footnotes/endnotes/core props (NFC-normalized)
+    full_docx_lines = _extract_docx_lines(target)
+    all_text = unicodedata.normalize(
+        "NFC",
+        "\n".join([*(t for t, _, _, _ in all_paragraphs if t.strip()), *full_docx_lines]),
+    )
 
     # 1. Figure/Table caption sequence and body-reference consistency
     for kind, nums in captions.items():
@@ -342,18 +356,30 @@ def check_docx_report(
                 }
             )
 
-    # 4. Citations vs References section (and optional catalog)
+    # 4. Citations vs References section (and optional catalog — fail-closed if corrupt)
     institution_aliases: dict[str, list[str]] = {}
     catalog: SourceCatalog | None = None
     if workspace is not None:
-        try:
-            institution_aliases = workspace.load_config().institution_aliases
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            catalog = workspace.load_catalog()
-        except Exception:  # noqa: BLE001
-            pass
+        if workspace.config_path.is_file():
+            try:
+                institution_aliases = workspace.load_config().institution_aliases
+            except Exception as exc:  # noqa: BLE001
+                problems.append(
+                    {
+                        "code": "WORKSPACE_CONFIG_LOAD_ERROR",
+                        "message": f"Failed to load workspace.json for DOCX audit: {exc}",
+                    }
+                )
+        if workspace.catalog_path.is_file():
+            try:
+                catalog = workspace.load_catalog()
+            except Exception as exc:  # noqa: BLE001
+                problems.append(
+                    {
+                        "code": "CATALOG_LOAD_ERROR",
+                        "message": f"Failed to load sources/catalog.json for DOCX audit: {exc}",
+                    }
+                )
 
     cited_raw = extract_citations(full_body, institution_aliases=institution_aliases)
     cited_norm = {

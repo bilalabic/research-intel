@@ -24,42 +24,42 @@ Establish a clean, schema-validated Research Intelligence workspace (zero copied
 
 1. **Check environment & workspace health:**
    ```powershell
-   uv run ri doctor --json
+   ri doctor --json
    ```
-   Confirm Python `>=3.11`, MIT-clean core dependencies, UTF-8 stdio, and whether a `workspace.json` already exists (use `uv run ri doctor --fix --json` to repair missing `.research/` subdirectories or default rules paths).
+   Confirm Python `>=3.11`, MIT-clean core dependencies, UTF-8 stdio, and whether a `workspace.json` already exists (use `ri doctor --fix --json` to repair missing `.research/` subdirectories or default rules paths).
 2. **Ensure portable skills (and optional 3-host roles) are installed (default global, zero symlinks):**
    ```powershell
-   uv run ri install-skills --global --dry-run --json
-   uv run ri install-skills --global --include-roles --json
+   ri install-skills --global --dry-run --json
+   ri install-skills --global --include-roles --json
    ```
-   - Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into `~/.agents/skills/` (Antigravity + Codex) and `~/.claude/skills/` (Claude Code), and when `--include-roles` (alias `--with-roles`) is passed, compiles all **6 roles (18 targets)** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer`) into `~/.claude/agents/`, `~/.agents/agents/`, and `~/.codex/agents/`.
-   - For self-contained offline/team repos only, opt in with `uv run ri install-skills --local --include-roles --json` (or `uv run ri sync-adapters --local --json` + `uv run ri compile-roles --out-root <dir> --json`).
+   - Installs all **16 flat skills** (9 Core + 7 Pack skills across 5 Domain Packs) physically into `~/.agents/skills/` (Antigravity + Codex) and `~/.claude/skills/` (Claude Code), and when `--include-roles` (alias `--with-roles`) is passed, compiles all **6 roles (18 targets)** (`prisma-screener`, `paper-reader`, `evidence-verifier`, `semantic-auditor`, `lit-scout`, `method-reviewer`) into `~/.claude/agents/`, `~/.gemini/config/agents/`, and `~/.codex/agents/`.
+   - For self-contained offline/team repos only, opt in with `ri install-skills --local --include-roles --json` (or `ri sync-adapters --local --json` + `ri compile-roles --out-root <dir> --json`).
 3. **Create or inspect the workspace:**
-   - **New project:** Ask the researcher for project title, `locale` (`tr` or `en`), `project_type`, and Domain Pack (list available packs with `uv run ri pack list --json`; e.g., `tubitak-2209a`, `literature-review`, `journal-article`, `thesis`, `grant-proposal`). Then run:
+   - **New project:** Ask the researcher for project title, `locale` (`tr` or `en`), `project_type`, and Domain Pack (list available packs with `ri pack list --json`; e.g., `tubitak-2209a`, `literature-review`, `journal-article`, `thesis`, `grant-proposal`). Then run:
      ```powershell
-     uv run ri init <dir> --pack tubitak-2209a --locale tr --title "<Title>" --json
-     uv run ri quickstart --workspace <dir> --json
+     ri init <dir> --pack tubitak-2209a --locale tr --title "<Title>" --json
+     ri quickstart --workspace <dir> --json
      ```
    - **Existing v2.0 workspace:** Load canonical state before doing any work:
      ```powershell
-     uv run ri status --json
-     uv run ri config show --json
+     ri status --json
+     ri config show --json
      ```
    - **Legacy v0.1 `tubitak-2209a-kit` folder:** Always dry-run first, then migrate side-by-side and run Layer A verification:
      ```powershell
-     uv run ri migrate-legacy <legacy_dir> --out <new_dir> --dry-run --json
-     uv run ri migrate-legacy <legacy_dir> --out <new_dir> --json
-     uv run ri verify catalog --workspace <new_dir> --json
+     ri migrate-legacy <legacy_dir> --out <new_dir> --dry-run --json
+     ri migrate-legacy <legacy_dir> --out <new_dir> --json
+     ri verify catalog --workspace <new_dir> --json
      ```
 4. **Update configuration safely (PowerShell 5.1 UTF-8 safe):**
    Write updates to a UTF-8 JSON file (never raw inline JSON shell strings) and apply via:
    ```powershell
-   uv run ri config set --input .research/tmp/config_patch.json --json
+   ri config set --input .research/tmp/config_patch.json --json
    ```
    Invalid schema updates fail closed (`exit_code=2`) without modifying `workspace.json`.
 5. **Verify `CG1_WORKSPACE_VALID` and hand off to the next lifecycle skill:**
    ```powershell
-   uv run ri check gates --gate CG1_WORKSPACE_VALID --json
+   ri check gates --gate CG1_WORKSPACE_VALID --json
    ```
    Summarize known facts, open gaps (`logs/open-questions.md`), current `CG1..CG5` states, active `pack_stage`, and hand off explicitly to **`design-research-study`** (scoping/methodology), **`discover-academic-sources`** (literature search), or the active Domain Pack skill (`tubitak-2209a-prepare-proposal`, `literature-review-run-prisma`, `journal-article-prepare-manuscript`, `thesis-prepare-dissertation`, `grant-proposal-prepare-application`).
 

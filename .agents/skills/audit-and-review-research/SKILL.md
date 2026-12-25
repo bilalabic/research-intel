@@ -27,13 +27,13 @@ Act as the final fail-closed scientific gatekeeper before advisor, grant panel, 
 
 1. **Run the Layer 0 Deterministic Safety Floor First (Zero LLM):**
    ```powershell
-   uv run ri check all --strict --json
-   uv run ri check stats-integrity --update-claims --strict --json
-   uv run ri check living-watch --strict --json
-   uv run ri check claim-drift --strict --prepare-drift-packet --json
-   uv run ri check consistency --json
-   uv run ri check privacy --json
-   uv run ri check writing <manuscript.md> --strict --json
+   ri check all --strict --json
+   ri check stats-integrity --update-claims --strict --json
+   ri check living-watch --strict --json
+   ri check claim-drift --strict --prepare-drift-packet --json
+   ri check consistency --json
+   ri check privacy --json
+   ri check writing <manuscript.md> --strict --json
    ```
    - `ri check stats-integrity --update-claims --strict --json` recalculates TR/EN APA p-values (`statcheck`), exact `Decimal` GRIM/A-GRIMMER bounds, pipe-table sums/percentages, and `df <= N-1`, persisting `deterministic_numbers_ok=False` on contradicting claims in `knowledge/claims.jsonl` to gate `CG4_CLAIMS_AUDITED` fail-closed.
    - `ri check living-watch --strict --json` verifies zero post-verification retractions (`RETRACTED_NEW`), expressions of concern (`EOC_NEW`), or unresolved `VOR_PUBLISHED` upgrades across the 5-hop chain down to exact `outputs/**/*.md` lines.
@@ -43,32 +43,32 @@ Act as the final fail-closed scientific gatekeeper before advisor, grant panel, 
 2. **Execute Layer 1 Parallel `fast`-Tier Semantic Cross-Validation (-> Layer 2 `deep` Escalation):**
    - **2a. Context-Isolated Layer B Claim Entailment (`evidence-verifier`, `fast` tier, `packet_write_cli` -> `deep` tie-break):**
      ```powershell
-     uv run ri audit prepare-entailment --json
+     ri audit prepare-entailment --json
      ```
      - Writes a SHA-256 tamper-sealed packet (`.research/entailment/<batch_id>.json`) wrapping excerpts in `<untrusted_source_excerpt>` delimiters with `evidence_tier` and `limitations_excerpts`.
      - Invoke isolated `fast`-tier `evidence-verifier` (`haiku` / `flash` / `low` reasoning effort under `packet_write_cli`, which restricts file writes strictly to transient `.research/` JSON packets — NEVER pass drafting history) in single-pass or independent dual-pass mode (`.research/entailment/<batch_id>.verdict-a.json` and `.research/entailment/<batch_id>.verdict-b.json`; on Google Antigravity, when `/swarm` is explicitly invoked, spawn isolated pass helpers in parallel).
      - Commit single-pass verdicts or deterministically cross-check dual passes via `--compare-input`:
        ```powershell
-       uv run ri audit record-entailment --input .research/entailment/<batch_id>.verdict.json --json
-       uv run ri audit record-entailment --input .research/entailment/<batch_id>.verdict-a.json --compare-input .research/entailment/<batch_id>.verdict-b.json --strict --json
+       ri audit record-entailment --input .research/entailment/<batch_id>.verdict.json --json
+       ri audit record-entailment --input .research/entailment/<batch_id>.verdict-a.json --compare-input .research/entailment/<batch_id>.verdict-b.json --strict --json
        ```
        Whenever `--compare-input` flags split verdicts (or a verdict sits on a borderline `OVERREACH` / `PARTIALLY_SUPPORTED` edge), escalate ONLY those disputed claims to a `deep`-tier referee (`opus` / `pro` / `high` reasoning effort) to adjudicate the final `.research/entailment/<batch_id>.verdict.json`.
      - Any `CONTRADICTED`, `OVERREACH`, or `UNSUPPORTED_NEI` verdict (or `deterministic_numbers_ok=False`) keeps `CG4_CLAIMS_AUDITED` fail-closed (`exit_code=4`).
    - **2b. 4-Class Citation Context Audit & Claim-Drift Triage (`semantic-auditor`, `fast` tier, `packet_write_cli`):**
      ```powershell
-     uv run ri audit prepare-citation-context --json
+     ri audit prepare-citation-context --json
      ```
      - Invoke an isolated `fast`-tier `semantic-auditor` subagent (`packet_write_cli`: writes solely to `.research/` transient JSON artifacts) to classify every citation window (`supporting` | `contrasting` | `method_borrowed` | `background`) into `.research/citation_context/<batch_id>.labels.json` and commit:
        ```powershell
-       uv run ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
+       ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
        ```
        (blocking `CITATION_POLARITY_CONFLICT` with `exit_code=4` and surfacing `METHOD_BORROWED_WITHOUT_FULLTEXT` and `ONE_SIDED_SYNTHESIS`).
      - In parallel, have `semantic-auditor` triage any `.research/drift/<batch_id>.json` items into `CONFIRMED_DRIFT` (fix prose), `ACCEPTABLE_PARAPHRASE` (eligible for justified `<!-- drift-ok: <reason> -->`), or `NEEDS_HUMAN` (escalate to `deep` / author).
 
 3. **Audit & Export AI / ÜYZ Usage Disclosure (`logs/provenance.jsonl` -> Deliverable):**
    ```powershell
-   uv run ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
-   uv run ri export prov-jsonld --out outputs/provenance.jsonld --json
+   ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
+   ri export prov-jsonld --out outputs/provenance.jsonld --json
    ```
    Confirm significant AI uses (search framing, screening, extraction, synthesis, drafting, code/analysis) are transparently declared while prohibited uses (data fabrication, falsification, plagiarism, unverified references, AI-only PRISMA tie-breaks) remain strictly zero.
 
@@ -85,7 +85,7 @@ Act as the final fail-closed scientific gatekeeper before advisor, grant panel, 
 
 5. **Confirm Final All-Gates Verdict:**
    ```powershell
-   uv run ri check gates --strict --json
+   ri check gates --strict --json
    ```
    Report final `PASS` / `BLOCKED` status honestly; never declare submission readiness while any deterministic gate (`CG1`..`CG5`) or `P0` blocker remains unresolved.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from typing import Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
@@ -38,12 +39,18 @@ def handle_index_rebuild(args: argparse.Namespace) -> int:
 
 
 def handle_index_query(args: argparse.Namespace) -> int:
-    from research_intel.index.semantic_vec import HybridSearchResult, query_hybrid
+    from research_intel.index.semantic_vec import (
+        HybridSearchResult,
+        is_sqlite_vec_available,
+        query_hybrid,
+        resolve_default_embedder,
+    )
     from research_intel.index.sqlite_fts import query_fts
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     include_excluded = bool(getattr(args, "include_excluded", False))
+    auto_rebuild = not bool(args.no_auto_rebuild)
     ws, cfg, err_code = open_workspace_and_config(args, "ri index query")
     if err_code is not None or ws is None or cfg is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -57,7 +64,7 @@ def handle_index_query(args: argparse.Namespace) -> int:
                 kind=args.kind,
                 evidence_tier=args.tier,
                 limit=args.limit,
-                auto_rebuild=not bool(args.no_auto_rebuild),
+                auto_rebuild=auto_rebuild,
                 include_excluded=include_excluded,
             )
             hybrid = HybridSearchResult(
@@ -70,28 +77,22 @@ def handle_index_query(args: argparse.Namespace) -> int:
                 hits=fts_hits,
             )
         else:
+            embedder = (
+                resolve_default_embedder(ws, auto_rebuild=auto_rebuild)
+                if is_sqlite_vec_available()
+                else None
+            )
             hybrid = query_hybrid(
                 ws,
                 args.text,
+                embedder=embedder,
                 enable_semantic=True,
                 kind=args.kind,
                 evidence_tier=args.tier,
                 limit=args.limit,
-                auto_rebuild=not bool(args.no_auto_rebuild),
+                auto_rebuild=auto_rebuild,
+                include_excluded=include_excluded,
             )
-            if include_excluded and not hybrid.semantic_used:
-                fts_hits = query_fts(
-                    ws,
-                    args.text,
-                    kind=args.kind,
-                    evidence_tier=args.tier,
-                    limit=args.limit,
-                    auto_rebuild=not bool(args.no_auto_rebuild),
-                    include_excluded=True,
-                )
-                hybrid = hybrid.model_copy(
-                    update={"fts_count": len(fts_hits), "hits": fts_hits}
-                )
     except FileNotFoundError as exc:
         return emit_result(
             "ri index query",
@@ -126,7 +127,7 @@ def handle_index_query(args: argparse.Namespace) -> int:
         )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    warnings: list[CliMessage] = []
+    warnings: list[CliMessage | dict[str, Any]] = []
     if hybrid.warning_code and hybrid.warning_message:
         warnings.append(
             CliMessage(
@@ -173,7 +174,7 @@ def handle_index_status(args: argparse.Namespace) -> int:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     status = index_status(ws)
-    warnings: list[CliMessage] = []
+    warnings: list[CliMessage | dict[str, Any]] = []
     if status.is_stale:
         warnings.append(
             CliMessage(
