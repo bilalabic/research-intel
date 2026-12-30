@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "research-intel"
-version = "2.2.0"
+version = "2.3.0"
 description = "Deterministic Research Intelligence Kit — evidence-grounded academic research OS"
 readme = "README.md"
 license = "MIT"

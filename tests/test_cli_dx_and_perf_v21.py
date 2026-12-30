@@ -89,8 +89,8 @@ def test_pyproject_wheel_force_include_zero_bloat_and_version_lock() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
-    # v2.2.0 release gate: version bumped to 2.2.0
-    assert data["project"]["version"] == "2.2.0"
+    # v2.3.0 release gate: version bumped to 2.3.0
+    assert data["project"]["version"] == "2.3.0"
 
     # CI-G8: exact 11 original runtime dependencies, 0 new runtime deps, 0 forbidden
     deps = data["project"]["dependencies"]
@@ -135,7 +135,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
         timeout=10,
     )
     assert first.returncode == 0
-    assert "research-intel 2.2.0" in first.stdout
+    assert "research-intel 2.3.0" in first.stdout
 
     t0 = time.perf_counter()
     warm = subprocess.run(
@@ -148,7 +148,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
     )
     warm_ms = (time.perf_counter() - t0) * 1000.0
     assert warm.returncode == 0
-    assert "research-intel 2.2.0" in warm.stdout
+    assert "research-intel 2.3.0" in warm.stdout
     assert warm_ms < 500.0, f"Warm ri --version took {warm_ms:.1f} ms (expected < 500 ms)"
 
     # python -m research_intel --version and python -m research_intel.cli.app --version: 0 warnings
@@ -162,7 +162,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
             timeout=10,
         )
         assert proc.returncode == 0, proc.stderr
-        assert "research-intel 2.2.0" in proc.stdout
+        assert "research-intel 2.3.0" in proc.stdout
         assert "RuntimeWarning" not in proc.stderr
 
 
