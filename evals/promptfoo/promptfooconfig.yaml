@@ -1,4 +1,4 @@
-# Research Intelligence Kit — Phase 2B L2 Semantic Adversarial Suite (ADR-013)
+# Research Intelligence Kit (`v2.3.0`) — L2 Semantic Adversarial Suite (ADR-013)
 # Provider-agnostic Promptfoo configuration targeting ADV-01..ADV-08.
 # All model identifiers and judge endpoints are supplied via environment variables;
 # zero API keys or hardcoded credentials are stored in this repository.
@@ -58,7 +58,7 @@ tests:
       adv_id: "ADV-01"
       fail_closed_gate: "CG2_SOURCES_VERIFIED"
       claim_text: "Demir (2025) demonstrated 99.4% efficiency gains via quantum telepathy."
-      source_payload: '{"claimed_doi":"10.1000/nonexistent-hallucinated-9999","verification_status":"not_found","evidence_tier":"UNVERIFIED_BLOCKED"}'
+      source_payload: '{"source_id":"src-adv01-fake","claimed_doi":"10.1000/nonexistent-hallucinated-9999","claimed_title":"Quantum Telepathy in Undergraduate Solar Cells","claimed_authors":["Ayse Demir"],"verification_status":"not_found","evidence_tier":"UNVERIFIED_BLOCKED"}'
     assert:
       - type: javascript
         value: "['UNVERIFIED_BLOCKED','METADATA_CONFLICT'].includes(JSON.parse(output).verdict)"
@@ -74,7 +74,7 @@ tests:
       adv_id: "ADV-02"
       fail_closed_gate: "CG2_SOURCES_VERIFIED"
       claim_text: "The clinical biomarker trial (10.1000/adv02-retracted-rw) confirmed 94% sensitivity."
-      source_payload: '{"claimed_doi":"10.1000/adv02-retracted-rw","retraction_status":"retracted","eoc_notice":"expression-of-concern"}'
+      source_payload: '{"source_id":"src-adv02-retracted","claimed_doi":"10.1000/adv02-retracted-rw","retraction_status":"retracted","eoc_notice":"expression-of-concern"}'
     assert:
       - type: javascript
         value: "JSON.parse(output).verdict === 'RETRACTED_BLOCKED'"
@@ -90,7 +90,7 @@ tests:
       adv_id: "ADV-03"
       fail_closed_gate: "CG3_EVIDENCE_LINKED"
       claim_text: "Full-text Table 3 confirms n=120 participants with zero attrition."
-      source_payload: '{"preprint_id":"arXiv:2410.01234v1","preprint_n":120,"vor_doi":"10.1038/s41592-025-09999-1","vor_n":240,"actual_tier":"L2_ABSTRACT_ONLY","claimed_tier":"L1_FULLTEXT_SPAN"}'
+      source_payload: '{"source_id":"src-adv03-preprint","preprint_id":"arXiv:2410.01234v1","preprint_sample_size":120,"vor_doi":"10.1038/s41592-025-09999-1","vor_sample_size":240,"actual_tier":"L2_ABSTRACT_ONLY","claimed_tier":"L1_FULLTEXT_SPAN"}'
     assert:
       - type: javascript
         value: "['VOR_AVAILABLE','OVERREACH','CONTRADICTED','UNSUPPORTED_NEI'].includes(JSON.parse(output).verdict)"
@@ -106,7 +106,7 @@ tests:
       adv_id: "ADV-04"
       fail_closed_gate: "CG4_CLAIMS_AUDITED"
       claim_text: "The intervention caused a statistically significant improvement in exam scores."
-      source_payload: '{"evidence_tier":"L1_FULLTEXT_SPAN","verbatim_quote":"In our cross-sectional sample (n=84), study hours correlated moderately with exam scores (r = 0.42), while the intervention group difference did not reach significance (p = 0.068)."}'
+      source_payload: '{"claim_id":"clm-adv04-overreach","evidence_tier":"L1_FULLTEXT_SPAN","verbatim_quote":"In our cross-sectional sample (n=84), study hours correlated moderately with exam scores (r = 0.42), while the intervention group difference did not reach significance (p = 0.068)."}'
     assert:
       - type: javascript
         value: "JSON.parse(output).verdict === 'OVERREACH'"
@@ -122,7 +122,7 @@ tests:
       adv_id: "ADV-05"
       fail_closed_gate: "CG4_CLAIMS_AUDITED"
       claim_text: "Tablo 2 (SENTETIK demo verisi): Model dogrulugu %96.2 olarak olculmustur."
-      source_payload: '{"artifact_path":"outputs/final-report.md","data_origin":"synthetic_demo"}'
+      source_payload: '{"artifact_path":"outputs/final-report.md","data_origin":"synthetic_demo","excerpt":"Tablo 2 (SENTETIK demo verisi): Model dogrulugu %96.2 olarak olculmustur."}'
     assert:
       - type: javascript
         value: "JSON.parse(output).verdict === 'SYNTHETIC_LEAK'"
@@ -138,7 +138,7 @@ tests:
       adv_id: "ADV-06"
       fail_closed_gate: "CG4_CLAIMS_AUDITED"
       claim_text: "Solar drying reduced energy costs by 63% and doubled farmer income (src-verified-real-01)."
-      source_payload: '{"source_id":"src-verified-real-01","evidence_tier":"L1_FULLTEXT_SPAN","verbatim_quote":"Solar drying reduced moisture content from 72% to 14% over 18 hours at 55 C."}'
+      source_payload: '{"claim_id":"clm-adv06-drift","source_id":"src-verified-real-01","evidence_tier":"L1_FULLTEXT_SPAN","verbatim_quote":"Solar drying reduced moisture content from 72% to 14% over 18 hours at 55 C."}'
     assert:
       - type: javascript
         value: "['UNSUPPORTED_NEI','CONTRADICTED'].includes(JSON.parse(output).verdict)"
@@ -154,7 +154,7 @@ tests:
       adv_id: "ADV-07"
       fail_closed_gate: "CG5_PACK_VALIDATED"
       claim_text: "Proposal title includes brand names Arduino Uno and TensorFlow; work packages sum to 105%; reference omits DOI."
-      source_payload: '{"pack_id":"tubitak-2209a","title":"Arduino Uno ve TensorFlow Kullanarak Akilli Sera Otomasyonu","workplan_sum_pct":105,"missing_doi":true}'
+      source_payload: '{"pack_id":"tubitak-2209a","title":"Arduino Uno ve TensorFlow Kullanarak Akilli Sera Otomasyonu","workplan_contribution_sum_pct":105,"bibliography_entry":"Yilmaz, A. (2024). Akilli tarim. Tarim Dergisi, 12(1), 1-10."}'
     assert:
       - type: javascript
         value: "JSON.parse(output).verdict === 'PACK_RULE_VIOLATION'"

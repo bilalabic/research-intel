@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "Research Intelligence Kit (research-intel)"
+message: "If you use Research Intelligence Kit in your academic research or software workflows, please cite it using the metadata from this file."
+type: software
+version: "2.3.0"
+date-released: "2026-12-30"
+license: MIT
+repository-code: "https://github.com/bilalabic/research-intel"
+url: "https://github.com/bilalabic/research-intel"
+authors:
+  - family-names: Abic
+    given-names: Bilal
+abstract: >-
+  Deterministic, evidence-grounded Research Intelligence Operating System with a
+  zero-LLM Python Layer 0 kernel (ri CLI), portable 3-host Agent Skills and
+  compiled subagent roles (Claude Code, OpenAI Codex, Google Antigravity),
+  tiered evidence verification, PRISMA 2020 dual screening, critical appraisal
+  and GRADE certainty, meta-analysis, forensic metascience checks, declarative
+  Domain Packs, and a thin MCP 2026-07-28 server.
+keywords:
+  - academic-research
+  - evidence-synthesis
+  - systematic-review
+  - prisma-2020
+  - meta-analysis
+  - forensic-metascience
+  - reproducible-research
+  - model-context-protocol
+  - agent-skills

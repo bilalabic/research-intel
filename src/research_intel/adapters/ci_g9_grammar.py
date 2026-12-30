@@ -713,9 +713,15 @@ def _collect_ci_g9_files(
 
     packs_dir = repo_root / "packs"
     if packs_dir.is_dir():
+        packs_readme = packs_dir / "README.md"
+        if packs_readme.is_file():
+            candidates.append(packs_readme)
         for pack_dir in sorted(p for p in packs_dir.iterdir() if p.is_dir()):
             if selected is not None and pack_dir.name not in selected:
                 continue
+            pack_readme = pack_dir / "README.md"
+            if pack_readme.is_file():
+                candidates.append(pack_readme)
             candidates.extend(sorted(pack_dir.glob("skills/*/SKILL.md")))
             candidates.extend(sorted(pack_dir.glob("skills/*/references/*.md")))
             candidates.extend(sorted(pack_dir.glob("checklists/*.md")))

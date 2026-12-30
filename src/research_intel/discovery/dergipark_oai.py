@@ -1060,7 +1060,7 @@ def import_dergipark_export(
         ev = record_event(
             ws,
             activity_type="api_discovery",
-            tool_name="ri tr-discover dergipark-import",
+            tool_name="research_intel.discovery.dergipark_oai:import_dergipark_export",
             generated_entity_ids=[r.source_id for r in records] if save else [],
             input_sha256=sha256_bytes(raw_text.encode("utf-8")),
             llm_involved=False,

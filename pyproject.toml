@@ -10,6 +10,34 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Bilal Abic" },
+]
+keywords = [
+    "academic-research",
+    "evidence-synthesis",
+    "meta-analysis",
+    "prisma",
+    "forensic-metascience",
+    "reproducible-research",
+    "mcp",
+    "agent-skills",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Text Processing",
+]
 dependencies = [
     "pydantic>=2.9",
     "httpx>=0.27",
@@ -23,6 +51,13 @@ dependencies = [
     "pypdf>=5.0",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/bilalabic/research-intel"
+Repository = "https://github.com/bilalabic/research-intel"
+Documentation = "https://github.com/bilalabic/research-intel/blob/main/docs/README.md"
+Changelog = "https://github.com/bilalabic/research-intel/blob/main/CHANGELOG.md"
+Issues = "https://github.com/bilalabic/research-intel/issues"
 
 [project.optional-dependencies]
 parse = ["docling[onnxruntime]>=2.15; python_version < '3.14'"]
@@ -41,8 +76,12 @@ dev = [
     "jsonschema>=4.23",
 ]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["docs/research"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/research_intel"]
+exclude = ["**/__pycache__/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "packs" = "research_intel/_bundled/packs"
@@ -60,3 +99,9 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"
+files = ["src/research_intel"]

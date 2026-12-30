@@ -243,21 +243,6 @@ def _canonical_fields(fields: str) -> str:
     return ",".join(deduped) if deduped else S2_DEFAULT_FIELDS
 
 
-def _batch_cache_key(fields_canonical: str, chunk_ids: list[str]) -> str:
-    """Compute a deterministic keyless SHA-256 cache key independent of ``S2_API_KEY``."""
-    fingerprint = json.dumps(
-        {
-            "method": "POST",
-            "url": S2_PAPER_BATCH_URL,
-            "fields": fields_canonical,
-            "ids": chunk_ids,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
-
-
 def _paper_cache_key(fields_canonical: str, paper_id: str) -> str:
     """Compute an order-independent keyless per-paper SHA-256 cache key."""
     fingerprint = json.dumps(
@@ -1269,7 +1254,7 @@ def search_papers(
         ev = record_event(
             ws,
             activity_type="api_discovery",
-            tool_name="ri tr-discover s2-search",
+            tool_name="research_intel.discovery.semantic_scholar:search_semantic_scholar",
             generated_entity_ids=[r.source_id for r in records] if save else [],
             llm_involved=False,
             disclosure_category="none",

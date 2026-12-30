@@ -87,7 +87,7 @@
       "id": "response-to-reviewers",
       "path": "templates/response-to-reviewers.md",
       "format": "markdown",
-      "sha256": "891342665cdd2218fb066850d6d37b355f09599f29dfa8d228da48d40c21da92"
+      "sha256": "6d241af3f6ff9882a1e56cd495560fa0e19cdca26bf9abfb31da458dceb5398a"
     }
   ],
   "validators": [

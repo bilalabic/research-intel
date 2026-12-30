@@ -14,7 +14,11 @@ from typing import Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
+from research_intel.core.cli_helpers import (
+    emit_permission_error,
+    make_missing_subcommand_handler,
+    open_workspace_and_config,
+)
 from research_intel.core.io_utils import sha256_file, write_json, write_text_utf8
 from research_intel.core.provenance import (
     export_ai_disclosure,
@@ -49,24 +53,6 @@ def _load_extension_subcommands(
                 "register_subcommands(subparsers, global_parent)"
             )
         register_fn(subparsers, global_parent)
-
-
-def _missing_subcommand(args: argparse.Namespace) -> int:
-    return emit_result(
-        "ri export",
-        ok=False,
-        exit_code=ExitCode.USAGE_ERROR,
-        as_json=bool(getattr(args, "json", False)),
-        errors=[
-            CliMessage(
-                code="MISSING_SUBCOMMAND",
-                message=(
-                    "Specify an export subcommand: 'bib', 'csl', 'citations', 'table', "
-                    "'docx', 'pdf', 'ai-disclosure', or 'prov-jsonld'."
-                ),
-            )
-        ],
-    )
 
 
 def handle_export_bib(args: argparse.Namespace) -> int:
@@ -598,12 +584,31 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_export = subparsers.add_parser(
         "export",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Export bibliography, Excel matrix, DOCX, PDF, AI disclosure, and PROV-O JSON-LD.",
+        help=(
+            "Export BibTeX, CSL-JSON, citations, Excel matrix, DOCX, PDF, PRISMA 2020 flow, "
+            "AI disclosure, and PROV-O JSON-LD."
+        ),
     )
-    p_export.set_defaults(handler=_missing_subcommand)
+    p_export.set_defaults(
+        handler=make_missing_subcommand_handler(
+            p_export,
+            "ri export",
+            valid_subcommands=(
+                "bib",
+                "csl",
+                "citations",
+                "table",
+                "docx",
+                "pdf",
+                "ai-disclosure",
+                "prov-jsonld",
+                "prisma-flow",
+            ),
+        )
+    )
     sub = p_export.add_subparsers(
         dest="export_action",
-        metavar="<bib|csl|citations|table|docx|pdf|ai-disclosure|prov-jsonld>",
+        metavar="<bib|csl|citations|table|docx|pdf|ai-disclosure|prov-jsonld|prisma-flow>",
     )
 
     p_bib = sub.add_parser(

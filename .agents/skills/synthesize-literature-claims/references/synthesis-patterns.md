@@ -1,12 +1,19 @@
 # Literature Synthesis Patterns, Semantic Reranking & Contradiction Graph Guide
 
-## 1. Host-Agent Semantic Reranking Protocol (Top-40 Fast Recall -> Precision Rank)
+## 1. Layer 0 Hybrid Retrieval & Layer 2 Host-Agent Semantic Reranking Protocol
 
-Instead of deploying a vector database or embedding service for `<2,000`-record workspaces, split retrieval cleanly between Layer 1 recall and Layer 2 cognition:
+Split retrieval cleanly between deterministic **Layer 0** recall (`ri index query` / `ri search`) and **Layer 2** cross-lingual Host-Agent cognition:
 
-1. **Broad Lexical Recall (Layer 1 — Zero Latency):**
-   - Run `ri index query "<query>" --kind evidence --limit 40 --json` (or `ri search "<query>" --kind evidence --limit 40 --json`).
-   - For bilingual (`tr`/`en`) studies, run one Turkish query and one English query per concept block so neither language is blind to the other.
+1. **Broad Lexical & Semantic Recall (Layer 0 — Zero Latency / Optional Pluggable Embeddings):**
+   - Run `ri index query "<query>" --kind evidence --limit 40 --json` (SQLite FTS5 Turkish-folded BM25) or `ri search "<query>" --kind evidence --limit 40 --json`.
+   - Pass `--semantic` to fuse FTS5 BM25 with Reciprocal Rank Fusion (RRF) over indexed `evidence`/`claim`/`source` records and internal full-text `kind="passage"` chunks (`--tier L1_FULLTEXT_SPAN` filters by evidence tier; `--include-excluded` includes screening-excluded records for sensitivity checks):
+     ```powershell
+     ri index query "<query>" --kind all --semantic --tier L1_FULLTEXT_SPAN --limit 40 --json
+     ```
+   - **Three Semantic Tiers (`index/semantic_vec.py`):**
+     - **Tier S0 (Zero-Dependency Default):** Pure-NumPy `TruncatedSvdLsaEmbedder` (cached at `.research/lsa_model.npz`, deterministic offline SVD/TF-IDF when `>=4` documents exist).
+     - **Pluggable Multilingual Models (Optional `--extra semantic`):** `Model2VecEmbedder` (`minishlab/potion-multilingual-128M`, ultra-fast static multilingual embeddings) and `FastEmbedEmbedder` (`intfloat/multilingual-e5-small`, ONNX runtime — zero PyTorch required), backed by `sqlite-vec` for corpora exceeding `>2,000` documents.
+   - For bilingual (`tr`/`en`) studies, run paired Turkish and English queries per concept block so neither language is blind to the other.
 2. **Semantic Reranking Criteria (Layer 2 — Host Agent):**
    Score each candidate in the top-40 pool along four axes and retain the top 8–15 highest-value units per theme:
    - **Cross-Lingual Conceptual Fit:** Match TR↔EN meaning even when surface stems differ (*karıştırıcı değişken* <-> *confounding variable*, *duyarlılık* <-> *recall/sensitivity*).
@@ -28,7 +35,7 @@ Every `CONTRADICTS` or `QUALIFIES` edge in `knowledge/synthesis_graph.json` MUST
 | `definition` | Do the authors operationalize the target construct differently? | Study A defined dropout at 30 days; Study B defined dropout at 6 months. |
 | `other` | Explicit boundary condition outside the six standard axes (state clearly in `reason`). | Hardware/compute constraint or regulatory restriction. |
 
-## 3. Canonical `SynthesisGraph` JSON Payload (`ri synthesis validate`)
+## 3. Canonical `SynthesisGraph` Payload, Structural Analytics & Citation Context
 
 Write `.research/tmp/synthesis_graph.json` (UTF-8, pure LF) referencing ONLY real `claim_id` / `evidence_id` entries already stored in `knowledge/claims.jsonl` and `knowledge/evidence.jsonl`:
 
@@ -73,11 +80,30 @@ Write `.research/tmp/synthesis_graph.json` (UTF-8, pure LF) referencing ONLY rea
 }
 ```
 
-Validate, persist (`knowledge/synthesis_graph.json`), and render the Markdown Contradiction Matrix + HTML-free Mermaid diagram:
+Validate, persist (`knowledge/synthesis_graph.json`), render, and run structural vulnerability analytics:
 
 ```powershell
 ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
+ri synthesis render --out knowledge/synthesis/contradiction-matrix.md --locale bilingual --json
+ri synthesis analyze --top 10 --json
 ```
+
+### 3.1 Quantitative Graph Analytics (`ri synthesis analyze [--input FILE] [--stdin] [--top N]`)
+
+- **Brandes Betweenness Centrality:** Identifies undirected conceptual bridges and directed flow bottlenecks across `themes`, `claims`, and `evidence` nodes.
+- **Support PageRank:** Deterministic power iteration over `SUPPORTS` / `EXTENDS` edges ranking foundational claims that carry downstream weight.
+- **`contested_index` & Signed-Graph Frustrated Triangles:** Reports global and per-node `CONTRADICTS` ratio and emits `UNRESOLVED_TRANSITIVE_CONFLICT` whenever `A -> B -> C` holds along supportive edges while `A CONTRADICTS C` without a qualifying boundary (`QUALIFIES`).
+- **Proactive Retraction SPOF Blast-Radius Leaderboard:** Simulates single-source retraction across `source -> evidence -> claims -> SUPPORTS/EXTENDS` chains to highlight fragile single-source pillar claims before peer review.
+
+### 3.2 4-Class Citation Context Grounding (`ri audit prepare-citation-context` / `record-citation-context`)
+
+```powershell
+ri audit prepare-citation-context --json
+ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
+```
+
+- Isolated `fast`-tier `semantic-auditor` classifies each `±1` sentence window into `supporting`, `contrasting`, `method_borrowed`, or `background` inside a SHA-256 tamper-sealed packet (`<untrusted_source_excerpt>`), handing `.labels.json` to the lead coordinator for sequential commit.
+- Deterministic cross-checks against `knowledge/synthesis_graph.json` and `sources/catalog.json` flag `CITATION_POLARITY_CONFLICT` (`exit_code=4` under `--strict`), `ONE_SIDED_SYNTHESIS` (graph has `CONTRADICTS` edges but zero `contrasting` prose citations), and `METHOD_BORROWED_WITHOUT_FULLTEXT` (borrowing protocols/scales from `L2`/`L3` sources without full text).
 
 ## 4. Thematic Synthesis & Four Rigorous Gap-Argument Patterns
 

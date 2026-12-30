@@ -1,7 +1,7 @@
-# Lisansüstü Tez Taslağı (`thesis.md`)
+# Lisansüstü Tez Taslağı (`thesis-outline.md`)
 
 <!--
-Yüksek lisans / doktora tezi şablonu (`outputs/drafts/thesis.md`).
+Yüksek lisans / doktora tezi şablonu (`outputs/drafts/thesis-outline.md`).
 Hem Türkçe (`Özet`) hem İngilizce (`Abstract`) bölümleri zorunludur (her biri 50-350 kelime)
 ve iki dilde sayısal olarak tutarlı, ancak birebir kopya olmayan eşdeğer özetler içermelidir.
 -->

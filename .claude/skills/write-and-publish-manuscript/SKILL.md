@@ -1,11 +1,11 @@
 ---
 name: write-and-publish-manuscript
-description: Import existing drafts (`ri ingest draft`), write or revise bilingual (`tr|en`) academic prose using Layer 0 provenance/statistical checks (`ri check writing`, `ri check claim-drift`, `ri check stats-integrity`, `ri audit prepare-citation-context` / `ri audit record-citation-context`) paired with `fast`-tier `semantic-auditor` triage and `deep`-tier Semantic Manuscript Critique, format verified citations (`ri export bib|csl`), and export DOCX/PDF deliverables (`ri export docx|pdf`).
+description: Import drafts (`ri ingest draft`), write or revise bilingual (`tr|en`) academic prose with 3-layer checks (`ri check writing`, `claim-drift`, `stats-integrity`, `semantic-auditor` triage, `deep` Semantic Critique), format citations (`ri export bib`, `ri export csl`), and export DOCX/PDF.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.1.1"
+  version: "2.3.0"
   gates: "CG4_CLAIMS_AUDITED,CG5_PACK_VALIDATED"
 ---
 
@@ -52,7 +52,7 @@ Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF
      ri check claim-drift --docs <manuscript.md> --prepare-drift-packet --json
      ```
      - Hard `exit_code=4` blocks fire immediately on `CLAIM_NUMERIC_DRIFT` (altered values, sign flips, tightened p-values beyond half-ULP rounding) and `CLAIM_MODALITY_ESCALATION` (correlational claims worded causally) — fix those directly in prose.
-     - For advisory warnings (`CLAIM_CAVEAT_DROPPED`, `TIER_OVERCLAIM_DRIFT`, `UNANCHORED_QUANTITATIVE_CLAIM`), delegate `.research/drift/<batch_id>.json` to an isolated **`fast`-tier `semantic-auditor` subagent** (`haiku` / `flash` / `low` reasoning effort) to triage each item into `CONFIRMED_DRIFT` (must revise prose), `ACCEPTABLE_PARAPHRASE`, or `NEEDS_HUMAN` (preventing rigid regex false-positives while catching real drift). Add an auditable `<!-- drift-ok: <reason> -->` waiver ONLY after `ACCEPTABLE_PARAPHRASE` verification, then confirm clean closure:
+     - For advisory warnings (`CLAIM_CAVEAT_DROPPED`, `TIER_OVERCLAIM_DRIFT`, `UNANCHORED_QUANTITATIVE_CLAIM`), delegate `.research/drift/<batch_id>.json` to an isolated **`fast`-tier `semantic-auditor` subagent** (per `AGENTS.md` canonical tier mapping) to triage each item into `CONFIRMED_DRIFT` (revise prose), `ACCEPTABLE_PARAPHRASE`, or `NEEDS_HUMAN`. Add an auditable `<!-- drift-ok: <reason> -->` waiver ONLY after `ACCEPTABLE_PARAPHRASE` verification, then confirm clean closure:
        ```powershell
        ri check claim-drift --docs <manuscript.md> --strict --json
        ```
@@ -60,7 +60,7 @@ Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF
      ```powershell
      ri audit prepare-citation-context --docs <manuscript.md> --json
      ```
-     - Have the isolated `fast`-tier `semantic-auditor` label every `±1` sentence window in `.research/citation_context/<batch_id>.json` (`supporting` | `contrasting` | `method_borrowed` | `background`), write `.research/citation_context/<batch_id>.labels.json`, and commit:
+     - Have the isolated `fast`-tier `semantic-auditor` label every `±1` sentence window in `.research/citation_context/<batch_id>.json` (`supporting` | `contrasting` | `method_borrowed` | `background`) into `.research/citation_context/<batch_id>.labels.json`, then commit sequentially from the lead coordinator:
        ```powershell
        ri audit record-citation-context --input .research/citation_context/<batch_id>.labels.json --strict --json
        ```

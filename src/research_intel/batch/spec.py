@@ -10,7 +10,6 @@ Implements the ADR-001 Phase 3 headless batch contract:
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -59,7 +58,6 @@ _VALID_DISCLOSURE_FORMATS: frozenset[str] = frozenset(
     {"tubitak-uyz", "ieee", "elsevier", "generic"}
 )
 _VALID_GATE_IDS: frozenset[str] = frozenset(g.value for g in CapabilityGateId)
-_SAFE_ID_RE = re.compile(STEP_ID_PATTERN)
 
 
 def _check_bool_param(params: dict[str, Any], key: str, step_id: str) -> None:

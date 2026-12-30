@@ -70,7 +70,7 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 # Lightweight stdlib command summaries used for fast lazy ``ri --help``.
 _COMMAND_HELP: dict[str, str] = {
-    "init": "Initialize a clean v2.0 Research Intelligence workspace.",
+    "init": "Initialize a clean Research Intelligence workspace.",
     "status": "Show workspace metadata, capability gates (CG1..CG5), and live counters.",
     "doctor": "Diagnose Python runtime, dependencies, tools, UTF-8 stdio, and workspace health.",
     "config": "Inspect or safely update workspace.json.",
@@ -81,7 +81,10 @@ _COMMAND_HELP: dict[str, str] = {
     "evidence": "Add, query, and list anchored evidence units (L1/L2/L3).",
     "claim": "Add and list evidence-linked scientific claims.",
     "search": "Fast Turkish-folded in-memory search across sources, evidence, and claims.",
-    "export": "Export BibTeX, CSL-JSON, citations, XLSX matrix, DOCX, PDF, and disclosures.",
+    "export": (
+        "Export BibTeX, CSL-JSON, citations, XLSX matrix, DOCX, PDF, PRISMA 2020 flow, "
+        "AI disclosure, and PROV-O JSON-LD."
+    ),
     "check": (
         "Run capability gates, stats integrity, living watch, claim drift, consistency, "
         "writing lint, report, and privacy."
@@ -107,7 +110,10 @@ _COMMAND_HELP: dict[str, str] = {
         "Validate, persist, analyze (centrality/SPOF), and render Argument & Contradiction "
         "Synthesis Graphs."
     ),
-    "screen": "Run PRISMA 2020 isolated dual-screener workflows and agreement statistics.",
+    "screen": (
+        "Run PRISMA 2020 isolated dual-screener workflows, SAFE priority screening "
+        "(--prioritize), and agreement statistics."
+    ),
     "appraisal": (
         "Run critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2), GRADE certainty, "
         "bilingual SoF tables, and Okabe-Ito plots."

@@ -194,50 +194,6 @@ def _workspace_mailto(ws: Workspace | None) -> str | None:
     return crossref.resolve_crossref_mailto(None)
 
 
-def _merge_provider_records(primary: ProviderRecord, secondary: ProviderRecord) -> ProviderRecord:
-    """Merge complementary metadata from a duplicate candidate into ``primary`` monotonically."""
-    merged = merge_provider_records_monotonic([primary, secondary])
-    for attr in (
-        "provider",
-        "title",
-        "year",
-        "authors",
-        "venue",
-        "csl_type",
-        "volume",
-        "issue",
-        "page",
-        "doi",
-        "isbn",
-        "url",
-        "language",
-        "abstract",
-        "openalex_id",
-        "pmid",
-        "pmcid",
-        "arxiv_id",
-        "oa_pdf_url",
-        "content_license",
-        "jats_xml_available",
-        "jats_xml_url",
-        "has_grobid_xml",
-        "grobid_xml_url",
-        "landing_page_url",
-        "is_preprint",
-        "vor_status",
-        "vor_doi",
-        "preprint_dois",
-        "peer_reviewed",
-        "retraction_status",
-        "retraction_reason",
-        "referenced_dois",
-        "referenced_openalex_ids",
-        "cited_by_count",
-    ):
-        setattr(primary, attr, getattr(merged, attr))
-    return primary
-
-
 def _interleave_provider_records(
     provider_lists: Sequence[list[ProviderRecord]],
 ) -> list[ProviderRecord]:

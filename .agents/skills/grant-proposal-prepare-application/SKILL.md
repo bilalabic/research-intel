@@ -1,12 +1,12 @@
 ---
 name: grant-proposal-prepare-application
-description: Structure, draft, budget, schedule, risk-proof, and audit a competitive research grant proposal in Turkish or English using `packs/grant-proposal/rules/grant-generic.json`, verifying work-package 100% weight closure, duration limits, budget line-item summation and cap compliance, and verified citations (`ri pack check --strict`). Use when preparing a generic funding proposal outside 2209-A.
+description: Structure, draft, budget, schedule, risk-proof, and audit a bilingual TR/EN grant proposal (Horizon, NSF, ERC, BAP — outside 2209-A) via `packs/grant-proposal/rules/grant-generic.json`, enforcing 100% WP weights, duration/budget caps, and `ri pack check --strict`.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: grant-proposal
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG5_PACK_VALIDATED"
 ---
 
@@ -30,7 +30,7 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
    Record funder-specific limits in `workspace.json` (`pack_config.max_months`, `pack_config.budget.max_amount`, `pack_config.budget.excluded_items`) via `ri config set --input <file.json> --json`.
 2. **Stages 2–3 — State of the Art & Methodology (`literature`, `methodology`):**
    - Delegate literature search, verification, extraction, and synthesis to `discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, and `synthesize-literature-claims`, and study design checks to `design-research-study`.
-   - Start from `packs/grant-proposal/templates/grant-proposal.md` to author `outputs/drafts/grant-proposal.md` (delegating prose polish and DOCX/PDF export to `write-and-publish-manuscript`).
+   - Start from `packs/grant-proposal/templates/grant-proposal.md` (or `packs/grant-proposal/templates/grant-proposal.tr.md` automatically seeded by `ri init --pack grant-proposal --locale tr --with-templates`) to author `outputs/drafts/grant-proposal.md` (delegating prose polish and DOCX/PDF export to `write-and-publish-manuscript`).
    - Ground every state-of-the-art claim in verified catalog entries (`CG2_SOURCES_VERIFIED`) and anchored evidence (`CG3_EVIDENCE_LINKED`).
    - Distinguish completed pilot work cleanly from planned deliverables; never present unexecuted hypotheses as findings.
 3. **Stage 4 — Work Packages, Risks & Budget (`budget-timeline`):**
@@ -40,10 +40,11 @@ Guide the PI and research team through the linear 6-stage grant workflow (`conce
 4. **Stages 5–6 — Mock Panel Review & Submission Readiness (`review`, `submission-ready`):**
    ```powershell
    ri pack check --stage submission-ready --strict --json
+   ri check all --strict --json
    ri check gates --strict --json
    ri export ai-disclosure --format generic --out outputs/ai-disclosure.md --json
    ```
-   Hand off to `audit-and-review-research` for Layer B entailment and 3-persona mock panel review, and verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
+   `ri check all --strict --json` validates CG1..CG5, privacy, consistency, writing, forensic `stats-integrity`, `claim-drift`, offline `living-watch`, and SHA-256 `provenance-chain` in one pass. Hand off to `audit-and-review-research` for Layer B entailment and 3-persona mock panel review, and verify every row of `packs/grant-proposal/checklists/grant-readiness.md` before final portal submission.
 
 ## Fail-Closed Guardrails
 

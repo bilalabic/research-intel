@@ -66,7 +66,6 @@ _INLINE_TOKEN_RE = re.compile(
     r"|(?P<italic>\*[^*\n]+\*)"
     r"|(?P<uitalic>(?<!\w)_[^_\s](?:[^_\n]*?[^_\s])?_(?!\w))"
 )
-_INLINE_RE = _INLINE_TOKEN_RE
 _CURRENCY_PLAIN_RE = re.compile(r"^\d[\d.,]*(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]+)+\s*$")
 _MATH_OP_CHARS = frozenset("=+-*/^_\\<>|{}[]()")
 ALLOWED_SEQ_KINDS: frozenset[str] = frozenset(

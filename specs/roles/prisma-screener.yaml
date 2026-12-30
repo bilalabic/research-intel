@@ -3,7 +3,7 @@ name: prisma-screener
 description: >-
   Context-isolated single-slot PRISMA 2020 dual-screener (Slot A high-sensitivity
   recall or Slot B strict PICO/SPIDER eligibility) operating over SHA-256
-  tamper-sealed screening packets with mandatory human tie-breaks.
+  tamper-sealed packets (with optional SAFE prioritization) and human tie-breaks.
 capability_profile: packet_write_cli
 model_tier: fast
 instructions_file: prompts/prisma-screener.md

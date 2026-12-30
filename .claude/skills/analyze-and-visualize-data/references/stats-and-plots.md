@@ -1,26 +1,50 @@
 # Statistical Reporting, Integrity Audit, and Publication Figure Reference
 
-## Reproducible Statistical Primitives (`research_intel.export` & `ri stats`)
+## 1. Reproducible Statistical Primitives & Meta-Analysis (`research_intel.export` & `ri stats`)
 
 | Analysis Need | Python Primitive / CLI | Reporting Checklist |
 | :--- | :--- | :--- |
 | Proportion / accuracy / pass rate | `wilson_ci(successes, n, confidence=0.95)` / `ri stats wilson` | Report `k/n`, percentage, and `[lower, upper]` 95% CI |
 | Independent 2x2 or RxC frequencies | `association_test(table)` | Report test statistic, df (if chi2), exact p-value, and cell counts |
-| Paired binary comparison (same items) | `mcnemar_test(both_yes, only_a, only_b, both_no)` | Report discordant pairs (`b`, `c`) and exact/continuity-corrected p-value |
-| Multiple comparisons | `holm(pvalues, alpha=0.05)` | Report both raw `p` and adjusted `p_holm` |
+| Paired binary comparison (same items) | `mcnemar_test(both_yes, only_a, only_b, both_no)` / `ri stats mcnemar` | Report discordant pairs (`b`, `c`) and exact/continuity-corrected p-value |
+| Multiple comparisons | `holm(pvalues, alpha=0.05)` / `ri stats holm` | Report both raw `p` and adjusted `p_holm` |
 | Inter-rater agreement (balanced) | `cohen_kappa(labels_a, labels_b, confidence=0.95)` / `ri stats kappa` | Report `kappa`, 95% CI, raw agreement %, and category prevalence |
 | Inter-rater agreement (skewed prevalence) | `pabak(table, ratings_a=..., ratings_b=...)` & `gwet_ac1(table, ratings_a=..., ratings_b=..., confidence=0.95)` | Report `PABAK` (with `PI` & `BI`) and `Gwet's AC1` (with 95% CI) alongside `cohen_kappa` whenever `KAPPA_PREVALENCE_PARADOX_WARNING` triggers |
 | Classifier evaluation | `prf1(tp, fp, fn)` | Report confusion matrix counts (`TP/FP/FN/TN`) + Wilson CIs |
 | Group comparisons & reliability/power | `ri stats ttest`, `ri stats mannwhitney`, `ri stats anova`, `ri stats kruskal`, `ri stats alpha`, `ri stats power` | Report test statistic, effect size, exact p-value, sample `N`, and assumptions |
+| Quantitative Meta-Analysis | `ri stats meta --input <studies.json> --measure auto --estimator reml --ci mkh --forest-out <stem> --funnel-out <stem> --json` | Report pooled effect, mKH 95% CI, `Q`, `I^2`, `H^2`, `tau^2` (Q-profile CI), IntHout prediction interval, Egger/Begg/trim-and-fill, Baujat/LOO |
 
-## Clean-Room MIT Statistical Consistency Audit (`ri check stats-integrity`)
+### 1.1 Clean-Room MIT Meta-Analysis Engine (`ri stats meta`)
 
-Run `ri check stats-integrity --strict --json` (and `--items <k> --rounding up_or_down|half_up|half_even|half_down` when auditing Likert/integer item scales):
+- **Effect-Size Measures (`--measure`):** `auto` (infers from payload), `generic` (pre-computed `yi`/`vi` or `se`), `smd` (Hedges' `g`), `md` (mean difference), `log_or`, `log_rr`, `rd` (risk difference), `fisher_z` (correlations).
+- **Between-Study $\tau^2$ Estimators (`--estimator`):** `reml` (Restricted Maximum Likelihood, default), `dl` (DerSimonian-Laird), `pm` (Paule-Mandel), `sj` (Sidik-Jonkman).
+- **Confidence Intervals (`--ci`):** `mkh` (modified Hartung-Knapp-Sidik-Jonkman, default) or `wald`.
+- **Diagnostics & Publication Plots:** Heterogeneity (`Q`, `I^2`, `H^2`, `tau^2` + Q-profile CI, IntHout 95% prediction interval), small-study bias (Egger regression, Begg-Mazumdar rank test, Duval-Tweedie L0 trim-and-fill), Baujat influence & leave-one-out sensitivity, and automatic 4-file Okabe-Ito Forest (`--forest-out PATH`) and Contour-Enhanced Funnel (`--funnel-out PATH`) bundles.
 
-1. **Bilingual `statcheck` P-Value Recalculation (`t`, `F`, `chi2`, `r`, `z`, `Q`):** Parses both English APA (`t(48) = 2.41, p = .020`) and structural Turkish decimal-comma (`F(2; 57) = 4,18, p = 0,020`) syntax without destructive global comma replacement, applying half-ULP `Decimal` rounding intervals to separate genuine `STATCHECK_DECISION_ERROR` / `STATCHECK_INCONSISTENCY` defects from legitimate rounding (`STATCHECK_ROUNDING_TOLERANCE`).
-2. **Exact `Decimal` GRIM & 3-Stage A-GRIMMER:** Tests whether reported means (`GRIM_INCONSISTENT`) and standard deviations (`GRIMMER_INCONSISTENT`, plus `ddof=0` `GRIMMER_POPULATION_SD_SUSPECTED` detection) are algebraically possible for sample size `n` and scale item count `--items 1` (or `k`).
-3. **Markdown Pipe-Table & Degrees-of-Freedom Checks:** Audits row/column `Total`/`Toplam` sums (`TABLE_TOTAL_MISMATCH`), `n (%)` cell consistency (`TABLE_PCT_COUNT_MISMATCH`), mutually exclusive percentage column closure (`PCT_SUM_OUT_OF_TOLERANCE`, automatically excluding multi-select and ML `Accuracy`/`F1`/`AUC` columns), subgroup `n` sums, and `df <= N - 1` (`DF_EXCEEDS_N_ADVISORY`).
-4. **Claim-vs-Evidence Numeric Reconciliation:** Passing `--update-claims` persists `deterministic_numbers_ok=False` on contradicting `ClaimRecord` entries (`CLAIM_NUMBER_CONTRADICTION`), blocking `CG4_CLAIMS_AUDITED` fail-closed (`exit_code=4`).
+## 2. Clean-Room MIT Forensic Statistical Integrity Audit — All 15 Checks (`ri check stats-integrity`)
+
+Run `ri check stats-integrity --strict --json` across manuscripts (`--docs`) or structured UTF-8 JSON/YAML forensic payloads (`--input <file.json>` / `--stdin`). Select subsets via `--checks`; configure scale/rounding via `--items <k>`, `--scale-min <L> --scale-max <U>`, `--binary`, `--rounding up_or_down|half_up|half_even|half_down`, `--lang tr|en|auto`, `--alpha 0.05`.
+
+### Core 6 Checks
+
+1. **`statcheck`:** Bilingual recalculation across 6 test families (`t`, `F`, `chi2`, `r`, `z`, `Q`) parsing English APA (`t(48) = 2.41, p = .020`) and Turkish decimal-comma (`F(2; 57) = 4,18, p = 0,020`) with half-ULP `Decimal` rounding intervals (`STATCHECK_DECISION_ERROR`, `STATCHECK_INCONSISTENCY`, `STATCHECK_ROUNDING_TOLERANCE`).
+2. **`grim`:** Exact `Decimal` Granularity-Related Inconsistency of Means (`GRIM_INCONSISTENT`). Passing `--items k` asserts integer-valued item data and elevates failures to `ERROR`.
+3. **`grimmer`:** 3-stage exact `Decimal` A-GRIMMER standard-deviation consistency (`GRIMMER_INCONSISTENT`, plus `ddof=0` `GRIMMER_POPULATION_SD_SUSPECTED`).
+4. **`sums`:** Markdown pipe-table row/column `Total`/`Toplam` sums (`TABLE_TOTAL_MISMATCH`), `n (%)` consistency (`TABLE_PCT_COUNT_MISMATCH`), and mutually exclusive percentage closure (`PCT_SUM_OUT_OF_TOLERANCE`, automatically excluding multi-select & ML `Accuracy`/`F1`/`AUC` columns).
+5. **`df`:** Degrees-of-freedom feasibility `df <= N - 1` (`DF_EXCEEDS_N_ADVISORY`, `IMPOSSIBLE_STAT`).
+6. **`claim_numbers`:** Claim-vs-evidence numeric reconciliation (`CLAIM_NUMBER_CONTRADICTION`); `--update-claims` persists `deterministic_numbers_ok=False` in `knowledge/claims.jsonl` to gate `CG4_CLAIMS_AUDITED` fail-closed.
+
+### Forensic 9 Checks
+
+7. **`debit`:** Binary `{0, 1}` `(M, SD)` algebraic consistency (`FORENSICS_DEBIT_INCONSISTENT`; `--binary` elevates to `ERROR`).
+8. **`bhatia_davis`:** Finite-$n$ bounded-scale maximum variance inequality (`FORENSICS_BHATIA_DAVIS_EXCEEDED`; pairing `--scale-min` + `--scale-max` elevates violations to `ERROR`).
+9. **`group_t`:** Group-summary `(n, M, SD)` Student/Welch $t$-test recomputation and SD-vs-SE confusion detection (`FORENSICS_GROUP_T_MISMATCH`, `FORENSICS_SD_VS_SE_CONFUSION`).
+10. **`anchor`:** Subgroup-to-overall one-way ANOVA pooled-mean & variance decomposition consistency (`FORENSICS_ANCHOR_MISMATCH`).
+11. **`tortured_phrases`:** Curated CC-BY-4.0 paper-mill synonym-spinner detector (e.g., *"counterfeit consciousness"*, *"bosom peril"*; `FORENSICS_TORTURED_PHRASE`).
+12. **`duplicate_stats`:** Verbatim multi-decimal `(M, SD)` repetition across `>=3` groups/rows in tables (`FORENSICS_DUPLICATE_SUMMARY_STATS`).
+13. **`sprite`:** Bounded, deterministic seeded pure-NumPy integer-distribution reconstruction (`--scale-min`, `--scale-max`, `--items`, `--input`/`--stdin`): separates mathematical impossibility (`FORENSICS_SPRITE_IMPOSSIBLE`) from advisory bounded search misses (`FORENSICS_SPRITE_NO_SOLUTION`).
+14. **`carlisle_stouffer`:** Advisory RCT baseline Table 1 p-value uniformity audit (`FORENSICS_CARLISLE_TOO_SIMILAR`, `FORENSICS_CARLISLE_TOO_DIFFERENT`) — always interpret transparently with the correlated-covariate caveat.
+15. **`port`:** Correlation-matrix positive-semidefiniteness (Weyl perturbation tolerance for printed decimal rounding, Cauchy-Schwarz, diagonal/range bounds) and upper/lower triangle symmetry (`FORENSICS_PORT_NON_PSD`, `FORENSICS_PORT_ASYMMETRIC`).
 
 ## Publication Figure Standards (`research_intel.export.figstyle`)
 

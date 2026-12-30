@@ -197,7 +197,7 @@ DEPRECATED_METHODS: dict[str, str] = {
     ),
     "sampling/createMessage": (
         "Method 'sampling/createMessage' is deprecated in MCP 2026-07-28 (ADR-006); "
-        "the Layer 1 research-intel kernel performs zero LLM calls."
+        "the Layer 0 research-intel kernel performs zero LLM calls."
     ),
     "logging/setLevel": (
         "Method 'logging/setLevel' is deprecated in MCP 2026-07-28 (ADR-006); "

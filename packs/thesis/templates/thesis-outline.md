@@ -1,7 +1,7 @@
-# Graduate Thesis / Dissertation Outline (`thesis.md`)
+# Graduate Thesis / Dissertation Outline (`thesis-outline.md`)
 
 <!--
-Template for graduate thesis/dissertation (`outputs/drafts/thesis.md`).
+Template for graduate thesis/dissertation (`outputs/drafts/thesis-outline.md`).
 Both Turkish (`Özet`) and English (`Abstract`) sections are required (50-350 words each)
 and must carry distinct, equivalent summaries across languages.
 -->

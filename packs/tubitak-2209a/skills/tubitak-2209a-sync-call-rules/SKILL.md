@@ -1,12 +1,12 @@
 ---
 name: tubitak-2209a-sync-call-rules
-description: Watch official `tubitak.gov.tr` call documents via allowlisted SHA-256 verification (`ri pack watch tubitak-2209a`), verify every changed rule directly from official PDFs/pages (`T01`–`T07`), create or update versioned `packs/tubitak-2209a/rules/2209a-<year>.json`, and bind the workspace cleanly to the verified call year. Use when a new 2209-A call opens or official TÜBİTAK documents change.
+description: Watch official `tubitak.gov.tr` call documents via allowlisted SHA-256 verification (`ri pack watch tubitak-2209a`), audit changes in `T01`–`T07`, update `packs/tubitak-2209a/rules/2209a-<year>.json`, and bind the workspace cleanly. Use when a 2209-A call changes.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: tubitak-2209a
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG1_WORKSPACE_VALID,CG5_PACK_VALIDATED"
 ---
 
@@ -41,7 +41,8 @@ Verify official TÜBİTAK 2209-A documents (`T01`–`T07`) deterministically whe
    - Update the workspace config safely via `--input` (`active_pack.rules_file: "rules/2209a-<new_year>.json"`):
      ```powershell
      ri config set --input .research/tmp/set_rules.json --json
-     ri pack validate tubitak-2209a --json
+     ri pack validate tubitak-2209a --require-skills --json
+     ri pack check --strict --json
      ri check gates --strict --json
      ```
    - Log the call-rule update and exact SHA-256 verification dates in `logs/decisions.md`.

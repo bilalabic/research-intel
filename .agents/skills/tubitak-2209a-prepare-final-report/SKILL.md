@@ -1,12 +1,12 @@
 ---
 name: tubitak-2209a-prepare-final-report
-description: Prepare and validate the official TÜBİTAK 2209-A Final Report using the preserved T07 DOCX template (`8401F2AE6E0E8D08`), mapping every proposed objective to actual measured results, preserving limitations, checking expenditure/invoice/inventory rules, exporting ÜYZ disclosure, and validating before BİDEB upload and advisor approval. Use when a funded 2209-A project is finishing its reporting period.
+description: Prepare and audit the official TÜBİTAK 2209-A Final Report with preserved T07 DOCX (`8401F2AE6E0E8D08`), mapping objectives to measured results, verifying invoices/inventory/ÜYZ disclosure, and running pre-upload checks (`ri pack check --stage final_report --strict`).
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: tubitak-2209a
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG4_CLAIMS_AUDITED,CG5_PACK_VALIDATED"
 ---
 
@@ -48,9 +48,10 @@ Produce a complete, honest, advisor-ready TÜBİTAK 2209-A Final Report grounded
    ```powershell
    ri check report outputs/final/2209a-final-report.docx --json
    ri pack check --stage final_report --strict --json
+   ri check all --strict --json
    ri check privacy --json
    ```
-   Hand off to `audit-and-review-research` for final Layer B entailment and advisor-readiness review. Confirm T07 template SHA-256 verification (`8401F2AE6E0E8D08` on base template), zero empty required sections, zero placeholders, intact `SEQ` numbering, and visually inspect the rendered PDF page by page before submitting to the academic advisor for BİDEB upload and approval.
+   `ri check all --strict --json` verifies CG1..CG5, privacy, consistency, writing, forensic `stats-integrity`, `claim-drift`, offline `living-watch`, and SHA-256 `provenance-chain`. Hand off to `audit-and-review-research` for final Layer B entailment and advisor-readiness review. Confirm T07 template SHA-256 verification (`8401F2AE6E0E8D08` on base template), zero empty required sections, zero placeholders, intact `SEQ` numbering, and visually inspect the rendered PDF page by page before submitting to the academic advisor for BİDEB upload and approval.
 
 ## Fail-Closed Guardrails
 

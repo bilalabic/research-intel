@@ -2,7 +2,8 @@ schema_version: "2.0.0"
 name: paper-reader
 description: >-
   Full-text PaperQA2 RCS contextual summarizer and deterministic SourceSpan
-  extractor for verified PDF and JATS XML sources.
+  (page_no/charspan/bbox) extractor for XY-Cut++ PDF, Booktabs tables, JATS XML,
+  and OpenAlex GROBID TEI-XML sources.
 capability_profile: packet_write_cli
 model_tier: fast
 instructions_file: prompts/paper-reader.md

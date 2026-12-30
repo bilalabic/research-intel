@@ -27,6 +27,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from research_intel import __version__
 from research_intel.core.cli_envelope import sanitize_json_value
 from research_intel.core.io_utils import read_jsonl
 from research_intel.core.security import redact_secrets
@@ -1042,6 +1043,7 @@ def render_evidence_explorer_html(
         "__RI_WORKSPACE_ID__": _esc(config.workspace_id),
         "__RI_PACK_ID__": _esc(pack.pack_id),
         "__RI_PACK_VERSION__": _esc(pack.pack_version),
+        "__RI_ENGINE_VERSION__": _esc(__version__),
         "__RI_LOCALE__": _esc(config.locale),
         "__RI_PROJECT_TYPE__": _esc(config.project_type),
         "__RI_PACK_STAGE_PILL__": pack_stage_pill,

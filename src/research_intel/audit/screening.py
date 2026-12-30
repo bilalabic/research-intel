@@ -367,15 +367,6 @@ def _effective_lifecycle_decision_with_stage(
     return None
 
 
-def _effective_lifecycle_decision(
-    states: Mapping[tuple[str, str], SourceScreeningState],
-    source_id: str,
-) -> str | None:
-    """Compute final catalog lifecycle decision by stage precedence (full_text > title_abstract)."""
-    resolved = _effective_lifecycle_decision_with_stage(states, source_id)
-    return resolved[1] if resolved is not None else None
-
-
 def _append_screening_records_atomic(ledger: Path, new_records: Sequence[ScreeningRecord]) -> None:
     """Commit all records in one atomic buffer write (caller must hold workspace_file_lock)."""
     if not new_records:

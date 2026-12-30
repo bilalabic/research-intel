@@ -1,7 +1,7 @@
 # TÜBİTAK 2209-A kaynak kaydı
 
 <!--
-Jenerik, projeye özgü olmayan resmî kaynak kaydı. Kimlikler (T01–T07)
+Jenerik, projeye özgü olmayan resmî kaynak kaydı. Kimlikler (T01–T09)
 `rules/<year>.json` içindeki `sources[]` listesiyle AYNIDIR. Her çağrı yılında
 `tubitak-2209a-sync-call-rules` skill'iyle her kaydı yeniden doğrulayın (URL, sürüm, SHA-256) ve
 erişim tarihini güncelleyin. Erişim tarihi ve SHA değerleri başlangıçta boştur;

@@ -1,12 +1,12 @@
 ---
 name: thesis-prepare-dissertation
-description: Plan, draft, verify, and audit a graduate MSc or PhD thesis/dissertation in Turkish or English using `packs/thesis/rules/thesis-structure.json`, stage-aware chapter tracking (`proposal` through `defense-ready`), mandatory bilingual TR+EN abstract checks, ethics/originality declarations, and citation/DOI hygiene (`ri pack check --strict`). Use when organizing thesis chapters, validating bilingual abstracts, or preparing for defense.
+description: Plan, draft, verify, and audit a TR/EN MSc/PhD thesis via `packs/thesis/rules/thesis-structure.json`, enforcing stage-aware chapters (`proposal` to `defense-ready`), bilingual `Özet`+`Abstract` parity, ethics/originality declarations, and `ri pack check --strict`.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: thesis
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG5_PACK_VALIDATED"
 ---
 
@@ -29,7 +29,7 @@ Guide the graduate researcher through the linear 6-stage dissertation lifecycle 
    ```
    Review chapter requirements, bilingual abstract bounds (`50-350` words each), and ethics declaration rules in `packs/thesis/rules/thesis-structure.json`.
 2. **Stages 1–3 — Proposal, Literature & Methodology (`proposal`, `literature`, `methodology`):**
-   - Start from `packs/thesis/templates/thesis-outline.md` to build `outputs/drafts/thesis.md`.
+   - Start from `packs/thesis/templates/thesis-outline.md` (or `packs/thesis/templates/thesis-outline.tr.md` automatically seeded by `ri init --pack thesis --locale tr --with-templates`) to build `outputs/drafts/thesis.md`.
    - Delegate literature search, verification, extraction, synthesis, and methodology checks to core skills (`discover-academic-sources`, `verify-academic-sources`, `extract-paper-evidence`, `synthesize-literature-claims`, `design-research-study`).
    - Verify every source in `sources/catalog.json` (`CG2_SOURCES_VERIFIED`), extract `SourceSpan` units preserving `L1`/`L2`/`L3` tiers (`CG3_EVIDENCE_LINKED`), and document institutional ethics committee approval/exemption and KVKK safeguards in `workspace.json` (`privacy_policy`).
 3. **Stage 4 — Findings & Reproducible Analysis (`findings`):**
@@ -45,9 +45,10 @@ Guide the graduate researcher through the linear 6-stage dissertation lifecycle 
 5. **Stage 6 — Defense Readiness Audit (`defense-ready`):**
    ```powershell
    ri pack check --stage defense-ready --strict --json
+   ri check all --strict --json
    ri check gates --strict --json
    ```
-   Hand off to `audit-and-review-research` for Layer B entailment and mock jury review, and review every line of `packs/thesis/checklists/defense-checklist.md` with the thesis advisor prior to similarity reporting and jury distribution.
+   `ri check all --strict --json` validates CG1..CG5, privacy, consistency, writing, forensic `stats-integrity`, `claim-drift`, offline `living-watch`, and SHA-256 `provenance-chain`. Hand off to `audit-and-review-research` for Layer B entailment and mock jury review, and review every line of `packs/thesis/checklists/defense-checklist.md` with the thesis advisor prior to similarity reporting and jury distribution.
 
 ## Fail-Closed Guardrails
 

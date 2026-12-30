@@ -1210,7 +1210,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_check = subparsers.add_parser(
         "check",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Run deterministic gates, writing lint, consistency, report, and privacy checks.",
+        help=(
+            "Run capability gates, stats-integrity, living-watch, claim-drift, consistency, "
+            "writing lint, report, privacy, and combined 'all' checks."
+        ),
     )
     p_check.set_defaults(
         handler=make_missing_subcommand_handler(
@@ -1340,7 +1343,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_audit = subparsers.add_parser(
         "audit",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Layer B context-isolated entailment bridge (zero LLM calls in Layer 1).",
+        help=(
+            "Layer B context-isolated entailment and citation-context verification bridges "
+            "(zero LLM calls in Layer 0)."
+        ),
     )
     p_audit.set_defaults(
         handler=make_missing_subcommand_handler(

@@ -107,6 +107,33 @@ def _safe_console_cp() -> int | None:
         return None
 
 
+_RESEARCH_GITIGNORE_PATTERNS: frozenset[str] = frozenset(
+    {
+        ".research",
+        ".research/",
+        "/.research",
+        "/.research/",
+        "./.research",
+        "./.research/",
+        ".research/*",
+        "/.research/*",
+        "**/.research",
+        "**/.research/",
+    }
+)
+
+
+def _gitignore_ignores_research(text: str) -> bool:
+    """Return True if a non-comment, non-negated .gitignore line ignores ``.research``."""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if line in _RESEARCH_GITIGNORE_PATTERNS:
+            return True
+    return False
+
+
 def _emit_doctor_fallback(
     *,
     ok: bool,
@@ -345,6 +372,16 @@ def run_doctor(
             packs_count = len(packs_ids)
     except Exception:  # noqa: BLE001
         pass
+    all_roles_present = (
+        claude_roles_count > 0 and antigravity_roles_count > 0 and codex_roles_count > 0
+    )
+    global_install_incomplete = agents_count == 0 or claude_count == 0 or not all_roles_present
+    global_install_hint = (
+        "Run 'ri install-skills --global --include-roles' to install portable Agent Skills "
+        "and compiled 3-host roles globally."
+        if global_install_incomplete
+        else None
+    )
     checks["skills_and_packs"] = {
         "packs_count": packs_count,
         "packs": packs_ids,
@@ -357,13 +394,23 @@ def run_doctor(
             "antigravity_roles_count": antigravity_roles_count,
             "codex_agents_dir": str(codex_roles_dir),
             "codex_roles_count": codex_roles_count,
-            "all_hosts_present": (
-                claude_roles_count > 0
-                and antigravity_roles_count > 0
-                and codex_roles_count > 0
-            ),
+            "all_hosts_present": all_roles_present,
         },
+        "global_install_hint": global_install_hint,
     }
+    if global_install_hint is not None:
+        raw_warnings.append(
+            {
+                "code": "GLOBAL_SKILLS_OR_ROLES_NOT_INSTALLED",
+                "message": (
+                    "Global Agent Skills or compiled 3-host roles are absent or incomplete "
+                    f"(.agents={agents_count}, .claude={claude_count}, "
+                    f"roles claude={claude_roles_count}/"
+                    f"antigravity={antigravity_roles_count}/codex={codex_roles_count})."
+                ),
+                "remediation": global_install_hint,
+            }
+        )
 
     # 9. Workspace checks (and safe --fix repairs when requested)
     ws_id: str | None = None
@@ -619,7 +666,9 @@ def run_doctor(
 
         # Safe --fix step C: repair missing/incomplete .gitignore & .gitattributes
         gitignore_path = ws.root / ".gitignore"
-        gi_ok = gitignore_path.is_file() and ".research/" in read_text_utf8(gitignore_path)
+        gi_ok = gitignore_path.is_file() and _gitignore_ignores_research(
+            read_text_utf8(gitignore_path)
+        )
         if not gi_ok and fix:
             if gitignore_path.is_file():
                 existing_gi = read_text_utf8(gitignore_path).rstrip("\n")
@@ -649,6 +698,16 @@ def run_doctor(
             fixes_applied.append("Created missing .gitattributes (pure LF hygiene)")
             ga_ok = True
         ws_checks["gitattributes_present"] = ga_ok
+        if not ga_ok:
+            raw_warnings.append(
+                {
+                    "code": "MISSING_GITATTRIBUTES",
+                    "message": (
+                        "Workspace is missing '.gitattributes' (pure LF line-ending hygiene)."
+                    ),
+                    "remediation": "Run 'ri doctor --fix' to create '.gitattributes'.",
+                }
+            )
 
         checks["workspace"] = ws_checks
     else:
@@ -774,6 +833,10 @@ def format_doctor_human(report: DoctorReport) -> str:
                         ".gitignore (.research/)",
                         "OK" if ws_c.get("gitignore_research_isolated") else "WARN",
                     ],
+                    [
+                        ".gitattributes",
+                        "OK" if ws_c.get("gitattributes_present") else "WARN",
+                    ],
                     ["research_subdirs", "OK" if ws_c.get("research_subdirs_ok") else "WARN"],
                     [
                         "active_pack.rules_file",
@@ -783,6 +846,9 @@ def format_doctor_human(report: DoctorReport) -> str:
                 indent="    ",
             )
         )
+    install_hint = sp_info.get("global_install_hint")
+    if install_hint:
+        lines.append(f"  [HINT GLOBAL_SKILLS_OR_ROLES_NOT_INSTALLED] {install_hint}")
     if report.fixes_applied:
         lines.append("  Fixes Applied (--fix):")
         for fix_msg in report.fixes_applied:

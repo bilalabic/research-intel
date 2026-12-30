@@ -1,12 +1,12 @@
 ---
 name: journal-article-prepare-manuscript
-description: Scope, draft, format, audit, submit, and revise an IMRaD peer-reviewed journal article in Turkish or English across APA 7, IEEE, and Vancouver style profiles (`packs/journal-article/rules/imrad-styles.json`), enforcing abstract word bounds, ethics/data-availability disclosures, IEEE/Elsevier AI disclosure, and point-by-point revise-and-resubmit letters (`ri pack check --strict`). Use when preparing or revising a journal manuscript.
+description: Scope, draft, format, audit, submit, and revise a TR/EN IMRaD journal article across APA 7, IEEE, and Vancouver (`packs/journal-article/rules/imrad-styles.json`), enforcing abstract bounds, ethics/data/AI disclosures, and point-by-point R&R letters (`ri pack check --strict`).
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: journal-article
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG5_PACK_VALIDATED"
 ---
 
@@ -17,8 +17,8 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
 ## When to Use
 
 - Configuring a workspace for `journal-article` (`tr` or `en`) and selecting a target style profile (`apa7`, `ieee`, or `vancouver`).
-- Drafting `outputs/drafts/imrad-manuscript.md` from `packs/journal-article/templates/imrad-manuscript.md`.
-- Running pre-submission compliance audits or preparing a point-by-point `outputs/drafts/response-to-reviewers.md` during a `revise-and-resubmit` cycle.
+- Drafting `outputs/drafts/imrad-manuscript.md` from `packs/journal-article/templates/imrad-manuscript.md` (or `imrad-manuscript.tr.md` automatically seeded when `--locale tr --with-templates`).
+- Running pre-submission compliance audits or preparing a point-by-point `outputs/drafts/response-to-reviewers.md` (`response-to-reviewers.tr.md` for `tr`) during a `revise-and-resubmit` cycle.
 
 ## Step-by-Step Procedure
 
@@ -42,14 +42,15 @@ Guide the researcher through the cyclic 5-stage peer-reviewed journal workflow (
      (Use `--format elsevier` or `--format generic` when required by the target publisher.)
 4. **Stage 3–4 — Audit & Submission Package (`audit`, `submit`):**
    ```powershell
-   ri check writing outputs/drafts/imrad-manuscript.md --lang en --strict --json
+   ri check writing outputs/drafts/imrad-manuscript.md --lang <tr|en> --strict --json
    ri pack check --stage submit --strict --json
+   ri check all --strict --json
    ri check gates --strict --json
    ```
-   Hand off to `audit-and-review-research` for Layer B entailment and 3-persona adversarial review, and complete `packs/journal-article/checklists/submission-checklist.md` (including double-blind anonymization when applicable).
+   `ri check all --strict --json` runs CG1..CG5, privacy, consistency, writing, forensic `stats-integrity`, `claim-drift`, offline `living-watch`, and SHA-256 `provenance-chain`. Hand off to `audit-and-review-research` for Layer B entailment and 3-persona adversarial review, and complete `packs/journal-article/checklists/submission-checklist.md` (including double-blind anonymization when applicable).
 5. **Stage 5 — Cyclic Peer-Review Revision (`revise-and-resubmit`):**
-   - Draft `outputs/drafts/response-to-reviewers.md` from `packs/journal-article/templates/response-to-reviewers.md`, mapping every editor and reviewer comment to exact revised manuscript sections.
-   - Verify any newly added references (`ri verify`) and re-run `CG2`..`CG5` checks before resubmission.
+   - Draft `outputs/drafts/response-to-reviewers.md` from `packs/journal-article/templates/response-to-reviewers.md` (or `response-to-reviewers.tr.md` for `tr`), mapping every editor and reviewer comment to exact revised manuscript sections.
+   - Verify any newly added references (`ri verify catalog --strict --json`) and re-run `ri check all --strict --json` and `CG2`..`CG5` checks before resubmission.
 
 ## Fail-Closed Guardrails
 

@@ -18,8 +18,10 @@ fi
 
 if [[ -n "${MYPY_BIN}" ]]; then
     "${MYPY_BIN}" --python-version 3.11 --ignore-missing-imports --follow-imports=silent src/research_intel
+elif command -v uvx >/dev/null 2>&1; then
+    uvx --from mypy mypy --python-version 3.11 --ignore-missing-imports --follow-imports=silent src/research_intel
 else
-    echo "[SKIP] mypy not found on PATH or /opt/pipx/bin/mypy"
+    echo "[SKIP] mypy not found on PATH, /opt/pipx/bin/mypy, or via uvx"
 fi
 
 echo "==> [3/5] pytest"

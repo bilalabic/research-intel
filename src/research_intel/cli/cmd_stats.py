@@ -756,7 +756,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_stats = subparsers.add_parser(
         "stats",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Deterministic scipy/numpy statistical tests via --input FILE or --stdin.",
+        help=(
+            "Run deterministic statistical tests (Wilson, Holm, McNemar, Kappa, t-test, ANOVA) "
+            "and FE/RE meta-analysis with Forest/Funnel plots via --input FILE or --stdin."
+        ),
     )
     p_stats.set_defaults(handler=_missing_subcommand)
     sub = p_stats.add_subparsers(

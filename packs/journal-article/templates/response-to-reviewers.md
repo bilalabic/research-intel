@@ -36,4 +36,4 @@ We thank the Editor and Reviewers for their constructive feedback. Below we prov
 
 ## Verification Note
 
-All newly added citations and statistical analyses introduced during revision have been verified via `ri verify` (`CG2_SOURCES_VERIFIED`), anchored (`CG3_EVIDENCE_LINKED`), and audited (`CG4_CLAIMS_AUDITED`, `CG5_PACK_VALIDATED`).
+All newly added citations and statistical analyses introduced during revision have been verified via `ri verify catalog --json` (`CG2_SOURCES_VERIFIED`), anchored (`CG3_EVIDENCE_LINKED`), and audited via `ri check gates --strict --json` (`CG4_CLAIMS_AUDITED`, `CG5_PACK_VALIDATED`).

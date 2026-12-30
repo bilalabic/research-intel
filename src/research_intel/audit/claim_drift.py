@@ -150,7 +150,6 @@ _MONTHS: frozenset[str] = frozenset(
 _SENT_END_RE = re.compile(r"(?<![.!?…])[.!?…]++[\"'”’)\]]*+\s++")
 _NUM_RE = re.compile(r"(?<![\w.,/])(?:\d++(?:[.,]\d++)*+|\.\d++)")
 _WORD_RE = re.compile(r"[a-z0-9]++")
-_RAW_WORD_RE = re.compile(r"[^\W\d_][\w'-]*+", re.UNICODE)
 _CITEKEY_RE = re.compile(r"(?<![\w.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _CLAIM_ID_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
 _INLINE_CODE_RE = re.compile(r"(`++)[^`\n]{0,1000}?\1")
@@ -212,7 +211,6 @@ _EPISTEMIC_HEDGE_EN_PATTERN = (
 )
 _ASSOCIATIONAL_EN_PATTERN = r"\b(?:associated|association|correlat\w*|linked\s+to)\b"
 _EPISTEMIC_HEDGE_EN_RE = re.compile(_EPISTEMIC_HEDGE_EN_PATTERN, re.IGNORECASE)
-_ASSOCIATIONAL_EN_RE = re.compile(_ASSOCIATIONAL_EN_PATTERN, re.IGNORECASE)
 _HEDGE_EN_RE = re.compile(
     f"(?:{_EPISTEMIC_HEDGE_EN_PATTERN}|{_ASSOCIATIONAL_EN_PATTERN})",
     re.IGNORECASE,
@@ -250,7 +248,6 @@ _EPISTEMIC_HEDGE_TR_PATTERN = (
 )
 _ASSOCIATIONAL_TR_PATTERN = r"(?:ilişkili|ilişkisi|ilişkilendiril|bağlantılı)"
 _EPISTEMIC_HEDGE_TR_RE = re.compile(_EPISTEMIC_HEDGE_TR_PATTERN)
-_ASSOCIATIONAL_TR_RE = re.compile(_ASSOCIATIONAL_TR_PATTERN)
 _HEDGE_TR_RE = re.compile(f"(?:{_EPISTEMIC_HEDGE_TR_PATTERN}|{_ASSOCIATIONAL_TR_PATTERN})")
 _BRACKET_CITE_SPAN_RE = re.compile(r"^\[[0-9,\s–-]{1,30}\]$")
 _INTERVAL_BEFORE_BRACKET_RE = re.compile(
@@ -465,11 +462,6 @@ def _blank_fenced_code(text: str) -> str:
 def _blank_inline_code(text: str) -> str:
     """Blank inline backtick spans (incl. single-line ```` ```x``` ````) preserving offsets."""
     return _INLINE_CODE_RE.sub(lambda mm: " " * len(mm.group(0)), text)
-
-
-def _blank_code(text: str) -> str:
-    """Blank fenced code blocks and inline code spans preserving offsets."""
-    return _blank_inline_code(_blank_fenced_code(text))
 
 
 def extract_directives(text: str) -> tuple[list[Directive], str]:
@@ -1520,7 +1512,7 @@ def audit_document(
                         sent=sent,
                         claim_id=cid,
                         message=f"Anchor references unknown claim {cid}.",
-                        remediation="Create the claim with 'ri knowledge' or fix the anchor ID.",
+                        remediation="Create the claim with 'ri claim add' or fix the anchor ID.",
                     )
                 )
 

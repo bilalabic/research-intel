@@ -35,14 +35,18 @@ After Round 1 discovery + `ri verify catalog --json`, inspect the verified title
 4. **Regional / Bilingual Gap (`locale: "tr"`):** International works are covered but Turkish adaptation/baseline studies are absent -> run `ri tr-discover trdizin`, `yok-plan`, and `harman-oai`.
 5. **Preprint VoR Gap:** Verified catalog flags `VOR_AVAILABLE` on an arXiv preprint -> reconcile and cite the peer-reviewed Version of Record before extraction.
 
-## 4. Built-In International Providers (`ri discover`)
+## 4. Built-In International Providers, Transport Hardening & HTTP Cache (`ri discover`)
 
 | Provider | API Key Required? | Strengths | Notes & Budget Discipline |
 | :--- | :---: | :--- | :--- |
-| **Crossref Polite** | No (`RESEARCH_INTEL_MAILTO` optional) | Authoritative DOI registry, `update-to` retractions, `is-preprint-of` VoR links | Primary metadata authority for publisher DOIs |
+| **Crossref Polite** | No (`CROSSREF_MAILTO` optional) | Authoritative DOI registry, `update-to` retractions, `is-preprint-of` VoR links | Primary metadata authority for publisher DOIs |
 | **Europe PMC** | No | Biomedical/life sciences, open JATS XML full-text availability flags | Feeds Tier 0 JATS XML ingestion (`ri ingest jats`) |
 | **arXiv** | No | CS/Physics/Math/Stats preprints, CC0 metadata | Respects 3-second pacing; always check VoR upgrade |
-| **OpenAlex** | Optional (`OPENALEX_API_KEY` Bearer header) | Broad cross-disciplinary index, citation graph (`snowball`), `is_retracted` flag | Selective fields (`per_page=100`); degrades cleanly when keyless |
+| **OpenAlex** | Optional (`OPENALEX_API_KEY` Bearer header) | Broad cross-disciplinary index, citation graph (`snowball`), `is_retracted`, hosted **GROBID TEI-XML** (`has_content.grobid_xml` -> `content.openalex.org/works/<id>.grobid-xml`) | Selective field projection (`per_page=100`); check query budget via `estimate_openalex_query_cost`; degrades cleanly when keyless |
+| **OpenCitations Index v2** | No (CC0 open data) | Automatic zero-key citation snowball fallback (`references` & `cited_by` via `api.opencitations.net/index/v2/`) | Triggers automatically when OpenAlex is keyless or returns zero edges (`OPENCITATIONS_FALLBACK_USED`) |
+
+- **SSRF & Transport Hardening (`PinnedPublicTransport`):** All remote HTTP calls resolve DNS once, reject loopback/private/link-local IPs, pin sockets to verified public IPs (preventing DNS rebinding), and keep `OPENALEX_API_KEY` / `S2_API_KEY` strictly in headers (never URLs or cache files).
+- **ETag/304 & Bounded LRU HTTP Cache (`ri cache`):** `.research/cache/*.json` supports conditional `If-None-Match` / `304 Not Modified` refresh, `1h` negative caching for definite `404`/`410` responses, and bounded LRU eviction. Inspect or clean via `ri cache status --json` and `ri cache prune --older-than-days 7 --max-mb 100 --dry-run --json`.
 
 ## 5. Turkish Ecosystem & Semantic Scholar Connectors (`ri tr-discover`)
 

@@ -139,9 +139,6 @@ _ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 _MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB per file safety bound
 _CHUNK_MAX_CHARS = 256 * 1024
 _CHUNK_OVERLAP_LINES = 20
-_CACHE_SECRET_CODES: frozenset[str] = frozenset(
-    {"raw_secret_detected", "env_secret_assignment_detected"}
-)
 
 
 def _snapshot_env_secrets() -> tuple[str, ...]:

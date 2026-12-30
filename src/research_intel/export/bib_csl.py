@@ -186,7 +186,6 @@ _LATEX_PLAIN_ACCENT_RE = re.compile(
 _LATEX_DOTLESS_I_RE = re.compile(r"\\i(?![A-Za-z])")
 _LATEX_SIMPLE_ESCAPE_RE = re.compile(r"\\([&%#$_\{\}])")
 _CORPORATE_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
-_VERBATIM_BIB_FIELDS: frozenset[str] = frozenset({"doi", "url"})
 
 
 def _bib_escape(value: str, *, ascii_latex: bool = False) -> str:

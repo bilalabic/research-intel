@@ -182,11 +182,17 @@ def handle_init(args: argparse.Namespace) -> int:
             )
         )
 
+    from pathlib import Path
+
     first_stage = state.pack_stage.current_stage if state.pack_stage else None
+    ws_dir_arg: str | None = None
+    if ws.root != Path.cwd().resolve():
+        ws_dir_arg = str(target_dir) if target_dir and str(target_dir) != "." else str(ws.root)
     next_steps = _build_next_steps(
         config.active_pack.pack_id,
         locale=config.locale,
         first_stage=first_stage,
+        workspace_dir=ws_dir_arg,
     )
     gates_dict = state.capability_gates.as_status_dict()
 
@@ -242,6 +248,33 @@ def handle_init(args: argparse.Namespace) -> int:
             "next_steps": next_steps,
         },
     )
+
+
+def _status_next_step_hint(
+    gates_dict: dict[str, str],
+    *,
+    live_counts: dict[str, int],
+    stage_label: str,
+    locale: str,
+) -> str | None:
+    """Return a crisp 1-line next-step command pointer when any CG1..CG5 gate is pending/failed."""
+    done_states = {"passed", "waived_with_human_approval"}
+    if gates_dict.get("CG1_WORKSPACE_VALID") not in done_states:
+        return "ri doctor --fix"
+    if gates_dict.get("CG2_SOURCES_VERIFIED") not in done_states:
+        if live_counts.get("catalog_sources", 0) > 0:
+            return "ri verify catalog --json"
+        query_ph = "<konu>" if locale == "tr" else "<topic>"
+        return f'ri discover search "{query_ph}" --save --json'
+    if gates_dict.get("CG3_EVIDENCE_LINKED") not in done_states:
+        return "ri ingest pdf <file.pdf> --source-id <src-id> --json"
+    if gates_dict.get("CG4_CLAIMS_AUDITED") not in done_states:
+        return "ri audit prepare-entailment --json"
+    if gates_dict.get("CG5_PACK_VALIDATED") not in done_states:
+        if stage_label and stage_label != "-":
+            return f"ri pack check --stage {stage_label} --strict --json"
+        return "ri check all --strict --json"
+    return None
 
 
 def handle_status(args: argparse.Namespace) -> int:
@@ -322,6 +355,14 @@ def handle_status(args: argparse.Namespace) -> int:
                 indent="    ",
             ),
         ]
+        next_hint = _status_next_step_hint(
+            gates_dict,
+            live_counts=live_counts,
+            stage_label=stage_label,
+            locale=config.locale,
+        )
+        if next_hint:
+            lines.append(f"  Next Step: {next_hint}  (or run 'ri quickstart')")
         human_text = "\n".join(lines)
 
     return emit_result(
@@ -599,7 +640,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_init = subparsers.add_parser(
         "init",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Initialize a clean v2.0 Research Intelligence workspace.",
+        help="Initialize a clean Research Intelligence workspace.",
     )
     p_init.add_argument("path", nargs="?", default=None, help="Target workspace directory.")
     p_init.add_argument("--pack", default=None, help="Domain pack ID (default: tubitak-2209a).")
@@ -664,7 +705,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=None,
         help=(
             "Optional Domain Pack ID to display guidance for "
-            "(defaults to active pack or tubitak-2209a)."
+            "(defaults to active pack, journal-article for en, or tubitak-2209a for tr)."
         ),
     )
     p_quickstart.add_argument(

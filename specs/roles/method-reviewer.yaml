@@ -1,8 +1,9 @@
 schema_version: "2.0.0"
 name: method-reviewer
 description: >-
-  Independent skeptical peer reviewer and methodology, statistical power,
-  validity, ethics, and compliance auditor operating in read-only CLI mode.
+  Independent skeptical peer reviewer and methodology, meta-analysis, forensic
+  stats-integrity, RoB/GRADE appraisal, graph-SPOF, hijacked-journal,
+  citation-polarity, ethics, and compliance auditor in read-only CLI mode.
 capability_profile: read_only_cli
 model_tier: deep
 instructions_file: prompts/method-reviewer.md

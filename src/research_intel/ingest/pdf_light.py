@@ -246,9 +246,6 @@ _TR_COMPOUND_RIGHT_STEMS: dict[str, tuple[str, ...]] = {
     ),
 }
 _TR_ALWAYS_COMPOUND_PREFIXES: frozenset[str] = frozenset({"sosyo", "psiko"})
-_TR_COMPOUND_PREFIXES: frozenset[str] = frozenset(
-    set(_TR_COMPOUND_RIGHT_STEMS) | set(_TR_ALWAYS_COMPOUND_PREFIXES)
-)
 
 _FLOATING_HYPHEN_LINE_RE = re.compile(
     r"\r?\n[ \t]*[-\u2010\u2011\u2013\u2014][ \t\-\u2010\u2011\u2013\u2014]*\r?\n[ \t]*"
@@ -956,14 +953,6 @@ def _inspect_page_graphics(
     except Exception:  # noqa: BLE001
         return filled, True, h_rules_td
     return filled, has_graphical_paths, h_rules_td
-
-
-def _extract_page_filled_paths(
-    page: Any,
-) -> list[tuple[float, float, float, float, int, int, int, int]]:
-    """Collect filled path bounding boxes + RGBA colors in paint order for bg-match detection."""
-    filled, _, _ = _inspect_page_graphics(page, 0.0)
-    return filled
 
 
 def _bg_rgb_at(
@@ -3584,14 +3573,6 @@ def _lookup_span_bbox(
     if not xs0:
         return None
     return (round(min(xs0), 2), round(min(tops), 2), round(max(xs1), 2), round(max(bottoms), 2))
-
-
-def _locate_page_for_offset(doc: CanonicalDocument, full_offset: int) -> DocumentPage:
-    """Return the ``DocumentPage`` containing ``full_offset`` in ``doc.full_text`` via bisect."""
-    starts = [p.char_start for p in doc.pages]
-    idx = bisect.bisect_right(starts, full_offset) - 1
-    idx = max(0, min(idx, len(doc.pages) - 1))
-    return doc.pages[idx]
 
 
 def _canonicalize_number_match(m: re.Match[str]) -> str:

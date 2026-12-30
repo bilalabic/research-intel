@@ -171,10 +171,6 @@ _ABBREV_TOKENS: frozenset[str] = frozenset(
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _PANDOC_CITE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
-_PAREN_CITE_RE = re.compile(
-    r"\(((?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?"
-    r"(?:\s*;\s*(?:[^()]|\([^()]{0,40}\)){3,240}?(?:19|20)\d{2}[a-z]?)*)\)"
-)
 _TR_POSS_SUFFIX = r"(?:['’][a-zçğıöşü]{1,12})?"
 _NOBLE_PARTICLE = r"(?:(?:van|von|de|del|della|da|di|la|le|du|der|den|ten|ter|al|el|bin|ibn)\s+)"
 _NARRATIVE_CITE_RE = re.compile(

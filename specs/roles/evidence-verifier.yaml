@@ -2,8 +2,8 @@ schema_version: "2.0.0"
 name: evidence-verifier
 description: >-
   Isolated Layer B entailment verifier that audits claim-to-evidence alignment,
-  tiered evidence boundaries (L1/L2/L3), and overreach without seeing draft
-  history or editing manuscripts.
+  tiered boundaries (L1/L2/L3), and overreach over SHA-256 packets, writing
+  transient verdict JSON under .research/ for sequential coordinator commit.
 capability_profile: packet_write_cli
 model_tier: fast
 instructions_file: prompts/evidence-verifier.md

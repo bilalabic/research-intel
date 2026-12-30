@@ -193,11 +193,6 @@ def _first_author_keys(csl: dict[str, Any]) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def _first_author_key(csl: dict[str, Any]) -> str | None:
-    keys = _first_author_keys(csl)
-    return keys[0] if keys else None
-
-
 def _issued_year(csl: dict[str, Any]) -> str | None:
     issued = csl.get("issued")
     if not isinstance(issued, dict):

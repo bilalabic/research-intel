@@ -79,7 +79,6 @@ PLACEHOLDER_PATTERNS: tuple[str, ...] = (
 )
 
 _CAPTION_STYLES: frozenset[str] = frozenset({"RI Caption", "KL Caption", "Caption"})
-_REFERENCE_STYLES: frozenset[str] = frozenset({"RI Reference", "KL Reference"})
 _SUMMARY_ROW_LABELS: frozenset[str] = frozenset(
     {"toplam", "genel toplam", "total", "grand total", "sum"}
 )
@@ -1146,7 +1145,11 @@ def validate_workspace_tybs(
         doc_path = _locate_workspace_doc(
             ws,
             "tybs",
-            ("outputs/tybs/tybs-application.md", "report/tybs/tybs-application.md"),
+            (
+                "outputs/tybs/tybs-application.md",
+                "report/tybs/tybs-application.md",
+                "outputs/drafts/tybs-application.md",
+            ),
         )
         if doc_path is None and not norm_stage:
             doc_path = _locate_workspace_doc(
@@ -1202,6 +1205,7 @@ def validate_workspace_tybs(
         "errors": res["errors"],
         "warnings": res["warnings"],
         "checks": {
+            "document_found": True,
             "file": res["file"],
             "tybs_mode": not is_proposal_only,
             "results": res["results"],
