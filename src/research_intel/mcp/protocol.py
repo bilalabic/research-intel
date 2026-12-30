@@ -57,9 +57,26 @@ MCP_TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks"
 
 SKILL_URI_PREFIX = "skill://"
 SKILL_RESOURCE_MIME = "text/markdown; charset=utf-8"
+WORKSPACE_URI_PREFIX = "ri://workspace/"
+WORKSPACE_RESOURCE_TEMPLATE_URI = "ri://workspace/{section}"
+WORKSPACE_RESOURCE_MIME = "application/json"
+WORKSPACE_RESOURCE_SECTIONS: tuple[str, ...] = (
+    "status",
+    "gates",
+    "catalog",
+    "claims",
+    "synthesis-graph",
+)
+PROMPT_NAMES: tuple[str, ...] = (
+    "prisma-triage",
+    "audit-claims",
+    "peer-review",
+    "tubitak-2209a-check",
+)
 _KEBAB_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
 _SKILL_REF_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
 _SKILL_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+_CALL_YEAR_RE = re.compile(r"^[0-9]{4}$")
 
 _MCP_TASK_STATUS_MAP: dict[str, str] = {
     "pending": "working",
@@ -951,10 +968,16 @@ def _read_skill_reference(
 
 def _batch_run_to_mcp_task(run: Any) -> dict[str, Any]:
     """Map a ``BatchRunState`` checkpoint into an MCP SEP-2663 task object."""
-    raw_status = str(getattr(run, "status", "pending")).strip().lower()
-    mcp_status = _MCP_TASK_STATUS_MAP.get(raw_status, "working")
-
     steps = list(getattr(run, "steps", []) or [])
+    is_mcp_cancelled = any(
+        isinstance(getattr(s, "summary", None), dict) and bool(s.summary.get("cancelled_by_mcp"))
+        for s in steps
+    )
+    raw_status = str(getattr(run, "status", "pending")).strip().lower()
+    mcp_status = (
+        "cancelled" if is_mcp_cancelled else _MCP_TASK_STATUS_MAP.get(raw_status, "working")
+    )
+
     total_steps = len(steps)
     completed_steps = sum(
         1 for s in steps if getattr(s, "status", "pending") in {"passed", "failed", "skipped"}
@@ -1027,11 +1050,425 @@ def _batch_run_to_mcp_task(run: Any) -> dict[str, Any]:
     return redacted
 
 
+_PROMPT_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "prisma-triage": {
+        "name": "prisma-triage",
+        "title": "PRISMA 2020 Dual-Screening Triage",
+        "description": (
+            "Run isolated PRISMA 2020 dual-screener packet preparation, triage, and "
+            "human tie-break verification using SAFE priority screening."
+        ),
+        "arguments": [
+            {
+                "name": "stage",
+                "description": "Screening stage: 'title_abstract' or 'full_text'.",
+                "required": True,
+                "enum": ["title_abstract", "full_text"],
+            },
+            {
+                "name": "slot",
+                "description": "Isolated screener slot: 'a' or 'b' (default: 'a').",
+                "required": False,
+                "default": "a",
+                "enum": ["a", "b"],
+            },
+            {
+                "name": "prioritize",
+                "description": "Enable leak-free SAFE priority ranking: 'true' or 'false'.",
+                "required": False,
+                "default": "false",
+                "enum": ["true", "false"],
+            },
+        ],
+    },
+    "audit-claims": {
+        "name": "audit-claims",
+        "title": "Layer B Claim Entailment & Drift Audit",
+        "description": (
+            "Execute context-isolated Layer B claim entailment, 4-class citation context "
+            "auditing, and zero-LLM claim-drift checks across the workspace."
+        ),
+        "arguments": [
+            {
+                "name": "strict",
+                "description": "Fail closed on warnings and split verdicts ('true' or 'false').",
+                "required": False,
+                "default": "true",
+                "enum": ["true", "false"],
+            },
+            {
+                "name": "scope",
+                "description": (
+                    "Audit focus: 'all', 'entailment', 'citation-context', or 'claim-drift'."
+                ),
+                "required": False,
+                "default": "all",
+                "enum": ["all", "entailment", "citation-context", "claim-drift"],
+            },
+        ],
+    },
+    "peer-review": {
+        "name": "peer-review",
+        "title": "3-Persona Adversarial Peer Review",
+        "description": (
+            "Run Layer 0 writing/forensic safety floor followed by 3-Persona adversarial "
+            "peer review (method-reviewer) on a workspace manuscript draft."
+        ),
+        "arguments": [
+            {
+                "name": "manuscript_path",
+                "description": (
+                    "Relative path to the manuscript Markdown file inside outputs/ "
+                    "(e.g. 'outputs/drafts/manuscript.md')."
+                ),
+                "required": True,
+                "maxLength": 256,
+            },
+            {
+                "name": "locale",
+                "description": "Review report language: 'tr' or 'en' (default: 'en').",
+                "required": False,
+                "default": "en",
+                "enum": ["tr", "en"],
+            },
+        ],
+    },
+    "tubitak-2209a-check": {
+        "name": "tubitak-2209a-check",
+        "title": "TÜBİTAK 2209-A Compliance & TYBS Gate Audit",
+        "description": (
+            "Validate active TÜBİTAK 2209-A call rules, 4-item budget and 100% work-package "
+            "closure, brand-ban compliance, ÜYZ disclosure, and CG1..CG5 gates."
+        ),
+        "arguments": [
+            {
+                "name": "stage",
+                "description": (
+                    "2209-A workflow stage: 'proposal', 'tybs', or 'final-report' "
+                    "(default: 'tybs')."
+                ),
+                "required": False,
+                "default": "tybs",
+                "enum": ["proposal", "tybs", "final-report"],
+            },
+            {
+                "name": "call_year",
+                "description": "Target 4-digit call year (default: '2026').",
+                "required": False,
+                "default": "2026",
+            },
+        ],
+    },
+}
+
+
+def _list_prompt_descriptors() -> list[dict[str, Any]]:
+    """Return MCP 2026-07-28 ``prompts/list`` descriptors for all 4 native prompt templates."""
+    prompts: list[dict[str, Any]] = []
+    for name in PROMPT_NAMES:
+        spec = _PROMPT_DEFINITIONS[name]
+        prompts.append(
+            {
+                "name": spec["name"],
+                "title": spec["title"],
+                "description": spec["description"],
+                "arguments": [
+                    {
+                        "name": arg["name"],
+                        "description": arg["description"],
+                        "required": bool(arg.get("required", False)),
+                    }
+                    for arg in spec["arguments"]
+                ],
+            }
+        )
+    return prompts
+
+
+def _validate_and_render_prompt(
+    name: str,
+    raw_arguments: Any,
+) -> tuple[dict[str, Any] | None, tuple[str, str, dict[str, Any]] | None]:
+    """Validate ``prompts/get`` arguments and render deterministic prompt messages."""
+    spec = _PROMPT_DEFINITIONS.get(name)
+    if spec is None:
+        return None, (
+            f"Unknown prompt {name!r}; expected one of {list(PROMPT_NAMES)}.",
+            "PROMPT_NOT_FOUND",
+            {"availablePrompts": list(PROMPT_NAMES)},
+        )
+
+    if raw_arguments is None:
+        arguments: dict[str, Any] = {}
+    elif isinstance(raw_arguments, dict):
+        arguments = raw_arguments
+    else:
+        return None, (
+            "prompts/get 'arguments' must be a JSON object when provided.",
+            "INVALID_PROMPT_ARGUMENTS",
+            {},
+        )
+
+    arg_specs = {a["name"]: a for a in spec["arguments"]}
+    unknown = sorted(k for k in arguments if k not in arg_specs)
+    if unknown:
+        return None, (
+            f"Unexpected argument(s) for prompt {name!r}: {unknown}.",
+            "UNEXPECTED_PROMPT_ARGUMENTS",
+            {"unexpectedArguments": unknown, "allowedArguments": sorted(arg_specs.keys())},
+        )
+
+    resolved: dict[str, str] = {}
+    missing_req: list[str] = []
+    for arg_name, arg_spec in arg_specs.items():
+        if arg_name not in arguments or arguments[arg_name] is None:
+            if arg_spec.get("required"):
+                missing_req.append(arg_name)
+                continue
+            resolved[arg_name] = str(arg_spec.get("default", ""))
+            continue
+        raw_val = arguments[arg_name]
+        if not isinstance(raw_val, str):
+            return None, (
+                f"Prompt argument {arg_name!r} for {name!r} must be a string.",
+                "INVALID_PROMPT_ARGUMENT",
+                {"argument": arg_name},
+            )
+        cleaned = raw_val.strip()
+        if not cleaned:
+            if arg_spec.get("required"):
+                missing_req.append(arg_name)
+                continue
+            resolved[arg_name] = str(arg_spec.get("default", ""))
+            continue
+        max_len = arg_spec.get("maxLength")
+        if isinstance(max_len, int) and len(cleaned) > max_len:
+            return None, (
+                f"Prompt argument {arg_name!r} exceeds maximum length of {max_len} characters.",
+                "INVALID_PROMPT_ARGUMENT",
+                {"argument": arg_name},
+            )
+        allowed_enum = arg_spec.get("enum")
+        if isinstance(allowed_enum, list) and cleaned not in allowed_enum:
+            return None, (
+                f"Prompt argument {arg_name!r} must be one of {allowed_enum}, got {cleaned!r}.",
+                "INVALID_PROMPT_ARGUMENT",
+                {"argument": arg_name, "allowedValues": allowed_enum},
+            )
+        if name == "peer-review" and arg_name == "manuscript_path":
+            if (
+                "\x00" in cleaned
+                or ".." in cleaned.replace("\\", "/").split("/")
+                or cleaned.startswith(("/", "\\"))
+                or re.match(r"^[A-Za-z]:", cleaned) is not None
+            ):
+                return None, (
+                    "Prompt argument 'manuscript_path' must be a safe relative workspace path.",
+                    "INVALID_PROMPT_ARGUMENT",
+                    {"argument": arg_name},
+                )
+        if name == "tubitak-2209a-check" and arg_name == "call_year":
+            if not _CALL_YEAR_RE.match(cleaned):
+                return None, (
+                    "Prompt argument 'call_year' must be a 4-digit year (e.g. '2026').",
+                    "INVALID_PROMPT_ARGUMENT",
+                    {"argument": arg_name},
+                )
+        resolved[arg_name] = redact_secrets(cleaned)
+
+    if missing_req:
+        return None, (
+            f"Missing required argument(s) for prompt {name!r}: {missing_req}.",
+            "MISSING_PROMPT_ARGUMENTS",
+            {"missingArguments": missing_req},
+        )
+
+    if name == "prisma-triage":
+        prio_flag = " --prioritize" if resolved["prioritize"] == "true" else ""
+        text = (
+            "Execute isolated PRISMA 2020 dual screening via the 'literature-review-run-prisma' "
+            "skill and 'prisma-screener' role:\n"
+            f"1. Prepare tamper-sealed packet: `ri screen prepare --stage {resolved['stage']} "
+            f"--slot {resolved['slot']}{prio_flag} --json`\n"
+            "2. Screen items strictly against the rubric without cross-slot leakage and commit via "
+            "`ri screen record --input <decisions.json> --json`.\n"
+            "3. Escalate any split verdicts to mandatory human tie-break (`ri screen resolve`) "
+            "and inspect PABAK/AC1 + stopping telemetry (`ri screen stats --json`)."
+        )
+    elif name == "audit-claims":
+        strict_flag = " --strict" if resolved["strict"] == "true" else ""
+        scope = resolved["scope"]
+        text = (
+            f"Run Layer B claim verification (scope={scope}) using the "
+            "'audit-and-review-research' skill:\n"
+            f"1. Prepare isolated entailment packet: `ri audit prepare-entailment --json`\n"
+            f"2. Record verified verdicts: `ri audit record-entailment --input <verdicts.json>"
+            f"{strict_flag} --json`\n"
+            "3. Cross-check 4-class citation polarity (`ri audit prepare-citation-context --json`) "
+            f"and zero-LLM claim drift (`ri check claim-drift{strict_flag} --json`)."
+        )
+    elif name == "peer-review":
+        ms_path = resolved["manuscript_path"]
+        loc = resolved["locale"]
+        if loc == "tr":
+            text = (
+                f"Taslak `{ms_path}` üzerinde 3-Kişilikli Çekişmeli Hakem Değerlendirmesi "
+                "(`method-reviewer`) yürütün:\n"
+                f"1. Deterministik güvenlik tabanını koşun: `ri check writing {ms_path} --strict "
+                "--json`, `ri check stats-integrity --strict --json`, `ri check all --strict "
+                "--json`.\n"
+                "2. Yöntem hakemi, alan uzmanı ve adli istatistik hakemi perspektiflerinden "
+                "bulgu-kanıt uyumu, L1/L2/L3 katman disiplini ve tekrarlanabilirlik raporu üretin."
+            )
+        else:
+            text = (
+                f"Execute a 3-Persona Adversarial Peer Review (`method-reviewer`) on "
+                f"`{ms_path}`:\n"
+                f"1. Run the deterministic Layer 0 safety floor first: `ri check writing {ms_path} "
+                "--strict --json`, `ri check stats-integrity --strict --json`, and "
+                "`ri check all --strict --json`.\n"
+                "2. Audit methodological rigor, L1/L2/L3 evidence tier fidelity, statistical "
+                "integrity, and claim-evidence alignment across all three reviewer personas."
+            )
+    else:  # tubitak-2209a-check
+        stage = resolved["stage"]
+        year = resolved["call_year"]
+        text = (
+            f"Run TÜBİTAK 2209-A ({year}, stage={stage}) pre-submission validation:\n"
+            f"1. Check active call rules & stage constraints: `ri pack check --stage {stage} "
+            "--strict --json`\n"
+            "2. Verify all catalog references & retractions (`ri verify catalog --strict --json`), "
+            "4-item budget and 100% work-package closure, and brand-ban compliance.\n"
+            "3. Export ÜYZ disclosure (`ri export ai-disclosure --format tubitak-uyz --json`) "
+            "and run `ri check all --strict --json`."
+        )
+
+    return (
+        {
+            "name": spec["name"],
+            "description": spec["description"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": redact_secrets(text),
+                    },
+                }
+            ],
+        },
+        None,
+    )
+
+
+def _list_resource_templates() -> list[dict[str, Any]]:
+    """Return MCP 2026-07-28 ``resources/templates/list`` descriptors."""
+    return [
+        {
+            "uriTemplate": WORKSPACE_RESOURCE_TEMPLATE_URI,
+            "name": "Research Workspace Section",
+            "title": "Workspace Canonical Snapshot",
+            "description": (
+                "Confined read-only JSON snapshots of canonical workspace state: "
+                "status, gates, catalog, claims, or synthesis-graph."
+            ),
+            "mimeType": WORKSPACE_RESOURCE_MIME,
+            "sections": list(WORKSPACE_RESOURCE_SECTIONS),
+        }
+    ]
+
+
+def _read_workspace_section_snapshot(ws: Any, section: str) -> dict[str, Any]:
+    """Build a strictly redacted JSON snapshot for one ``ri://workspace/{section}`` section."""
+    if section == "status":
+        config = ws.load_config()
+        state = ws.load_state()
+        catalog = ws.load_catalog()
+        raw_payload: dict[str, Any] = {
+            "section": "status",
+            "workspace_id": config.workspace_id,
+            "title": config.title,
+            "locale": config.locale,
+            "project_type": config.project_type,
+            "active_pack": config.active_pack.model_dump(mode="json"),
+            "pack_stage": (
+                state.pack_stage.model_dump(mode="json") if state.pack_stage is not None else None
+            ),
+            "capability_gates": state.capability_gates.as_status_dict(),
+            "counters": state.counters.model_dump(mode="json"),
+            "live_counts": {
+                "catalog_sources": len(catalog.sources),
+                "evidence_units": ws.count_evidence(),
+                "claims": ws.count_claims(),
+                "provenance_events": ws.count_provenance(),
+            },
+        }
+    elif section == "gates":
+        config = ws.load_config()
+        state = ws.load_state()
+        raw_payload = {
+            "section": "gates",
+            "workspace_id": config.workspace_id,
+            "capability_gates": state.capability_gates.as_status_dict(),
+            "gates": state.capability_gates.model_dump(mode="json"),
+            "pack_stage": (
+                state.pack_stage.model_dump(mode="json") if state.pack_stage is not None else None
+            ),
+        }
+    elif section == "catalog":
+        catalog = ws.load_catalog()
+        raw_payload = {
+            "section": "catalog",
+            "count": len(catalog.sources),
+            "sources": [src.model_dump(mode="json", by_alias=True) for src in catalog.sources],
+        }
+    elif section == "claims":
+        from research_intel.knowledge.store import load_claims
+
+        claims = load_claims(ws)
+        raw_payload = {
+            "section": "claims",
+            "count": len(claims),
+            "claims": [clm.model_dump(mode="json") for clm in claims],
+        }
+    elif section == "synthesis-graph":
+        from research_intel.core.io_utils import read_json
+
+        raw_knowledge_dir = ws.knowledge_dir
+        if raw_knowledge_dir.is_symlink():
+            raise PathEscapeError("Symlinked knowledge directory is forbidden.")
+        raw_graph_file = raw_knowledge_dir / "synthesis_graph.json"
+        if raw_graph_file.is_symlink():
+            raise PathEscapeError("Symlinked knowledge/synthesis_graph.json is forbidden.")
+        graph_path = resolve_safe_path(ws.root, Path("knowledge") / "synthesis_graph.json")
+        if graph_path.is_file():
+            raw_payload = {
+                "section": "synthesis-graph",
+                "exists": True,
+                "graph": read_json(graph_path),
+            }
+        else:
+            raw_payload = {
+                "section": "synthesis-graph",
+                "exists": False,
+                "graph": None,
+            }
+    else:
+        raise ValueError(
+            f"Unsupported workspace section {section!r}; expected one of "
+            f"{list(WORKSPACE_RESOURCE_SECTIONS)}."
+        )
+
+    cleaned: dict[str, Any] = redact_recursive(sanitize_json_value(raw_payload))
+    return cleaned
+
+
 def _build_server_capabilities() -> dict[str, Any]:
-    """Build MCP 2026-07-28 capabilities including UI, Skills (SEP-2640), and Tasks (SEP-2663)."""
+    """Build MCP 2026-07-28 capabilities: Tools, Resources, Prompts, UI, Skills, and Tasks."""
     return {
         "tools": {"listChanged": False},
         "resources": {"subscribe": False, "listChanged": False},
+        "prompts": {"listChanged": False},
         "elicitation": {"form": True, "url": False},
         "extensions": {
             MCP_UI_EXTENSION_ID: {
@@ -1044,7 +1481,7 @@ def _build_server_capabilities() -> dict[str, Any]:
             },
             MCP_TASKS_EXTENSION_ID: {
                 "listChanged": False,
-                "methods": ["tasks/list", "tasks/get"],
+                "methods": ["tasks/list", "tasks/get", "tasks/cancel"],
             },
         },
     }
@@ -1089,6 +1526,14 @@ class McpProtocolDispatcher:
         """Return the 5 coarse-grained MCP tool descriptors."""
         return get_tool_definitions()
 
+    def list_prompts(self) -> list[dict[str, Any]]:
+        """Return the 4 native MCP prompt templates."""
+        return _list_prompt_descriptors()
+
+    def list_resource_templates(self) -> list[dict[str, Any]]:
+        """Return MCP URI resource templates (``ri://workspace/{section}``)."""
+        return _list_resource_templates()
+
     def list_skills(self) -> list[dict[str, Any]]:
         """Return all canonical flat SEP-2640 skill descriptors."""
         return _discover_canonical_skills(
@@ -1114,6 +1559,7 @@ class McpProtocolDispatcher:
     def build_discover_payload(self, request_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Build the mandatory MCP 2026-07-28 ``server/discover`` response object."""
         return {
+            "resultType": RESULT_TYPE_COMPLETE,
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "serverInfo": {
                 "name": "research-intel",
@@ -1124,7 +1570,9 @@ class McpProtocolDispatcher:
             "cacheScope": self.cache_scope,
             "capabilities": _build_server_capabilities(),
             "tools": self.list_tools(),
+            "prompts": self.list_prompts(),
             "resources": self.list_resources(),
+            "resourceTemplates": self.list_resource_templates(),
             "skills": self.list_skills(),
             "_meta": _build_response_meta(request_meta or {}),
         }
@@ -1215,7 +1663,10 @@ class McpProtocolDispatcher:
         response_meta = _build_response_meta(request_meta)
 
         if method == "ping":
-            return jsonrpc_result(req_id, {"ok": True, "_meta": response_meta})
+            return jsonrpc_result(
+                req_id,
+                {"resultType": RESULT_TYPE_COMPLETE, "ok": True, "_meta": response_meta},
+            )
 
         if method == "server/discover":
             return jsonrpc_result(req_id, self.build_discover_payload(request_meta))
@@ -1224,6 +1675,7 @@ class McpProtocolDispatcher:
             return jsonrpc_result(
                 req_id,
                 {
+                    "resultType": RESULT_TYPE_COMPLETE,
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "serverInfo": {
                         "name": "research-intel",
@@ -1240,6 +1692,7 @@ class McpProtocolDispatcher:
             return jsonrpc_result(
                 req_id,
                 {
+                    "resultType": RESULT_TYPE_COMPLETE,
                     "tools": self.list_tools(),
                     "ttlMs": self.discover_ttl_ms,
                     "cacheScope": self.cache_scope,
@@ -1254,7 +1707,20 @@ class McpProtocolDispatcher:
             return jsonrpc_result(
                 req_id,
                 {
+                    "resultType": RESULT_TYPE_COMPLETE,
                     "resources": self.list_resources(),
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "_meta": response_meta,
+                },
+            )
+
+        if method == "resources/templates/list":
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "resourceTemplates": self.list_resource_templates(),
                     "ttlMs": self.discover_ttl_ms,
                     "cacheScope": self.cache_scope,
                     "_meta": response_meta,
@@ -1263,6 +1729,12 @@ class McpProtocolDispatcher:
 
         if method == "resources/read":
             return self._handle_resources_read(req_id, params, response_meta)
+
+        if method == "prompts/list":
+            return self._handle_prompts_list(req_id, params, response_meta)
+
+        if method == "prompts/get":
+            return self._handle_prompts_get(req_id, params, response_meta)
 
         if method == "skills/list":
             return self._handle_skills_list(req_id, params, response_meta)
@@ -1276,6 +1748,9 @@ class McpProtocolDispatcher:
         if method == "tasks/get":
             return self._handle_tasks_get(req_id, params, response_meta)
 
+        if method == "tasks/cancel":
+            return self._handle_tasks_cancel(req_id, params, response_meta)
+
         if method == "elicitation/create":
             return self._handle_elicitation_create(req_id, params, response_meta)
 
@@ -1283,6 +1758,58 @@ class McpProtocolDispatcher:
             req_id,
             METHOD_NOT_FOUND,
             f"Method {method!r} is not supported by research-intel MCP {MCP_PROTOCOL_VERSION}.",
+        )
+
+    def _handle_prompts_list(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                "prompts": self.list_prompts(),
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
+        )
+
+    def _handle_prompts_get(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_name = params.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "prompts/get requires a non-empty string 'name'.",
+                data={"code": "INVALID_PROMPT_NAME", "availablePrompts": list(PROMPT_NAMES)},
+            )
+        rendered, err = _validate_and_render_prompt(raw_name.strip(), params.get("arguments"))
+        if err is not None or rendered is None:
+            err_msg, err_code, err_data = err or ("Invalid prompt request.", "INVALID_PROMPT", {})
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                err_msg,
+                data={"code": err_code, **err_data},
+            )
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                **rendered,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
         )
 
     def _handle_skills_list(
@@ -1295,6 +1822,7 @@ class McpProtocolDispatcher:
         return jsonrpc_result(
             req_id,
             {
+                "resultType": RESULT_TYPE_COMPLETE,
                 "skills": self.list_skills(),
                 "ttlMs": self.discover_ttl_ms,
                 "cacheScope": self.cache_scope,
@@ -1466,6 +1994,7 @@ class McpProtocolDispatcher:
         return jsonrpc_result(
             req_id,
             {
+                "resultType": RESULT_TYPE_COMPLETE,
                 "tasks": tasks,
                 "ttlMs": self.discover_ttl_ms,
                 "cacheScope": self.cache_scope,
@@ -1563,6 +2092,186 @@ class McpProtocolDispatcher:
             req_id,
             {
                 "resultType": RESULT_TYPE_COMPLETE,
+                **task_obj,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
+        )
+
+    def _handle_tasks_cancel(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Cancel an active batch run cleanly while preserving ``BatchRunStatus`` compatibility."""
+        raw_task_id = params.get("taskId")
+        if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "tasks/cancel requires a non-empty string 'taskId'.",
+                data={"code": "INVALID_TASK_ID"},
+            )
+
+        raw_reason = params.get("reason")
+        clean_reason: str | None = None
+        if raw_reason is not None:
+            if not isinstance(raw_reason, str):
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    "tasks/cancel 'reason' must be a string when provided.",
+                    data={"code": "INVALID_CANCEL_REASON"},
+                )
+            stripped_reason = redact_secrets(raw_reason.strip()[:240])
+            clean_reason = stripped_reason or None
+
+        from research_intel.batch.runner import (
+            BatchRunnerError,
+            BatchRunNotFoundError,
+            InvalidRunIdError,
+            _save_checkpoint,
+            load_batch_run,
+            validate_run_id,
+        )
+        from research_intel.schemas.common import ExitCode, utc_now_iso
+
+        try:
+            safe_run_id = validate_run_id(raw_task_id)
+        except (InvalidRunIdError, ValueError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_TASK_ID"},
+            )
+
+        ws_arg = params.get("workspace_root")
+        try:
+            ws = open_confined_workspace(
+                ws_arg,
+                allowed_workspace_root=self.allowed_workspace_root,
+            )
+        except WorkspaceBoundaryError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except FileNotFoundError:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "Workspace not found within allowed_workspace_root for tasks/cancel.",
+                data={"code": "WORKSPACE_NOT_FOUND"},
+            )
+
+        try:
+            run = load_batch_run(ws, safe_run_id)
+        except BatchRunNotFoundError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "TASK_NOT_FOUND", "taskId": safe_run_id},
+            )
+        except (InvalidRunIdError, PathEscapeError, ValueError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_TASK_ID"},
+            )
+        except BatchRunnerError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": exc.code},
+            )
+        except OSError as exc:
+            _logger.warning("MCP tasks/cancel read failed: %s", redact_secrets(str(exc)))
+            return jsonrpc_error(
+                req_id,
+                INTERNAL_ERROR,
+                f"Internal server error while loading task {safe_run_id!r}.",
+            )
+
+        current_task = _batch_run_to_mcp_task(run)
+        if current_task["status"] == "cancelled":
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "cancelled": True,
+                    "alreadyTerminal": True,
+                    **current_task,
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "_meta": response_meta,
+                },
+            )
+
+        if run.status in {"passed", "failed"}:
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "cancelled": False,
+                    "alreadyTerminal": True,
+                    "message": (
+                        f"Task {safe_run_id!r} is already in terminal state "
+                        f"{current_task['status']!r} and cannot be cancelled."
+                    ),
+                    **current_task,
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "_meta": response_meta,
+                },
+            )
+
+        cancel_note = clean_reason or "Cancelled via MCP tasks/cancel."
+        marked_any = False
+        for step in run.steps:
+            if step.status == "pending":
+                step.status = "skipped"
+                step.error = cancel_note
+                step.summary["cancelled_by_mcp"] = True
+                if clean_reason:
+                    step.summary["cancel_reason"] = clean_reason
+                marked_any = True
+        if not marked_any and run.steps:
+            run.steps[-1].summary["cancelled_by_mcp"] = True
+            if clean_reason:
+                run.steps[-1].summary["cancel_reason"] = clean_reason
+
+        # Persist using valid BatchRunStatus ('failed') + cancelled_by_mcp step marker
+        run.status = "failed"
+        run.finished_at = utc_now_iso()
+        run.exit_code = int(ExitCode.ERROR)
+        try:
+            _save_checkpoint(ws, run)
+        except OSError as exc:
+            _logger.warning("MCP tasks/cancel save failed: %s", redact_secrets(str(exc)))
+            return jsonrpc_error(
+                req_id,
+                INTERNAL_ERROR,
+                f"Internal server error while saving cancelled task {safe_run_id!r}.",
+            )
+
+        task_obj = _batch_run_to_mcp_task(run)
+        if not run.steps:
+            task_obj["status"] = "cancelled"
+            task_obj["error"] = None
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                "cancelled": True,
+                "alreadyTerminal": False,
                 **task_obj,
                 "ttlMs": self.discover_ttl_ms,
                 "cacheScope": self.cache_scope,
@@ -1770,6 +2479,106 @@ class McpProtocolDispatcher:
             data={"code": "INVALID_SKILL_URI"},
         )
 
+    def _handle_workspace_resource_read(
+        self,
+        req_id: Any,
+        uri: str,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Handle ``resources/read`` for confined ``ri://workspace/{section}`` JSON snapshots."""
+        remainder = uri[len(WORKSPACE_URI_PREFIX) :]
+        if (
+            not remainder
+            or "?" in remainder
+            or "#" in remainder
+            or "\\" in remainder
+            or "/" in remainder
+            or ".." in remainder
+            or "\x00" in remainder
+            or remainder not in WORKSPACE_RESOURCE_SECTIONS
+        ):
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                (
+                    f"Invalid or unsupported workspace resource URI {uri!r}; expected "
+                    f"'ri://workspace/{{section}}' with section in "
+                    f"{list(WORKSPACE_RESOURCE_SECTIONS)}."
+                ),
+                data={
+                    "code": "INVALID_WORKSPACE_RESOURCE_URI",
+                    "supportedSections": list(WORKSPACE_RESOURCE_SECTIONS),
+                },
+            )
+
+        ws_arg = params.get("workspace_root")
+        try:
+            ws = open_confined_workspace(
+                ws_arg,
+                allowed_workspace_root=self.allowed_workspace_root,
+            )
+        except WorkspaceBoundaryError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except FileNotFoundError:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "Workspace not found within allowed_workspace_root for workspace resource.",
+                data={"code": "WORKSPACE_NOT_FOUND"},
+            )
+
+        try:
+            snapshot = _read_workspace_section_snapshot(ws, remainder)
+        except PathEscapeError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                redact_secrets(str(exc)),
+                data={"code": "WORKSPACE_RESOURCE_READ_ERROR", "section": remainder},
+            )
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(
+                "MCP workspace resource %r read failed (%s): %s",
+                remainder,
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+            )
+            return jsonrpc_error(
+                req_id,
+                INTERNAL_ERROR,
+                f"Internal server error while reading workspace section {remainder!r}.",
+            )
+
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "contents": [
+                    {
+                        "uri": f"{WORKSPACE_URI_PREFIX}{remainder}",
+                        "mimeType": WORKSPACE_RESOURCE_MIME,
+                        "text": dumps_json_strict(snapshot),
+                    }
+                ],
+                "_meta": response_meta,
+            },
+        )
+
     def _handle_resources_read(
         self,
         req_id: Any,
@@ -1779,6 +2588,8 @@ class McpProtocolDispatcher:
         uri = params.get("uri")
         if isinstance(uri, str) and uri.startswith(SKILL_URI_PREFIX):
             return self._handle_skill_resource_read(req_id, uri, response_meta)
+        if isinstance(uri, str) and uri.startswith(WORKSPACE_URI_PREFIX):
+            return self._handle_workspace_resource_read(req_id, uri, params, response_meta)
 
         expected_uri = _resolve_ui_resource_uri()
         if not isinstance(uri, str) or uri != expected_uri:
@@ -1786,10 +2597,16 @@ class McpProtocolDispatcher:
                 req_id,
                 INVALID_PARAMS,
                 (
-                    f"Unknown resource URI {uri!r}; supported URIs are {expected_uri!r} "
-                    "and 'skill://<name>'."
+                    f"Unknown resource URI {uri!r}; supported URIs are {expected_uri!r}, "
+                    "'skill://<name>', and 'ri://workspace/{section}'."
                 ),
-                data={"supportedUris": [expected_uri, f"{SKILL_URI_PREFIX}<name>"]},
+                data={
+                    "supportedUris": [
+                        expected_uri,
+                        f"{SKILL_URI_PREFIX}<name>",
+                        WORKSPACE_RESOURCE_TEMPLATE_URI,
+                    ]
+                },
             )
 
         ws_arg = params.get("workspace_root")
@@ -1964,6 +2781,7 @@ __all__ = [
     "METHOD_NOT_FOUND",
     "McpProtocolDispatcher",
     "PARSE_ERROR",
+    "PROMPT_NAMES",
     "RESULT_TYPE_COMPLETE",
     "RESULT_TYPE_INPUT_REQUIRED",
     "SKILL_RESOURCE_MIME",
@@ -1971,6 +2789,10 @@ __all__ = [
     "UNSUPPORTED_PROTOCOL_VERSION_ERROR",
     "VALID_CACHE_SCOPES",
     "VALID_MCP_TASK_STATUSES",
+    "WORKSPACE_RESOURCE_MIME",
+    "WORKSPACE_RESOURCE_SECTIONS",
+    "WORKSPACE_RESOURCE_TEMPLATE_URI",
+    "WORKSPACE_URI_PREFIX",
     "build_confirmation_elicitation",
     "build_form_elicitation",
     "build_mrtr_input_required",

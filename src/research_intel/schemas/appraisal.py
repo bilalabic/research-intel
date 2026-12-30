@@ -1,10 +1,12 @@
 """Structured critical appraisal & GRADE certainty schemas (``sources/appraisal.jsonl``, v2.0.0).
 
-Supports deterministic study-level critical appraisal across three canonical instruments:
+Supports deterministic study-level critical appraisal & trustworthiness checks across four
+canonical instruments:
 
 - **Cochrane RoB 2** (Sterne et al., 2019, *BMJ* 366:l4898) — 5 domains
 - **ROBINS-I v2** (Sterne et al., 2016; ROBINS-I V2 Nov 2024) — 7 domains
 - **QUADAS-2** (Whiting et al., 2011, *Ann. Intern. Med.* 155:529–536) — 4 RoB + 3 applicability
+- **Cochrane INSPECT-SR** (Wilkinson et al., 2025/2026, *BMJ*) — 4 trustworthiness domains
 
 and outcome-level **GRADE Evidence Certainty** (Guyatt et al., 2011; Schünemann et al., 2019)
 with 5 downgrade domains, 3 upgrade domains, and bilingual TR/EN certainty badges.
@@ -18,11 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from research_intel.schemas.common import SCHEMA_VERSION, IsoDatetime, utc_now_iso
 
-AppraisalTool = Literal["rob2", "robins_i_v2", "quadas2"]
+AppraisalTool = Literal["rob2", "robins_i_v2", "quadas2", "inspect_sr"]
 
 Rob2Judgment = Literal["low", "some_concerns", "high"]
 RobinsIJudgment = Literal["low", "moderate", "serious", "critical", "no_information"]
 Quadas2Judgment = Literal["low", "unclear", "high"]
+InspectSrJudgment = Literal["low_concerns", "some_concerns", "serious_concerns", "not_applicable"]
 AppraisalJudgment = Literal[
     "low",
     "some_concerns",
@@ -32,9 +35,12 @@ AppraisalJudgment = Literal[
     "serious",
     "critical",
     "no_information",
+    "low_concerns",
+    "serious_concerns",
+    "not_applicable",
 ]
 
-DomainCategory = Literal["risk_of_bias", "applicability"]
+DomainCategory = Literal["risk_of_bias", "applicability", "trustworthiness"]
 SignalingAnswer = Literal[
     "yes",
     "probably_yes",
@@ -157,16 +163,45 @@ QUADAS2_APPLICABILITY_DOMAINS: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 
+INSPECT_SR_DOMAINS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "D1",
+        "post_publication_notices",
+        "Post-publication notices",
+        "Yayın sonrası bildirimler",
+    ),
+    (
+        "D2",
+        "study_governance_and_conduct",
+        "Study conduct, governance and transparency",
+        "Çalışma yürütülmesi, yönetişim ve şeffaflık",
+    ),
+    (
+        "D3",
+        "text_and_figures",
+        "Text and figures",
+        "Metin ve şekiller",
+    ),
+    (
+        "D4",
+        "study_results",
+        "Study results",
+        "Çalışma sonuçları",
+    ),
+)
+
 TOOL_DOMAINS: dict[AppraisalTool, tuple[tuple[str, str, str, str], ...]] = {
     "rob2": ROB2_DOMAINS,
     "robins_i_v2": ROBINS_I_V2_DOMAINS,
     "quadas2": QUADAS2_ROB_DOMAINS,
+    "inspect_sr": INSPECT_SR_DOMAINS,
 }
 
 TOOL_ALLOWED_JUDGMENTS: dict[AppraisalTool, tuple[str, ...]] = {
     "rob2": ("low", "some_concerns", "high"),
     "robins_i_v2": ("low", "moderate", "serious", "critical", "no_information"),
     "quadas2": ("low", "unclear", "high"),
+    "inspect_sr": ("low_concerns", "some_concerns", "serious_concerns", "not_applicable"),
 }
 
 GRADE_DOWNGRADE_DOMAINS: tuple[GradeDowngradeDomain, ...] = (
@@ -196,7 +231,7 @@ GRADE_LEVEL_TO_SCORE: dict[GradeCertaintyLevel, int] = {
 
 
 class DomainJudgment(BaseModel):
-    """Single domain-level risk-of-bias or applicability judgment."""
+    """Single domain-level risk-of-bias, applicability, or trustworthiness judgment."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -247,10 +282,18 @@ class StudyAppraisalRecord(BaseModel):
                 f"Tool '{self.tool}' requires exact domain IDs {expected_ids}; got {seen_ids}."
             )
 
+        allowed_dom_categories = (
+            {"risk_of_bias", "trustworthiness"} if self.tool == "inspect_sr" else {"risk_of_bias"}
+        )
         for dom in self.domains:
-            if dom.category != "risk_of_bias":
+            if dom.category not in allowed_dom_categories:
+                expected_cat = (
+                    "'trustworthiness' or 'risk_of_bias'"
+                    if self.tool == "inspect_sr"
+                    else "'risk_of_bias'"
+                )
                 raise ValueError(
-                    f"Domain '{dom.domain_id}' in domains[] must have category='risk_of_bias'."
+                    f"Domain '{dom.domain_id}' in domains[] must have category={expected_cat}."
                 )
             if dom.judgment not in allowed:
                 raise ValueError(
@@ -442,6 +485,7 @@ __all__ = [
     "GRADE_LEVEL_TO_SCORE",
     "GRADE_SCORE_TO_LEVEL",
     "GRADE_UPGRADE_DOMAINS",
+    "INSPECT_SR_DOMAINS",
     "QUADAS2_APPLICABILITY_DOMAINS",
     "QUADAS2_ROB_DOMAINS",
     "ROB2_DOMAINS",
@@ -463,6 +507,7 @@ __all__ = [
     "GradeOutcomeCertainty",
     "GradeStudyDesign",
     "GradeUpgradeDomain",
+    "InspectSrJudgment",
     "Quadas2Judgment",
     "Rob2Judgment",
     "RobinsIJudgment",

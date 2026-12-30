@@ -718,6 +718,297 @@ def hypergeometric_window_min_p_value(
     }
 
 
+def estimate_unbiased_prevalence(
+    *,
+    total_pool_size: int,
+    random_sample_size: int = 0,
+    random_sample_included: int = 0,
+    ht_observations: Sequence[tuple[int, float]] | None = None,
+    capture_n1: int | None = None,
+    capture_n2: int | None = None,
+    capture_m2: int | None = None,
+    al_screened_count: int | None = None,
+    al_included_count: int | None = None,
+    confidence: float = 0.95,
+) -> dict[str, Any]:
+    """Estimate unbiased pool prevalence under active-learning screening (zero LLM).
+
+    In active-learning screening, the naive inclusion rate ``included / screened * N``
+    overestimates true corpus prevalence by 3-10x because relevant records are intentionally
+    surfaced first. This estimator provides three bias-corrected methods:
+
+    1. **Horvitz-Thompson (1952)** inverse-probability estimator over observations ``(y_i, pi_i)``
+       (combining certainty prioritized strata ``pi_i = 1.0`` and random calibration probes
+       ``pi_i = k / N_rem``) with stratified Wilson 95% CI.
+    2. **Simple Random Calibration Sample** (uniform random sample ``random_sample_size`` with
+       ``random_sample_included`` relevant) with exact Wilson (1927) 95% CI.
+    3. **Capture-Recapture** Chapman (1951) bias-corrected Lincoln-Petersen and Chao (1987)
+       heterogeneity-robust lower-bound estimators from two independent lists ``(n1, n2, m2)``.
+    """
+    from statistics import NormalDist
+
+    if total_pool_size < 0:
+        raise ValueError("total_pool_size must be >= 0.")
+    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
+        raise ValueError("confidence must be finite and strictly within (0, 1).")
+    if random_sample_size < 0 or random_sample_included < 0:
+        raise ValueError("random_sample_size and random_sample_included must be >= 0.")
+    if random_sample_included > random_sample_size:
+        raise ValueError("random_sample_included cannot exceed random_sample_size.")
+
+    capture_args = (capture_n1, capture_n2, capture_m2)
+    has_capture = any(x is not None for x in capture_args)
+    if has_capture:
+        if capture_n1 is None or capture_n2 is None or capture_m2 is None:
+            raise ValueError("Provide all three of capture_n1, capture_n2, and capture_m2.")
+        if capture_n1 < 0 or capture_n2 < 0 or capture_m2 < 0:
+            raise ValueError("capture_n1, capture_n2, and capture_m2 must be >= 0.")
+        if capture_m2 > min(capture_n1, capture_n2):
+            raise ValueError("capture_m2 cannot exceed min(capture_n1, capture_n2).")
+
+    z_crit = float(NormalDist().inv_cdf(0.5 + confidence / 2.0))
+
+    srs_block: dict[str, Any] | None = None
+    if random_sample_size > 0:
+        prop = wilson_ci(random_sample_included, random_sample_size, confidence=confidence)
+        est_total_raw = prop.estimate * total_pool_size
+        est_total_int = (
+            min(total_pool_size, math.ceil(est_total_raw)) if total_pool_size > 0 else 0
+        )
+        fpc = (
+            max(0.0, (total_pool_size - random_sample_size) / max(1, total_pool_size - 1))
+            if total_pool_size > 1
+            else 0.0
+        )
+        srs_block = {
+            "method": "random_calibration_sample",
+            "sample_size": random_sample_size,
+            "sample_included": random_sample_included,
+            "prevalence": round(prop.estimate, 6),
+            "wilson_ci95": [round(prop.low, 6), round(prop.high, 6)],
+            "estimated_total_relevant_raw": round(est_total_raw, 4),
+            "estimated_total_relevant": est_total_int,
+            "total_relevant_ci95": [
+                round(prop.low * total_pool_size, 4),
+                round(prop.high * total_pool_size, 4),
+            ],
+            "finite_population_correction": round(fpc, 6),
+        }
+
+    ht_block: dict[str, Any] | None = None
+    if ht_observations is not None and len(ht_observations) > 0:
+        obs_list: list[tuple[int, float]] = []
+        for y_val, pi_val in ht_observations:
+            if y_val not in (0, 1):
+                raise ValueError("ht_observations outcomes must be 0 or 1.")
+            if not math.isfinite(pi_val) or not (0.0 < pi_val <= 1.0):
+                raise ValueError("ht_observations inclusion probabilities must be in (0, 1].")
+            obs_list.append((int(y_val), float(pi_val)))
+
+        obs_inc = sum(y for y, _ in obs_list)
+        r_hat_raw = sum(y / pi for y, pi in obs_list)
+        r_hat = (
+            min(float(total_pool_size), max(float(obs_inc), r_hat_raw))
+            if total_pool_size > 0
+            else 0.0
+        )
+        p_hat = (r_hat / total_pool_size) if total_pool_size > 0 else 0.0
+        var_ht = sum(((1.0 - pi) / (pi * pi)) * y for y, pi in obs_list)
+        se_ht = math.sqrt(max(0.0, var_ht))
+
+        # Split certainty stratum (pi == 1.0) vs probabilistic calibration stratum (pi < 1.0).
+        cert_obs = [(y, pi) for y, pi in obs_list if pi >= 1.0 - 1e-12]
+        rand_obs = [(y, pi) for y, pi in obs_list if pi < 1.0 - 1e-12]
+        n_cert = len(cert_obs)
+        inc_cert = sum(y for y, _ in cert_obs)
+        n_rand = len(rand_obs)
+        inc_rand = sum(y for y, _ in rand_obs)
+
+        norm_r_lo = max(float(obs_inc), r_hat - z_crit * se_ht)
+        norm_r_hi = min(float(total_pool_size), r_hat + z_crit * se_ht) if total_pool_size else 0.0
+
+        if n_rand > 0 and total_pool_size > 0:
+            rand_pis = [pi for _, pi in rand_obs]
+            uniform_rand_pi = (max(rand_pis) - min(rand_pis)) <= 1e-9
+            if uniform_rand_pi:
+                # Exact stratified Wilson interval: known certainty count + Wilson CI on remainder.
+                n_rem = max(0, total_pool_size - n_cert)
+                w_rand = wilson_ci(inc_rand, n_rand, confidence=confidence)
+                r_lo = max(float(obs_inc), float(inc_cert) + w_rand.low * n_rem)
+                r_hi = min(float(total_pool_size), float(inc_cert) + w_rand.high * n_rem)
+                wilson_p_ci = [
+                    round(r_lo / total_pool_size, 6),
+                    round(r_hi / total_pool_size, 6),
+                ]
+                ci_method = "stratified_wilson_ht"
+            else:
+                # Kish effective sample size Wilson CI combined with HT normal interval.
+                weights = [1.0 / pi for _, pi in obs_list]
+                w_sum = sum(weights)
+                w_sq_sum = sum(w * w for w in weights)
+                n_eff = max(1, int(round((w_sum * w_sum) / w_sq_sum))) if w_sq_sum > 0 else 1
+                k_eff = min(n_eff, max(0, int(round(p_hat * n_eff))))
+                w_eff = wilson_ci(k_eff, n_eff, confidence=confidence)
+                r_lo = max(float(obs_inc), min(norm_r_lo, w_eff.low * total_pool_size))
+                r_hi = min(float(total_pool_size), max(norm_r_hi, w_eff.high * total_pool_size))
+                wilson_p_ci = [
+                    round(r_lo / total_pool_size, 6),
+                    round(r_hi / total_pool_size, 6),
+                ]
+                ci_method = "kish_wilson_ht"
+        else:
+            r_lo = norm_r_lo
+            r_hi = norm_r_hi
+            if total_pool_size > 0:
+                w_all = wilson_ci(min(total_pool_size, obs_inc), total_pool_size, confidence)
+                wilson_p_ci = [round(w_all.low, 6), round(w_all.high, 6)]
+            else:
+                wilson_p_ci = [0.0, 0.0]
+            ci_method = "certainty_census"
+
+        ht_block = {
+            "method": "horvitz_thompson",
+            "n_observations": len(obs_list),
+            "n_certainty_stratum": n_cert,
+            "included_certainty_stratum": inc_cert,
+            "n_probabilistic_stratum": n_rand,
+            "included_probabilistic_stratum": inc_rand,
+            "prevalence": round(p_hat, 6),
+            "wilson_ci95": wilson_p_ci,
+            "ci_method": ci_method,
+            "estimated_total_relevant_raw": round(r_hat_raw, 4),
+            "estimated_total_relevant": (
+                min(total_pool_size, math.ceil(r_hat)) if total_pool_size > 0 else 0
+            ),
+            "se_total_relevant": round(se_ht, 6),
+            "total_relevant_ci95": [round(r_lo, 4), round(r_hi, 4)],
+        }
+
+    cap_block: dict[str, Any] | None = None
+    if has_capture and capture_n1 is not None and capture_n2 is not None and capture_m2 is not None:
+        s_obs = capture_n1 + capture_n2 - capture_m2
+        chapman_r = ((capture_n1 + 1) * (capture_n2 + 1)) / (capture_m2 + 1) - 1.0
+        chapman_var = (
+            (capture_n1 + 1)
+            * (capture_n2 + 1)
+            * (capture_n1 - capture_m2)
+            * (capture_n2 - capture_m2)
+        ) / (((capture_m2 + 1) ** 2) * (capture_m2 + 2))
+        chapman_se = math.sqrt(max(0.0, chapman_var))
+        chapman_r_bounded = (
+            min(float(total_pool_size), max(float(s_obs), chapman_r))
+            if total_pool_size > 0
+            else max(float(s_obs), chapman_r)
+        )
+        r_lo_cap = max(float(s_obs), chapman_r_bounded - z_crit * chapman_se)
+        r_hi_cap = (
+            min(float(total_pool_size), chapman_r_bounded + z_crit * chapman_se)
+            if total_pool_size > 0
+            else chapman_r_bounded + z_crit * chapman_se
+        )
+
+        f1 = (capture_n1 - capture_m2) + (capture_n2 - capture_m2)
+        f2 = capture_m2
+        chao_r = float(s_obs) + (f1 * max(0, f1 - 1)) / (2.0 * (f2 + 1))
+        chao_r_bounded = (
+            min(float(total_pool_size), chao_r) if total_pool_size > 0 else chao_r
+        )
+
+        cap_prev = (chapman_r_bounded / total_pool_size) if total_pool_size > 0 else None
+        cap_wilson_ci: list[float] | None = None
+        if total_pool_size > 0:
+            k_cap = min(total_pool_size, max(0, int(round(chapman_r_bounded))))
+            w_cap = wilson_ci(k_cap, total_pool_size, confidence=confidence)
+            cap_wilson_ci = [
+                round(min(w_cap.low, r_lo_cap / total_pool_size), 6),
+                round(max(w_cap.high, r_hi_cap / total_pool_size), 6),
+            ]
+        cap_block = {
+            "method": "capture_recapture_chapman_chao",
+            "n1": capture_n1,
+            "n2": capture_n2,
+            "m2": capture_m2,
+            "observed_union": s_obs,
+            "chapman_estimated_total_relevant": round(chapman_r_bounded, 4),
+            "chapman_se": round(chapman_se, 6),
+            "chapman_total_ci95": [round(r_lo_cap, 4), round(r_hi_cap, 4)],
+            "chao_lower_bound_relevant": round(chao_r_bounded, 4),
+            "prevalence": round(cap_prev, 6) if cap_prev is not None else None,
+            "wilson_ci95": cap_wilson_ci,
+            "estimated_total_relevant": (
+                min(total_pool_size, math.ceil(chapman_r_bounded))
+                if total_pool_size > 0
+                else math.ceil(chapman_r_bounded)
+            ),
+        }
+
+    # Select primary unbiased estimator
+    primary_method = "none"
+    primary_prevalence: float | None = None
+    primary_ci95: list[float] | None = None
+    primary_total: int | None = None
+    if ht_block is not None:
+        primary_method = "horvitz_thompson"
+        primary_prevalence = float(ht_block["prevalence"])
+        primary_ci95 = list(ht_block["wilson_ci95"])
+        primary_total = int(ht_block["estimated_total_relevant"])
+    elif srs_block is not None:
+        primary_method = "random_calibration_sample"
+        primary_prevalence = float(srs_block["prevalence"])
+        primary_ci95 = list(srs_block["wilson_ci95"])
+        primary_total = int(srs_block["estimated_total_relevant"])
+    elif cap_block is not None:
+        primary_method = "capture_recapture_chapman"
+        primary_prevalence = cap_block["prevalence"]
+        primary_ci95 = cap_block["wilson_ci95"]
+        primary_total = int(cap_block["estimated_total_relevant"])
+
+    naive_comparison: dict[str, Any] | None = None
+    if (
+        al_screened_count is not None
+        and al_included_count is not None
+        and al_screened_count > 0
+    ):
+        naive_rate = al_included_count / al_screened_count
+        naive_total = math.ceil(naive_rate * total_pool_size) if total_pool_size > 0 else 0
+        bias_factor: float | None = None
+        if primary_prevalence is not None and primary_prevalence > 0.0:
+            bias_factor = round(naive_rate / primary_prevalence, 4)
+        naive_comparison = {
+            "al_screened_count": al_screened_count,
+            "al_included_count": al_included_count,
+            "naive_inclusion_rate": round(naive_rate, 6),
+            "naive_estimated_total_relevant": naive_total,
+            "naive_upward_bias_factor": bias_factor,
+            "bias_warning": True,
+        }
+
+    advisory = (
+        None
+        if primary_method != "none"
+        else (
+            "No random calibration sample or capture-recapture data supplied; raw active-learning "
+            "inclusion rate is upwardly biased (typically 3-10x). Run "
+            "'ri screen prepare --stage <stage> --slot <a|b> --random-sample K' to calibrate."
+        )
+    )
+    return {
+        "calibrated": primary_method != "none",
+        "primary_method": primary_method,
+        "pool_size": total_pool_size,
+        "confidence": confidence,
+        "prevalence": primary_prevalence,
+        "wilson_ci95": primary_ci95,
+        "estimated_total_relevant": primary_total,
+        "safe_double_r_hat_threshold": (2 * primary_total) if primary_total is not None else None,
+        "random_calibration": srs_block,
+        "horvitz_thompson": ht_block,
+        "capture_recapture": cap_block,
+        "naive_comparison": naive_comparison,
+        "advisory": advisory,
+    }
+
+
 def compute_stopping_telemetry(
     *,
     finalized_outcomes: Sequence[int],
@@ -729,6 +1020,12 @@ def compute_stopping_telemetry(
     min_screened_pct: float = DEFAULT_SAFE_MIN_SCREENED_PCT,
     consecutive_irrelevant_threshold: int | None = None,
     model_switched: bool | None = None,
+    random_sample_size: int = 0,
+    random_sample_included: int = 0,
+    ht_observations: Sequence[tuple[int, float]] | None = None,
+    capture_n1: int | None = None,
+    capture_n2: int | None = None,
+    capture_m2: int | None = None,
 ) -> dict[str, Any]:
     """Compute advisory SAFE 4-criterion + Callaghan & Müller-Hansen hypergeometric telemetry.
 
@@ -807,6 +1104,25 @@ def compute_stopping_telemetry(
         applicable_flags.append(key_met)
     safe_ready = bool(effective_pool > 0 and all(applicable_flags))
 
+    has_unbiased_inputs = (
+        random_sample_size > 0
+        or bool(ht_observations)
+        or (capture_n1 is not None and capture_n2 is not None and capture_m2 is not None)
+    )
+    unbiased_prev: dict[str, Any] | None = None
+    if has_unbiased_inputs:
+        unbiased_prev = estimate_unbiased_prevalence(
+            total_pool_size=effective_pool,
+            random_sample_size=random_sample_size,
+            random_sample_included=random_sample_included,
+            ht_observations=ht_observations,
+            capture_n1=capture_n1,
+            capture_n2=capture_n2,
+            capture_m2=capture_m2,
+            al_screened_count=screened_count if screened_count > 0 else None,
+            al_included_count=included_count if screened_count > 0 else None,
+        )
+
     prevalence: dict[str, Any] | None = None
     if screened_count > 0:
         prop = wilson_ci(included_count, screened_count)
@@ -817,6 +1133,22 @@ def compute_stopping_telemetry(
             "estimated_total_relevant": est_total_rel,
             "safe_double_r_hat_threshold": 2 * est_total_rel,
             "double_r_hat_met": screened_count >= 2 * est_total_rel,
+            "naive_bias_warning": True,
+            "naive_bias_note": (
+                "Raw active-learning inclusion rate (included/screened * N) is typically 3-10x "
+                "upwardly biased; calibrate with '--random-sample K' for unbiased prevalence."
+            ),
+            "unbiased_prevalence": unbiased_prev,
+        }
+    elif unbiased_prev is not None:
+        prevalence = {
+            "observed_inclusion_rate": None,
+            "wilson_ci95": None,
+            "estimated_total_relevant": unbiased_prev["estimated_total_relevant"],
+            "safe_double_r_hat_threshold": unbiased_prev["safe_double_r_hat_threshold"],
+            "double_r_hat_met": False,
+            "naive_bias_warning": False,
+            "unbiased_prevalence": unbiased_prev,
         }
 
     hypergeom_met = effective_pool > 0 and streak_p < alpha
@@ -845,6 +1177,7 @@ def compute_stopping_telemetry(
         "screened_pct": round(screened_pct, 6),
         "consecutive_irrelevant": consecutive_irrelevant,
         "prevalence_estimate": prevalence,
+        "unbiased_prevalence": unbiased_prev,
         "hypergeometric": {
             "method": "callaghan_muller_hansen_2020",
             "target_recall": target_recall,
@@ -910,6 +1243,7 @@ __all__ = [
     "WeightedDocument",
     "build_tfidf_matrix",
     "compute_stopping_telemetry",
+    "estimate_unbiased_prevalence",
     "extract_bilingual_features",
     "hypergeometric_stopping_p_value",
     "hypergeometric_window_min_p_value",

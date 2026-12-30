@@ -53,6 +53,7 @@ from research_intel.packs import (
     val_literature_review,
     val_thesis,
 )
+from research_intel.schemas.appraisal import DomainJudgment, StudyAppraisalRecord
 from research_intel.schemas.catalog import (
     CslAuthor,
     CslIssued,
@@ -81,6 +82,7 @@ REPO_ROOT: Path = find_engine_root()
 SAMPLE_SHA: str = "a" * 64
 
 CANONICAL_SCHEMA_MODELS: tuple[tuple[str, type[Any]], ...] = (
+    ("appraisal", StudyAppraisalRecord),
     ("batch_spec", BatchSpec),
     ("catalog", SourceCatalog),
     ("citation_context", CitationContextRecord),
@@ -177,7 +179,7 @@ def test_c1_all_10_json_schemas_draft_2020_12_and_live_model_parity(tmp_path: Pa
     schema_files = sorted(p.name for p in schemas_dir.glob("*.schema.json"))
     expected_files = sorted(f"{name}.schema.json" for name, _ in CANONICAL_SCHEMA_MODELS)
     assert schema_files == expected_files
-    assert len(schema_files) == 10
+    assert len(schema_files) == 11
 
     ws = Workspace.init_workspace(
         tmp_path / "ws-c1",
@@ -212,6 +214,40 @@ def test_c1_all_10_json_schemas_draft_2020_12_and_live_model_parity(tmp_path: Pa
     ws.save_catalog(SourceCatalog(sources=[src]))
 
     live_models: dict[str, Any] = {
+        "appraisal": StudyAppraisalRecord(
+            appraisal_id="apr-inspsr-20261230-abcd1234",
+            source_id="src-c1-0001",
+            study_label="Yilmaz2025",
+            tool="inspect_sr",
+            domains=[
+                DomainJudgment(
+                    domain_id="D1",
+                    domain_name="Post-publication notices",
+                    category="trustworthiness",
+                    judgment="low_concerns",
+                ),
+                DomainJudgment(
+                    domain_id="D2",
+                    domain_name="Study conduct, governance and transparency",
+                    category="trustworthiness",
+                    judgment="low_concerns",
+                ),
+                DomainJudgment(
+                    domain_id="D3",
+                    domain_name="Text and figures",
+                    category="trustworthiness",
+                    judgment="low_concerns",
+                ),
+                DomainJudgment(
+                    domain_id="D4",
+                    domain_name="Study results",
+                    category="trustworthiness",
+                    judgment="low_concerns",
+                ),
+            ],
+            computed_overall_judgment="low_concerns",
+            overall_judgment="low_concerns",
+        ),
         "workspace": ws.load_config(),
         "state": ws.load_state(),
         "catalog": ws.load_catalog(),

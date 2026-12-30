@@ -73,18 +73,25 @@ from research_intel.audit.forensics_numeric import _TOTAL_LABEL_RE as _TOTAL_LAB
 from research_intel.audit.forensics_numeric import _TR_HINT_RE as _TR_HINT_RE
 from research_intel.audit.forensics_numeric import _TR_THOUSANDS_RE as _TR_THOUSANDS_RE
 from research_intel.audit.forensics_numeric import _UL as _UL
+from research_intel.audit.forensics_numeric import _V24_PATTERNS as _V24_PATTERNS
 from research_intel.audit.forensics_numeric import (
     FORENSICS_CHECKS,
     FORENSICS_REMEDIATION,
     anchor_variance_check,
     bhatia_davis_check,
+    contingency_2x2_check,
     debit_check,
+    group_f_recalc_check,
     group_t_recalc_check,
+    regression_table_check,
     scan_anchor_tables,
     scan_bhatia_davis_text,
+    scan_contingency_2x2_tables,
     scan_debit_text,
     scan_duplicate_summary_tuples,
+    scan_group_f_text,
     scan_group_t_text,
+    scan_regression_tables,
 )
 from research_intel.audit.forensics_numeric import SEVERITY_ERROR as SEVERITY_ERROR
 from research_intel.audit.forensics_numeric import SEVERITY_INFO as SEVERITY_INFO
@@ -101,6 +108,7 @@ from research_intel.audit.forensics_numeric import _debit_sd_matches_k as _debit
 from research_intel.audit.forensics_numeric import _dec_str as _dec_str
 from research_intel.audit.forensics_numeric import _decimals_of as _decimals_of
 from research_intel.audit.forensics_numeric import _detect_lang_local as _detect_lang_local
+from research_intel.audit.forensics_numeric import _eval_oneway_f as _eval_oneway_f
 from research_intel.audit.forensics_numeric import _eval_two_sample_t as _eval_two_sample_t
 from research_intel.audit.forensics_numeric import _excerpt as _excerpt
 from research_intel.audit.forensics_numeric import _extract_cell_msd as _extract_cell_msd
@@ -120,9 +128,16 @@ from research_intel.audit.forensics_numeric import _LineIndex as _LineIndex
 from research_intel.audit.forensics_numeric import _make_finding as _make_finding
 from research_intel.audit.forensics_numeric import _min_between_ss as _min_between_ss
 from research_intel.audit.forensics_numeric import _nearest_match as _nearest_match
+from research_intel.audit.forensics_numeric import _norm_p_op as _norm_p_op
 from research_intel.audit.forensics_numeric import _numpy as _numpy
+from research_intel.audit.forensics_numeric import _p_matches_interval as _p_matches_interval
 from research_intel.audit.forensics_numeric import _paragraph_spans as _paragraph_spans
+from research_intel.audit.forensics_numeric import _parse_ci_bounds as _parse_ci_bounds
 from research_intel.audit.forensics_numeric import _parse_dec as _parse_dec
+from research_intel.audit.forensics_numeric import (
+    _parse_nonneg_count_cell as _parse_nonneg_count_cell,
+)
+from research_intel.audit.forensics_numeric import _parse_p_expr as _parse_p_expr
 from research_intel.audit.forensics_numeric import (
     _parse_pipe_tables_local as _parse_pipe_tables_local,
 )
@@ -130,16 +145,23 @@ from research_intel.audit.forensics_numeric import _parse_pos_int_tok as _parse_
 from research_intel.audit.forensics_numeric import _parse_subgroup_entry as _parse_subgroup_entry
 from research_intel.audit.forensics_numeric import _ParsedDec as _ParsedDec
 from research_intel.audit.forensics_numeric import _quantize_dec as _quantize_dec
+from research_intel.audit.forensics_numeric import _ratio_interval as _ratio_interval
 from research_intel.audit.forensics_numeric import _safe_float as _safe_float
 from research_intel.audit.forensics_numeric import _scipy_stats as _scipy_stats
 from research_intel.audit.forensics_numeric import _SimplePipeTable as _SimplePipeTable
 from research_intel.audit.forensics_numeric import _split_cells as _split_cells
+from research_intel.audit.forensics_numeric import (
+    _table_own_context_local as _table_own_context_local,
+)
 from research_intel.audit.forensics_numeric import _tie_ok as _tie_ok
 from research_intel.audit.forensics_numeric import _to_decimal as _to_decimal
 from research_intel.audit.forensics_numeric import _validate_pos_int as _validate_pos_int
 from research_intel.audit.forensics_numeric import _validate_rounding as _validate_rounding
+from research_intel.audit.forensics_numeric import _welch_oneway_f as _welch_oneway_f
 from research_intel.audit.forensics_sprite_port import _ARM_HEADER_N_RE as _ARM_HEADER_N_RE
 from research_intel.audit.forensics_sprite_port import _BLANK_CELL_TOKENS as _BLANK_CELL_TOKENS
+from research_intel.audit.forensics_sprite_port import _CLOSURE_MAX_N as _CLOSURE_MAX_N
+from research_intel.audit.forensics_sprite_port import _CLOSURE_MAX_WIDTH as _CLOSURE_MAX_WIDTH
 from research_intel.audit.forensics_sprite_port import _CORR_CTX_RE as _CORR_CTX_RE
 from research_intel.audit.forensics_sprite_port import (
     _CORR_DESC_SKIP_HDR_RE as _CORR_DESC_SKIP_HDR_RE,
@@ -166,15 +188,19 @@ from research_intel.audit.forensics_sprite_port import (
 )
 from research_intel.audit.forensics_sprite_port import (
     CARLISLE_CORRELATION_CAVEAT,
+    Z_CURVE_LOW_K_ADVISORY,
     CarlisleStoufferResult,
     PortMatrixResult,
     SpriteResult,
+    ZCurveResult,
     carlisle_stouffer_check,
     port_matrix_check,
     scan_carlisle_stouffer_tables,
     scan_port_tables,
     scan_sprite_text,
+    scan_z_curve_results,
     sprite_check,
+    z_curve_check,
 )
 from research_intel.audit.forensics_sprite_port import _apply_sprite_swap as _apply_sprite_swap
 from research_intel.audit.forensics_sprite_port import (
@@ -202,9 +228,11 @@ from research_intel.audit.forensics_sprite_port import _sprite_c_matches_sd as _
 from research_intel.audit.forensics_sprite_port import (
     _sprite_discrete_c_extrema as _sprite_discrete_c_extrema,
 )
+from research_intel.audit.forensics_sprite_port import _sprite_exact_dfs as _sprite_exact_dfs
 from research_intel.audit.forensics_sprite_port import (
     _sprite_feasible_c_interval as _sprite_feasible_c_interval,
 )
+from research_intel.audit.forensics_sprite_port import _sprite_horns_index as _sprite_horns_index
 from research_intel.audit.forensics_sprite_port import _sprite_init_counts as _sprite_init_counts
 from research_intel.audit.forensics_sprite_port import (
     _sprite_solution_stats as _sprite_solution_stats,
@@ -253,25 +281,53 @@ def audit_forensics_payload(
     items: int = 1,
     scale_min: int | float | Decimal | None = None,
     scale_max: int | float | Decimal | None = None,
+    exact_sprite: bool = False,
     doc: str = "<input>",
 ) -> dict[str, Any]:
-    """Audit structured JSON/YAML payload for direct SPRITE, Carlisle-Stouffer & PORT checks."""
+    """Audit structured JSON/YAML payload for SPRITE, Carlisle, PORT, table & Z-curve checks."""
     if not isinstance(payload, Mapping):
         raise ValueError("Forensics input payload must be a JSON/YAML object.")
-    known_keys = {"sprite", "carlisle_stouffer", "carlisle", "port", "correlation_matrices"}
+    known_keys = {
+        "sprite",
+        "carlisle_stouffer",
+        "carlisle",
+        "port",
+        "correlation_matrices",
+        "group_f",
+        "regression_table",
+        "contingency_2x2",
+        "z_curve",
+    }
     present = [k for k in payload if k in known_keys]
     if not present:
         raise ValueError(
             "Forensics input payload must contain at least one of: "
-            "'sprite', 'carlisle_stouffer' (or 'carlisle'), 'port' (or 'correlation_matrices')."
+            "'sprite', 'carlisle_stouffer' (or 'carlisle'), 'port' (or 'correlation_matrices'), "
+            "'group_f', 'regression_table', 'contingency_2x2', or 'z_curve'."
         )
 
-    active = set(checks) if checks is not None else {"sprite", "carlisle_stouffer", "port"}
+    active = (
+        set(checks)
+        if checks is not None
+        else {
+            "sprite",
+            "carlisle_stouffer",
+            "port",
+            "group_f",
+            "regression_table",
+            "contingency_2x2",
+            "z_curve",
+        }
+    )
     findings: list[dict[str, Any]] = []
     results: dict[str, list[dict[str, Any]]] = {
         "sprite": [],
         "carlisle_stouffer": [],
         "port": [],
+        "group_f": [],
+        "regression_table": [],
+        "contingency_2x2": [],
+        "z_curve": [],
     }
 
     if "sprite" in active and "sprite" in payload:
@@ -298,9 +354,12 @@ def audit_forensics_payload(
                 seed=entry.get("seed", 2209),
                 ddof=entry.get("ddof", 1),
                 rounding=str(entry.get("rounding", rounding)),
+                exact=bool(entry.get("exact", exact_sprite)),
+                max_nodes=entry.get("max_nodes", 250_000),
+                time_budget_sec=entry.get("time_budget_sec", 0.5),
             )
             results["sprite"].append({"label": label, **s_res.to_dict()})
-            if s_res.status == "impossible_precheck":
+            if s_res.status in {"impossible_precheck", "impossible_exhaustive"}:
                 findings.append(
                     _make_finding(
                         "FORENSICS_SPRITE_IMPOSSIBLE",
@@ -314,14 +373,14 @@ def audit_forensics_payload(
                         details={"label": label, **s_res.to_dict()},
                     )
                 )
-            elif s_res.status == "no_solution_found":
+            elif s_res.status in {"no_solution_found", "budget_exhausted"}:
                 findings.append(
                     _make_finding(
                         "FORENSICS_SPRITE_NO_SOLUTION",
                         SEVERITY_WARNING,
                         "sprite",
-                        f"SPRITE ({label}): no bounded integer solution found within search "
-                        f"budget for (M = {s_res.mean}, SD = {s_res.sd}, n = {s_res.n}).",
+                        f"SPRITE ({label}): search budget reached for (M = {s_res.mean}, "
+                        f"SD = {s_res.sd}, n = {s_res.n}).",
                         doc=doc,
                         excerpt=label,
                         details={"label": label, **s_res.to_dict()},
@@ -416,6 +475,161 @@ def audit_forensics_payload(
                     )
                 )
 
+    if "group_f" in active and "group_f" in payload:
+        for idx, entry in enumerate(_as_item_list(payload.get("group_f"), "group_f")):
+            label = str(entry.get("label") or f"group_f[{idx}]")
+            if "groups" not in entry or "f_reported" not in entry:
+                raise ValueError(f"{label}: requires 'groups' (3+ items) and 'f_reported'.")
+            gf_res = group_f_recalc_check(
+                entry["groups"],
+                entry["f_reported"],
+                p_reported=entry.get("p_reported", entry.get("p")),
+                p_op=str(entry.get("p_op", "=")),
+                df1_reported=entry.get("df1_reported", entry.get("df1")),
+                df2_reported=entry.get("df2_reported", entry.get("df2")),
+                probe_sd_se=bool(entry.get("probe_sd_se", True)),
+            )
+            results["group_f"].append({"label": label, **gf_res})
+            if gf_res["status"] == "sd_vs_se_confusion":
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_SD_VS_SE_CONFUSION",
+                        SEVERITY_WARNING,
+                        "group_f",
+                        f"group_f ({label}): F = {gf_res['f_reported']} matches after SD-vs-SE "
+                        f"substitution ({gf_res['sd_vs_se_probe'].get('direction')}).",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **gf_res},
+                    )
+                )
+            elif gf_res["status"] in {"inconsistent", "impossible"}:
+                sev: Severity = (
+                    SEVERITY_ERROR if gf_res["status"] == "impossible" else SEVERITY_WARNING
+                )
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_GROUP_F_MISMATCH",
+                        sev,
+                        "group_f",
+                        f"group_f ({label}): reported F = {gf_res['f_reported']} disagrees with "
+                        f"group summaries (Student F = {_fmt_opt_float(gf_res.get('f_student'))}).",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **gf_res},
+                    )
+                )
+
+    if "regression_table" in active and "regression_table" in payload:
+        for idx, entry in enumerate(
+            _as_item_list(payload.get("regression_table"), "regression_table")
+        ):
+            label = str(entry.get("label") or f"regression_table[{idx}]")
+            if "rows" not in entry:
+                raise ValueError(f"{label}: requires 'rows' (list of regression row objects).")
+            rt_res = regression_table_check(
+                entry["rows"],
+                scale=entry.get("scale", "auto"),
+                ci_level=entry.get("ci_level", 0.95),
+                df=entry.get("df"),
+                alpha=entry.get("alpha", 0.05),
+                allow_asymmetric_ci=bool(entry.get("allow_asymmetric_ci", False)),
+            )
+            results["regression_table"].append({"label": label, **rt_res})
+            if not rt_res["consistent"]:
+                sev = SEVERITY_ERROR if rt_res["status"] == "impossible" else SEVERITY_WARNING
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_REGRESSION_TABLE_MISMATCH",
+                        sev,
+                        "regression_table",
+                        f"regression_table ({label}): {rt_res['inconsistent_rows']} of "
+                        f"{rt_res['rows_checked']} row(s) failed cross-column/CI checks.",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **rt_res},
+                    )
+                )
+
+    if "contingency_2x2" in active and "contingency_2x2" in payload:
+        for idx, entry in enumerate(
+            _as_item_list(payload.get("contingency_2x2"), "contingency_2x2")
+        ):
+            label = str(entry.get("label") or f"contingency_2x2[{idx}]")
+            if not all(k in entry for k in ("a", "b", "c", "d")):
+                raise ValueError(f"{label}: requires integer cell counts 'a', 'b', 'c', and 'd'.")
+            c2_res = contingency_2x2_check(
+                entry["a"],
+                entry["b"],
+                entry["c"],
+                entry["d"],
+                chi2_reported=entry.get("chi2_reported", entry.get("chi2")),
+                p_reported=entry.get("p_reported", entry.get("p")),
+                p_op=str(entry.get("p_op", "=")),
+                fisher_p_reported=entry.get("fisher_p_reported", entry.get("fisher_p")),
+                fisher_p_op=str(entry.get("fisher_p_op", "=")),
+                or_reported=entry.get("or_reported", entry.get("or")),
+                rr_reported=entry.get("rr_reported", entry.get("rr")),
+                allow_orientation_swap=bool(entry.get("allow_orientation_swap", False)),
+            )
+            results["contingency_2x2"].append({"label": label, **c2_res})
+            if not c2_res["consistent"]:
+                sev = SEVERITY_ERROR if c2_res["status"] == "impossible" else SEVERITY_WARNING
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_CONTINGENCY_2X2_MISMATCH",
+                        sev,
+                        "contingency_2x2",
+                        f"contingency_2x2 ({label}): mismatch on "
+                        f"[{', '.join(c2_res['mismatches'])}].",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **c2_res},
+                    )
+                )
+
+    if "z_curve" in active and "z_curve" in payload:
+        for idx, entry in enumerate(_as_item_list(payload.get("z_curve"), "z_curve")):
+            label = str(entry.get("label") or f"z_curve[{idx}]")
+            zc_res = z_curve_check(
+                z_values=entry.get("z_values"),
+                p_values=entry.get("p_values"),
+                alpha=entry.get("alpha", 0.05),
+                means=entry.get("means", (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)),
+                max_z=entry.get("max_z", 6.0),
+                max_iter=entry.get("max_iter", 1000),
+                tol=entry.get("tol", 1e-7),
+            )
+            results["z_curve"].append({"label": label, **zc_res.to_dict()})
+            if zc_res.low_k_advisory:
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_Z_CURVE_LOW_K_ADVISORY",
+                        SEVERITY_WARNING,
+                        "z_curve",
+                        f"Z-curve 2.0 ({label}): k_sig = {zc_res.k_sig} (< 20). "
+                        f"{Z_CURVE_LOW_K_ADVISORY}",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **zc_res.to_dict()},
+                    )
+                )
+            elif zc_res.status == "selection_bias_suspected":
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_Z_CURVE_SELECTION_BIAS",
+                        SEVERITY_WARNING,
+                        "z_curve",
+                        f"Z-curve 2.0 ({label}): selective reporting signal "
+                        f"(ODR = {zc_res.odr:.3f}, EDR = {_fmt_opt_float(zc_res.edr)}, "
+                        f"ERR = {_fmt_opt_float(zc_res.err)}, "
+                        f"Soric FDR <= {_fmt_opt_float(zc_res.soric_fdr)}).",
+                        doc=doc,
+                        excerpt=label,
+                        details={"label": label, **zc_res.to_dict()},
+                    )
+                )
+
     return {
         "findings": findings,
         "results": results,
@@ -423,6 +637,10 @@ def audit_forensics_payload(
             "sprite_checked": len(results["sprite"]),
             "carlisle_stouffer_checked": len(results["carlisle_stouffer"]),
             "port_checked": len(results["port"]),
+            "group_f_checked": len(results["group_f"]),
+            "regression_table_checked": len(results["regression_table"]),
+            "contingency_2x2_checked": len(results["contingency_2x2"]),
+            "z_curve_checked": len(results["z_curve"]),
         },
     }
 
@@ -445,24 +663,34 @@ __all__ = [
     "FORENSICS_CHECKS",
     "FORENSICS_REMEDIATION",
     "TORTURED_PHRASES_LEXICON",
+    "Z_CURVE_LOW_K_ADVISORY",
     "CarlisleStoufferResult",
     "PortMatrixResult",
     "SpriteResult",
+    "ZCurveResult",
     "anchor_variance_check",
     "audit_forensics_payload",
     "bhatia_davis_check",
     "carlisle_stouffer_check",
+    "contingency_2x2_check",
     "debit_check",
+    "group_f_recalc_check",
     "group_t_recalc_check",
     "port_matrix_check",
+    "regression_table_check",
     "scan_anchor_tables",
     "scan_bhatia_davis_text",
     "scan_carlisle_stouffer_tables",
+    "scan_contingency_2x2_tables",
     "scan_debit_text",
     "scan_duplicate_summary_tuples",
+    "scan_group_f_text",
     "scan_group_t_text",
     "scan_port_tables",
+    "scan_regression_tables",
     "scan_sprite_text",
     "scan_tortured_phrases",
+    "scan_z_curve_results",
     "sprite_check",
+    "z_curve_check",
 ]

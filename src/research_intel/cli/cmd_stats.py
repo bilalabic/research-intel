@@ -14,6 +14,7 @@ from research_intel.cli.app import GLOBAL_PARENT_PARSER
 if TYPE_CHECKING:
     from research_intel.core.workspace import Workspace
     from research_intel.export.meta_analysis import (
+        BinaryMethod,
         MetaCiMethod,
         MetaMeasure,
         Tau2Estimator,
@@ -161,6 +162,35 @@ def _parse_trimfill_side(raw: Any) -> TrimFillSide:
     if val == "right":
         return "right"
     raise ValueError(f"Unsupported trimfill_side {raw!r}; expected 'auto', 'left', or 'right'.")
+
+
+def _parse_binary_method(raw: Any) -> BinaryMethod:
+    val = str(raw).strip().lower()
+    if val == "ivw":
+        return "ivw"
+    if val == "mh":
+        return "mh"
+    if val == "peto":
+        return "peto"
+    raise ValueError(f"Unsupported binary_method {raw!r}; expected 'ivw', 'mh', or 'peto'.")
+
+
+def _parse_moderators(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError(f"'moderators' entries must be strings; got {item!r}.")
+            tokens.extend(part.strip() for part in item.split(",") if part.strip())
+    else:
+        raise ValueError("'moderators' must be a string or list of column names.")
+    if not tokens:
+        raise ValueError("'moderators' must contain at least one non-empty column name.")
+    return tokens
 
 
 def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | None]:
@@ -685,9 +715,50 @@ def _compute_meta(
         if getattr(args, "ci", None) is not None
         else (obj.get("ci_method") if obj.get("ci_method") is not None else obj.get("ci", "mkh"))
     )
+    raw_binary_method = (
+        args.binary_method
+        if getattr(args, "binary_method", None) is not None
+        else obj.get("binary_method", "ivw")
+    )
+    raw_subgroup = (
+        args.subgroup_col
+        if getattr(args, "subgroup_col", None) is not None
+        else obj.get("subgroup_col")
+    )
+    raw_moderators = (
+        args.moderators
+        if getattr(args, "moderators", None) is not None
+        else obj.get("moderators")
+    )
+    raw_cluster = (
+        args.cluster_col
+        if getattr(args, "cluster_col", None) is not None
+        else obj.get("cluster_col")
+    )
+    raw_rho = (
+        args.rho
+        if getattr(args, "rho", None) is not None
+        else obj.get("rho", 0.6)
+    )
+    if getattr(args, "exclude_double_zero", False):
+        exclude_double_zero = True
+    elif "exclude_double_zero" in obj and obj["exclude_double_zero"] is not None:
+        exclude_double_zero = _require_bool(obj["exclude_double_zero"], "exclude_double_zero")
+    else:
+        exclude_double_zero = False
+
     measure = _parse_meta_measure(raw_measure)
     estimator = _parse_meta_estimator(raw_estimator)
     ci_method = _parse_meta_ci(raw_ci)
+    binary_method = _parse_binary_method(raw_binary_method)
+    moderators = _parse_moderators(raw_moderators)
+    subgroup_col = str(raw_subgroup).strip() if raw_subgroup is not None else None
+    if subgroup_col == "":
+        raise ValueError("'subgroup_col' must not be empty.")
+    cluster_col = str(raw_cluster).strip() if raw_cluster is not None else None
+    if cluster_col == "":
+        raise ValueError("'cluster_col' must not be empty.")
+    rho = _require_float(raw_rho, "rho")
     confidence = _require_float(obj.get("confidence", 0.95), "confidence")
     continuity_correction = _require_float(
         obj.get("continuity_correction", 0.5), "continuity_correction"
@@ -702,12 +773,23 @@ def _compute_meta(
         confidence=confidence,
         continuity_correction=continuity_correction,
         trimfill_side=trimfill_side,
+        subgroup_col=subgroup_col,
+        moderators=moderators,
+        binary_method=binary_method,
+        exclude_double_zero=exclude_double_zero,
+        cluster_col=cluster_col,
+        rho=rho,
     )
 
     forest_out = getattr(args, "forest_out", None)
     funnel_out = getattr(args, "funnel_out", None)
-    if forest_out or funnel_out:
-        from research_intel.export.meta_plots import render_forest_plot, render_funnel_plot
+    bubble_out = getattr(args, "bubble_out", None)
+    if forest_out or funnel_out or bubble_out:
+        from research_intel.export.meta_plots import (
+            plot_meta_bubble,
+            render_forest_plot,
+            render_funnel_plot,
+        )
 
         plot_locale = str(obj.get("locale") or ws_locale or "en")
         is_synthetic = bool(
@@ -715,6 +797,7 @@ def _compute_meta(
         )
         title_forest = obj.get("forest_title") or obj.get("title")
         title_funnel = obj.get("funnel_title") or obj.get("title")
+        title_bubble = obj.get("bubble_title") or obj.get("title")
         if forest_out:
             res["forest_plot"] = render_forest_plot(
                 res,
@@ -728,6 +811,14 @@ def _compute_meta(
                 res,
                 funnel_out,
                 title=str(title_funnel) if title_funnel is not None else None,
+                locale=plot_locale,
+                synthetic=is_synthetic,
+            )
+        if bubble_out:
+            res["bubble_plot"] = plot_meta_bubble(
+                res,
+                bubble_out,
+                title=str(title_bubble) if title_bubble is not None else None,
                 locale=plot_locale,
                 synthetic=is_synthetic,
             )
@@ -829,7 +920,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help=(
             "Deterministic FE/RE meta-analysis (DL/PM/REML/SJ, mKH/Wald, Q-profile, PI, "
-            "Egger, Begg, Trim-and-Fill, LOO/Baujat) with Forest & Funnel plots."
+            "Egger/Peters/Harbord/Pustejovsky-Rodgers/PET-PEESE/S-value/MFI, subgroups, "
+            "meta-regression, MH/Peto, CHE-RVE, cumulative & OIS/RIS) + Forest/Funnel/Bubble plots."
         ),
     )
     _add_io_args(p_meta)
@@ -852,6 +944,46 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Random-effects CI method: modified Hartung-Knapp (mkh, default) or wald.",
     )
     p_meta.add_argument(
+        "--subgroup-col",
+        default=None,
+        metavar="COL",
+        help="Study field name for Borenstein-Higgins subgroup analysis & stratified Forest Plot.",
+    )
+    p_meta.add_argument(
+        "--moderators",
+        nargs="+",
+        default=None,
+        metavar="MOD",
+        help="One or more moderator column names (space- or comma-separated) for meta-regression.",
+    )
+    p_meta.add_argument(
+        "--binary-method",
+        default=None,
+        choices=("ivw", "mh", "peto"),
+        help="Binary pooling method: ivw (default), Mantel-Haenszel (mh), or Peto (peto).",
+    )
+    p_meta.add_argument(
+        "--exclude-double-zero",
+        action="store_true",
+        default=False,
+        help="Exclude double-zero (a=0, c=0) binary trials from pooling.",
+    )
+    p_meta.add_argument(
+        "--cluster-col",
+        default=None,
+        metavar="COL",
+        help="Cluster ID field name for Pustejovsky-Tipton CHE-RVE (CR2 Satterthwaite).",
+    )
+    p_meta.add_argument(
+        "--rho",
+        type=float,
+        default=None,
+        metavar="RHO",
+        help=(
+            "Assumed within-cluster sampling correlation rho in [0, 1) for CHE-RVE (default: 0.6)."
+        ),
+    )
+    p_meta.add_argument(
         "--forest-out",
         default=None,
         metavar="PATH",
@@ -863,6 +995,15 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         metavar="PATH",
         help=(
             "Optional output path/stem for Contour-Enhanced Funnel Plot bundle "
+            "(PNG+SVG+CSV+JSON)."
+        ),
+    )
+    p_meta.add_argument(
+        "--bubble-out",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Optional output path/stem for Okabe-Ito Meta-Regression Bubble Plot bundle "
             "(PNG+SVG+CSV+JSON)."
         ),
     )

@@ -98,7 +98,7 @@ def handle_interop_root(args: argparse.Namespace) -> int:
                 code="MISSING_SUBCOMMAND",
                 message=(
                     "Specify an interop subcommand: 'zotero-pull', 'zotero-push', "
-                    "'bbt-import', 'obsidian-export', or 'pandoc-bundle'."
+                    "'bbt-import', 'obsidian-export', 'pandoc-bundle', or 'quarto-bundle'."
                 ),
                 remediation="Run 'ri interop --help' to view available subcommands.",
             )
@@ -465,6 +465,8 @@ def handle_obsidian_export(args: argparse.Namespace) -> int:
             "flagged_warnings_count": res.flagged_warnings_count,
             "files_written_count": len(res.files_written),
             "files_written": res.files_written,
+            "canvas_path": res.canvas_path,
+            "base_path": res.base_path,
         },
     )
 
@@ -580,6 +582,84 @@ def handle_pandoc_bundle(args: argparse.Namespace) -> int:
     )
 
 
+def handle_quarto_bundle(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.quarto import export_quarto_bundle
+    from research_intel.schemas.common import CliMessage, ExitCode
+
+    cmd = "ri interop quarto-bundle"
+    as_json = bool(getattr(args, "json", False))
+    ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
+    if ws is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    try:
+        bundle = export_quarto_bundle(
+            ws,
+            out_dir=args.out,
+            title=args.title,
+            csl_style=args.style,
+            include_blocked=bool(args.include_blocked),
+        )
+    except PermissionError as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="PERMISSION_ERROR",
+                    message=redact_secrets(f"Cannot write Quarto bundle: {exc}"),
+                    remediation="Close any program locking target files and retry.",
+                )
+            ],
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[CliMessage(code="QUARTO_BUNDLE_ERROR", message=redact_secrets(str(exc)))],
+        )
+
+    return emit_result(
+        cmd,
+        ok=True,
+        exit_code=ExitCode.OK,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
+        warnings=bundle.warnings,
+        provenance_event_id=bundle.provenance_event_id,
+        data={
+            "out_dir": str(bundle.out_dir),
+            "quarto_yml_path": str(bundle.quarto_yml_path),
+            "index_qmd_path": str(bundle.index_qmd_path),
+            "bibliography_path": str(bundle.bibliography_path),
+            "figures_dir": str(bundle.figures_dir),
+            "figures_copied": bundle.figures_copied,
+            "title": bundle.title,
+            "locale": bundle.locale,
+            "csl_style": bundle.csl_style,
+            "bibliography_entries_count": bundle.bibliography_entries_count,
+            "excluded_blocked_count": bundle.excluded_blocked_count,
+            "claims_count": bundle.claims_count,
+            "evidence_count": bundle.evidence_count,
+            "manifest_sha256": bundle.manifest_sha256,
+        },
+    )
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``ri interop ...`` commands."""
     p_interop = subparsers.add_parser(
@@ -587,13 +667,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help=(
             "Researcher tool interoperability: Zotero Local API, Better BibTeX, "
-            "Obsidian vault, and Pandoc --citeproc."
+            "Obsidian vault (with JSON Canvas & Bases), Pandoc --citeproc, and Quarto manuscripts."
         ),
     )
     p_interop.set_defaults(handler=handle_interop_root)
     sub = p_interop.add_subparsers(
         dest="interop_action",
-        metavar="<zotero-pull|zotero-push|bbt-import|obsidian-export|pandoc-bundle>",
+        metavar="<zotero-pull|zotero-push|bbt-import|obsidian-export|pandoc-bundle|quarto-bundle>",
     )
 
     p_pull = sub.add_parser(
@@ -679,7 +759,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_obs = sub.add_parser(
         "obsidian-export",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Export catalog, evidence, claims, and synthesis into an Obsidian Markdown vault.",
+        help=(
+            "Export catalog, evidence, claims, synthesis, Synthesis-Graph.canvas, "
+            "and Dashboard.base into an Obsidian Markdown vault."
+        ),
     )
     p_obs.add_argument(
         "--out",
@@ -725,3 +808,35 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Execute pandoc if installed in PATH (gracefully degrades if absent).",
     )
     p_pandoc.set_defaults(handler=handle_pandoc_bundle)
+
+    p_quarto = sub.add_parser(
+        "quarto-bundle",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Export a reproducible Quarto manuscript bundle "
+            "(_quarto.yml, index.qmd, CSL-JSON, figures/)."
+        ),
+    )
+    p_quarto.add_argument(
+        "--out",
+        default=None,
+        metavar="DIR",
+        help="Target Quarto bundle directory (default: outputs/quarto-manuscript).",
+    )
+    p_quarto.add_argument(
+        "--title",
+        default=None,
+        help="Optional manuscript title override (default: workspace.json title).",
+    )
+    p_quarto.add_argument(
+        "--style",
+        choices=list(_SUPPORTED_CSL_STYLES),
+        default="apa",
+        help="CSL citation style metadata (default: apa).",
+    )
+    p_quarto.add_argument(
+        "--include-blocked",
+        action="store_true",
+        help="Include blocked sources in references.csl.json (default: skip blocked).",
+    )
+    p_quarto.set_defaults(handler=handle_quarto_bundle)

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 from typing import Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
+from research_intel.core.cli_envelope import emit_result, render_kv, render_table
 from research_intel.core.io_utils import load_structured_input
 from research_intel.core.security import redact_secrets
 from research_intel.core.workspace import Workspace
@@ -60,6 +59,124 @@ def _optional_workspace_meta(
     return ws_id, locale, gates
 
 
+def _format_mcp_discover_human(discovery: dict[str, Any]) -> str:
+    """Format MCP ``server/discover`` payload as a crisp, ASCII-aligned human summary table."""
+    server_info = discovery.get("serverInfo") or {}
+    caps = discovery.get("capabilities") or {}
+    extensions = caps.get("extensions") if isinstance(caps, dict) else {}
+    ext_keys = sorted(extensions.keys()) if isinstance(extensions, dict) else []
+    cap_keys = (
+        [k for k in sorted(caps.keys()) if k != "extensions"]
+        if isinstance(caps, dict)
+        else []
+    )
+
+    tools = list(discovery.get("tools") or [])
+    prompts = list(discovery.get("prompts") or [])
+    templates = list(discovery.get("resourceTemplates") or [])
+    resources = list(discovery.get("resources") or [])
+    skills = list(discovery.get("skills") or [])
+
+    ui_resources = [r for r in resources if str(r.get("uri", "")).startswith("ui://")]
+    skill_resources = [r for r in resources if str(r.get("uri", "")).startswith("skill://")]
+
+    lines = [
+        "[OK] ri mcp discover",
+        render_kv(
+            [
+                (
+                    "server",
+                    f"{server_info.get('name', 'research-intel')} "
+                    f"v{server_info.get('version', '-')}",
+                ),
+                ("protocol", discovery.get("protocolVersion", "-")),
+                (
+                    "cache",
+                    f"{discovery.get('cacheScope', '-')} (ttl={discovery.get('ttlMs', '-')} ms)",
+                ),
+                ("capabilities", ", ".join(cap_keys) if cap_keys else "-"),
+                ("extensions", ", ".join(ext_keys) if ext_keys else "-"),
+            ]
+        ),
+        f"  Tools ({len(tools)}):",
+        render_table(
+            ["Tool", "Title", "ReadOnly", "Description"],
+            [
+                [
+                    t.get("name", ""),
+                    t.get("title", "-"),
+                    bool((t.get("annotations") or {}).get("readOnlyHint", False)),
+                    t.get("description", ""),
+                ]
+                for t in tools
+            ],
+            indent="    ",
+            max_col_width=46,
+        ),
+    ]
+
+    if prompts:
+        lines.append(f"  Prompts ({len(prompts)}):")
+        prompt_rows = []
+        for pr in prompts:
+            arg_names = [
+                f"{a.get('name', '')}{'*' if a.get('required') else ''}"
+                for a in (pr.get("arguments") or [])
+                if isinstance(a, dict)
+            ]
+            prompt_rows.append(
+                [
+                    pr.get("name", ""),
+                    ", ".join(arg_names) if arg_names else "-",
+                    pr.get("description", ""),
+                ]
+            )
+        lines.append(
+            render_table(
+                ["Prompt", "Arguments", "Description"],
+                prompt_rows,
+                indent="    ",
+                max_col_width=46,
+            )
+        )
+
+    if templates:
+        lines.append(f"  Resource Templates ({len(templates)}):")
+        lines.append(
+            render_table(
+                ["URI Template", "MIME Type", "Description"],
+                [
+                    [
+                        tpl.get("uriTemplate", ""),
+                        tpl.get("mimeType", "-"),
+                        tpl.get("description", ""),
+                    ]
+                    for tpl in templates
+                ],
+                indent="    ",
+                max_col_width=46,
+            )
+        )
+
+    lines.append(
+        f"  Resources ({len(resources)} total: {len(ui_resources)} UI, "
+        f"{len(skill_resources)} skills / {len(skills)} SEP-2640):"
+    )
+    if ui_resources:
+        lines.append(
+            render_table(
+                ["URI", "MIME Type", "Name"],
+                [
+                    [r.get("uri", ""), r.get("mimeType", "-"), r.get("name", "-")]
+                    for r in ui_resources
+                ],
+                indent="    ",
+                max_col_width=48,
+            )
+        )
+    return "\n".join(lines)
+
+
 def handle_mcp_root(args: argparse.Namespace) -> int:
     return emit_result(
         "ri mcp",
@@ -78,6 +195,7 @@ def handle_mcp_root(args: argparse.Namespace) -> int:
 
 def handle_mcp_discover(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     ws_root = _resolve_workspace_root(None, getattr(args, "workspace", None))
     ws_id, locale, gates = _optional_workspace_meta(ws_root)
 
@@ -92,7 +210,8 @@ def handle_mcp_discover(args: argparse.Namespace) -> int:
         workspace_id=ws_id,
         locale=locale,
         capability_gates=gates,
-        human_text=json.dumps(discovery, ensure_ascii=False, indent=2) if not as_json else None,
+        human_text=None if as_json else _format_mcp_discover_human(discovery),
+        quiet=quiet,
         data=discovery,
     )
 

@@ -157,6 +157,42 @@ def reconstruct_abstract(inverted_index: dict[str, list[int]] | None) -> str | N
     return text or None
 
 
+_ORCID_RE = re.compile(
+    r"^(?:https?://(?:www\.)?orcid\.org/)?([0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx])/?$",
+    re.IGNORECASE,
+)
+_ROR_RE = re.compile(
+    r"^(?:https?://(?:www\.)?ror\.org/)?(0[0-9a-z]{6}[0-9]{2})/?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_orcid(raw: Any) -> str | None:
+    """Normalize an ORCID identifier or URL to canonical ``https://orcid.org/XXXX-XXXX-XXXX-XXXX``."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    match = _ORCID_RE.match(cleaned)
+    if not match:
+        return None
+    return f"https://orcid.org/{match.group(1).upper()}"
+
+
+def normalize_ror(raw: Any) -> str | None:
+    """Normalize a ROR identifier or URL to canonical ``https://ror.org/0xxxxxxxx``."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    match = _ROR_RE.match(cleaned)
+    if not match:
+        return None
+    return f"https://ror.org/{match.group(1).lower()}"
+
+
 def _extract_authors(item: dict[str, Any]) -> list[CslAuthor]:
     authors: list[CslAuthor] = []
     for authorship in item.get("authorships") or []:
@@ -165,8 +201,32 @@ def _extract_authors(item: dict[str, Any]) -> list[CslAuthor]:
         raw_author = authorship.get("author")
         author_obj: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
         name = author_obj.get("display_name") or authorship.get("raw_author_name")
-        if isinstance(name, str) and name.strip():
-            authors.append(split_author_name(name))
+        if not (isinstance(name, str) and name.strip()):
+            continue
+        base = split_author_name(name)
+        extras: dict[str, Any] = {}
+
+        orcid = normalize_orcid(author_obj.get("orcid"))
+        if orcid is not None:
+            extras["orcid"] = orcid
+
+        rors: list[str] = []
+        raw_insts = authorship.get("institutions")
+        if isinstance(raw_insts, list):
+            for inst in raw_insts:
+                if not isinstance(inst, dict):
+                    continue
+                ror = normalize_ror(inst.get("ror"))
+                if ror is not None and ror not in rors:
+                    rors.append(ror)
+        if rors:
+            extras["ror"] = rors[0]
+            extras["rors"] = rors
+
+        if extras:
+            authors.append(CslAuthor.model_validate({**base.model_dump(mode="python"), **extras}))
+        else:
+            authors.append(base)
     return authors
 
 

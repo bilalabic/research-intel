@@ -250,6 +250,135 @@ def handle_init(args: argparse.Namespace) -> int:
     )
 
 
+_PACK_CG5_SKILL: dict[str, str] = {
+    "tubitak-2209a": "tubitak-2209a-prepare-proposal",
+    "literature-review": "literature-review-run-prisma",
+    "journal-article": "journal-article-prepare-manuscript",
+    "thesis": "thesis-prepare-dissertation",
+    "grant-proposal": "grant-proposal-prepare-application",
+}
+
+
+def _resolve_cg5_skill(pack_id: str, stage_label: str) -> str:
+    if pack_id == "tubitak-2209a" and stage_label in {"final_report", "final-report"}:
+        return "tubitak-2209a-prepare-final-report"
+    return _PACK_CG5_SKILL.get(pack_id, "audit-and-review-research")
+
+
+def _build_status_next_actions(
+    gates_dict: dict[str, str],
+    *,
+    live_counts: dict[str, int],
+    pack_id: str,
+    stage_label: str,
+    locale: str,
+) -> list[dict[str, Any]]:
+    """Build prioritized deterministic next actions for ``ri status`` and ``ri status --next``."""
+    done_states = {"passed", "waived_with_human_approval"}
+    is_tr = locale == "tr"
+    actions: list[dict[str, Any]] = []
+
+    def _add(gate: str, reason_tr: str, reason_en: str, command: str, skill: str) -> None:
+        actions.append(
+            {
+                "priority": len(actions) + 1,
+                "gate": gate,
+                "reason": reason_tr if is_tr else reason_en,
+                "command": command,
+                "skill": skill,
+            }
+        )
+
+    if gates_dict.get("CG1_WORKSPACE_VALID") not in done_states:
+        _add(
+            "CG1_WORKSPACE_VALID",
+            "Çalışma alanı yapılandırması veya durum şeması doğrulama/onarım gerektiriyor.",
+            "Workspace configuration or workflow state requires validation/repair.",
+            "ri doctor --fix --json",
+            "init-research-workspace",
+        )
+
+    if gates_dict.get("CG2_SOURCES_VERIFIED") not in done_states:
+        if live_counts.get("catalog_sources", 0) > 0:
+            _add(
+                "CG2_SOURCES_VERIFIED",
+                "Katalogdaki kaynaklar Layer A doğrulamasından geçmelidir.",
+                "Catalog sources require Layer A bibliographic and retraction verification.",
+                "ri verify catalog --json",
+                "verify-academic-sources",
+            )
+        else:
+            query_ph = "<konu>" if is_tr else "<topic>"
+            _add(
+                "CG2_SOURCES_VERIFIED",
+                "Katalog boş; önce akademik literatür tarayıp aday kaynakları kaydedin.",
+                "Catalog is empty; discover and save candidate literature first.",
+                f'ri discover search "{query_ph}" --save --json',
+                "discover-academic-sources",
+            )
+
+    if gates_dict.get("CG3_EVIDENCE_LINKED") not in done_states:
+        if live_counts.get("evidence_units", 0) == 0:
+            _add(
+                "CG3_EVIDENCE_LINKED",
+                "Henüz çapalı kanıt birimi yok; PDF/JATS tam metni ayrıştırıp kanıt ekleyin.",
+                "No anchored evidence units yet; ingest PDF/JATS full text and add evidence.",
+                "ri ingest pdf <file.pdf> --source-id <src-id> --json",
+                "extract-paper-evidence",
+            )
+        else:
+            _add(
+                "CG3_EVIDENCE_LINKED",
+                "Mevcut kanıt birimlerinin kaynak çapalarını CG3 kapısıyla doğrulayın.",
+                "Verify source-to-evidence anchoring for registered evidence units.",
+                "ri check gates --gate CG3_EVIDENCE_LINKED --json",
+                "extract-paper-evidence",
+            )
+
+    if gates_dict.get("CG4_CLAIMS_AUDITED") not in done_states:
+        if live_counts.get("claims", 0) == 0:
+            _add(
+                "CG4_CLAIMS_AUDITED",
+                "Henüz kayıtlı iddia yok; kanıtlara bağlı atomik iddialar kaydedin.",
+                "No registered claims yet; synthesize evidence into linked atomic claims.",
+                "ri claim add --input <claim.json> --json",
+                "synthesize-literature-claims",
+            )
+        else:
+            _add(
+                "CG4_CLAIMS_AUDITED",
+                "Kayıtlı iddialar için izole Layer B gerektirme denetimi hazırlanmalıdır.",
+                "Registered claims require isolated Layer B entailment verification.",
+                "ri audit prepare-entailment --json",
+                "audit-and-review-research",
+            )
+
+    if gates_dict.get("CG5_PACK_VALIDATED") not in done_states:
+        pack_cmd = (
+            f"ri pack check --stage {stage_label} --strict --json"
+            if stage_label and stage_label != "-"
+            else "ri check all --strict --json"
+        )
+        _add(
+            "CG5_PACK_VALIDATED",
+            "Aktif Domain Pack kuralları, gizlilik taraması ve AI/ÜYZ beyanı doğrulanmalıdır.",
+            "Active Domain Pack rules, privacy scan, and AI disclosure must be validated.",
+            pack_cmd,
+            _resolve_cg5_skill(pack_id, stage_label),
+        )
+
+    if not actions:
+        _add(
+            "READY",
+            "Tüm CG1..CG5 kalite kapıları geçti; teslim öncesi tam strict denetimi çalıştırın.",
+            "All CG1..CG5 capability gates passed; run final strict pre-submission audit.",
+            "ri check all --strict --json",
+            "audit-and-review-research",
+        )
+
+    return actions
+
+
 def _status_next_step_hint(
     gates_dict: dict[str, str],
     *,
@@ -291,6 +420,7 @@ def handle_status(args: argparse.Namespace) -> int:
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
+    next_only = bool(getattr(args, "next", False))
     ws, config, err_code = open_workspace_and_config(args, "ri status")
     if err_code is not None or ws is None or config is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
@@ -322,48 +452,88 @@ def handle_status(args: argparse.Namespace) -> int:
         "provenance_events": ws.count_provenance(),
     }
     gates_dict = state.capability_gates.as_status_dict()
+    stage_label = state.pack_stage.current_stage if state.pack_stage else "-"
+    next_actions = _build_status_next_actions(
+        gates_dict,
+        live_counts=live_counts,
+        pack_id=config.active_pack.pack_id,
+        stage_label=stage_label,
+        locale=config.locale,
+    )
+    top_action = next_actions[0] if next_actions else None
 
     human_text: str | None = None
     if not as_json:
-        stage_label = state.pack_stage.current_stage if state.pack_stage else "-"
-        lines = [
-            f"[OK] ri status ({config.workspace_id})",
-            render_kv(
+        if next_only and top_action is not None:
+            human_text = "\n".join(
                 [
-                    ("workspace_root", str(ws.root)),
-                    ("title", config.title),
-                    ("locale / type", f"{config.locale} / {config.project_type}"),
-                    (
-                        "active_pack",
-                        f"{config.active_pack.pack_id} ({config.active_pack.rules_file})",
+                    f"[NEXT] ri status ({config.workspace_id})",
+                    render_kv(
+                        [
+                            ("priority", top_action["priority"]),
+                            ("gate", top_action["gate"]),
+                            ("skill", top_action["skill"]),
+                            ("reason", top_action["reason"]),
+                            ("command", top_action["command"]),
+                        ]
                     ),
-                    ("pack_stage", stage_label),
-                    ("skill_mode", config.skill_distribution_mode),
                 ]
-            ),
-            "  Capability Gates (CG1..CG5):",
-            render_gates_table(gates_dict, indent="    "),
-            "  Live Counts:",
-            render_table(
-                ["Store", "Count"],
-                [
-                    ["Catalog sources", live_counts["catalog_sources"]],
-                    ["Evidence units", live_counts["evidence_units"]],
-                    ["Claims", live_counts["claims"]],
-                    ["Provenance events", live_counts["provenance_events"]],
-                ],
-                indent="    ",
-            ),
-        ]
-        next_hint = _status_next_step_hint(
-            gates_dict,
-            live_counts=live_counts,
-            stage_label=stage_label,
-            locale=config.locale,
-        )
-        if next_hint:
-            lines.append(f"  Next Step: {next_hint}  (or run 'ri quickstart')")
-        human_text = "\n".join(lines)
+            )
+        else:
+            lines = [
+                f"[OK] ri status ({config.workspace_id})",
+                render_kv(
+                    [
+                        ("workspace_root", str(ws.root)),
+                        ("title", config.title),
+                        ("locale / type", f"{config.locale} / {config.project_type}"),
+                        (
+                            "active_pack",
+                            f"{config.active_pack.pack_id} ({config.active_pack.rules_file})",
+                        ),
+                        ("pack_stage", stage_label),
+                        ("skill_mode", config.skill_distribution_mode),
+                    ]
+                ),
+                "  Capability Gates (CG1..CG5):",
+                render_gates_table(gates_dict, indent="    "),
+                "  Live Counts:",
+                render_table(
+                    ["Store", "Count"],
+                    [
+                        ["Catalog sources", live_counts["catalog_sources"]],
+                        ["Evidence units", live_counts["evidence_units"]],
+                        ["Claims", live_counts["claims"]],
+                        ["Provenance events", live_counts["provenance_events"]],
+                    ],
+                    indent="    ",
+                ),
+            ]
+            next_hint = _status_next_step_hint(
+                gates_dict,
+                live_counts=live_counts,
+                stage_label=stage_label,
+                locale=config.locale,
+            )
+            if next_hint:
+                lines.append(f"  Next Step: {next_hint}  (or run 'ri quickstart')")
+            human_text = "\n".join(lines)
+
+    status_data: dict[str, Any] = {
+        "workspace_root": str(ws.root),
+        "title": config.title,
+        "project_type": config.project_type,
+        "active_pack": config.active_pack.model_dump(mode="json"),
+        "skill_distribution_mode": config.skill_distribution_mode,
+        "pack_stage": (
+            state.pack_stage.model_dump(mode="json") if state.pack_stage is not None else None
+        ),
+        "counters": state.counters.model_dump(mode="json"),
+        "live_counts": live_counts,
+        "next_actions": next_actions,
+    }
+    if next_only:
+        status_data["next_action"] = top_action
 
     return emit_result(
         "ri status",
@@ -375,18 +545,7 @@ def handle_status(args: argparse.Namespace) -> int:
         capability_gates=gates_dict,
         human_text=human_text,
         quiet=quiet,
-        data={
-            "workspace_root": str(ws.root),
-            "title": config.title,
-            "project_type": config.project_type,
-            "active_pack": config.active_pack.model_dump(mode="json"),
-            "skill_distribution_mode": config.skill_distribution_mode,
-            "pack_stage": (
-                state.pack_stage.model_dump(mode="json") if state.pack_stage is not None else None
-            ),
-            "counters": state.counters.model_dump(mode="json"),
-            "live_counts": live_counts,
-        },
+        data=status_data,
     )
 
 
@@ -674,6 +833,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "status",
         parents=[GLOBAL_PARENT_PARSER],
         help="Show workspace metadata, capability gates (CG1..CG5), and live counters.",
+    )
+    p_status.add_argument(
+        "--next",
+        action="store_true",
+        help="Show the single highest-priority deterministic next action for this workspace.",
     )
     p_status.set_defaults(handler=handle_status)
 

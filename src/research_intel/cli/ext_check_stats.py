@@ -26,6 +26,10 @@ _VALID_CHECKS: tuple[str, ...] = (
     "sprite",
     "carlisle_stouffer",
     "port",
+    "group_f",
+    "regression_table",
+    "contingency_2x2",
+    "z_curve",
 )
 _VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 _VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
@@ -51,12 +55,16 @@ def _render_human(rep: dict[str, Any], *, label: str) -> str:
         "debit_checked",
         "bhatia_davis_checked",
         "group_t_checked",
+        "group_f_checked",
         "anchor_checked",
         "tortured_phrases_found",
         "duplicate_stat_tuples_found",
         "sprite_checked",
         "carlisle_stouffer_checked",
         "port_checked",
+        "regression_table_checked",
+        "contingency_2x2_checked",
+        "z_curve_checked",
     ):
         if summary.get(extra_key):
             kv_rows.append((extra_key, summary[extra_key]))
@@ -137,6 +145,7 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
             scale_min=getattr(args, "scale_min", None),
             scale_max=getattr(args, "scale_max", None),
             binary_asserted=bool(getattr(args, "binary", False)),
+            exact_sprite=bool(getattr(args, "exact_sprite", False)),
             forensics_input=forensics_input,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -200,9 +209,10 @@ def register_subcommands(
         parents=[global_parent],
         help=(
             "Audit APA/TR statistical results (statcheck), GRIM/A-GRIMMER, DEBIT, "
-            "Bhatia-Davis range-bound SD, group t-recalc/SD-vs-SE, ANCHOR pooled variance, "
-            "SPRITE, Carlisle-Stouffer baseline balance, PORT correlation-matrix PSD, "
-            "tortured phrases, duplicate table stats, pipe-table sums, df<=N-1, and claims."
+            "Bhatia-Davis range-bound SD, group t/F-recalc, ANCHOR pooled variance, "
+            "regression tables, 2x2 contingency tables, SPRITE/CLOSURE-lite, "
+            "Carlisle-Stouffer baseline balance, PORT correlation-matrix PSD, "
+            "Z-curve 2.0 replicability, tortured phrases, duplicate stats, sums, and claims."
         ),
     )
     p.add_argument(
@@ -217,8 +227,9 @@ def register_subcommands(
         default=None,
         metavar="FILE",
         help=(
-            "Optional JSON/YAML forensic payload file for direct SPRITE, Carlisle-Stouffer, "
-            "or PORT correlation-matrix audits (PowerShell-safe)."
+            "Optional JSON/YAML forensic payload file for direct SPRITE/CLOSURE-lite, "
+            "Carlisle-Stouffer, PORT, group_f, regression_table, contingency_2x2, or "
+            "Z-curve 2.0 audits (PowerShell-safe)."
         ),
     )
     p.add_argument(
@@ -304,6 +315,14 @@ def register_subcommands(
         help=(
             "Explicitly assert binary {0, 1} variables for DEBIT checks "
             "(elevates inconsistencies to ERROR)."
+        ),
+    )
+    p.add_argument(
+        "--exact-sprite",
+        action="store_true",
+        help=(
+            "Use exact CLOSURE-lite branch-and-bound DFS with Popoviciu Horns index bounds "
+            "for SPRITE checks (n <= 60, effective scale width <= 11)."
         ),
     )
     p.add_argument(

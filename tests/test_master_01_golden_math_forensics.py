@@ -1000,8 +1000,8 @@ def test_schemas_appraisal_direct_models_roundtrip_and_strict_validation() -> No
     assert len(ROBINS_I_V2_DOMAINS) == 7
     assert len(QUADAS2_ROB_DOMAINS) == 4
     assert len(QUADAS2_APPLICABILITY_DOMAINS) == 3
-    assert set(TOOL_DOMAINS.keys()) == {"rob2", "robins_i_v2", "quadas2"}
-    assert set(TOOL_ALLOWED_JUDGMENTS.keys()) == {"rob2", "robins_i_v2", "quadas2"}
+    assert set(TOOL_DOMAINS.keys()) == {"rob2", "robins_i_v2", "quadas2", "inspect_sr"}
+    assert set(TOOL_ALLOWED_JUDGMENTS.keys()) == {"rob2", "robins_i_v2", "quadas2", "inspect_sr"}
     assert len(GRADE_DOWNGRADE_DOMAINS) == 5
     assert len(GRADE_UPGRADE_DOMAINS) == 3
     assert GRADE_LEVEL_TO_SCORE["high"] == 4 and GRADE_SCORE_TO_LEVEL[1] == "very_low"

@@ -14,7 +14,8 @@ if TYPE_CHECKING:
     from research_intel.schemas.appraisal import AppraisalTool
     from research_intel.schemas.common import Locale
 
-_TOOL_CHOICES: tuple[str, ...] = ("rob2", "robins_i_v2", "quadas2")
+_TOOL_CHOICES: tuple[str, ...] = ("rob2", "robins_i_v2", "quadas2", "inspect_sr")
+_PLOT_TOOL_CHOICES: tuple[str, ...] = ("rob2", "robins_i_v2", "quadas2")
 
 
 def _validate_output_file_path(raw_path: str) -> Path:
@@ -83,6 +84,57 @@ def _resolve_locale(
     return "tr" if str(raw).strip().lower().startswith("tr") else "en"
 
 
+def _merge_inspect_sr_auto_seed(
+    item: Mapping[str, Any],
+    seeded_payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge user-supplied INSPECT-SR payload fields over auto-seeded domain defaults."""
+    merged: dict[str, Any] = dict(seeded_payload)
+    merged.update({k: v for k, v in item.items() if k != "domains" and v is not None})
+    raw_user_domains = item.get("domains")
+    if raw_user_domains is None:
+        return merged
+
+    from research_intel.audit.appraisal import _INSPECT_SR_ALIASES, _norm_key
+
+    by_id: dict[str, dict[str, Any]] = {
+        str(d["domain_id"]): dict(d) for d in seeded_payload.get("domains", [])
+    }
+    if isinstance(raw_user_domains, Mapping):
+        for k, v in raw_user_domains.items():
+            did = _INSPECT_SR_ALIASES.get(_norm_key(str(k)))
+            if did is None:
+                # Preserve unknown key so normal validator raises clean UNKNOWN_APPRAISAL_DOMAIN
+                by_id[str(k)] = (
+                    dict(v)
+                    if isinstance(v, Mapping)
+                    else {"domain_id": str(k), "judgment": v}
+                )
+            elif isinstance(v, Mapping):
+                updated = dict(by_id.get(did, {"domain_id": did}))
+                updated.update(v)
+                updated["domain_id"] = did
+                by_id[did] = updated
+            else:
+                updated = dict(by_id.get(did, {"domain_id": did}))
+                updated["judgment"] = v
+                by_id[did] = updated
+    elif isinstance(raw_user_domains, list):
+        for entry in raw_user_domains:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_did = str(entry.get("domain_id") or entry.get("domain") or entry.get("id") or "")
+            did = _INSPECT_SR_ALIASES.get(_norm_key(raw_did)) if raw_did else None
+            key = did or raw_did or "unknown"
+            updated = dict(by_id.get(key, {}))
+            updated.update(entry)
+            if did is not None:
+                updated["domain_id"] = did
+            by_id[key] = updated
+    merged["domains"] = list(by_id.values())
+    return merged
+
+
 def handle_appraisal_record(args: argparse.Namespace) -> int:
     from pydantic import ValidationError
 
@@ -90,6 +142,7 @@ def handle_appraisal_record(args: argparse.Namespace) -> int:
         AppraisalBlockedError,
         AppraisalError,
         record_appraisal,
+        seed_inspect_sr_checks,
     )
     from research_intel.core.cli_envelope import emit_result
     from research_intel.core.cli_helpers import open_workspace_and_config
@@ -102,17 +155,21 @@ def handle_appraisal_record(args: argparse.Namespace) -> int:
     if ws is None or cfg is None:
         return err or int(ExitCode.USAGE_ERROR)
 
-    payload, in_err = _load_structured_payload(
-        args, cmd, workspace_id=cfg.workspace_id, locale=cfg.locale
+    raw_cli_tool = getattr(args, "tool", None)
+    cli_tool = cast("AppraisalTool | None", raw_cli_tool)
+    cli_source_id = getattr(args, "source_id", None)
+    auto_seed = bool(getattr(args, "auto_seed", False))
+    has_structured_in = getattr(args, "input", None) is not None or bool(
+        getattr(args, "stdin", False)
     )
-    if in_err is not None or payload is None:
-        return in_err or int(ExitCode.USAGE_ERROR)
 
     items: list[Mapping[str, Any]]
     is_batch = False
-    if isinstance(payload, list):
-        is_batch = True
-        if not payload or not all(isinstance(x, Mapping) for x in payload):
+    seeded_signals: dict[str, Any] | None = None
+
+    if not has_structured_in and auto_seed and cli_source_id:
+        eff_tool: AppraisalTool = cli_tool or "inspect_sr"
+        if eff_tool != "inspect_sr":
             return emit_result(
                 cmd,
                 ok=False,
@@ -122,61 +179,126 @@ def handle_appraisal_record(args: argparse.Namespace) -> int:
                 locale=cfg.locale,
                 errors=[
                     CliMessage(
-                        code="INVALID_INPUT",
-                        message="Batch appraisal payload must be a non-empty list of objects.",
+                        code="AUTO_SEED_UNSUPPORTED_TOOL",
+                        message=(
+                            f"'--auto-seed' is only supported for '--tool inspect_sr' "
+                            f"(got '--tool {eff_tool}')."
+                        ),
                     )
                 ],
             )
-        items = list(payload)
-    elif (
-        isinstance(payload, Mapping)
-        and "records" in payload
-        and isinstance(payload["records"], list)
-    ):
-        is_batch = True
-        raw_recs = payload["records"]
-        if not raw_recs or not all(isinstance(x, Mapping) for x in raw_recs):
+        cli_tool = "inspect_sr"
+        try:
+            seeded = seed_inspect_sr_checks(ws, str(cli_source_id))
+        except (AppraisalBlockedError, AppraisalError) as exc:
             return emit_result(
                 cmd,
                 ok=False,
-                exit_code=ExitCode.USAGE_ERROR,
+                exit_code=exc.exit_code,
                 as_json=as_json,
                 workspace_id=cfg.workspace_id,
                 locale=cfg.locale,
-                errors=[
-                    CliMessage(
-                        code="INVALID_INPUT",
-                        message="'records' must be a non-empty list of appraisal objects.",
-                    )
-                ],
+                errors=[exc.to_cli_message()],
             )
-        items = list(raw_recs)
-    elif isinstance(payload, Mapping):
-        items = [payload]
+        seeded_signals = seeded["signals"]
+        items = [seeded["payload"]]
     else:
-        return emit_result(
-            cmd,
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=as_json,
-            workspace_id=cfg.workspace_id,
-            locale=cfg.locale,
-            errors=[
-                CliMessage(
-                    code="INVALID_INPUT",
-                    message=f"{cmd} payload must be a JSON/YAML object or list of objects.",
-                )
-            ],
+        payload, in_err = _load_structured_payload(
+            args, cmd, workspace_id=cfg.workspace_id, locale=cfg.locale
         )
+        if in_err is not None or payload is None:
+            return in_err or int(ExitCode.USAGE_ERROR)
+
+        if isinstance(payload, list):
+            is_batch = True
+            if not payload or not all(isinstance(x, Mapping) for x in payload):
+                return emit_result(
+                    cmd,
+                    ok=False,
+                    exit_code=ExitCode.USAGE_ERROR,
+                    as_json=as_json,
+                    workspace_id=cfg.workspace_id,
+                    locale=cfg.locale,
+                    errors=[
+                        CliMessage(
+                            code="INVALID_INPUT",
+                            message="Batch appraisal payload must be a non-empty list of objects.",
+                        )
+                    ],
+                )
+            items = list(payload)
+        elif (
+            isinstance(payload, Mapping)
+            and "records" in payload
+            and isinstance(payload["records"], list)
+        ):
+            is_batch = True
+            raw_recs = payload["records"]
+            if not raw_recs or not all(isinstance(x, Mapping) for x in raw_recs):
+                return emit_result(
+                    cmd,
+                    ok=False,
+                    exit_code=ExitCode.USAGE_ERROR,
+                    as_json=as_json,
+                    workspace_id=cfg.workspace_id,
+                    locale=cfg.locale,
+                    errors=[
+                        CliMessage(
+                            code="INVALID_INPUT",
+                            message="'records' must be a non-empty list of appraisal objects.",
+                        )
+                    ],
+                )
+            items = list(raw_recs)
+        elif isinstance(payload, Mapping):
+            items = [payload]
+        else:
+            return emit_result(
+                cmd,
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=cfg.workspace_id,
+                locale=cfg.locale,
+                errors=[
+                    CliMessage(
+                        code="INVALID_INPUT",
+                        message=f"{cmd} payload must be a JSON/YAML object or list of objects.",
+                    )
+                ],
+            )
 
     recorded: list[dict[str, Any]] = []
     warnings: list[CliMessage] = []
     last_prov_id: str | None = None
     ledger_path: str | None = None
 
-    for item in items:
+    for raw_item in items:
+        item_to_record: Mapping[str, Any] = raw_item
+        if cli_source_id and not raw_item.get("source_id"):
+            item_to_record = {**raw_item, "source_id": str(cli_source_id)}
+        eff_item_tool = cli_tool or str(item_to_record.get("tool") or "").strip().lower().replace(
+            "-", "_"
+        )
+        if auto_seed and has_structured_in and eff_item_tool == "inspect_sr":
+            sid = item_to_record.get("source_id")
+            if isinstance(sid, str) and sid.strip():
+                try:
+                    seeded = seed_inspect_sr_checks(ws, sid.strip())
+                    seeded_signals = seeded["signals"]
+                    item_to_record = _merge_inspect_sr_auto_seed(item_to_record, seeded["payload"])
+                except (AppraisalBlockedError, AppraisalError) as exc:
+                    return emit_result(
+                        cmd,
+                        ok=False,
+                        exit_code=exc.exit_code,
+                        as_json=as_json,
+                        workspace_id=cfg.workspace_id,
+                        locale=cfg.locale,
+                        errors=[exc.to_cli_message()],
+                    )
         try:
-            res = record_appraisal(ws, item)
+            res = record_appraisal(ws, item_to_record, tool=cli_tool)
         except AppraisalBlockedError as exc:
             return emit_result(
                 cmd,
@@ -233,6 +355,8 @@ def handle_appraisal_record(args: argparse.Namespace) -> int:
         data["appraisals"] = recorded
     else:
         data["appraisal"] = recorded[0]
+    if seeded_signals is not None:
+        data["seeded_signals"] = seeded_signals
 
     human_lines = [
         f"Recorded {len(recorded)} critical appraisal(s) -> {ledger_path}",
@@ -445,6 +569,12 @@ def handle_appraisal_grade(args: argparse.Namespace) -> int:
                     else ws_appraisals
                 )
             )
+            cli_auto_ois = bool(getattr(args, "auto_ois", False))
+            item_auto_ois = bool(
+                cli_auto_ois
+                or item.get("auto_ois", False)
+                or meta_envelope.get("auto_ois", False)
+            )
             oc = evaluate_grade_certainty(
                 outcome_name=str(item.get("outcome_name") or item.get("outcome") or ""),
                 outcome_id=(
@@ -461,6 +591,20 @@ def handle_appraisal_grade(args: argparse.Namespace) -> int:
                 effect_summary=item.get("effect_summary"),
                 ois=item.get("ois"),
                 mid=item.get("mid"),
+                auto_ois=item_auto_ois,
+                ois_alpha=float(
+                    item.get("ois_alpha", meta_envelope.get("ois_alpha", 0.05))
+                ),
+                ois_power=float(
+                    item.get("ois_power", meta_envelope.get("ois_power", 0.80))
+                ),
+                ois_effect_size=item.get(
+                    "ois_effect_size", meta_envelope.get("ois_effect_size")
+                ),
+                ois_baseline_risk=item.get(
+                    "ois_baseline_risk", meta_envelope.get("ois_baseline_risk")
+                ),
+                ois_rrr=item.get("ois_rrr", meta_envelope.get("ois_rrr")),
                 baseline_confounding_downgrade=item.get("baseline_confounding_downgrade", 0),
                 allow_upgrade_with_downgrades=bool(
                     item.get("allow_upgrade_with_downgrades", False)
@@ -704,6 +848,29 @@ def handle_appraisal_plot(args: argparse.Namespace) -> int:
             raise RuntimeError("Workspace must be open when plotting appraisals without --input.")
         records = load_appraisals(ws, tool=tool, latest_only=True)
 
+    if tool is None and records and all(r.tool == "inspect_sr" for r in records):
+        return emit_result(
+            cmd,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=resolved_locale,
+            errors=[
+                CliMessage(
+                    code="APPRAISAL_PLOT_ERROR",
+                    message=(
+                        "Traffic-light and summary-bar RoB plots currently support "
+                        "'rob2', 'robins_i_v2', and 'quadas2' (not 'inspect_sr')."
+                    ),
+                    remediation=(
+                        "Use 'ri appraisal list --tool inspect_sr --json' for INSPECT-SR "
+                        "trustworthiness summaries, or pass '--tool rob2|robins_i_v2|quadas2'."
+                    ),
+                )
+            ],
+        )
+
     title_arg = getattr(args, "title", None)
     data: dict[str, Any] = {"locale": resolved_locale}
     try:
@@ -805,10 +972,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "appraisal",
         parents=[GLOBAL_PARENT_PARSER],
         help=(
-            "Critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2), GRADE certainty, "
+            "Critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2, INSPECT-SR), GRADE certainty, "
             "SoF tables, and Okabe-Ito plots."
         ),
     )
+
     def _missing_appraisal_subcommand(args: argparse.Namespace) -> int:
         from research_intel.core.cli_helpers import make_missing_subcommand_handler
 
@@ -827,10 +995,32 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_rec = sub.add_parser(
         "record",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Validate and persist study-level RoB 2 / ROBINS-I v2 / QUADAS-2 appraisals.",
+        help=(
+            "Validate and persist study-level RoB 2 / ROBINS-I v2 / QUADAS-2 / INSPECT-SR "
+            "appraisals."
+        ),
     )
     p_rec.add_argument("--input", default=None, help="UTF-8 JSON/YAML input file path (or '-').")
     p_rec.add_argument("--stdin", action="store_true", help="Read UTF-8 JSON/YAML from stdin.")
+    p_rec.add_argument(
+        "--tool",
+        default=None,
+        choices=_TOOL_CHOICES,
+        help="Optional instrument default/override (rob2, robins_i_v2, quadas2, inspect_sr).",
+    )
+    p_rec.add_argument(
+        "--source-id",
+        default=None,
+        help="Optional catalog source_id (used with '--tool inspect_sr --auto-seed').",
+    )
+    p_rec.add_argument(
+        "--auto-seed",
+        action="store_true",
+        help=(
+            "Auto-seed INSPECT-SR 4-domain checks from retraction, hijacked, and "
+            "forensics signals."
+        ),
+    )
     p_rec.set_defaults(handler=handle_appraisal_record)
 
     p_list = sub.add_parser(
@@ -842,7 +1032,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--tool",
         default=None,
         choices=_TOOL_CHOICES,
-        help="Filter appraisals by instrument (rob2, robins_i_v2, quadas2).",
+        help="Filter appraisals by instrument (rob2, robins_i_v2, quadas2, inspect_sr).",
     )
     p_list.add_argument(
         "--all-history",
@@ -873,6 +1063,14 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         choices=("tr", "en"),
         help="Output locale for SoF table and effect formatting (tr | en).",
     )
+    p_grade.add_argument(
+        "--auto-ois",
+        action="store_true",
+        help=(
+            "Automatically compute GRADE Optimal Information Size (OIS) when explicit "
+            "ois is omitted."
+        ),
+    )
     p_grade.add_argument("--out", default=None, help="Optional output JSON file path.")
     p_grade.set_defaults(handler=handle_appraisal_grade)
 
@@ -896,7 +1094,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_plot.add_argument(
         "--tool",
         default=None,
-        choices=_TOOL_CHOICES,
+        choices=_PLOT_TOOL_CHOICES,
         help="Filter appraisals by instrument (required when ledger contains mixed tools).",
     )
     p_plot.add_argument(

@@ -731,7 +731,11 @@ def _collect_ci_g9_files(
     if prompts_dir.is_dir():
         candidates.extend(sorted(prompts_dir.glob("*.md")))
 
-    for root_doc in ("AGENTS.md", "README.md", "SETUP.md"):
+    guides_dir = repo_root / "docs" / "guides"
+    if guides_dir.is_dir():
+        candidates.extend(sorted(guides_dir.glob("*.md")))
+
+    for root_doc in ("AGENTS.md", "README.md", "SETUP.md", "CONTRIBUTING.md", "SECURITY.md"):
         doc_path = repo_root / root_doc
         if doc_path.is_file():
             candidates.append(doc_path)

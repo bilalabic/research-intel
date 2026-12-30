@@ -49,6 +49,7 @@ from research_intel.packs.registry import (
     validate_pack_manifest,
 )
 from research_intel.packs.runner import validate_active_pack
+from research_intel.schemas.appraisal import DomainJudgment, StudyAppraisalRecord
 from research_intel.schemas.catalog import (
     CslAuthor,
     CslIssued,
@@ -77,6 +78,7 @@ REPO_ROOT = find_engine_root()
 SAMPLE_SHA = "a" * 64
 
 CANONICAL_SCHEMA_MODELS: list[tuple[str, type[Any]]] = [
+    ("appraisal", StudyAppraisalRecord),
     ("workspace", WorkspaceConfig),
     ("state", WorkflowState),
     ("catalog", SourceCatalog),
@@ -209,7 +211,7 @@ def test_canonical_json_schemas_draft_2020_12_live_parity_and_real_fixtures(
     force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
     assert force_include["specs/schemas"] == "research_intel/_bundled/specs/schemas"
 
-    # Build REAL serialized fixtures across all 10 canonical models
+    # Build REAL serialized fixtures across all 11 canonical models
     ws = Workspace.init_workspace(
         tmp_path / "ws-schema",
         pack_id="journal-article",
@@ -219,6 +221,24 @@ def test_canonical_json_schemas_draft_2020_12_live_parity_and_real_fixtures(
     ws.save_catalog(SourceCatalog(sources=[_make_source("src-demo-01", "Yilmaz2024")]))
 
     real_payloads: dict[str, dict[str, Any]] = {
+        "appraisal": json.loads(
+            StudyAppraisalRecord(
+                appraisal_id="apr-rob2-20261230-abcd1234",
+                source_id="src-demo-01",
+                study_label="Yilmaz2024",
+                tool="rob2",
+                domains=[
+                    DomainJudgment(
+                        domain_id=f"D{i}",
+                        domain_name=f"Domain {i}",
+                        judgment="low",
+                    )
+                    for i in range(1, 6)
+                ],
+                computed_overall_judgment="low",
+                overall_judgment="low",
+            ).model_dump_json(by_alias=True)
+        ),
         "workspace": json.loads(ws.config_path.read_text(encoding="utf-8")),
         "state": json.loads(ws.state_path.read_text(encoding="utf-8")),
         "catalog": json.loads(ws.catalog_path.read_text(encoding="utf-8")),

@@ -146,6 +146,7 @@ def handle_screen_prepare(args: argparse.Namespace) -> int:
             auto_advance_uncertain=bool(getattr(args, "auto_advance_uncertain", False)),
             prioritize=bool(getattr(args, "prioritize", False)),
             ranker=str(getattr(args, "ranker", "auto")),
+            random_sample=getattr(args, "random_sample", None),
         )
     except ScreeningError as exc:
         return emit_result(
@@ -417,6 +418,16 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         choices=["auto", "cnb", "logreg", "rubric"],
         default="auto",
         help="Active-learning ranker used with --prioritize (default: auto SAFE Phase 1->2->3).",
+    )
+    p_prep.add_argument(
+        "--random-sample",
+        type=int,
+        default=None,
+        metavar="K",
+        help=(
+            "Draw K deterministic uniform-random calibration records (slot-invariant) for "
+            "unbiased prevalence estimation."
+        ),
     )
     p_prep.set_defaults(handler=handle_screen_prepare)
 

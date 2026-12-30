@@ -69,26 +69,36 @@ from research_intel.audit.forensics_extra import (
     CARLISLE_CORRELATION_CAVEAT,
     FORENSICS_CHECKS,
     FORENSICS_REMEDIATION,
+    Z_CURVE_LOW_K_ADVISORY,
     CarlisleStoufferResult,
     PortMatrixResult,
     SpriteResult,
+    ZCurveResult,
     anchor_variance_check,
     audit_forensics_payload,
     bhatia_davis_check,
     carlisle_stouffer_check,
+    contingency_2x2_check,
     debit_check,
+    group_f_recalc_check,
     group_t_recalc_check,
     port_matrix_check,
+    regression_table_check,
     scan_anchor_tables,
     scan_bhatia_davis_text,
     scan_carlisle_stouffer_tables,
+    scan_contingency_2x2_tables,
     scan_debit_text,
     scan_duplicate_summary_tuples,
+    scan_group_f_text,
     scan_group_t_text,
     scan_port_tables,
+    scan_regression_tables,
     scan_sprite_text,
     scan_tortured_phrases,
+    scan_z_curve_results,
     sprite_check,
+    z_curve_check,
 )
 from research_intel.core.text import is_generated_report as _core_is_generated_report
 
@@ -2477,6 +2487,8 @@ def audit_text(
     scale_max: float | Decimal | None = None,
     binary_asserted: bool = False,
     allow_inferred_sprite: bool | None = None,
+    exact_sprite: bool = False,
+    allow_low_k_z_curve: bool | None = None,
 ) -> dict[str, Any]:
     """Audit one document's text; returns findings, per-result records and counters."""
     if not isinstance(text, str):
@@ -2499,7 +2511,14 @@ def audit_text(
 
     results = (
         extract_stat_results(nt, lang=resolved_lang)
-        if ("statcheck" in active or "df" in active or "sums" in active or "group_t" in active)
+        if (
+            "statcheck" in active
+            or "df" in active
+            or "sums" in active
+            or "group_t" in active
+            or "group_f" in active
+            or "z_curve" in active
+        )
         else []
     )
     if "statcheck" in active:
@@ -2534,6 +2553,9 @@ def audit_text(
         or "duplicate_stats" in active
         or "port" in active
         or "carlisle_stouffer" in active
+        or "group_f" in active
+        or "regression_table" in active
+        or "contingency_2x2" in active
     ):
         tables = parse_pipe_tables(nt)
     if "sums" in active:
@@ -2554,6 +2576,7 @@ def audit_text(
 
     debit_n = bd_n = group_t_n = anchor_n = tortured_n = dup_n = 0
     sprite_n = cs_n = port_n = 0
+    group_f_n = reg_tbl_n = cont_2x2_n = z_curve_n = 0
     if "debit" in active:
         d_f, debit_n = scan_debit_text(
             nt,
@@ -2576,6 +2599,11 @@ def audit_text(
     if "group_t" in active:
         gt_f, group_t_n = scan_group_t_text(nt, results, lang=resolved_lang, doc=doc)
         findings.extend(gt_f)
+    if "group_f" in active:
+        gf_f, group_f_n = scan_group_f_text(
+            nt, results, lang=resolved_lang, doc=doc, tables=tables
+        )
+        findings.extend(gf_f)
     if "anchor" in active and tables:
         anc_f, anchor_n = scan_anchor_tables(tables, lang=resolved_lang, doc=doc)
         findings.extend(anc_f)
@@ -2601,6 +2629,7 @@ def audit_text(
             scale_min=lo_bound,
             scale_max=hi_bound,
             allow_inferred_bounds=infer_sprite,
+            exact=exact_sprite,
             doc=doc,
         )
         findings.extend(sp_f)
@@ -2610,6 +2639,27 @@ def audit_text(
     if "port" in active and tables:
         port_f, port_n = scan_port_tables(tables, lang=resolved_lang, doc=doc)
         findings.extend(port_f)
+    if "regression_table" in active and tables:
+        reg_f, reg_tbl_n = scan_regression_tables(
+            tables, lang=resolved_lang, alpha=float(alpha), doc=doc
+        )
+        findings.extend(reg_f)
+    if "contingency_2x2" in active and tables:
+        c2_f, cont_2x2_n = scan_contingency_2x2_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(c2_f)
+    if "z_curve" in active:
+        explicit_zc = (
+            bool(allow_low_k_z_curve)
+            if allow_low_k_z_curve is not None
+            else (checks is not None and "z_curve" in active)
+        )
+        zc_f, z_curve_n, _zc_meta = scan_z_curve_results(
+            results,
+            alpha=float(alpha),
+            explicit_z_curve=explicit_zc,
+            doc=doc,
+        )
+        findings.extend(zc_f)
 
     findings.sort(key=lambda f: (f.get("line") or 0, f["code"]))
     return {
@@ -2627,12 +2677,16 @@ def audit_text(
             "debit_checked": debit_n,
             "bhatia_davis_checked": bd_n,
             "group_t_checked": group_t_n,
+            "group_f_checked": group_f_n,
             "anchor_checked": anchor_n,
             "tortured_phrases_found": tortured_n,
             "duplicate_stat_tuples_found": dup_n,
             "sprite_checked": sprite_n,
             "carlisle_stouffer_checked": cs_n,
             "port_checked": port_n,
+            "regression_table_checked": reg_tbl_n,
+            "contingency_2x2_checked": cont_2x2_n,
+            "z_curve_checked": z_curve_n,
         },
     }
 
@@ -3048,6 +3102,7 @@ def run_stats_integrity(
     scale_min: float | Decimal | None = None,
     scale_max: float | Decimal | None = None,
     binary_asserted: bool = False,
+    exact_sprite: bool = False,
     forensics_input: Mapping[str, Any] | Path | str | None = None,
 ) -> dict[str, Any]:
     """Run the full stats-integrity audit over documents, payloads, and (optionally) claims."""
@@ -3056,6 +3111,7 @@ def run_stats_integrity(
 
     active = _resolve_checks(checks)
     explicit_sprite = checks is not None and "sprite" in active
+    explicit_z_curve = checks is not None and "z_curve" in active
     if lang not in VALID_LANGS:
         raise ValueError(f"lang must be one of {VALID_LANGS}")
     if not (isinstance(alpha, (int, float)) and math.isfinite(alpha) and 0.0 < alpha < 1.0):
@@ -3095,12 +3151,16 @@ def run_stats_integrity(
         "debit_checked": 0,
         "bhatia_davis_checked": 0,
         "group_t_checked": 0,
+        "group_f_checked": 0,
         "anchor_checked": 0,
         "tortured_phrases_found": 0,
         "duplicate_stat_tuples_found": 0,
         "sprite_checked": 0,
         "carlisle_stouffer_checked": 0,
         "port_checked": 0,
+        "regression_table_checked": 0,
+        "contingency_2x2_checked": 0,
+        "z_curve_checked": 0,
     }
     text_checks = [c for c in active if c != "claim_numbers"]
     for path in doc_paths:
@@ -3131,6 +3191,8 @@ def run_stats_integrity(
             scale_max=hi_bound,
             binary_asserted=binary_asserted,
             allow_inferred_sprite=explicit_sprite,
+            exact_sprite=bool(exact_sprite),
+            allow_low_k_z_curve=explicit_z_curve,
         )
         findings.extend(rep["findings"])
         for rec in rep["stat_results"]:
@@ -3158,6 +3220,7 @@ def run_stats_integrity(
             items=items or 1,
             scale_min=lo_bound,
             scale_max=hi_bound,
+            exact_sprite=bool(exact_sprite),
             doc=payload_doc,
         )
         findings.extend(f_rep["findings"])
@@ -3218,6 +3281,7 @@ __all__ = [
     "VALID_CHECKS",
     "VALID_LANGS",
     "VALID_ROUNDING",
+    "Z_CURVE_LOW_K_ADVISORY",
     "CarlisleStoufferResult",
     "KeyedValue",
     "ParsedNumber",
@@ -3225,6 +3289,7 @@ __all__ = [
     "PortMatrixResult",
     "SpriteResult",
     "StatResult",
+    "ZCurveResult",
     "anchor_variance_check",
     "audit_claims",
     "audit_forensics_payload",
@@ -3234,6 +3299,7 @@ __all__ = [
     "check_table",
     "compare_claim_numbers",
     "compute_p_value",
+    "contingency_2x2_check",
     "debit_check",
     "detect_lang",
     "evaluate_stat_result",
@@ -3241,18 +3307,25 @@ __all__ = [
     "extract_stat_results",
     "grim_check",
     "grimmer_check",
+    "group_f_recalc_check",
     "group_t_recalc_check",
     "make_finding",
     "normalize_text",
     "parse_number",
     "parse_pipe_tables",
     "port_matrix_check",
+    "regression_table_check",
     "run_stats_integrity",
     "scan_carlisle_stouffer_tables",
+    "scan_contingency_2x2_tables",
     "scan_duplicate_summary_tuples",
+    "scan_group_f_text",
     "scan_port_tables",
+    "scan_regression_tables",
     "scan_sprite_text",
     "scan_tortured_phrases",
+    "scan_z_curve_results",
     "split_f_df",
     "sprite_check",
+    "z_curve_check",
 ]

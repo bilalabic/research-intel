@@ -188,7 +188,7 @@ def test_github_ci_workflow_matrix_and_commands() -> None:
     wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
     matrix = wf["jobs"]["verify"]["strategy"]["matrix"]
     assert set(matrix["os"]) == {"ubuntu-latest", "macos-latest", "windows-latest"}
-    assert set(matrix["python-version"]) == {"3.11", "3.13", "3.14"}
+    assert set(matrix["python-version"]) == {"3.11", "3.12", "3.13", "3.14"}
     steps_run = "\n".join(step.get("run", "") for step in wf["jobs"]["verify"]["steps"])
     assert "ruff check ." in steps_run
     assert "pytest" in steps_run

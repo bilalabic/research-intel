@@ -53,8 +53,445 @@ def _clean_text(raw: str | None) -> str:
     return _WHITESPACE_RE.sub(" ", raw).strip()
 
 
+_TEX_DOCUMENT_RE = re.compile(r"\\begin\{document\}(.*?)\\end\{document\}", re.DOTALL)
+_FORMULA_TAGS: frozenset[str] = frozenset({"disp-formula", "inline-formula"})
+_MML_SKIP_TAGS: frozenset[str] = frozenset({"annotation", "annotation-xml"})
+_MML_SPACED_OPS: frozenset[str] = frozenset(
+    {
+        "=",
+        "+",
+        "-",
+        "\u2212",
+        "<",
+        ">",
+        "\u2264",
+        "\u2265",
+        "\u2260",
+        "\u2248",
+        "\u00b1",
+        "\u00d7",
+        "\u00f7",
+        "\u2192",
+        "\u2190",
+        "\u2194",
+        "\u2208",
+        "\u2209",
+        "\u2282",
+        "\u2286",
+        "\u2229",
+        "\u222a",
+        "\u223c",
+        "\u221d",
+    }
+)
+_MML_NO_SPACE_BEFORE: frozenset[str] = frozenset({")", "]", "}", ",", ";", ".", ":", "!", "%"})
+_MML_NO_SPACE_AFTER: frozenset[str] = frozenset({"(", "[", "{"})
+_MAX_MML_DEPTH = 64
+_MAX_SERIALIZE_DEPTH = 128
+
+
+def _clean_tex_math(tex_el: etree._Element) -> str:
+    """Extract clean LaTeX from ``<tex-math>``, stripping optional ``\\begin{document}`` wrapper."""
+    raw = "".join(tex_el.itertext())
+    if not raw or not raw.strip():
+        return ""
+    m = _TEX_DOCUMENT_RE.search(raw)
+    body = m.group(1) if m is not None else raw
+    return _clean_text(body)
+
+
+def _wrap_mml_arg(text: str) -> str:
+    return f"({text})" if " " in text else text
+
+
+def _join_mml_tokens(tokens: list[tuple[str, str]]) -> str:
+    """Join MathML presentation tokens with clean spacing around operators and punctuation."""
+    if not tokens:
+        return ""
+    parts: list[str] = []
+    prev_tag = ""
+    prev_tok = ""
+    prev_prev_tok = ""
+
+    for cur_tag, tok in tokens:
+        if not tok:
+            continue
+        if not parts:
+            parts.append(tok)
+        else:
+            needs_space = True
+            if tok in _MML_NO_SPACE_BEFORE:
+                needs_space = False
+            elif prev_tok in _MML_NO_SPACE_AFTER:
+                needs_space = False
+            elif tok in _MML_SPACED_OPS:
+                needs_space = True
+            elif prev_tok in _MML_SPACED_OPS:
+                is_unary_minus = prev_tok in {"-", "\u2212"} and (
+                    not prev_prev_tok
+                    or prev_prev_tok in _MML_NO_SPACE_AFTER
+                    or prev_prev_tok in _MML_SPACED_OPS
+                    or prev_prev_tok in {",", ";"}
+                )
+                needs_space = not is_unary_minus
+            elif prev_tok in {",", ";"}:
+                needs_space = True
+            elif cur_tag == "mo" and tok in _MML_NO_SPACE_AFTER and prev_tag == "mi":
+                needs_space = False
+            elif prev_tag == "mtext" or cur_tag == "mtext":
+                needs_space = True
+            elif (
+                prev_tag == "mi"
+                and len(prev_tok) == 1
+                and cur_tag in {"mi", "msup", "msub", "msubsup"}
+                and tok[0].isalpha()
+            ):
+                needs_space = False
+            elif prev_tag == "mn" and cur_tag in {"mi", "msup", "msub", "msubsup"}:
+                needs_space = False
+
+            if needs_space:
+                parts.append(" ")
+            parts.append(tok)
+
+        prev_prev_tok = prev_tok
+        prev_tag = cur_tag
+        prev_tok = tok
+
+    return _clean_text("".join(parts))
+
+
+def _render_mml_node(node: etree._Element, *, depth: int = 0) -> str:
+    """Recursively normalize a MathML presentation subtree while skipping annotations."""
+    if depth >= _MAX_MML_DEPTH:
+        return _clean_text("".join(node.itertext()))
+    lname = _local_name(node.tag)
+    if lname in _MML_SKIP_TAGS:
+        return ""
+
+    children = [
+        ch
+        for ch in node
+        if isinstance(ch.tag, str) and _local_name(ch.tag) not in _MML_SKIP_TAGS
+    ]
+
+    if lname == "mfrac" and len(children) >= 2:
+        num = _render_mml_node(children[0], depth=depth + 1)
+        den = _render_mml_node(children[1], depth=depth + 1)
+        if num and den:
+            return f"{_wrap_mml_arg(num)}/{_wrap_mml_arg(den)}"
+        return num or den
+
+    if lname == "msup" and len(children) >= 2:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        exp = _render_mml_node(children[1], depth=depth + 1)
+        if base and exp:
+            return f"{base}^{_wrap_mml_arg(exp)}"
+        return base or exp
+
+    if lname == "msub" and len(children) >= 2:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        sub = _render_mml_node(children[1], depth=depth + 1)
+        if base and sub:
+            return f"{base}_{_wrap_mml_arg(sub)}"
+        return base or sub
+
+    if lname == "msubsup" and len(children) >= 3:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        sub = _render_mml_node(children[1], depth=depth + 1)
+        sup = _render_mml_node(children[2], depth=depth + 1)
+        out = base
+        if sub:
+            out = f"{out}_{_wrap_mml_arg(sub)}" if out else sub
+        if sup:
+            out = f"{out}^{_wrap_mml_arg(sup)}" if out else sup
+        return out
+
+    if lname == "munder" and len(children) >= 2:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        sub = _render_mml_node(children[1], depth=depth + 1)
+        if base and sub:
+            return f"{base}_{_wrap_mml_arg(sub)}"
+        return base or sub
+
+    if lname == "mover" and len(children) >= 2:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        over = _render_mml_node(children[1], depth=depth + 1)
+        if base and over:
+            return f"{base}^{_wrap_mml_arg(over)}"
+        return base or over
+
+    if lname == "munderover" and len(children) >= 3:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        sub = _render_mml_node(children[1], depth=depth + 1)
+        sup = _render_mml_node(children[2], depth=depth + 1)
+        out = base
+        if sub:
+            out = f"{out}_{_wrap_mml_arg(sub)}" if out else sub
+        if sup:
+            out = f"{out}^{_wrap_mml_arg(sup)}" if out else sup
+        return out
+
+    if lname == "msqrt":
+        inner_tokens: list[tuple[str, str]] = [
+            (_local_name(ch.tag), _render_mml_node(ch, depth=depth + 1)) for ch in children
+        ]
+        inner = _join_mml_tokens(inner_tokens) if inner_tokens else _clean_text(node.text)
+        return f"sqrt({inner})" if inner else ""
+
+    if lname == "mroot" and len(children) >= 2:
+        base = _render_mml_node(children[0], depth=depth + 1)
+        idx = _render_mml_node(children[1], depth=depth + 1)
+        if base and idx:
+            return f"root({idx}, {base})"
+        return base or idx
+
+    if lname == "mfenced":
+        open_ch = node.get("open", "(")
+        close_ch = node.get("close", ")")
+        sep_raw = (node.get("separators") or ",").strip()
+        rendered_items = [_render_mml_node(ch, depth=depth + 1) for ch in children]
+        rendered_items = [item for item in rendered_items if item]
+        if not rendered_items:
+            return f"{open_ch}{close_ch}"
+        if not sep_raw:
+            return f"{open_ch}{' '.join(rendered_items)}{close_ch}"
+        pieces: list[str] = [rendered_items[0]]
+        for idx_i, item in enumerate(rendered_items[1:]):
+            sep_ch = sep_raw[min(idx_i, len(sep_raw) - 1)]
+            pieces.append(f"{sep_ch} {item}")
+        return f"{open_ch}{''.join(pieces)}{close_ch}"
+
+    if not children:
+        return _clean_text(node.text)
+
+    tokens: list[tuple[str, str]] = []
+    lead = _clean_text(node.text)
+    if lead:
+        tokens.append((lname, lead))
+    for ch in children:
+        ch_txt = _render_mml_node(ch, depth=depth + 1)
+        if ch_txt:
+            tokens.append((_local_name(ch.tag), ch_txt))
+        tail = _clean_text(ch.tail)
+        if tail:
+            tokens.append(("text", tail))
+    return _join_mml_tokens(tokens)
+
+
+def _normalize_mml_math(mml_el: etree._Element) -> str:
+    """Normalize a MathML ``<mml:math>`` subtree into clean readable equation text."""
+    return _render_mml_node(mml_el, depth=0)
+
+
+def _extract_formula_representation(
+    formula_el: etree._Element,
+) -> tuple[str, str, str | None, str | None]:
+    """Return ``(eq_text, format, latex_text, label_text)`` for a JATS formula element.
+
+    Prefers ``<tex-math>`` when present (skipping any sibling/alternative ``<mml:math>`` to
+    prevent duplicated formula text); falls back to normalized ``<mml:math>``, then plain text.
+    """
+    label_txt: str | None = None
+    for ch in formula_el:
+        if _local_name(ch.tag) == "label":
+            cand = _clean_text("".join(ch.itertext()))
+            if cand:
+                label_txt = cand
+                break
+
+    tex_el = _find_first_by_local(formula_el, "tex-math")
+    if tex_el is not None:
+        tex_clean = _clean_tex_math(tex_el)
+        if tex_clean:
+            return tex_clean, "latex", tex_clean, label_txt
+
+    mml_el = _find_first_by_local(formula_el, "math")
+    if mml_el is not None:
+        mml_clean = _normalize_mml_math(mml_el)
+        if mml_clean:
+            return mml_clean, "mathml", None, label_txt
+
+    # Plain-text fallback (e.g. legacy <inline-formula>χ<sup>2</sup></inline-formula>)
+    plain_parts: list[str] = []
+
+    def _collect_plain(el: etree._Element, *, is_root: bool = False) -> None:
+        ln = _local_name(el.tag)
+        if not is_root and ln in {"label", "graphic", "media", "object-id", "tex-math", "math"}:
+            if el.tail:
+                plain_parts.append(el.tail)
+            return
+        if el.text:
+            plain_parts.append(el.text)
+        for sub in el:
+            if isinstance(sub.tag, str):
+                _collect_plain(sub, is_root=False)
+            elif sub.tail:
+                plain_parts.append(sub.tail)
+        if not is_root and el.tail:
+            plain_parts.append(el.tail)
+
+    _collect_plain(formula_el, is_root=True)
+    return _clean_text("".join(plain_parts)), "text", None, label_txt
+
+
+def _elem_edge_whitespace(elem: etree._Element) -> tuple[bool, bool]:
+    """Return ``(starts_with_ws, ends_with_ws)`` for raw text fragments inside ``elem``."""
+    first_chunk: str | None = None
+    last_chunk: str | None = None
+    for chunk in elem.itertext():
+        if chunk:
+            if first_chunk is None:
+                first_chunk = chunk
+            last_chunk = chunk
+    return (
+        bool(first_chunk and first_chunk[0].isspace()),
+        bool(last_chunk and last_chunk[-1].isspace()),
+    )
+
+
+def _serialize_elem(
+    elem: etree._Element,
+    *,
+    tree: etree._ElementTree | None = None,
+    section_title: str | None = None,
+    equations_out: list[dict[str, Any]] | None = None,
+    citations_out: list[tuple[str, str, int]] | None = None,
+) -> str:
+    """Serialize an XML element with formula preservation and exact ``<xref>`` offsets."""
+    out: list[str] = []
+    out_len = 0
+    pending_space = False
+
+    def emit_text(raw: str | None) -> None:
+        nonlocal out_len, pending_space
+        if not raw:
+            return
+        if raw.isspace():
+            if out_len > 0:
+                pending_space = True
+            return
+        starts_ws = raw[0].isspace()
+        ends_ws = raw[-1].isspace()
+        collapsed = _WHITESPACE_RE.sub(" ", raw.strip())
+        if (pending_space or starts_ws) and out_len > 0:
+            out.append(" ")
+            out_len += 1
+        out.append(collapsed)
+        out_len += len(collapsed)
+        pending_space = ends_ws
+
+    def emit_formula(formula_el: etree._Element) -> None:
+        nonlocal out_len, pending_space
+        lname = _local_name(formula_el.tag)
+        eq_text, fmt, latex_txt, label_txt = _extract_formula_representation(formula_el)
+        if equations_out is not None and eq_text:
+            equations_out.append(
+                {
+                    "equation_id": formula_el.get("id"),
+                    "kind": "display" if lname == "disp-formula" else "inline",
+                    "label": label_txt,
+                    "format": fmt,
+                    "latex": latex_txt,
+                    "text": eq_text,
+                    "section": section_title,
+                    "xpath": tree.getpath(formula_el) if tree is not None else None,
+                }
+            )
+        rendered = (
+            f"{eq_text} {label_txt}".strip()
+            if (lname == "disp-formula" and label_txt)
+            else eq_text
+        )
+        if not rendered:
+            return
+        if lname == "disp-formula":
+            if out_len > 0:
+                out.append(" ")
+                out_len += 1
+            out.append(rendered)
+            out_len += len(rendered)
+            pending_space = True
+        else:
+            starts_ws, ends_ws = _elem_edge_whitespace(formula_el)
+            if (pending_space or starts_ws) and out_len > 0:
+                out.append(" ")
+                out_len += 1
+            out.append(rendered)
+            out_len += len(rendered)
+            pending_space = ends_ws
+
+    def walk(node: etree._Element, *, is_root: bool, depth: int) -> None:
+        nonlocal out_len, pending_space
+        if depth >= _MAX_SERIALIZE_DEPTH:
+            emit_text("".join(node.itertext()))
+            return
+        lname = _local_name(node.tag)
+        if lname in _FORMULA_TAGS:
+            emit_formula(node)
+            if not is_root and node.tail:
+                emit_text(node.tail)
+            return
+        if lname == "math":
+            mml_txt = _normalize_mml_math(node)
+            if mml_txt:
+                starts_ws, ends_ws = _elem_edge_whitespace(node)
+                if (pending_space or starts_ws) and out_len > 0:
+                    out.append(" ")
+                    out_len += 1
+                out.append(mml_txt)
+                out_len += len(mml_txt)
+                pending_space = ends_ws
+            if not is_root and node.tail:
+                emit_text(node.tail)
+            return
+
+        if (
+            citations_out is not None
+            and lname == "xref"
+            and (node.get("ref-type") or "").strip().lower() == "bibr"
+        ):
+            rids = (node.get("rid") or "").split()
+            label = _serialize_elem(
+                node,
+                tree=tree,
+                section_title=section_title,
+                equations_out=equations_out,
+                citations_out=None,
+            )
+            starts_ws, ends_ws = _elem_edge_whitespace(node)
+            if label:
+                if (pending_space or starts_ws) and out_len > 0:
+                    out.append(" ")
+                    out_len += 1
+                cit_offset = out_len
+                out.append(label)
+                out_len += len(label)
+                pending_space = ends_ws
+            else:
+                cit_offset = out_len
+            for rid in rids:
+                citations_out.append((rid, label, cit_offset))
+            if not is_root and node.tail:
+                emit_text(node.tail)
+            return
+
+        if node.text:
+            emit_text(node.text)
+        for ch in node:
+            if isinstance(ch.tag, str):
+                walk(ch, is_root=False, depth=depth + 1)
+            elif ch.tail:
+                emit_text(ch.tail)
+        if not is_root and node.tail:
+            emit_text(node.tail)
+
+    walk(elem, is_root=True, depth=0)
+    return "".join(out)
+
+
 def _elem_text(elem: etree._Element) -> str:
-    return _clean_text("".join(elem.itertext()))
+    return _serialize_elem(elem)
 
 
 def _find_first_by_local(root: etree._Element, local: str) -> etree._Element | None:
@@ -68,17 +505,43 @@ def _direct_children_by_local(parent: etree._Element, local: str) -> list[etree.
     return [child for child in parent if _local_name(child.tag) == local]
 
 
-def _extract_section_body_text(sec_elem: etree._Element) -> str:
-    """Extract paragraph/list text belonging directly to a section (excluding child ``<sec>``)."""
+def _extract_section_body_with_annotations(
+    sec_elem: etree._Element,
+    *,
+    tree: etree._ElementTree | None = None,
+    section_title: str | None = None,
+    equations_out: list[dict[str, Any]] | None = None,
+) -> tuple[str, list[tuple[str, str, int]]]:
+    """Extract section body text, preserving formulas and tracking inline ``<xref>`` offsets."""
     blocks: list[str] = []
+    local_citations: list[tuple[str, str, int]] = []
+    block_offset = 0
     for child in sec_elem:
         lname = _local_name(child.tag)
         if lname in {"title", "label", "sec", "table-wrap", "fig"}:
             continue
-        text = _elem_text(child)
+        child_cits: list[tuple[str, str, int]] = []
+        text = _serialize_elem(
+            child,
+            tree=tree,
+            section_title=section_title,
+            equations_out=equations_out,
+            citations_out=child_cits,
+        )
         if text:
+            if blocks:
+                block_offset += 1  # "\n" separator between blocks
+            for rid, label, c_off in child_cits:
+                local_citations.append((rid, label, block_offset + c_off))
             blocks.append(text)
-    return "\n".join(blocks)
+            block_offset += len(text)
+    return "\n".join(blocks), local_citations
+
+
+def _extract_section_body_text(sec_elem: etree._Element) -> str:
+    """Extract paragraph/list text belonging directly to a section (excluding child ``<sec>``)."""
+    text, _ = _extract_section_body_with_annotations(sec_elem)
+    return text
 
 
 _MAX_TABLE_SPAN = 50
@@ -287,7 +750,8 @@ def _extract_ref_list(root: etree._Element) -> list[dict[str, Any]]:
             first_author = _elem_text(surname_el) if surname_el is not None else None
             refs.append(
                 {
-                    "ref_id": ref.get("id"),
+                    "ref_id": ref.get("id")
+                    or ref.get("{http://www.w3.org/XML/1998/namespace}id"),
                     "label": _elem_text(label_el) if label_el is not None else None,
                     "title": _elem_text(title_el) if title_el is not None else None,
                     "year": year_val,
@@ -441,10 +905,24 @@ def parse_jats_bytes(
         title_el = _find_first_by_local(root, "article-title")
     title = _elem_text(title_el) if title_el is not None else None
 
+    equations: list[dict[str, Any]] = []
+    inline_citations: list[dict[str, Any]] = []
+
     abstract_el = _find_first_by_local(meta_scope, "abstract")
     if abstract_el is None:
         abstract_el = _find_first_by_local(root, "abstract")
-    abstract_text = _elem_text(abstract_el) if abstract_el is not None else None
+    abstract_cits: list[tuple[str, str, int]] = []
+    abstract_text = (
+        _serialize_elem(
+            abstract_el,
+            tree=tree,
+            section_title="Abstract",
+            equations_out=equations,
+            citations_out=abstract_cits,
+        )
+        if abstract_el is not None
+        else None
+    )
 
     tables = _extract_tables(root, tree)
 
@@ -459,6 +937,7 @@ def parse_jats_bytes(
         level: int,
         xpath: str,
         section_id: str | None = None,
+        local_citations: list[tuple[str, str, int]] | None = None,
     ) -> None:
         nonlocal cursor
         clean_title = sec_title.strip() or "Untitled Section"
@@ -468,6 +947,17 @@ def parse_jats_bytes(
         start = cursor
         text_chunks.append(block)
         cursor += len(block)
+        if local_citations and sec_text:
+            body_base = start + len(clean_title) + 1
+            for rid, label, local_off in local_citations:
+                inline_citations.append(
+                    {
+                        "rid": rid,
+                        "label": label,
+                        "section": clean_title,
+                        "char_offset": body_base + local_off,
+                    }
+                )
         sections.append(
             DocumentSection(
                 section_id=section_id,
@@ -488,6 +978,7 @@ def parse_jats_bytes(
             level=1,
             xpath=tree.getpath(abstract_el),
             section_id=abstract_el.get("id") or "abstract",
+            local_citations=abstract_cits,
         )
 
     body_el = _find_first_by_local(root, "body")
@@ -503,13 +994,20 @@ def parse_jats_bytes(
             sec_title = _elem_text(title_child) if title_child is not None else (
                 sec_el.get("sec-type") or "Section"
             )
-            sec_body = _extract_section_body_text(sec_el)
+            clean_sec_title = sec_title.strip() or "Untitled Section"
+            sec_body, sec_cits = _extract_section_body_with_annotations(
+                sec_el,
+                tree=tree,
+                section_title=clean_sec_title,
+                equations_out=equations,
+            )
             append_section(
                 sec_title=sec_title,
                 sec_text=sec_body,
                 level=level,
                 xpath=tree.getpath(sec_el),
                 section_id=sec_el.get("id"),
+                local_citations=sec_cits,
             )
             for child_sec in _direct_children_by_local(sec_el, "sec"):
                 walk_sec(child_sec, level + 1)
@@ -518,7 +1016,12 @@ def parse_jats_bytes(
             for sec in top_secs:
                 walk_sec(sec, 1)
         else:
-            direct_body = _extract_section_body_text(body_el)
+            direct_body, direct_cits = _extract_section_body_with_annotations(
+                body_el,
+                tree=tree,
+                section_title="Body",
+                equations_out=equations,
+            )
             if direct_body:
                 append_section(
                     sec_title="Body",
@@ -526,7 +1029,13 @@ def parse_jats_bytes(
                     level=1,
                     xpath=tree.getpath(body_el),
                     section_id="body",
+                    local_citations=direct_cits,
                 )
+
+    if equations:
+        metadata["equations"] = equations
+    if inline_citations:
+        metadata["inline_citations"] = inline_citations
 
     full_text = "\n\n".join(text_chunks)
     low_density = len(full_text.strip()) < 50

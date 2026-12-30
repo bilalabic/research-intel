@@ -610,6 +610,95 @@ def _packet_item(
     )
 
 
+_CALIBRATION_LEDGER_FILENAME = "calibration_samples.json"
+
+
+def screening_calibration_path(ws: Workspace) -> Path:
+    """Return the git-ignored calibration sample metadata file under ``.research/screening/``."""
+    return screening_packets_dir(ws) / _CALIBRATION_LEDGER_FILENAME
+
+
+def _deterministic_random_permutation(
+    pool_ids: Sequence[str],
+    *,
+    workspace_id: str,
+    stage: str,
+    seed: int | None = None,
+) -> tuple[list[str], str]:
+    """Return a platform-independent, slot-invariant uniform permutation of ``pool_ids``."""
+    seed_val = 0 if seed is None else int(seed)
+    seed_tag = f"{workspace_id}:{stage}:calibration:{seed_val}"
+    seed_fp = hashlib.sha256(seed_tag.encode("utf-8")).hexdigest()[:16]
+    keyed = [
+        (hashlib.sha256(f"{seed_tag}:{sid}".encode()).hexdigest(), sid)
+        for sid in sorted(dict.fromkeys(pool_ids))
+    ]
+    keyed.sort(key=lambda pair: (pair[0], pair[1]))
+    return [sid for _, sid in keyed], seed_fp
+
+
+def _record_calibration_sample(
+    ws: Workspace,
+    *,
+    stage: str,
+    batch_id: str,
+    entry: Mapping[str, Any],
+) -> None:
+    """Idempotently persist random calibration sample metadata (lock-protected)."""
+    cal_path = screening_calibration_path(ws)
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    with workspace_file_lock(cal_path):
+        data: dict[str, Any] = {}
+        if cal_path.is_file():
+            try:
+                loaded = read_json(cal_path)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                data = {}
+        stage_map = data.get(stage)
+        if not isinstance(stage_map, dict):
+            stage_map = {}
+            data[stage] = stage_map
+        stage_map[batch_id] = dict(entry)
+        write_json(cal_path, data)
+
+
+def _load_calibration_samples(ws: Workspace, stage: str) -> dict[str, float]:
+    """Return ``source_id -> inclusion_probability`` for recorded calibration batches."""
+    cal_path = screening_calibration_path(ws)
+    if not cal_path.is_file():
+        return {}
+    try:
+        with workspace_file_lock(cal_path):
+            loaded = read_json(cal_path)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, Mapping):
+        return {}
+    stage_map = loaded.get(stage)
+    if not isinstance(stage_map, Mapping):
+        return {}
+    pi_by_sid: dict[str, float] = {}
+    for entry in stage_map.values():
+        if not isinstance(entry, Mapping):
+            continue
+        raw_pi = entry.get("inclusion_probability")
+        raw_sids = entry.get("source_ids")
+        if (
+            isinstance(raw_pi, (int, float))
+            and not isinstance(raw_pi, bool)
+            and math.isfinite(float(raw_pi))
+            and 0.0 < float(raw_pi) <= 1.0
+            and isinstance(raw_sids, list)
+        ):
+            pi_f = float(raw_pi)
+            for sid in raw_sids:
+                if isinstance(sid, str) and sid.strip():
+                    pi_by_sid[sid.strip()] = pi_f
+    return pi_by_sid
+
+
 def prepare_screening(
     ws: Workspace,
     *,
@@ -619,6 +708,8 @@ def prepare_screening(
     auto_advance_uncertain: bool = False,
     prioritize: bool = False,
     ranker: str = "auto",
+    random_sample: int | None = None,
+    random_seed: int | None = None,
 ) -> dict[str, Any]:
     """Write an isolated, vote-free packet for one slot under ``.research/screening/``.
 
@@ -627,6 +718,11 @@ def prepare_screening(
     (``final_decision in ("include", "exclude")``) over the full non-blocked stage pool.
     Pending single-slot votes and unresolved conflicts never enter training, ensuring Slot A
     and Slot B receive identical prioritized batches in identical order with 0% leakage.
+
+    When ``random_sample=K`` is supplied, draws ``min(K, eligible)`` candidates uniformly at
+    random using a slot-invariant SHA-256 permutation (preserving exact Slot A<->B parity) and
+    records exact inclusion probabilities ``pi = k / N_eligible`` for unbiased prevalence
+    estimation in :func:`screening_stats`.
     """
     if stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
@@ -634,6 +730,10 @@ def prepare_screening(
         raise ScreeningError(f"Unknown screener slot {slot!r}.", code="INVALID_SLOT")
     if batch_size is not None and batch_size <= 0:
         raise ScreeningError("batch_size must be a positive integer.", code="INVALID_BATCH_SIZE")
+    if random_sample is not None and (isinstance(random_sample, bool) or random_sample <= 0):
+        raise ScreeningError(
+            "random_sample must be a positive integer.", code="INVALID_RANDOM_SAMPLE"
+        )
     if ranker not in _VALID_RANKERS:
         raise ScreeningError(
             f"Unknown screening ranker {ranker!r}; expected one of {', '.join(_VALID_RANKERS)}.",
@@ -675,6 +775,30 @@ def prepare_screening(
             code="NO_SCREENING_CANDIDATES",
             details={"stage": stage, "slot": slot},
         )
+
+    random_sample_meta: dict[str, Any] | None = None
+    rand_selected: list[str] = []
+    if random_sample is not None:
+        perm, seed_fp = _deterministic_random_permutation(
+            unique_pool,
+            workspace_id=config.workspace_id,
+            stage=stage,
+            seed=random_seed,
+        )
+        unvoted_set_for_rand = set(unvoted_candidates)
+        cap = batch_size if batch_size is not None else len(unvoted_candidates)
+        k_draw = min(random_sample, cap, len(unvoted_candidates))
+        rand_selected = [sid for sid in perm if sid in unvoted_set_for_rand][:k_draw]
+        inclusion_prob = len(rand_selected) / len(unvoted_candidates)
+        random_sample_meta = {
+            "enabled": True,
+            "requested_k": random_sample,
+            "drawn_k": len(rand_selected),
+            "eligible_pool_size": len(unvoted_candidates),
+            "inclusion_probability": round(inclusion_prob, 8),
+            "source_ids": list(rand_selected),
+            "seed_fingerprint": seed_fp,
+        }
 
     prioritization_meta: dict[str, Any] | None = None
     if prioritize:
@@ -742,10 +866,23 @@ def prepare_screening(
             rubric_negative_fields=neg_fields,
             ranker=ranker,
         )
-        selected_ranked = (
-            ranking.ranked[:batch_size] if batch_size is not None else ranking.ranked
-        )
-        candidates = [entry.source_id for entry in selected_ranked]
+        if rand_selected:
+            rand_set = set(rand_selected)
+            eff_total = batch_size if batch_size is not None else len(unvoted_candidates)
+            prio_slots = max(0, eff_total - len(rand_selected))
+            prio_ranked = [e for e in ranking.ranked if e.source_id not in rand_set][:prio_slots]
+            rand_ranked = [e for e in ranking.ranked if e.source_id in rand_set]
+            rank_by_id = {e.source_id: e for e in rand_ranked}
+            selected_ranked = [
+                *prio_ranked,
+                *(rank_by_id[sid] for sid in rand_selected if sid in rank_by_id),
+            ]
+            candidates = [entry.source_id for entry in prio_ranked] + list(rand_selected)
+        else:
+            selected_ranked = (
+                ranking.ranked[:batch_size] if batch_size is not None else ranking.ranked
+            )
+            candidates = [entry.source_id for entry in selected_ranked]
         prioritization_meta = {
             "enabled": True,
             "requested_ranker": ranking.requested_ranker,
@@ -763,6 +900,8 @@ def prepare_screening(
             "vocab_size": ranking.vocab_size,
             "scores": {entry.source_id: entry.score for entry in selected_ranked},
         }
+    elif rand_selected:
+        candidates = list(rand_selected)
     else:
         candidates = (
             unvoted_candidates[:batch_size] if batch_size is not None else unvoted_candidates
@@ -801,6 +940,18 @@ def prepare_screening(
         filename=f"{batch_id}-{slot}.json",
         exclude_fields=_SCREENING_DIGEST_EXCLUDE,
     )
+    if random_sample_meta is not None:
+        _record_calibration_sample(
+            ws,
+            stage=stage,
+            batch_id=batch_id,
+            entry={
+                **random_sample_meta,
+                "batch_id": batch_id,
+                "stage": stage,
+                "created_at": utc_now_iso(),
+            },
+        )
     out: dict[str, Any] = {
         "batch_id": batch_id,
         "batch_sha256": digest,
@@ -815,6 +966,8 @@ def prepare_screening(
     }
     if prioritization_meta is not None:
         out["prioritization"] = prioritization_meta
+    if random_sample_meta is not None:
+        out["random_sample"] = random_sample_meta
     return out
 
 
@@ -1490,13 +1643,55 @@ def screening_stats(
         chron_outcomes, chron_inc_ids = _chronological_finalized_outcomes(
             records, states, stage=stg, allowed_ids=effective_pool
         )
+
+        # Wire any recorded --random-sample calibration batches into unbiased prevalence
+        cal_pi_by_sid = _load_calibration_samples(ws, stg)
+        finalized_by_sid: dict[str, int] = {}
+        for st in decided:
+            if st.source_id in effective_pool:
+                finalized_by_sid[st.source_id] = 1 if st.final_decision == "include" else 0
+        rand_finalized_sids = [sid for sid in finalized_by_sid if sid in cal_pi_by_sid]
+        rand_sample_n = len(rand_finalized_sids)
+        rand_sample_inc = sum(finalized_by_sid[sid] for sid in rand_finalized_sids)
+        ht_obs: list[tuple[int, float]] | None = None
+        if rand_sample_n > 0:
+            ht_obs = [
+                (outcome, cal_pi_by_sid.get(sid, 1.0))
+                for sid, outcome in sorted(finalized_by_sid.items())
+            ]
+
         stopping_telemetry = compute_stopping_telemetry(
             finalized_outcomes=chron_outcomes,
             total_pool_size=len(effective_pool),
             finalized_included_ids=chron_inc_ids,
             key_source_ids=key_source_ids,
             target_recall=target_recall,
+            random_sample_size=rand_sample_n,
+            random_sample_included=rand_sample_inc,
+            ht_observations=ht_obs,
         )
+
+        ai_val = compute_ai_validation(stage_states)
+        if (
+            ai_val["available"]
+            and ai_val["sensitivity"] is not None
+            and float(ai_val["sensitivity"]) < 0.95
+        ):
+            warnings.append(
+                {
+                    "code": "AI_SCREENING_SENSITIVITY_BELOW_THRESHOLD",
+                    "message": (
+                        f"{stg}: AI screening sensitivity against human reference is "
+                        f"{float(ai_val['sensitivity']):.3f} (< 0.95, "
+                        f"false_exclusion_rate={float(ai_val['false_exclusion_rate']):.3f}, "
+                        f"n={ai_val['n_validated']}); expand human verification sampling."
+                    ),
+                    "stage": stg,
+                    "sensitivity": ai_val["sensitivity"],
+                    "false_exclusion_rate": ai_val["false_exclusion_rate"],
+                    "n_validated": ai_val["n_validated"],
+                }
+            )
 
         out_stages[stg] = {
             "sources_with_votes": len(stage_states),
@@ -1513,6 +1708,7 @@ def screening_stats(
                 "verified": verified_excl,
             },
             "agreement": agreement,
+            "ai_validation": ai_val,
             "stopping_telemetry": stopping_telemetry,
         }
 
@@ -1520,9 +1716,180 @@ def screening_stats(
     return {
         "stages": out_stages,
         "stopping_telemetry": {stg: out_stages[stg]["stopping_telemetry"] for stg in stages},
+        "ai_validation": {stg: out_stages[stg]["ai_validation"] for stg in stages},
         "warnings": warnings,
         "full_text_conflicts_pending": blocking,
         "rubric_id": rubric.rubric_id if rubric is not None else None,
+    }
+
+
+def _confusion_metrics(
+    tp: int,
+    fp: int,
+    tn: int,
+    fn: int,
+    *,
+    confidence: float = 0.95,
+) -> dict[str, Any]:
+    """Compute sensitivity, specificity, NPV, PPV, and false exclusion rate with Wilson 95% CI."""
+    from research_intel.core.stats_primitives import wilson_ci
+
+    n_total = tp + fp + tn + fn
+
+    def _rate_and_ci(num: int, den: int) -> tuple[float | None, list[float] | None]:
+        if den <= 0:
+            return None, None
+        prop = wilson_ci(num, den, confidence=confidence)
+        return round(prop.estimate, 6), [round(prop.low, 6), round(prop.high, 6)]
+
+    sens, sens_ci = _rate_and_ci(tp, tp + fn)
+    spec, spec_ci = _rate_and_ci(tn, tn + fp)
+    npv, npv_ci = _rate_and_ci(tn, tn + fn)
+    ppv, ppv_ci = _rate_and_ci(tp, tp + fp)
+    fer, fer_ci = _rate_and_ci(fn, tp + fn)
+    for_rate, for_ci = _rate_and_ci(fn, tn + fn)
+    return {
+        "n_validated": n_total,
+        "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+        "sensitivity": sens,
+        "sensitivity_ci95": sens_ci,
+        "specificity": spec,
+        "specificity_ci95": spec_ci,
+        "npv": npv,
+        "npv_ci95": npv_ci,
+        "ppv": ppv,
+        "ppv_ci95": ppv_ci,
+        "false_exclusion_rate": fer,
+        "false_exclusion_rate_ci95": fer_ci,
+        "false_omission_rate": for_rate,
+        "false_omission_rate_ci95": for_ci,
+    }
+
+
+def compute_ai_validation(
+    stage_states: Sequence[SourceScreeningState],
+    *,
+    confidence: float = 0.95,
+) -> dict[str, Any]:
+    """Evaluate AI screener votes (Slot A/B & combined) against human ground-truth decisions.
+
+    Human reference precedence per source:
+    1. ``st.resolution`` (always ``actor_kind="human"`` — conflict tie-breaks or human
+       verification samples).
+    2. When ``st.resolution is None``, the paired human co-screener vote in the opposite slot
+       (``actor_kind="human"`` with decisive ``include`` or ``exclude``).
+
+    Follows the conservative PRISMA/RAISE binary convention where ``uncertain`` advances
+    (counts as positive / ``include``) and only explicit ``exclude`` drops a record.
+    """
+    slot_counts: dict[str, list[int]] = {"a": [0, 0, 0, 0], "b": [0, 0, 0, 0]}  # tp, fp, tn, fn
+    slot_models: dict[str, set[str]] = {"a": set(), "b": set()}
+    comb_counts = [0, 0, 0, 0]
+    all_models: set[str] = set()
+
+    def _tally(bucket: list[int], pred: str, truth: str) -> None:
+        if pred == "include" and truth == "include":
+            bucket[0] += 1
+        elif pred == "include" and truth == "exclude":
+            bucket[1] += 1
+        elif pred == "exclude" and truth == "exclude":
+            bucket[2] += 1
+        else:
+            bucket[3] += 1
+
+    for st in stage_states:
+        llm_slots: list[str] = []
+        for slot_name in ("a", "b"):
+            vote = st.votes.get(slot_name)
+            if vote is None or vote.actor_kind != "llm_model":
+                continue
+            llm_slots.append(slot_name)
+            if vote.model_id:
+                slot_models[slot_name].add(vote.model_id)
+                all_models.add(vote.model_id)
+
+            truth: str | None = None
+            if st.resolution is not None and st.resolution.decision in ("include", "exclude"):
+                truth = st.resolution.decision
+            else:
+                other_slot = "b" if slot_name == "a" else "a"
+                other_vote = st.votes.get(other_slot)
+                if (
+                    other_vote is not None
+                    and other_vote.actor_kind == "human"
+                    and other_vote.decision in ("include", "exclude")
+                ):
+                    truth = other_vote.decision
+            if truth is not None:
+                _tally(slot_counts[slot_name], _binary(vote.decision), truth)
+
+        if not llm_slots:
+            continue
+
+        comb_truth: str | None = None
+        if st.resolution is not None and st.resolution.decision in ("include", "exclude"):
+            comb_truth = st.resolution.decision
+        elif len(llm_slots) == 1:
+            other_slot = "b" if llm_slots[0] == "a" else "a"
+            other_vote = st.votes.get(other_slot)
+            if (
+                other_vote is not None
+                and other_vote.actor_kind == "human"
+                and other_vote.decision in ("include", "exclude")
+            ):
+                comb_truth = other_vote.decision
+
+        if comb_truth is not None:
+            if len(llm_slots) == 2:
+                # Conservative dual-AI rule: exclude only when both slots agree on exclude.
+                a_bin = _binary(st.votes["a"].decision)
+                b_bin = _binary(st.votes["b"].decision)
+                comb_pred = "exclude" if (a_bin == "exclude" and b_bin == "exclude") else "include"
+            else:
+                comb_pred = _binary(st.votes[llm_slots[0]].decision)
+            _tally(comb_counts, comb_pred, comb_truth)
+
+    by_slot: dict[str, Any] = {}
+    for slot_name in ("a", "b"):
+        tp_s, fp_s, tn_s, fn_s = slot_counts[slot_name]
+        if tp_s + fp_s + tn_s + fn_s > 0:
+            by_slot[slot_name] = {
+                **_confusion_metrics(tp_s, fp_s, tn_s, fn_s, confidence=confidence),
+                "models": sorted(slot_models[slot_name]),
+            }
+
+    tp_c, fp_c, tn_c, fn_c = comb_counts
+    n_comb = tp_c + fp_c + tn_c + fn_c
+    if n_comb == 0:
+        return {
+            "available": False,
+            "n_validated": 0,
+            "confusion_matrix": {"tp": 0, "fp": 0, "tn": 0, "fn": 0},
+            "sensitivity": None,
+            "sensitivity_ci95": None,
+            "specificity": None,
+            "specificity_ci95": None,
+            "npv": None,
+            "npv_ci95": None,
+            "ppv": None,
+            "ppv_ci95": None,
+            "false_exclusion_rate": None,
+            "false_exclusion_rate_ci95": None,
+            "false_omission_rate": None,
+            "false_omission_rate_ci95": None,
+            "models": sorted(all_models),
+            "by_slot": by_slot,
+            "note": (
+                "No LLM-assisted screening votes paired with human reference decisions "
+                "recorded for this stage."
+            ),
+        }
+
+    return {
+        "available": True,
+        **_confusion_metrics(tp_c, fp_c, tn_c, fn_c, confidence=confidence),
+        "models": sorted(all_models),
+        "by_slot": by_slot,
     }
 
 
@@ -1536,6 +1903,7 @@ __all__ = [
     "ScreeningBlockedError",
     "ScreeningError",
     "SourceScreeningState",
+    "compute_ai_validation",
     "compute_rubric_sha256",
     "compute_screening_packet_sha256",
     "init_rubric",
@@ -1546,6 +1914,7 @@ __all__ = [
     "prepare_screening",
     "record_screening",
     "resolve_screening",
+    "screening_calibration_path",
     "screening_ledger_path",
     "screening_packets_dir",
     "screening_rubric_path",
