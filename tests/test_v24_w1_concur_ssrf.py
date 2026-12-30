@@ -164,7 +164,7 @@ def test_win_io_retry_classification_and_all_read_write_hash_paths(
 
     # 1a. read_text_utf8 retries transient WinError 32
     txt_file = tmp_path / "sample.txt"
-    txt_file.write_text("merhaba\r\ndünya", encoding="utf-8")
+    txt_file.write_bytes("merhaba\r\ndünya".encode())
     read_calls = {"n": 0}
     real_read_text = Path.read_text
 
