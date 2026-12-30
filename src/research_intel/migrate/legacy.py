@@ -106,7 +106,7 @@ _TCKN_EXPLICIT_SCRUB_RE = re.compile(
     r"\b(?:tckn|tc\s*kimlik(?:\s*no)?)\s*[:=#]?\s*\d{11}\b",
     re.IGNORECASE,
 )
-_ELEVEN_DIGITS_RE = re.compile(r"(?<!\d)([1-9]\d{10})(?!\d)")
+_ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 _PROMPT_TAG_RE = re.compile(
     r"(?:(?:system|user|assistant)\s+prompt\s*:|</?(?:system|user_request|system_prompt)>|"
     r"\b(?:BEGIN|RAW)\s+PROMPT\b|```prompt\b)",

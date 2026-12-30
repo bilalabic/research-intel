@@ -1,6 +1,6 @@
 # Setup Guide — Claude Code, OpenAI Codex, and Google Antigravity
 
-This guide configures `research-intel` cleanly on **Windows 11**, **macOS**, and **Linux** with zero symlinks, UTF-8 determinism, lean Agent-First cognitive playbooks (zero mandatory LLM frameworks), and Python `3.11`–`3.14` compatibility.
+This guide configures `research-intel` (`v2.3.0`, see [CHANGELOG.md](CHANGELOG.md)) cleanly on **Windows 11**, **macOS**, and **Linux** with zero symlinks, UTF-8 determinism, lean Agent-First cognitive playbooks (zero mandatory LLM frameworks), and Python `3.11`–`3.14` compatibility.
 
 ## 1. Prerequisites
 
@@ -16,7 +16,7 @@ This guide configures `research-intel` cleanly on **Windows 11**, **macOS**, and
 
 ### Option A — Recommended Global Researcher Install (Works in Any Folder)
 
-Install `ri` once onto your global `PATH`; the wheel bundles `packs/`, `.agents/skills/`, and `specs/roles/` under `research_intel/_bundled/` so `ri pack list`, `ri init`, and `ri install-skills` work from any standalone research folder without needing `uv run`:
+Install `ri` once onto your global `PATH`; the wheel bundles `packs/`, `.agents/skills/`, `specs/roles/`, `specs/schemas/`, and `evals/datasets/` under `research_intel/_bundled/` so `ri pack list`, `ri init`, `ri eval list-tasks`, and `ri install-skills` work from any standalone research folder without needing `uv run`:
 
 ```powershell
 # Windows (PowerShell 5.1+) / macOS / Linux
@@ -48,7 +48,7 @@ All heavy or specialized dependencies stay strictly opt-in so core `research-int
 | Extra | Install Command | Purpose & Notes |
 | :--- | :--- | :--- |
 | `parse` | `uv sync --extra parse` | Tier 2 IBM Docling ONNX (`<3.14` wheel marker; not needed on Python 3.14 where MIT-clean `pypdfium2` + `pdfplumber` handles PDFs) |
-| `semantic` | `uv sync --extra semantic` | Opt-in `sqlite-vec` hybrid RRF search (`ri index query <q> --semantic`, only needed `>2,000` docs; standard studies use zero-overhead Host-Agent reranking over top-40 FTS5 hits) |
+| `semantic` | `uv sync --extra semantic` | Opt-in `sqlite-vec` hybrid RRF search (`ri index query <q> --semantic`, only needed `>2,000` docs; standard studies use zero-overhead Host-Agent reranking over top-40 FTS5 hits). Also supports lazy zero-mandatory-dep pluggable dense embedders (`Model2VecEmbedder`, `FastEmbedEmbedder`, `resolve_embedder()` with deterministic Tier S0 LSA fallback) and fail-closed full-text `kind="passage"` chunking (`index/semantic_vec.py`) |
 | `eval` | `uv sync --extra eval` | Inspect AI L3 trajectory evaluation runner (`ri eval`, paired with `evals/promptfoo/`) |
 | `batch` | `uv sync --extra batch` | Optional lazy Prefect 3.0 `@flow` scheduler wrapping deterministic `ri batch` pipelines (`prefect>=3.0`, never imported eagerly) |
 

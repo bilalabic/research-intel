@@ -927,12 +927,22 @@ def test_draft_dotless_headings_commonmark_fences_and_docx_merges_footnotes(
     with zipfile.ZipFile(docx_path, "a") as zf:
         zf.writestr("word/footnotes.xml", footnotes_xml)
 
-    docx_md, docx_fmt, _ = convert_draft_to_markdown(docx_path)
-    assert docx_fmt == "docx"
-    assert "| Merged Header |  | Score |" in docx_md
-    assert docx_md.count("Merged Header") == 1
-    assert docx_md.count("Group A") == 1
-    assert "[^1]: Footnote clarification text." in docx_md
+    import gc
+
+    from research_intel.audit.privacy import _extract_docx_lines
+
+    for _ in range(20):
+        gc.collect()
+        docx_md, docx_fmt, _ = convert_draft_to_markdown(docx_path)
+        assert docx_fmt == "docx"
+        assert "| Merged Header |  | Score |" in docx_md
+        assert "| Group A | Run 1 | 0.90 |" in docx_md
+        assert "|  | Run 2 | 0.92 |" in docx_md
+        assert docx_md.count("Merged Header") == 1
+        assert docx_md.count("Group A") == 1
+        assert "[^1]: Footnote clarification text." in docx_md
+        priv_lines = _extract_docx_lines(docx_path)
+        assert any("Footnote clarification text." in ln for ln in priv_lines)
 
 
 def test_docling_and_grobid_page_line_spans_and_exact_bboxes() -> None:

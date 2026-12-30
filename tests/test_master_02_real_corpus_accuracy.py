@@ -1549,8 +1549,45 @@ def test_corpus_claim_drift_precision_recall_f1(tmp_path: Path) -> None:
 
     precision, recall, f1 = _prf1(tp, fp, fn)
     assert fp == 0, f"Faithful claims triggered FP={fp} drift findings!"
-    assert recall >= 0.85, f"Claim-drift Recall={recall:.4f} (TP={tp}, FN={fn})"
-    assert precision == 1.0 and f1 >= 0.90
+    assert recall == 1.0, f"Claim-drift Recall={recall:.4f} (TP={tp}, FN={fn})"
+    assert precision == 1.0 and f1 == 1.0
+
+    # Explicit epistemic_only=True guard checks on L2 TIER_OVERCLAIM_DRIFT (closing mutation M16):
+    # Associational words ("linked to" / "ilişkili") MUST NOT suppress strong certainty overclaims
+    # from L2 abstract-only evidence, whereas genuine epistemic hedges MUST suppress them.
+    en_overclaim = audit_document(
+        "## Discussion\n\n"
+        "<!-- clm:clm-abs-0004 -->\n"
+        "Demir conclusively proves that elevated lactate is definitively linked to death.\n",
+        ctx,
+    )
+    assert TIER_OVERCLAIM_DRIFT in {f["code"] for f in en_overclaim["findings"]}
+
+    tr_overclaim = audit_document(
+        "## Discussion\n\n"
+        "<!-- clm:clm-abs-0004 -->\n"
+        "Demir, yüksek laktatın mortalite ile kesinlikle ilişkili olduğunu kanıtlamaktadır.\n",
+        ctx,
+    )
+    assert TIER_OVERCLAIM_DRIFT in {f["code"] for f in tr_overclaim["findings"]}
+
+    en_hedged = audit_document(
+        "## Discussion\n\n"
+        "<!-- clm:clm-abs-0004 -->\n"
+        "Abstract-level evidence suggests elevated lactate may be linked to mortality "
+        "(OR = 2.15).\n",
+        ctx,
+    )
+    assert not any(f["code"] == TIER_OVERCLAIM_DRIFT for f in en_hedged["findings"])
+
+    tr_hedged = audit_document(
+        "## Discussion\n\n"
+        "<!-- clm:clm-abs-0004 -->\n"
+        "Özet düzeyindeki kanıtlar, yüksek laktatın mortalite ile ilişkili olabileceğini "
+        "önermektedir (OR = 2.15).\n",
+        ctx,
+    )
+    assert not any(f["code"] == TIER_OVERCLAIM_DRIFT for f in tr_hedged["findings"])
 
 
 def test_corpus_six_node_synthesis_graph_analytics_and_spof_blast_radius(tmp_path: Path) -> None:

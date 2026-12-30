@@ -134,7 +134,7 @@ _TCKN_EXPLICIT_RE = re.compile(
     r"\b(?:tckn|tc\s++kimlik(?:\s++no)?)\s*+[:=#]?\s*+\d{11}\b",
     re.IGNORECASE,
 )
-_ELEVEN_DIGITS_RE = re.compile(r"(?<!\d)([1-9]\d{10})(?!\d)")
+_ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 
 _MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB per file safety bound
 _CHUNK_MAX_CHARS = 256 * 1024
@@ -281,7 +281,9 @@ def _extract_docx_lines(path: Path) -> list[str]:
     lines: list[str] = []
     lines.extend(_extract_xml_paragraph_texts(doc.element.body))
 
-    seen_part_ids: set[int] = set()
+    # Store lxml _Element proxies directly (not id(el)) so CPython cannot free
+    # transient proxies between parts and collide on reused addresses.
+    seen_parts: set[Any] = set()
     for section in doc.sections:
         for container in (
             section.header,
@@ -294,9 +296,9 @@ def _extract_docx_lines(path: Path) -> list[str]:
             if container is None:
                 continue
             el = getattr(container, "_element", None)
-            if el is None or id(el) in seen_part_ids:
+            if el is None or el in seen_parts:
                 continue
-            seen_part_ids.add(id(el))
+            seen_parts.add(el)
             lines.extend(_extract_xml_paragraph_texts(el))
 
     # Inspect comments, footnotes, and endnotes XML parts (both via python-docx and raw OOXML zip)
@@ -322,8 +324,8 @@ def _extract_docx_lines(path: Path) -> list[str]:
                         el = lxml_etree.fromstring(bytes(blob), parser=safe_xml_parser)
                     except lxml_etree.XMLSyntaxError:
                         el = None
-            if el is not None and id(el) not in seen_part_ids:
-                seen_part_ids.add(id(el))
+            if el is not None and el not in seen_parts:
+                seen_parts.add(el)
                 lines.extend(_extract_xml_paragraph_texts(el))
 
     with zipfile.ZipFile(path, "r") as zf:

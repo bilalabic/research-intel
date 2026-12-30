@@ -1233,6 +1233,26 @@ def test_hijacked_journal_csv_overlay_symlink_size_and_csv_error_hardening(
     # Built-in curated index remains active
     assert idx_sym.check_url("https://www.jokulljournal.com/vol74/paper.pdf") is not None
 
+    # (a2) Intra-workspace symlink (.research/cache/hijacked_journals.csv ->
+    # ws.root/poison_hijacked.csv) MUST ALSO be ignored (closing mutation M14, where
+    # resolve_safe_path alone would allow an intra-workspace target).
+    ws_intra = _make_workspace(tmp_path, "hijacked-intra-sym-ws")
+    ws_intra.cache_dir.mkdir(parents=True, exist_ok=True)
+    poison_csv = ws_intra.root / "poison_hijacked.csv"
+    write_text_utf8(
+        poison_csv,
+        (
+            "Journal,Hijacked URL\n"
+            "Intra-Workspace Poisoned Journal,https://intra-symlink-poison.example/ojs\n"
+        ),
+    )
+    intra_link = default_hijacked_cache_path(ws_intra)
+    intra_link.symlink_to(poison_csv)
+
+    idx_intra = load_hijacked_journal_index(ws_intra)
+    assert idx_intra.check_url("https://intra-symlink-poison.example/paper.pdf") is None
+    assert idx_intra.check_url("https://www.jokulljournal.com/vol74/paper.pdf") is not None
+
     # (b) CSV with >128 KiB field ("a" * 200_000): low-level parser wraps csv.Error in ValueError,
     # and load_hijacked_journal_index() + verify_source() NEVER crash!
     ws_huge = _make_workspace(tmp_path, "hijacked-huge-field-ws")

@@ -227,6 +227,34 @@ def test_c7_01_eight_thread_concurrent_provenance_hash_chain(tmp_path: Path) -> 
     assert chain_report["legacy_unchained_events"] == 0
     assert chain_report["errors"] == []
 
+    # Tampering with chain_prev_sha256 link after concurrent append MUST fail closed with
+    # PROVENANCE_CHAIN_BROKEN_LINK (closing mutation M03).
+    tampered_lines = list(raw_lines)
+    mid_idx = 39  # 1-based line 40
+    mid_obj = json.loads(tampered_lines[mid_idx])
+    orig_prev = mid_obj["chain_prev_sha256"]
+    mid_obj["chain_prev_sha256"] = ("0" if orig_prev.startswith("f") else "f") * 64
+    tampered_lines[mid_idx] = json.dumps(mid_obj, ensure_ascii=False, separators=(",", ":"))
+    ws.provenance_path.write_text("\n".join(tampered_lines) + "\n", encoding="utf-8")
+
+    tampered_report = verify_provenance_chain(ws)
+    assert tampered_report["ok"] is False
+    assert tampered_report["exit_code"] == int(ExitCode.GATE_BLOCKED)
+    broken_links = [
+        e for e in tampered_report["errors"] if e["code"] == "PROVENANCE_CHAIN_BROKEN_LINK"
+    ]
+    assert len(broken_links) >= 1
+    assert broken_links[0]["line"] == mid_idx + 1
+
+    # Deleting a middle record leaves every surviving event self-hash valid; ONLY the
+    # chain_prev_sha256 link check catches the deletion with PROVENANCE_CHAIN_BROKEN_LINK.
+    deleted_lines = raw_lines[:20] + raw_lines[21:]
+    ws.provenance_path.write_text("\n".join(deleted_lines) + "\n", encoding="utf-8")
+    deleted_report = verify_provenance_chain(ws)
+    assert deleted_report["ok"] is False
+    assert deleted_report["exit_code"] == int(ExitCode.GATE_BLOCKED)
+    assert {e["code"] for e in deleted_report["errors"]} == {"PROVENANCE_CHAIN_BROKEN_LINK"}
+
 
 def test_c7_01b_provenance_chain_stays_intact_across_record_event_and_knowledge_store(
     tmp_path: Path,

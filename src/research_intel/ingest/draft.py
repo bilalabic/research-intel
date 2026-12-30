@@ -133,14 +133,15 @@ def _format_md_table(rows: list[list[str]]) -> list[str]:
 def _extract_docx_table_rows(tbl: Any) -> list[list[str]]:
     """Extract DOCX table rows deduplicating horizontally and vertically merged cells."""
     raw_rows: list[list[str]] = []
-    seen_tc_ids: set[int] = set()
+    # Store lxml _Element proxies directly (not id(tc)) so CPython cannot free
+    # ephemeral proxies between rows and reuse their memory addresses for later cells.
+    seen_tcs: set[Any] = set()
     for row in tbl.rows:
         row_cells: list[str] = []
-        seen_in_row: set[int] = set()
+        seen_in_row: set[Any] = set()
         for cell in row.cells:
             tc = cell._tc
-            tc_id = id(tc)
-            if tc_id in seen_in_row or tc_id in seen_tc_ids:
+            if tc in seen_in_row or tc in seen_tcs:
                 # Horizontal gridSpan or vertical vMerge continuation -> empty cell
                 row_cells.append("")
                 continue
@@ -148,11 +149,11 @@ def _extract_docx_table_rows(tbl: Any) -> list[list[str]]:
             tc_pr = tc.find(qn("w:tcPr"))
             v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
             if v_merge is not None and (v_merge.get(qn("w:val")) or "").lower() != "restart":
-                seen_in_row.add(tc_id)
+                seen_in_row.add(tc)
                 row_cells.append("")
                 continue
-            seen_in_row.add(tc_id)
-            seen_tc_ids.add(tc_id)
+            seen_in_row.add(tc)
+            seen_tcs.add(tc)
             row_cells.append(cell.text.strip().replace("\n", " "))
         raw_rows.append(row_cells)
     return raw_rows
