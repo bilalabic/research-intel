@@ -48,7 +48,7 @@ body:
     id: environment
     attributes:
       label: Environment (`ri --version`, Python, OS, Host Agent)
-      placeholder: "research-intel 2.3.0 | Python 3.12 | Ubuntu 24.04 / Windows 11 | Claude Code / Codex / Antigravity"
+      placeholder: "research-intel 2.4.0 | Python 3.12 | Ubuntu 24.04 / Windows 11 | Claude Code / Codex / Antigravity"
     validations:
       required: true
 

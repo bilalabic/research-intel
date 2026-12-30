@@ -30,6 +30,7 @@ import pytest
 import yaml
 from openpyxl import Workbook
 
+import research_intel
 from research_intel import __version__
 from research_intel.adapters.sync import find_engine_root
 from research_intel.core.io_utils import read_text_utf8, write_json, write_text_utf8
@@ -636,7 +637,7 @@ class TestPythonModuleEntrypoint:
         proc = _run_subprocess([_python_exe(), "-m", "research_intel", "--version"])
         assert proc.returncode == int(ExitCode.OK), proc.stderr
         assert f"research-intel {__version__}" in proc.stdout
-        assert "research-intel 2.3.0" in proc.stdout
+        assert f"research-intel {research_intel.__version__}" in proc.stdout
         assert "Traceback" not in proc.stderr
 
     def test_python_m_research_intel_doctor_json_subprocess(self, tmp_path: Path) -> None:
@@ -651,7 +652,7 @@ class TestPythonModuleEntrypoint:
         assert envelope.command == "ri doctor"
         assert envelope.ok is True
         assert envelope.exit_code == int(ExitCode.OK)
-        assert payload["data"]["engine_version"] == "2.3.0"
+        assert payload["data"]["engine_version"] == research_intel.__version__
         assert payload["data"]["checks"]["python"]["ok"] is True
         assert payload["data"]["checks"]["license_hygiene"]["ok"] is True
         assert "Traceback" not in proc.stderr

@@ -6,25 +6,25 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Engine Version** | `2.3.0` |
+| **Engine Version** | `2.4.0` |
 | **Schema Version** | `2.0.0` |
 | **Python Runtime** | `3.12.16` |
 | **Suite Filter** | `all` |
 | **Dataset SHA-256** | `2ca5797fa7f89b19668abf80cf1ce465e31612ac06201df1f32b1cb1483488f0` |
-| **Total Duration** | `2681.47 ms` |
+| **Total Duration** | `2181.23 ms` |
 | **Overall Status** | **PASS** (`7/7` suites passed) |
 
 ## Summary Scorecard
 
 | Suite | Benchmark | Measured Result | Threshold | Status | Time (ms) |
 | :--- | :--- | :--- | :--- | :---: | ---: |
-| `metafor` | Meta-Analysis vs R metafor (Colditz BCG, 13 RCTs) | max_abs_error=2.64e-05 <= 5e-05 (116 oracle checks across REML/DL/PM/SJ) | max_err <= 5e-05 | **PASS** | 251.55 |
-| `dedup` | ASySD Offline Deduplication (30 TR+EN Records) | P=1.0000 R=1.0000 F1=1.0000 (FP=0, distinct_DOI_merges=0) | P/R/F1 >= 0.95, 0 DOI merges | **PASS** | 24.04 |
-| `forensics` | Forensic Statistical Integrity (statcheck + GRIM + SPRITE + Tortured) | P=1.0000 R=1.0000 F1=1.0000 (clean_text_FP=0, TP=25/25) | F1 >= 0.90, clean FP = 0 | **PASS** | 32.90 |
-| `screening` | Leak-Free SAFE Priority Screening (40-Paper TR+EN Pool) | WSS@95=0.7000 Recall@50%=1.0000 (slot_leakage=0) | WSS@95 >= 0.25, R@50% >= 0.90, 0 leaks | **PASS** | 1413.42 |
-| `pdf` | Synthetic 2-Col + Booktabs + Prompt-Injection PDF | order=1.00 table_cells=1.00 anchors=1.00 hidden_leaks=0 | order/cells/anchors = 1.00, 0 leaks | **PASS** | 102.45 |
-| `retrieval` | Bilingual TR/EN SQLite FTS5 Retrieval (19 Docs, 15 Queries) | Recall@10=1.0000 MRR=0.9333 nDCG@10=0.9591 (retracted_leaks=0) | R@10 >= 0.95, MRR/nDCG >= 0.90, 0 ret | **PASS** | 198.22 |
-| `drift` | Zero-LLM Claim-Drift Detection (16 TR+EN Pairs) | P=1.0000 R=1.0000 F1=1.0000 (TP=8/8, FP=0) | P >= 0.95, R >= 0.90, F1 >= 0.92, FP = 0 | **PASS** | 137.31 |
+| `metafor` | Meta-Analysis vs R metafor (Colditz BCG, 13 RCTs) | max_abs_error=2.64e-05 <= 5e-05 (116 oracle checks across REML/DL/PM/SJ) | max_err <= 5e-05 | **PASS** | 288.14 |
+| `dedup` | ASySD Offline Deduplication (30 TR+EN Records) | P=1.0000 R=1.0000 F1=1.0000 (FP=0, distinct_DOI_merges=0) | P/R/F1 >= 0.95, 0 DOI merges | **PASS** | 23.85 |
+| `forensics` | Forensic Statistical Integrity (statcheck + GRIM + SPRITE + Tortured) | P=1.0000 R=1.0000 F1=1.0000 (clean_text_FP=0, TP=25/25) | F1 >= 0.90, clean FP = 0 | **PASS** | 43.74 |
+| `screening` | Leak-Free SAFE Priority Screening (40-Paper TR+EN Pool) | WSS@95=0.7000 Recall@50%=1.0000 (slot_leakage=0) | WSS@95 >= 0.25, R@50% >= 0.90, 0 leaks | **PASS** | 1063.24 |
+| `pdf` | Synthetic 2-Col + Booktabs + Prompt-Injection PDF | order=1.00 table_cells=1.00 anchors=1.00 hidden_leaks=0 | order/cells/anchors = 1.00, 0 leaks | **PASS** | 117.73 |
+| `retrieval` | Bilingual TR/EN SQLite FTS5 Retrieval (19 Docs, 15 Queries) | Recall@10=1.0000 MRR=0.9333 nDCG@10=0.9591 (retracted_leaks=0) | R@10 >= 0.95, MRR/nDCG >= 0.90, 0 ret | **PASS** | 71.75 |
+| `drift` | Zero-LLM Claim-Drift Detection (16 TR+EN Pairs) | P=1.0000 R=1.0000 F1=1.0000 (TP=8/8, FP=0) | P >= 0.95, R >= 0.90, F1 >= 0.92, FP = 0 | **PASS** | 24.07 |
 
 ## Per-Suite Details & Methodology
 

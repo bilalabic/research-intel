@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "Research Intelligence Kit (research-intel)"
 message: "If you use Research Intelligence Kit in your academic research or software workflows, please cite it using the metadata from this file."
 type: software
-version: "2.3.0"
+version: "2.4.0"
 date-released: "2026-12-30"
 license: MIT
 repository-code: "https://github.com/bilalabic/research-intel"

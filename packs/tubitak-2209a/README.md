@@ -66,7 +66,7 @@ ri tr-discover trdizin "araştırma konusu" --save --json
 ri verify catalog --strict --json
 
 # 4. Audit writing quality, TYBS rules, citations, and ÜYZ disclosure
-ri check writing outputs/drafts/proposal.md --lang tr --strict --json
+ri check writing outputs/drafts/proposal.md --locale tr --strict --json
 ri pack check --stage tybs --strict --json
 ri export citations --style tubitak --json
 ri export ai-disclosure --format tubitak-uyz --json

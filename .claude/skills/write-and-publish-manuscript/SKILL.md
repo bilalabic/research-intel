@@ -1,23 +1,23 @@
 ---
 name: write-and-publish-manuscript
-description: Import drafts (`ri ingest draft`), write or revise bilingual (`tr|en`) academic prose with 3-layer checks (`ri check writing`, `claim-drift`, `stats-integrity`, `semantic-auditor` triage, `deep` Semantic Critique), format citations (`ri export bib`, `ri export csl`), and export DOCX/PDF.
+description: Import drafts (`ri ingest draft`), write or revise bilingual (`tr|en`) academic prose with 3-layer checks (`ri check writing`, `claim-drift`, `stats-integrity`, `semantic-auditor` triage, `deep` Semantic Critique), format citations (`ri export bib|csl|ris`), and export DOCX, PDF, HTML5 dossier (`report-html`), Quarto (`quarto-bundle`), and Obsidian `.canvas`/`.base`.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.3.0"
+  version: "2.4.0"
   gates: "CG4_CLAIMS_AUDITED,CG5_PACK_VALIDATED"
 ---
 
 # Write, Revise, and Publish Academic Manuscripts
 
-Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF deliverables in Turkish (`locale: "tr"`) or English (`locale: "en"`) without altering verified facts, escalating modality, or smuggling unsupported claims into prose.
+Draft, revise, critique, format citations/tables, and publish clean DOCX, PDF, offline HTML5 Evidence Dossier, Quarto manuscript bundle, and Obsidian vault deliverables in Turkish (`locale: "tr"`) or English (`locale: "en"`) without altering verified facts, escalating modality, or smuggling unsupported claims into prose.
 
 ## When to Use
 
 - Importing an existing manuscript or proposal draft (`.docx`, `.pdf`, `.md`) for structured, voice-preserving revision (`ri ingest draft`).
 - Running the **3-Layer Writing & Provenance Quality Pass**: Layer 0 deterministic detectors (`ri check writing`, `ri check claim-drift`, `ri check stats-integrity`) + Layer 1 `fast`-tier `semantic-auditor` cross-validation (`claim-drift` triage & 4-class citation context audit) + Layer 2 `deep`-tier **Semantic Manuscript Critique**.
-- Exporting verified bibliographies (`ri export bib`, `ri export csl`, `ri export citations`) and editable OOXML tables/documents (`ri export docx`, `ri export pdf`, `ri check report`).
+- Exporting verified bibliographies (`ri export bib`, `ri export csl`, `ri export ris`, `ri export citations`), editable OOXML/PDF documents (`ri export docx`, `ri export pdf`, `ri check report`), single-file interactive HTML5 dossiers (`ri export report-html`), reproducible Quarto bundles (`ri interop quarto-bundle`), and Obsidian vaults (`ri interop obsidian-export` with JSON Canvas 1.0 `.canvas` and Bases `.base`).
 - Shared drafting/export engine delegated by domain pack skills (`journal-article-prepare-manuscript`, `thesis-prepare-dissertation`, `tubitak-2209a-prepare-proposal`, `tubitak-2209a-prepare-final-report`, `grant-proposal-prepare-application`, `literature-review-run-prisma`).
 
 ## Step-by-Step Procedure
@@ -79,15 +79,22 @@ Draft, revise, critique, format citations/tables, and publish clean DOCX and PDF
      5. **Journal / Jury Tone Calibration:** Matching register, precision, and tense discipline to the target venue/panel without promotional fluff.
      Re-run `ri check writing <manuscript.md> --strict --json` and `ri check claim-drift --docs <manuscript.md> --strict --json` after material edits.
 
-5. **Export Verified Bibliography, Editable DOCX & PDF, and Visually Inspect:**
+5. **Export Verified Bibliography, Editable DOCX/PDF, HTML5 Dossier & Reproducible Interop Bundles:**
    ```powershell
    ri export bib --out sources/library.bib --json
    ri export csl --out outputs/references.csl.json --json
+   ri export ris --out outputs/references.ris --json
    ri export docx <manuscript.md> outputs/final/<manuscript>.docx --json
    ri export pdf outputs/final/<manuscript>.docx outputs/final/<manuscript>.pdf --json
    ri check report outputs/final/<manuscript>.docx --json
+   ri export report-html --out outputs/evidence-dossier.html --locale auto --json
+   ri interop quarto-bundle --out outputs/quarto-manuscript --style apa --json
+   ri interop obsidian-export --out outputs/obsidian-vault --json
    ```
-   Inspect rendered PDF page count, margins, table wrapping, and orphaned headings before handing off to **`audit-and-review-research`**.
+   - `ri export report-html` builds a self-contained offline interactive HTML5 Evidence Dossier (optional `--meta-input FILE` embeds meta-analysis charts/tables).
+   - `ri export ris` emits standards-compliant `.ris` references (skipping blocked sources by default) for EndNote/Mendeley/Covidence/Rayyan.
+   - `ri interop quarto-bundle` packages `_quarto.yml`, `index.qmd`, and `references.csl.json` (`--style apa|ieee|vancouver|tubitak`); `ri interop obsidian-export` emits linked vault notes plus JSON Canvas 1.0 `Synthesis-Graph.canvas` and Obsidian 1.9+ YAML Bases `Dashboard.base`.
+   - Inspect rendered PDF page count, margins, table wrapping, and orphaned headings before handing off to **`audit-and-review-research`**.
 
 ## Fail-Closed Guardrails
 
