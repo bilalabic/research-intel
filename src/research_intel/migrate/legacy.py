@@ -31,6 +31,7 @@ from research_intel.core.io_utils import (
     write_jsonl,
     write_text_utf8,
 )
+from research_intel.core.provenance import record_events_batch
 from research_intel.core.security import (
     detect_provenance_violations,
     redact_secrets,
@@ -41,6 +42,7 @@ from research_intel.core.text import fold_tr, normalize_doi, parse_pipe_tables
 from research_intel.core.workspace import (
     _WORKSPACE_GITATTRIBUTES,
     _WORKSPACE_GITIGNORE,
+    Workspace,
     _render_agents_md,
     slugify_workspace_id,
 )
@@ -1697,7 +1699,10 @@ def migrate_legacy(
     write_jsonl(target_root / "knowledge" / "evidence.jsonl", evidence_units)
     if not (target_root / "knowledge" / "claims.jsonl").exists():
         write_text_utf8(target_root / "knowledge" / "claims.jsonl", "")
-    write_jsonl(target_root / "logs" / "provenance.jsonl", prov_events)
+    prov_path = target_root / "logs" / "provenance.jsonl"
+    write_text_utf8(prov_path, "")
+    if prov_events:
+        record_events_batch(Workspace(target_root), prov_events)
 
     if raw_ai_log is not None:
         # AUD-027: scrub raw secrets, emails, TCKNs, and prompts BEFORE writing trace archive

@@ -327,9 +327,22 @@ def run_doctor(
     try:
         from research_intel.packs.registry import list_packs
 
-        manifests = list_packs()
-        packs_ids = [m.pack_id for m in manifests]
-        packs_count = len(packs_ids)
+        doctor_ws_root: Path | None = None
+        if workspace is not None:
+            ws_cand = Path(workspace).resolve()
+            if (ws_cand / "workspace.json").is_file():
+                doctor_ws_root = ws_cand
+            else:
+                try:
+                    from research_intel.core.workspace import Workspace as _DoctorWs
+
+                    doctor_ws_root = _DoctorWs.find_root(ws_cand)
+                except Exception:  # noqa: BLE001
+                    doctor_ws_root = None
+        if workspace is None or doctor_ws_root is not None:
+            manifests = list_packs(workspace_root=doctor_ws_root)
+            packs_ids = [m.pack_id for m in manifests]
+            packs_count = len(packs_ids)
     except Exception:  # noqa: BLE001
         pass
     checks["skills_and_packs"] = {
@@ -463,8 +476,8 @@ def run_doctor(
             try:
                 from research_intel.packs.registry import get_pack, pack_root
 
-                manifest = get_pack(config.active_pack.pack_id)
-                p_root = pack_root(manifest.pack_id)
+                manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
+                p_root = pack_root(manifest.pack_id, workspace_root=ws.root)
                 rules_escaped = False
                 try:
                     rules_path = resolve_safe_path(p_root, config.active_pack.rules_file)
@@ -536,7 +549,7 @@ def run_doctor(
                 try:
                     from research_intel.packs.registry import get_pack
 
-                    manifest = get_pack(config.active_pack.pack_id)
+                    manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
                     if manifest.workflow_stages and manifest.workflow_stages.stages:
                         first_stage = manifest.workflow_stages.stages[0].id
                         state.pack_stage = PackStageState(

@@ -265,10 +265,10 @@ class Workspace:
 
         # Validate Domain Pack strictly against installed packs/ manifests (V21-010 / UPG-03).
         try:
-            manifest = get_pack(pack_id)
+            manifest = get_pack(pack_id, workspace_root=ws.root)
         except (FileNotFoundError, ValueError) as exc:
             try:
-                installed = [m.pack_id for m in list_packs()]
+                installed = [m.pack_id for m in list_packs(workspace_root=ws.root)]
             except Exception:  # noqa: BLE001
                 installed = sorted(DEFAULT_PACK_RULES)
             avail = ", ".join(installed) if installed else "(none discovered)"
@@ -381,8 +381,8 @@ class Workspace:
         from research_intel.packs.registry import get_pack, pack_root
 
         config = self.load_config()
-        manifest = get_pack(config.active_pack.pack_id)
-        p_root = pack_root(manifest.pack_id)
+        manifest = get_pack(config.active_pack.pack_id, workspace_root=self.root)
+        p_root = pack_root(manifest.pack_id, workspace_root=self.root)
         copied: list[str] = []
 
         for tpl in manifest.templates:

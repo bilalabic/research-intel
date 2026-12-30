@@ -84,12 +84,63 @@ _KIND_BM25_TAU: dict[str, float] = {"evidence": 3.5, "claim": 4.5, "source": 6.0
 _KIND_SCORE_BOOST: dict[str, float] = {"evidence": 1.00, "claim": 0.98, "source": 0.96}
 
 
-def _connect_sqlite(db_path: Path | str, *, enable_wal: bool = True) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
-    if enable_wal:
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
+# Primary SQLite error codes (sqlite_errorcode & 0xFF):
+# Non-corruption operational/transient/resource errors that must NEVER trigger DB unlink/wipe:
+# 3=PERM, 5=BUSY, 6=LOCKED, 7=NOMEM, 8=READONLY, 9=INTERRUPT, 13=FULL
+_SQLITE_NON_CORRUPTION_PRIMARY_CODES: frozenset[int] = frozenset({3, 5, 6, 7, 8, 9, 13})
+# Definite corruption / format errors eligible for atomic rebuild recovery:
+# 11=CORRUPT, 24=FORMAT, 26=NOTADB
+_SQLITE_CORRUPTION_PRIMARY_CODES: frozenset[int] = frozenset({11, 24, 26})
+_SQLITE_CORRUPTION_MARKERS: tuple[str, ...] = (
+    "failed quick_check",
+    "malformed",
+    "not a database",
+    "corrupt",
+)
+
+
+def _is_sqlite_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    """Return True only when ``exc`` indicates database file/page corruption.
+
+    Non-corruption operational errors (``PERM``/``BUSY``/``LOCKED``/``NOMEM``/``READONLY``/
+    ``INTERRUPT``/``FULL``) and API/constraint bugs (``ProgrammingError``/``IntegrityError``)
+    always return ``False`` so callers re-raise instead of unlinking live WAL sidecars or
+    wiping sibling ``docs_vec*`` tables.
+    """
+    if isinstance(exc, (sqlite3.ProgrammingError, sqlite3.IntegrityError)):
+        return False
+    raw_code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        primary = raw_code & 0xFF
+        if primary in _SQLITE_NON_CORRUPTION_PRIMARY_CODES:
+            return False
+        if primary in _SQLITE_CORRUPTION_PRIMARY_CODES:
+            return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _SQLITE_CORRUPTION_MARKERS)
+
+
+def _connect_sqlite(
+    db_path: Path | str,
+    *,
+    enable_wal: bool = True,
+    isolation_level: Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None = "DEFERRED",
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=isolation_level,
+    )
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
+        if enable_wal:
+            jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+            if jm_row is None or str(jm_row[0]).lower() != "wal":
+                conn.execute("PRAGMA journal_mode = WAL;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -274,168 +325,183 @@ def _snapshot_canonical_files(ws: Workspace) -> tuple[dict[str, CanonicalFileSta
     return states, fingerprint
 
 
-def _create_triggers(conn: sqlite3.Connection) -> None:
-    conn.executescript(
-        """
-        CREATE TRIGGER IF NOT EXISTS docs_content_ai AFTER INSERT ON docs_content BEGIN
-            INSERT INTO docs_fts(
-                rowid, kind, record_id, source_id,
-                title, title_folded, body, body_folded, title_stem, body_stem
-            ) VALUES (
-                new.doc_rowid, new.kind, new.record_id, new.source_id,
-                new.title, new.title_folded, new.body, new.body_folded,
-                new.title_stem, new.body_stem
-            );
-            INSERT INTO docs_trigram(rowid, title_folded, body_folded)
-            VALUES (new.doc_rowid, new.title_folded, new.body_folded);
-        END;
+_TRIGGER_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TRIGGER IF NOT EXISTS docs_content_ai AFTER INSERT ON docs_content BEGIN
+        INSERT INTO docs_fts(
+            rowid, kind, record_id, source_id,
+            title, title_folded, body, body_folded, title_stem, body_stem
+        ) VALUES (
+            new.doc_rowid, new.kind, new.record_id, new.source_id,
+            new.title, new.title_folded, new.body, new.body_folded,
+            new.title_stem, new.body_stem
+        );
+        INSERT INTO docs_trigram(rowid, title_folded, body_folded)
+        VALUES (new.doc_rowid, new.title_folded, new.body_folded);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS docs_content_ad AFTER DELETE ON docs_content BEGIN
+        INSERT INTO docs_fts(
+            docs_fts, rowid, kind, record_id, source_id,
+            title, title_folded, body, body_folded, title_stem, body_stem
+        ) VALUES (
+            'delete', old.doc_rowid, old.kind, old.record_id, old.source_id,
+            old.title, old.title_folded, old.body, old.body_folded,
+            old.title_stem, old.body_stem
+        );
+        INSERT INTO docs_trigram(docs_trigram, rowid, title_folded, body_folded)
+        VALUES ('delete', old.doc_rowid, old.title_folded, old.body_folded);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS docs_content_au
+    AFTER UPDATE OF
+        kind, record_id, source_id, title, body,
+        title_folded, body_folded, title_stem, body_stem
+    ON docs_content BEGIN
+        INSERT INTO docs_fts(
+            docs_fts, rowid, kind, record_id, source_id,
+            title, title_folded, body, body_folded, title_stem, body_stem
+        ) VALUES (
+            'delete', old.doc_rowid, old.kind, old.record_id, old.source_id,
+            old.title, old.title_folded, old.body, old.body_folded,
+            old.title_stem, old.body_stem
+        );
+        INSERT INTO docs_fts(
+            rowid, kind, record_id, source_id,
+            title, title_folded, body, body_folded, title_stem, body_stem
+        ) VALUES (
+            new.doc_rowid, new.kind, new.record_id, new.source_id,
+            new.title, new.title_folded, new.body, new.body_folded,
+            new.title_stem, new.body_stem
+        );
+        INSERT INTO docs_trigram(docs_trigram, rowid, title_folded, body_folded)
+        VALUES ('delete', old.doc_rowid, old.title_folded, old.body_folded);
+        INSERT INTO docs_trigram(rowid, title_folded, body_folded)
+        VALUES (new.doc_rowid, new.title_folded, new.body_folded);
+    END
+    """,
+)
 
-        CREATE TRIGGER IF NOT EXISTS docs_content_ad AFTER DELETE ON docs_content BEGIN
-            INSERT INTO docs_fts(
-                docs_fts, rowid, kind, record_id, source_id,
-                title, title_folded, body, body_folded, title_stem, body_stem
-            ) VALUES (
-                'delete', old.doc_rowid, old.kind, old.record_id, old.source_id,
-                old.title, old.title_folded, old.body, old.body_folded,
-                old.title_stem, old.body_stem
-            );
-            INSERT INTO docs_trigram(docs_trigram, rowid, title_folded, body_folded)
-            VALUES ('delete', old.doc_rowid, old.title_folded, old.body_folded);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS docs_content_au
-        AFTER UPDATE OF
-            kind, record_id, source_id, title, body,
-            title_folded, body_folded, title_stem, body_stem
-        ON docs_content BEGIN
-            INSERT INTO docs_fts(
-                docs_fts, rowid, kind, record_id, source_id,
-                title, title_folded, body, body_folded, title_stem, body_stem
-            ) VALUES (
-                'delete', old.doc_rowid, old.kind, old.record_id, old.source_id,
-                old.title, old.title_folded, old.body, old.body_folded,
-                old.title_stem, old.body_stem
-            );
-            INSERT INTO docs_fts(
-                rowid, kind, record_id, source_id,
-                title, title_folded, body, body_folded, title_stem, body_stem
-            ) VALUES (
-                new.doc_rowid, new.kind, new.record_id, new.source_id,
-                new.title, new.title_folded, new.body, new.body_folded,
-                new.title_stem, new.body_stem
-            );
-            INSERT INTO docs_trigram(docs_trigram, rowid, title_folded, body_folded)
-            VALUES ('delete', old.doc_rowid, old.title_folded, old.body_folded);
-            INSERT INTO docs_trigram(rowid, title_folded, body_folded)
-            VALUES (new.doc_rowid, new.title_folded, new.body_folded);
-        END;
-        """
+_SCHEMA_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS index_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sources_meta (
+        record_id TEXT PRIMARY KEY,
+        citekey TEXT NOT NULL,
+        doi TEXT,
+        title TEXT NOT NULL,
+        title_folded TEXT NOT NULL,
+        authors TEXT NOT NULL,
+        year INTEGER,
+        doc_type TEXT,
+        container_title TEXT,
+        evidence_tier TEXT NOT NULL,
+        verification_status TEXT NOT NULL,
+        retraction_status TEXT NOT NULL,
+        vor_status TEXT NOT NULL,
+        lifecycle_status TEXT NOT NULL,
+        snippet TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sources_meta_tier ON sources_meta(evidence_tier)",
+    "CREATE INDEX IF NOT EXISTS idx_sources_meta_doi ON sources_meta(doi)",
+    """
+    CREATE TABLE IF NOT EXISTS evidence_meta (
+        record_id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        evidence_tier TEXT NOT NULL,
+        anchor_status TEXT NOT NULL,
+        anchor_verified INTEGER NOT NULL,
+        page_no INTEGER,
+        section_path TEXT,
+        data_origin TEXT NOT NULL,
+        title TEXT NOT NULL,
+        snippet TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_evidence_meta_tier ON evidence_meta(evidence_tier)",
+    "CREATE INDEX IF NOT EXISTS idx_evidence_meta_source ON evidence_meta(source_id)",
+    """
+    CREATE TABLE IF NOT EXISTS claims_meta (
+        record_id TEXT PRIMARY KEY,
+        modality TEXT NOT NULL,
+        strongest_evidence_tier TEXT NOT NULL,
+        entailment_status TEXT NOT NULL,
+        question_id TEXT,
+        linked_evidence_ids TEXT NOT NULL,
+        title TEXT NOT NULL,
+        snippet TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_claims_meta_tier ON claims_meta(strongest_evidence_tier)",
+    """
+    CREATE TABLE IF NOT EXISTS docs_content (
+        doc_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        doc_id TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        source_id TEXT,
+        evidence_tier TEXT,
+        is_excluded INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        title_folded TEXT NOT NULL,
+        body_folded TEXT NOT NULL,
+        title_stem TEXT NOT NULL,
+        body_stem TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        UNIQUE(kind, record_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_docs_content_kind_rec ON docs_content(kind, record_id)",
+    "CREATE INDEX IF NOT EXISTS idx_docs_content_kind_excl ON docs_content(kind, is_excluded)",
+    "CREATE INDEX IF NOT EXISTS idx_docs_content_tier ON docs_content(evidence_tier)",
+    "CREATE INDEX IF NOT EXISTS idx_docs_content_source ON docs_content(source_id)",
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
+        kind UNINDEXED,
+        record_id UNINDEXED,
+        source_id UNINDEXED,
+        title UNINDEXED,
+        title_folded,
+        body UNINDEXED,
+        body_folded,
+        title_stem,
+        body_stem,
+        content='docs_content',
+        content_rowid='doc_rowid',
+        prefix='3 4',
+        tokenize='unicode61 remove_diacritics 2'
+    )
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS docs_trigram USING fts5(
+        title_folded,
+        body_folded,
+        content='docs_content',
+        content_rowid='doc_rowid',
+        tokenize='trigram'
+    )
+    """,
+)
+
+
+def _create_triggers(conn: sqlite3.Connection) -> None:
+    for stmt in _TRIGGER_DDL_STATEMENTS:
+        conn.execute(stmt)
 
 
 def _init_schema(conn: sqlite3.Connection, *, with_triggers: bool = True) -> None:
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS index_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS sources_meta (
-            record_id TEXT PRIMARY KEY,
-            citekey TEXT NOT NULL,
-            doi TEXT,
-            title TEXT NOT NULL,
-            title_folded TEXT NOT NULL,
-            authors TEXT NOT NULL,
-            year INTEGER,
-            doc_type TEXT,
-            container_title TEXT,
-            evidence_tier TEXT NOT NULL,
-            verification_status TEXT NOT NULL,
-            retraction_status TEXT NOT NULL,
-            vor_status TEXT NOT NULL,
-            lifecycle_status TEXT NOT NULL,
-            snippet TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_sources_meta_tier ON sources_meta(evidence_tier);
-        CREATE INDEX IF NOT EXISTS idx_sources_meta_doi ON sources_meta(doi);
-
-        CREATE TABLE IF NOT EXISTS evidence_meta (
-            record_id TEXT PRIMARY KEY,
-            source_id TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            evidence_tier TEXT NOT NULL,
-            anchor_status TEXT NOT NULL,
-            anchor_verified INTEGER NOT NULL,
-            page_no INTEGER,
-            section_path TEXT,
-            data_origin TEXT NOT NULL,
-            title TEXT NOT NULL,
-            snippet TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_evidence_meta_tier ON evidence_meta(evidence_tier);
-        CREATE INDEX IF NOT EXISTS idx_evidence_meta_source ON evidence_meta(source_id);
-
-        CREATE TABLE IF NOT EXISTS claims_meta (
-            record_id TEXT PRIMARY KEY,
-            modality TEXT NOT NULL,
-            strongest_evidence_tier TEXT NOT NULL,
-            entailment_status TEXT NOT NULL,
-            question_id TEXT,
-            linked_evidence_ids TEXT NOT NULL,
-            title TEXT NOT NULL,
-            snippet TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_claims_meta_tier ON claims_meta(strongest_evidence_tier);
-
-        CREATE TABLE IF NOT EXISTS docs_content (
-            doc_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-            doc_id TEXT NOT NULL UNIQUE,
-            kind TEXT NOT NULL,
-            record_id TEXT NOT NULL,
-            source_id TEXT,
-            evidence_tier TEXT,
-            is_excluded INTEGER NOT NULL DEFAULT 0,
-            title TEXT NOT NULL,
-            body TEXT NOT NULL,
-            title_folded TEXT NOT NULL,
-            body_folded TEXT NOT NULL,
-            title_stem TEXT NOT NULL,
-            body_stem TEXT NOT NULL,
-            content_sha256 TEXT NOT NULL,
-            UNIQUE(kind, record_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_docs_content_kind_rec ON docs_content(kind, record_id);
-        CREATE INDEX IF NOT EXISTS idx_docs_content_kind_excl ON docs_content(kind, is_excluded);
-        CREATE INDEX IF NOT EXISTS idx_docs_content_tier ON docs_content(evidence_tier);
-        CREATE INDEX IF NOT EXISTS idx_docs_content_source ON docs_content(source_id);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
-            kind UNINDEXED,
-            record_id UNINDEXED,
-            source_id UNINDEXED,
-            title UNINDEXED,
-            title_folded,
-            body UNINDEXED,
-            body_folded,
-            title_stem,
-            body_stem,
-            content='docs_content',
-            content_rowid='doc_rowid',
-            prefix='3 4',
-            tokenize='unicode61 remove_diacritics 2'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS docs_trigram USING fts5(
-            title_folded,
-            body_folded,
-            content='docs_content',
-            content_rowid='doc_rowid',
-            tokenize='trigram'
-        );
-        """
-    )
+    for stmt in _SCHEMA_DDL_STATEMENTS:
+        conn.execute(stmt)
     if with_triggers:
         _create_triggers(conn)
 
@@ -1150,8 +1216,22 @@ def _full_build_atomic(ws: Workspace, *, t0: float) -> IndexBuildStats:
     )
 
 
-def _upgrade_legacy_in_place(ws: Workspace, *, t0: float) -> IndexBuildStats:
-    """Upgrade a legacy pre-v2.3 index DB in-place while preserving ``docs_vec*`` tables."""
+_REQUIRED_V3_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "docs_content_ai",
+        "docs_content_ad",
+        "docs_content_au",
+    }
+)
+
+
+def _rebuild_in_place_wal(ws: Workspace, *, t0: float) -> IndexBuildStats:
+    """Rebuild an existing valid SQLite index DB in-place inside ONE ``BEGIN IMMEDIATE`` WAL txn.
+
+    Preserves WAL reader snapshot isolation (zero live ``-wal``/``-shm`` unlinks) and sibling
+    ``docs_vec`` / ``docs_vec_meta`` tables. Raises ``sqlite3.DatabaseError`` if ``target`` is
+    corrupt or unreadable so callers can fall back cleanly to :func:`_full_build_atomic`.
+    """
     target = index_db_path(ws)
     file_stats = _stat_canonical_files(ws)
     paths = _canonical_store_paths(ws)
@@ -1175,35 +1255,101 @@ def _upgrade_legacy_in_place(ws: Workspace, *, t0: float) -> IndexBuildStats:
     total_docs = sources_count + evidence_count + claims_count
     built_at = utc_now_iso()
 
-    with contextlib.closing(_connect_sqlite(target, enable_wal=True)) as conn:
-        with conn:
-            conn.execute("DROP TRIGGER IF EXISTS docs_content_ai;")
-            conn.execute("DROP TRIGGER IF EXISTS docs_content_ad;")
-            conn.execute("DROP TRIGGER IF EXISTS docs_content_au;")
-            conn.execute("DROP TABLE IF EXISTS docs_fts;")
-            conn.execute("DROP TABLE IF EXISTS docs_trigram;")
-            conn.execute("DROP TABLE IF EXISTS docs_content;")
-            conn.execute("DROP TABLE IF EXISTS sources_meta;")
-            conn.execute("DROP TABLE IF EXISTS evidence_meta;")
-            conn.execute("DROP TABLE IF EXISTS claims_meta;")
-            _init_schema(conn, with_triggers=False)
-            _sync_kind_delta(conn, "source", src_docs)
-            _sync_kind_delta(conn, "evidence", ev_docs)
-            _sync_kind_delta(conn, "claim", clm_docs)
-            _write_index_meta(
-                conn,
-                built_at=built_at,
-                sources_count=sources_count,
-                evidence_count=evidence_count,
-                claims_count=claims_count,
-                fingerprint=fingerprint,
-                shas=shas,
-                file_stats=file_stats,
+    with contextlib.closing(
+        _connect_sqlite(target, enable_wal=False, isolation_level=None)
+    ) as conn:
+        qc_row = conn.execute("PRAGMA quick_check(1);").fetchone()
+        if qc_row is None or str(qc_row[0]).lower() != "ok":
+            raise sqlite3.DatabaseError(f"Index DB failed quick_check: {qc_row!r}")
+
+        jm_row = conn.execute("PRAGMA journal_mode;").fetchone()
+        if jm_row is None or str(jm_row[0]).lower() != "wal":
+            conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            triggers = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger'"
+                ).fetchall()
+            }
+            meta = (
+                {
+                    str(k): str(v)
+                    for k, v in conn.execute("SELECT key, value FROM index_meta").fetchall()
+                }
+                if "index_meta" in tables
+                else {}
             )
-            conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');")
-            conn.execute("INSERT INTO docs_trigram(docs_trigram) VALUES('rebuild');")
-        _create_triggers(conn)
-        conn.commit()
+            has_v3_ready = (
+                meta.get("schema_version") == INDEX_SCHEMA_VERSION
+                and meta.get("fts_layout_version") == _FTS_LAYOUT_VERSION
+                and _REQUIRED_V3_TABLES <= tables
+                and _REQUIRED_V3_TRIGGERS <= triggers
+            )
+
+            if has_v3_ready:
+                # Pure DML inside WAL transaction: zero DDL / schema-cookie churn for live readers.
+                conn.execute("DELETE FROM sources_meta;")
+                conn.execute("DELETE FROM evidence_meta;")
+                conn.execute("DELETE FROM claims_meta;")
+                conn.execute("DELETE FROM docs_content;")
+                _sync_kind_delta(conn, "source", src_docs)
+                _sync_kind_delta(conn, "evidence", ev_docs)
+                _sync_kind_delta(conn, "claim", clm_docs)
+                _write_index_meta(
+                    conn,
+                    built_at=built_at,
+                    sources_count=sources_count,
+                    evidence_count=evidence_count,
+                    claims_count=claims_count,
+                    fingerprint=fingerprint,
+                    shas=shas,
+                    file_stats=file_stats,
+                )
+                conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');")
+                conn.execute("INSERT INTO docs_trigram(docs_trigram) VALUES('rebuild');")
+            else:
+                conn.execute("DROP TRIGGER IF EXISTS docs_content_ai;")
+                conn.execute("DROP TRIGGER IF EXISTS docs_content_ad;")
+                conn.execute("DROP TRIGGER IF EXISTS docs_content_au;")
+                conn.execute("DROP TABLE IF EXISTS docs_fts;")
+                conn.execute("DROP TABLE IF EXISTS docs_trigram;")
+                conn.execute("DROP TABLE IF EXISTS docs_content;")
+                conn.execute("DROP TABLE IF EXISTS sources_meta;")
+                conn.execute("DROP TABLE IF EXISTS evidence_meta;")
+                conn.execute("DROP TABLE IF EXISTS claims_meta;")
+                _init_schema(conn, with_triggers=False)
+                _sync_kind_delta(conn, "source", src_docs)
+                _sync_kind_delta(conn, "evidence", ev_docs)
+                _sync_kind_delta(conn, "claim", clm_docs)
+                _write_index_meta(
+                    conn,
+                    built_at=built_at,
+                    sources_count=sources_count,
+                    evidence_count=evidence_count,
+                    claims_count=claims_count,
+                    fingerprint=fingerprint,
+                    shas=shas,
+                    file_stats=file_stats,
+                )
+                conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild');")
+                conn.execute("INSERT INTO docs_trigram(docs_trigram) VALUES('rebuild');")
+                _create_triggers(conn)
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK;")
+            raise
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     db_size = int(target.stat().st_size) if target.is_file() else 0
@@ -1229,6 +1375,11 @@ def _upgrade_legacy_in_place(ws: Workspace, *, t0: float) -> IndexBuildStats:
     )
 
 
+def _upgrade_legacy_in_place(ws: Workspace, *, t0: float) -> IndexBuildStats:
+    """Upgrade a legacy pre-v2.3 index DB in-place while preserving ``docs_vec*`` tables."""
+    return _rebuild_in_place_wal(ws, t0=t0)
+
+
 def sync_index(ws: Workspace) -> IndexBuildStats:
     """Incrementally synchronize ``.research/index.db`` via per-record ``content_sha256`` deltas.
 
@@ -1251,7 +1402,9 @@ def sync_index(ws: Workspace) -> IndexBuildStats:
 
         try:
             conn = _connect_sqlite(target, enable_wal=False)
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
+            if not _is_sqlite_corruption_error(exc):
+                raise
             return _full_build_atomic(ws, t0=t0)
 
         needs_legacy_upgrade = False
@@ -1270,7 +1423,10 @@ def sync_index(ws: Workspace) -> IndexBuildStats:
                     str(k): str(v)
                     for k, v in conn.execute("SELECT key, value FROM index_meta").fetchall()
                 }
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
+            if not _is_sqlite_corruption_error(exc):
+                conn.close()
+                raise
             needs_corrupt_rebuild = True
             meta = {}
             tables = set()
@@ -1291,7 +1447,9 @@ def sync_index(ws: Workspace) -> IndexBuildStats:
             conn.close()
             try:
                 return _upgrade_legacy_in_place(ws, t0=t0)
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                if not _is_sqlite_corruption_error(exc):
+                    raise
                 return _full_build_atomic(ws, t0=t0)
 
         try:
@@ -1487,8 +1645,10 @@ def rebuild_index(ws: Workspace, *, force: bool = False) -> IndexBuildStats:
     """Synchronize or forcibly rebuild ``.research/index.db``.
 
     By default (``force=False``), performs an incremental WAL delta sync preserving
-    ``docs_vec`` and ``docs_vec_meta`` tables. Pass ``force=True`` to build a brand-new
-    SQLite database from scratch via atomic temp-file swap.
+    ``docs_vec`` and ``docs_vec_meta`` tables. Pass ``force=True`` to perform a full rebuild:
+    existing valid SQLite databases are rebuilt in-place inside one ``BEGIN IMMEDIATE`` WAL
+    transaction (keeping concurrent WAL readers crash-free), falling back cleanly to atomic
+    temp-file replacement only when the DB is absent or corrupt.
     """
     if not force:
         return sync_index(ws)
@@ -1496,6 +1656,13 @@ def rebuild_index(ws: Workspace, *, force: bool = False) -> IndexBuildStats:
     ws.research_dir.mkdir(parents=True, exist_ok=True)
     target = index_db_path(ws)
     with workspace_file_lock(target, timeout_sec=10.0):
+        if target.is_file():
+            try:
+                return _rebuild_in_place_wal(ws, t0=t0)
+            except sqlite3.DatabaseError as exc:
+                if not _is_sqlite_corruption_error(exc):
+                    raise
+                return _full_build_atomic(ws, t0=t0)
         return _full_build_atomic(ws, t0=t0)
 
 

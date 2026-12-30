@@ -19,7 +19,7 @@ from research_intel.core.io_utils import (
     write_jsonl,
     write_text_utf8,
 )
-from research_intel.core.provenance import generate_prov_id
+from research_intel.core.provenance import generate_prov_id, record_events_batch
 from research_intel.core.workspace import Workspace
 from research_intel.ingest.models import CanonicalDocument
 from research_intel.schemas.catalog import SourceCatalog, SourceRecord
@@ -228,13 +228,11 @@ def _scan_jsonl_ids(
 def _record_provenance_batch(
     ws: Workspace,
     events: Sequence[ProvenanceEvent],
-) -> None:
-    """Persist a batch of validated ``ProvenanceEvent`` rows in a single locked fsync append."""
+) -> list[ProvenanceEvent]:
+    """Persist a batch of validated, SHA-256 hash-chained ``ProvenanceEvent`` rows under lock."""
     if not events:
-        return
-    serialized = [ev.model_dump_json(by_alias=True) for ev in events]
-    with workspace_file_lock(ws.provenance_path):
-        _append_serialized_jsonl_lines(ws.provenance_path, serialized)
+        return []
+    return record_events_batch(ws, events)
 
 
 def _parsed_doc_cache_path(ws: Workspace, file_sha256: str) -> Path:
@@ -717,8 +715,7 @@ def record_evidence_batch(
     _sync_workflow_counters(ws, evidence_count=total_evidence)
 
     prov_events: list[ProvenanceEvent] = []
-    results: list[EvidenceWriteResult] = []
-    for ev, warnings in prepared:
+    for ev, _warnings in prepared:
         prov = ProvenanceEvent(
             prov_id=generate_prov_id(),
             activity_type="evidence_extract",
@@ -739,9 +736,11 @@ def record_evidence_batch(
             ),
         )
         prov_events.append(prov)
-        results.append(EvidenceWriteResult(evidence=ev, provenance=prov, warnings=warnings))
-    _record_provenance_batch(ws, prov_events)
-    return results
+    chained_events = _record_provenance_batch(ws, prov_events)
+    return [
+        EvidenceWriteResult(evidence=ev, provenance=chained_prov, warnings=warnings)
+        for (ev, warnings), chained_prov in zip(prepared, chained_events, strict=True)
+    ]
 
 
 def record_evidence(
@@ -1022,8 +1021,7 @@ def record_claims_batch(
     )
 
     prov_events: list[ProvenanceEvent] = []
-    results: list[ClaimWriteResult] = []
-    for rec, warnings in prepared:
+    for rec, _warnings in prepared:
         ev_ids = [link.evidence_id for link in rec.evidence_links]
         prov = ProvenanceEvent(
             prov_id=generate_prov_id(),
@@ -1045,9 +1043,11 @@ def record_claims_batch(
             ),
         )
         prov_events.append(prov)
-        results.append(ClaimWriteResult(claim=rec, provenance=prov, warnings=warnings))
-    _record_provenance_batch(ws, prov_events)
-    return results
+    chained_events = _record_provenance_batch(ws, prov_events)
+    return [
+        ClaimWriteResult(claim=rec, provenance=chained_prov, warnings=warnings)
+        for (rec, warnings), chained_prov in zip(prepared, chained_events, strict=True)
+    ]
 
 
 def record_claim(

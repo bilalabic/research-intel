@@ -599,7 +599,12 @@ def validate_tybs_application(
         if workspace is not None and workspace.config_path.is_file():
             cfg = workspace.load_config()
             rules_rel = cfg.active_pack.rules_file
-        active_rules = load_pack_rules(PACK_ID, rules_rel, packs_dir=packs_dir)
+        active_rules = load_pack_rules(
+            PACK_ID,
+            rules_rel,
+            packs_dir=packs_dir,
+            workspace_root=workspace.root if workspace is not None else None,
+        )
 
     ws_cfg = None
     if workspace is not None and workspace.config_path.is_file():
@@ -841,12 +846,15 @@ def verify_t07_template_hash(
     template_path: Path | str | None = None,
     *,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify the official TÜBİTAK 2209-A T07 DOCX template SHA-256 (``8401F2AE6E0E8D08``)."""
     tpl = (
         Path(template_path)
         if template_path is not None
-        else pack_root(PACK_ID, packs_dir=packs_dir) / "templates" / "official-report-template.docx"
+        else pack_root(PACK_ID, packs_dir=packs_dir, workspace_root=workspace_root)
+        / "templates"
+        / "official-report-template.docx"
     )
     if not tpl.is_file():
         return {
@@ -888,7 +896,11 @@ def validate_t07_report(
     checks: dict[str, Any] = {}
 
     if check_template_sha256:
-        tpl_check = verify_t07_template_hash(template_path, packs_dir=packs_dir)
+        tpl_check = verify_t07_template_hash(
+            template_path,
+            packs_dir=packs_dir,
+            workspace_root=workspace.root if workspace is not None else None,
+        )
         checks["template"] = tpl_check
         if not tpl_check["ok"]:
             errors.append(str(tpl_check["error"]))
@@ -1062,11 +1074,17 @@ def watch_call_sources(
     pack_id: str = PACK_ID,
     rules_rel: str | None = None,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
     cache_dir: Path | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Watch TÜBİTAK official call documents strictly allowlisted to ``tubitak.gov.tr``."""
-    rules = load_pack_rules(pack_id, rules_rel, packs_dir=packs_dir)
+    rules = load_pack_rules(
+        pack_id,
+        rules_rel,
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+    )
     sources = list(rules.get("sources") or [])
     report = watch_sources(
         sources,
@@ -1142,7 +1160,12 @@ def validate_workspace_tybs(
     if doc_path is None:
         # Still check workspace budget cap even before drafts exist
         cfg = ws.load_config()
-        rules = load_pack_rules(PACK_ID, cfg.active_pack.rules_file, packs_dir=packs_dir)
+        rules = load_pack_rules(
+            PACK_ID,
+            cfg.active_pack.rules_file,
+            packs_dir=packs_dir,
+            workspace_root=ws.root,
+        )
         b_results: list[dict[str, Any]] = []
         b_errors: list[str] = []
         b_warnings: list[str] = []
@@ -1203,7 +1226,7 @@ def validate_workspace_t07(
             "checks": {"skipped": f"{norm_stage} stage"},
         }
 
-    tpl_check = verify_t07_template_hash(packs_dir=packs_dir)
+    tpl_check = verify_t07_template_hash(packs_dir=packs_dir, workspace_root=ws.root)
     errors: list[str] = []
     warnings: list[str] = []
     if not tpl_check["ok"]:

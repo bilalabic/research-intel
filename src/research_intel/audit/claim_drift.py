@@ -202,13 +202,19 @@ _CERTAINTY_EN_RE = re.compile(
     r"beyond\s+doubt|without\s+doubt)\b",
     re.IGNORECASE,
 )
-_HEDGE_EN_RE = re.compile(
+_EPISTEMIC_HEDGE_EN_PATTERN = (
     r"\b(?:may|might|could|possibly|perhaps|suggests?|suggested|suggesting|appears?\s+to|"
-    r"seems?\s+to|associated|association|correlat\w*|linked\s+to|likely|unlikely|"
-    r"potential(?:ly)?|hypothes\w*|not|no|never|neither|nor|cannot|can't|doesn't|didn't|"
-    r"isn't|aren't|wasn't|weren't|without(?!\s+(?:a\s+)?(?:doubt|question|exception))|"
+    r"seems?\s+to|likely|unlikely|potential(?:ly)?|hypothes\w*|not|no|never|neither|nor|"
+    r"cannot|can't|doesn't|didn't|isn't|aren't|wasn't|weren't|"
+    r"without(?!\s+(?:a\s+)?(?:doubt|question|exception))|"
     r"whether|if|unclear|uncertain|preliminary|"
-    r"tentative(?:ly)?|indicates?\s+a\s+possible)\b",
+    r"tentative(?:ly)?|indicates?\s+a\s+possible)\b"
+)
+_ASSOCIATIONAL_EN_PATTERN = r"\b(?:associated|association|correlat\w*|linked\s+to)\b"
+_EPISTEMIC_HEDGE_EN_RE = re.compile(_EPISTEMIC_HEDGE_EN_PATTERN, re.IGNORECASE)
+_ASSOCIATIONAL_EN_RE = re.compile(_ASSOCIATIONAL_EN_PATTERN, re.IGNORECASE)
+_HEDGE_EN_RE = re.compile(
+    f"(?:{_EPISTEMIC_HEDGE_EN_PATTERN}|{_ASSOCIATIONAL_EN_PATTERN})",
     re.IGNORECASE,
 )
 _CONTRAST_CLAUSE_SPLIT_RE = re.compile(
@@ -231,17 +237,21 @@ _CERTAINTY_TR_RE = re.compile(
     r"(kanıtla|ispatla|açıkça\s+göster|kesin\s+olarak|kesinlikle|şüphesiz|"
     r"doğrulamakta|doğrulamış|doğrular|doğruladı|doğruluyor|tartışmasız)(\w*+)"
 )
-_HEDGE_TR_RE = re.compile(
+_EPISTEMIC_HEDGE_TR_PATTERN = (
     r"(?:olabilir|olabileceğ|önerir|önermekte|önerilmekte|işaret\s+etmekte|düşündürmekte|"
-    r"ilişkili|ilişkisi|ilişkilendiril|bağlantılı|muhtemel|olası|belki|değil|yoktur|"
+    r"muhtemel|olası|olasılıkla|belki|değil|yoktur|"
     r"bulunmamakta|bulunmamış\w*|oluşturmamış\w*|göstermemekte|göstermemiş\w*|"
     r"saptanmamış\w*|gözlenmemiş\w*|gibi\s+görünmekte|varsayım|hipotez|sınırlı\s+kanıt|"
-    r"eğilim|öngörül|"
+    r"ön\s+bulgu\w*|eğilim|öngörül|"
     r"(?:kanıtla|ispatla|doğrula|göster)(?:n|l|y)?(?:maz|mez|madı|medi|mamış|memiş|"
     r"mıyor|miyor|mamakta|memekte|mayacak|meyecek|amaz|emez)\w*|"
     r"(?:yol\s+aç|neden\s+ol|sebep\s+ol)(?:abil|ebil|amaz|emez|maz|mez|madı|medi|"
     r"mamış|memiş|mayacak|meyecek)\w*)"
 )
+_ASSOCIATIONAL_TR_PATTERN = r"(?:ilişkili|ilişkisi|ilişkilendiril|bağlantılı)"
+_EPISTEMIC_HEDGE_TR_RE = re.compile(_EPISTEMIC_HEDGE_TR_PATTERN)
+_ASSOCIATIONAL_TR_RE = re.compile(_ASSOCIATIONAL_TR_PATTERN)
+_HEDGE_TR_RE = re.compile(f"(?:{_EPISTEMIC_HEDGE_TR_PATTERN}|{_ASSOCIATIONAL_TR_PATTERN})")
 _BRACKET_CITE_SPAN_RE = re.compile(r"^\[[0-9,\s–-]{1,30}\]$")
 _INTERVAL_BEFORE_BRACKET_RE = re.compile(
     r"(?:(?<![a-z])(?:ci|ga|iqr|aralik|range)(?![a-z])|=)",
@@ -1023,15 +1033,33 @@ def _tr_hits(regex: re.Pattern[str], low_tr: str) -> list[str]:
 
 
 def is_hedged(text: str) -> bool:
-    """True when TR/EN hedging or negation markers soften the sentence."""
+    """True when TR/EN hedging, negation, or associational markers soften the sentence."""
     if _HEDGE_EN_RE.search(text):
         return True
     return bool(_HEDGE_TR_RE.search(_fold_tr_lower(text)))
 
 
-def _is_hedged_for_markers(text: str, markers: Sequence[str]) -> bool:
+def is_epistemically_hedged(text: str) -> bool:
+    """True when TR/EN epistemic-uncertainty or negation hedges soften the sentence.
+
+    Unlike :func:`is_hedged`, pure associational verbs (``associated``, ``correlated``,
+    ``linked to``, ``ilişkili``) do not count as epistemic hedges so certainty overclaims
+    on weak evidence tiers (``L2_ABSTRACT_ONLY`` / ``L3_METADATA_CITED``) are still flagged.
+    """
+    if _EPISTEMIC_HEDGE_EN_RE.search(text):
+        return True
+    return bool(_EPISTEMIC_HEDGE_TR_RE.search(_fold_tr_lower(text)))
+
+
+def _is_hedged_for_markers(
+    text: str,
+    markers: Sequence[str],
+    *,
+    epistemic_only: bool = False,
+) -> bool:
     """Evaluate hedging on the clause containing the marker when a subordinate contrast exists."""
-    if not is_hedged(text):
+    hedge_fn = is_epistemically_hedged if epistemic_only else is_hedged
+    if not hedge_fn(text):
         return False
     if not markers:
         return True
@@ -1052,7 +1080,7 @@ def _is_hedged_for_markers(text: str, markers: Sequence[str]) -> bool:
     ]
     if not matched_clauses:
         return True
-    return all(is_hedged(clause) for clause in matched_clauses)
+    return all(hedge_fn(clause) for clause in matched_clauses)
 
 
 def causal_markers(text: str) -> list[str]:
@@ -1560,8 +1588,10 @@ def audit_document(
             causal = causal_markers(sent.text)
             certain = certainty_markers(sent.text)
             causal_hedged = _is_hedged_for_markers(sent.text, causal)
-            any_marker_hedged = _is_hedged_for_markers(sent.text, certain + causal)
-            if (causal or certain) and any_marker_hedged:
+            tier_markers_hedged = _is_hedged_for_markers(
+                sent.text, certain + causal, epistemic_only=True
+            )
+            if (causal and causal_hedged) or ((certain or causal) and tier_markers_hedged):
                 guard["hedge_guards"] += 1
             if allow_modality and modality != "causal" and causal and not causal_hedged:
                 sent_findings.append(
@@ -1626,7 +1656,7 @@ def audit_document(
             weak_tier = tier in {"L2_ABSTRACT_ONLY", "L3_METADATA_CITED"} or bool(
                 src_tiers & {"L2_ABSTRACT_ONLY", "L3_METADATA_CITED"}
             ) and "L1_FULLTEXT_SPAN" not in src_tiers
-            if allow_modality and weak_tier and (certain or causal) and not any_marker_hedged:
+            if allow_modality and weak_tier and (certain or causal) and not tier_markers_hedged:
                 sent_findings.append(
                     _finding(
                         TIER_OVERCLAIM_DRIFT,
@@ -2034,6 +2064,7 @@ __all__ = [
     "compare_numbers",
     "extract_directives",
     "extract_numbers",
+    "is_epistemically_hedged",
     "is_hedged",
     "load_knowledge_context",
     "parse_document",

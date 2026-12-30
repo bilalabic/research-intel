@@ -164,7 +164,7 @@ def handle_init(args: argparse.Namespace) -> int:
 
     config = ws.load_config()
     state = ws.load_state()
-    manifest = get_pack(config.active_pack.pack_id)
+    manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
 
     warnings: list[CliMessage] = []
     if config.locale not in manifest.supported_locales:

@@ -298,7 +298,7 @@ def _load_equivalence_map(
         registry_mod = importlib.import_module("research_intel.packs.registry")
         get_pack = getattr(registry_mod, "get_pack", None)
         if callable(get_pack):
-            pack_manifest = get_pack(config.active_pack.pack_id)
+            pack_manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
             pack_rules = getattr(pack_manifest, "section_equivalence_map", None)
             if pack_rules:
                 return list(pack_rules)

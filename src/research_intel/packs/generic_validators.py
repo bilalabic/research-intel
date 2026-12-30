@@ -150,19 +150,21 @@ def _load_pack_rules_safe(
         requested_rules = cfg.active_pack.rules_file
 
     if requested_rules:
-        root = pack_root(pack_id, packs_dir=packs_dir)
+        root = pack_root(pack_id, packs_dir=packs_dir, workspace_root=ws.root)
         candidate = resolve_safe_path(root, requested_rules)
         if candidate.is_file():
-            return load_pack_rules(pack_id, requested_rules, packs_dir=packs_dir)
+            return load_pack_rules(
+                pack_id, requested_rules, packs_dir=packs_dir, workspace_root=ws.root
+            )
         # Workspace.init_workspace defaults unknown packs to rules/<pack_id>.json;
         # fall back transparently to pack.json's declared default_rules.
         if requested_rules == f"rules/{pack_id}.json":
-            return load_pack_rules(pack_id, None, packs_dir=packs_dir)
+            return load_pack_rules(pack_id, None, packs_dir=packs_dir, workspace_root=ws.root)
         raise FileNotFoundError(
             f"Configured rules_file {requested_rules!r} not found in pack {pack_id!r}"
         )
 
-    return load_pack_rules(pack_id, None, packs_dir=packs_dir)
+    return load_pack_rules(pack_id, None, packs_dir=packs_dir, workspace_root=ws.root)
 
 
 def _locate_document(

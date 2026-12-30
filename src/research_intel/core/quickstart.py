@@ -119,10 +119,11 @@ def run_quickstart(
     pack_id = pack or detected_pack or "tubitak-2209a"
     resolved_locale = locale or detected_locale or "tr"
 
+    ws_root = ws.root if ws is not None else None
     try:
-        manifest = get_pack(pack_id)
+        manifest = get_pack(pack_id, workspace_root=ws_root)
     except (FileNotFoundError, ValueError) as exc:
-        avail = ", ".join(m.pack_id for m in list_packs())
+        avail = ", ".join(m.pack_id for m in list_packs(workspace_root=ws_root))
         return QuickstartReport(
             ok=False,
             exit_code=2,
