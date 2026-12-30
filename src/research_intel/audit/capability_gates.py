@@ -1008,6 +1008,25 @@ def _eval_cg4(
     )
 
 
+def _filter_provenance_privacy_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Restrict a pre-computed workspace privacy report strictly to ``scope == 'provenance'``."""
+    prov_errors = [
+        f for f in (report.get("errors") or []) if f.get("scope") == "provenance"
+    ]
+    prov_warnings = [
+        f for f in (report.get("warnings") or []) if f.get("scope") == "provenance"
+    ]
+    scopes = report.get("scopes")
+    filtered: dict[str, Any] = {
+        "ok": len(prov_errors) == 0,
+        "errors": prov_errors,
+        "warnings": prov_warnings,
+    }
+    if isinstance(scopes, dict) and "provenance" in scopes:
+        filtered["scopes"] = {"provenance": scopes["provenance"]}
+    return filtered
+
+
 def _eval_cg5(
     ws: Workspace,
     *,
@@ -1066,16 +1085,25 @@ def _eval_cg5(
                 )
             )
 
-    # Mandatory privacy check on logs/provenance.jsonl (plus full workspace scan in strict mode)
+    # Mandatory privacy check on logs/provenance.jsonl (plus full workspace scan in strict mode).
+    # In non-strict mode, filter any supplied multi-scope privacy_report to scope == "provenance"
+    # so `ri check gates`, `ri check all`, and MCP `audit_workspace` emit identical CG5 decisions.
     required_strict_scopes = {"provenance", "outputs", "cache"}
-    if privacy_report is not None and (
-        not strict or required_strict_scopes <= set(privacy_report.get("scopes") or {})
-    ):
-        privacy_rep = privacy_report
-    elif strict:
-        privacy_rep = scan_workspace_privacy(ws)
+    if strict:
+        if privacy_report is not None and required_strict_scopes <= set(
+            privacy_report.get("scopes") or {}
+        ):
+            privacy_rep = privacy_report
+        else:
+            privacy_rep = scan_workspace_privacy(ws)
     else:
-        privacy_rep = scan_provenance(ws)
+        if privacy_report is not None and (
+            "scopes" not in privacy_report
+            or "provenance" in (privacy_report.get("scopes") or {})
+        ):
+            privacy_rep = _filter_provenance_privacy_report(privacy_report)
+        else:
+            privacy_rep = scan_provenance(ws)
 
     for finding in privacy_rep.get("errors") or []:
         errors.append(

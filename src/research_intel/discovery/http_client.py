@@ -15,18 +15,20 @@ import json
 import os
 import random
 import re
+import ssl
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+import httpcore
 import httpx
 from pydantic import SecretStr
 
@@ -35,6 +37,7 @@ from research_intel.core.io_utils import atomic_replace, read_json, write_text_u
 from research_intel.core.security import (
     is_mocked_httpx_client,
     redact_secrets,
+    resolve_and_validate_public_ips,
     sanitize_url,
     validate_public_http_url,
 )
@@ -60,6 +63,9 @@ MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB streaming cap
 MAX_REDIRECT_HOPS: int = 5
 DEFAULT_LOOKUP_CACHE_TTL_SECONDS: float = 7.0 * 24.0 * 3600.0  # 7 days
 DEFAULT_SEARCH_CACHE_TTL_SECONDS: float = 24.0 * 3600.0  # 24 hours
+DEFAULT_NEGATIVE_CACHE_TTL_SECONDS: float = 3600.0  # 1 hour for 404/410 misses
+DEFAULT_MAX_CACHE_ENTRIES: int = 5000
+DEFAULT_MAX_CACHE_BYTES: int = 100 * 1024 * 1024  # 100 MiB
 _SENSITIVE_REDIRECT_HEADERS: frozenset[str] = frozenset(
     {
         "authorization",
@@ -97,6 +103,7 @@ _PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 _OPENALEX_ID_RE = re.compile(r"(W[0-9]+)$")
 _PMID_RE = re.compile(r"([0-9]+)$")
 _PMCID_RE = re.compile(r"(PMC[0-9]+)", re.IGNORECASE)
+_SHA256_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{64}\.json$")
 
 # OpenAlex 2026 usage-based credit estimates (USD per request; ADR-010)
 OPENALEX_COST_PER_REQUEST: dict[str, float] = {
@@ -104,6 +111,8 @@ OPENALEX_COST_PER_REQUEST: dict[str, float] = {
     "list": 0.0001,
     "search": 0.001,
     "pdf": 0.01,
+    "grobid_xml": 0.01,
+    "content": 0.01,
 }
 
 
@@ -253,6 +262,148 @@ def is_cache_entry_fresh(
     return age_seconds <= ttl_seconds
 
 
+def _clean_cache_validator_header(
+    raw: str | None,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> str | None:
+    """Normalize an HTTP cache validator header (``ETag`` / ``Last-Modified``) safely."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.replace("\r", "").replace("\n", "").strip()
+    if not cleaned:
+        return None
+    safe = redact_secrets(cleaned[:512], extra_secrets=extra_secrets).strip()
+    return safe or None
+
+
+class PinnedPublicBackend(httpcore.SyncBackend):
+    """``httpcore.SyncBackend`` enforcing single-lookup DNS validation and IP-pinned TCP connect.
+
+    Eliminates DNS-rebinding TOCTOU (DNS #1 validation vs DNS #2 socket connect):
+    - Resolves ``host`` once via ``resolve_and_validate_public_ips()`` inside ``connect_tcp()``.
+    - Connects directly to the verified canonical IP literal(s) (no second hostname lookup).
+    - ``httpcore.HTTPConnection._connect()`` still executes ``start_tls(..., server_hostname=...)``
+      and sends ``Host: <origin.host>`` using the original hostname, preserving HTTPS SNI and
+      certificate hostname verification.
+    """
+
+    def __init__(
+        self,
+        *,
+        allow_loopback: bool = False,
+        dns_resolver: Callable[..., Any] | None = None,
+        inner_backend: httpcore.SyncBackend | None = None,
+    ) -> None:
+        super().__init__()
+        self._allow_loopback = allow_loopback
+        self._dns_resolver = dns_resolver
+        self._inner_backend = inner_backend
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        verified_ips = resolve_and_validate_public_ips(
+            host,
+            port,
+            allow_loopback=self._allow_loopback,
+            dns_resolver=self._dns_resolver,
+        )
+        last_exc: Exception | None = None
+        for ip_literal in verified_ips:
+            try:
+                if self._inner_backend is not None:
+                    return self._inner_backend.connect_tcp(
+                        host=ip_literal,
+                        port=port,
+                        timeout=timeout,
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                return super().connect_tcp(
+                    host=ip_literal,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+                continue
+        assert last_exc is not None
+        raise last_exc
+
+
+_DEFAULT_HTTP_LIMITS = httpx.Limits(
+    max_connections=20,
+    max_keepalive_connections=10,
+    keepalive_expiry=30.0,
+)
+
+
+class PinnedPublicTransport(httpx.HTTPTransport):
+    """``httpx.HTTPTransport`` backed by ``httpcore.ConnectionPool`` with ``PinnedPublicBackend``.
+
+    Keeps a real ``httpcore.ConnectionPool`` on ``self._pool`` so ``respx.mock`` interception,
+    ``is_mocked_httpx_client()``, and pool limits work identically while live TCP sockets always
+    connect to DNS-validated pinned IP literals with TLS SNI and ``Host`` headers preserved.
+    """
+
+    def __init__(
+        self,
+        *,
+        verify: ssl.SSLContext | str | bool = True,
+        cert: Any = None,
+        trust_env: bool = True,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx.Limits | None = None,
+        local_address: str | None = None,
+        retries: int = 0,
+        socket_options: Iterable[Any] | None = None,
+        allow_loopback: bool = False,
+        dns_resolver: Callable[..., Any] | None = None,
+        network_backend: httpcore.SyncBackend | None = None,
+    ) -> None:
+        effective_limits = limits if limits is not None else _DEFAULT_HTTP_LIMITS
+        self._pinned_backend = network_backend or PinnedPublicBackend(
+            allow_loopback=allow_loopback,
+            dns_resolver=dns_resolver,
+        )
+        super().__init__(
+            verify=verify,
+            cert=cert,
+            trust_env=trust_env,
+            http1=http1,
+            http2=http2,
+            limits=effective_limits,
+            proxy=None,
+            uds=None,
+            local_address=local_address,
+            retries=retries,
+            socket_options=socket_options,
+        )
+        existing_pool: Any = getattr(self, "_pool", None)
+        ssl_context = getattr(existing_pool, "_ssl_context", None)
+        self._pool = httpcore.ConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=effective_limits.max_connections,
+            max_keepalive_connections=effective_limits.max_keepalive_connections,
+            keepalive_expiry=effective_limits.keepalive_expiry,
+            http1=http1,
+            http2=http2,
+            retries=retries,
+            local_address=local_address,
+            network_backend=self._pinned_backend,
+            socket_options=socket_options,
+        )
+
+
 class AcademicHttpClient:
     """Synchronous ``httpx.Client`` wrapper with keyless disk cache, backoff, and secret hygiene."""
 
@@ -268,6 +419,10 @@ class AcademicHttpClient:
         client: httpx.Client | None = None,
         use_cache: bool = True,
         cache_ttl_seconds: float | None = None,
+        cache_negative: bool = True,
+        negative_cache_ttl_seconds: float = DEFAULT_NEGATIVE_CACHE_TTL_SECONDS,
+        max_cache_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
+        max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES,
         jitter: bool = True,
         jitter_fn: Callable[[float, float], float] | None = None,
         emit_stderr_warnings: bool = True,
@@ -275,6 +430,7 @@ class AcademicHttpClient:
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         check_dns: bool | None = None,
         dns_resolver: Callable[..., Any] | None = None,
+        allow_loopback: bool = False,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.timeout = timeout
@@ -286,31 +442,56 @@ class AcademicHttpClient:
         self.cache_ttl_seconds = (
             float(cache_ttl_seconds) if cache_ttl_seconds is not None else None
         )
+        self.cache_negative = bool(cache_negative)
+        self.negative_cache_ttl_seconds = max(0.0, float(negative_cache_ttl_seconds))
+        self.max_cache_entries = max(1, int(max_cache_entries))
+        self.max_cache_bytes = max(1024, int(max_cache_bytes))
         self.jitter = bool(jitter)
         self._jitter_fn = jitter_fn
         self.emit_stderr_warnings = emit_stderr_warnings
         self.max_redirects = max(0, int(max_redirects))
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self._dns_resolver = dns_resolver
+        self._allow_loopback = bool(allow_loopback)
         self._owns_client = client is None
-        self._client = client or httpx.Client(
-            timeout=timeout,
-            follow_redirects=False,
-            limits=httpx.Limits(
+        if client is not None:
+            self._client = client
+        else:
+            default_limits = httpx.Limits(
                 max_connections=20,
                 max_keepalive_connections=10,
                 keepalive_expiry=30.0,
-            ),
-            headers={"User-Agent": user_agent},
-        )
+            )
+            pinned_transport = PinnedPublicTransport(
+                limits=default_limits,
+                allow_loopback=self._allow_loopback,
+                dns_resolver=dns_resolver,
+            )
+            self._client = httpx.Client(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=pinned_transport,
+                headers={"User-Agent": user_agent},
+            )
         self._check_dns_override = check_dns
         self.openalex_telemetry = OpenAlexTelemetry(
             key_configured=get_openalex_api_key() is not None
         )
         self.provider_requests: dict[str, int] = {}
         self._state_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+
+    def _uses_pinned_live_transport(self) -> bool:
+        transport = getattr(self._client, "_transport", None)
+        return isinstance(transport, PinnedPublicTransport) and not is_mocked_httpx_client(
+            self._client
+        )
 
     def _should_check_dns(self) -> bool:
+        if self._uses_pinned_live_transport():
+            # PinnedPublicBackend.connect_tcp resolves & validates DNS once on socket connect
+            # (eliminating DNS #1 vs DNS #2 TOCTOU).
+            return False
         if self._check_dns_override is not None:
             return self._check_dns_override
         if self._dns_resolver is not None:
@@ -367,15 +548,25 @@ class AcademicHttpClient:
         key = cache_key_for_url(url)
         return self.cache_dir / f"{key}.json"
 
-    def _read_cache(
+    @staticmethod
+    def _negative_entry_status(cached: dict[str, Any]) -> int | None:
+        neg_status = cached.get("negative_status")
+        if isinstance(neg_status, int) and neg_status in (404, 410):
+            return neg_status
+        status_code = cached.get("status_code")
+        if isinstance(status_code, int) and status_code in (404, 410):
+            return status_code
+        if bool(cached.get("negative")):
+            return 404
+        return None
+
+    def _read_cache_record(
         self,
         url: str,
         expect_json: bool,
-        *,
-        ttl_seconds: float | None = None,
-    ) -> FetchResult | None:
+    ) -> tuple[Path, dict[str, Any]] | None:
         path = self._cache_file(url)
-        if path is None or not path.is_file():
+        if path is None or path.is_symlink() or not path.is_file():
             return None
         try:
             cached = read_json(path)
@@ -383,6 +574,60 @@ class AcademicHttpClient:
             return None
         if not isinstance(cached, dict):
             return None
+        if self._negative_entry_status(cached) is not None:
+            return path, cached
+        content_type = cached.get("content_type")
+        if expect_json and content_type != "json":
+            return None
+        if not expect_json and content_type != "text":
+            return None
+        return path, cached
+
+    @staticmethod
+    def _extract_cached_payload(cached: dict[str, Any]) -> Any:
+        if "body" in cached:
+            return cached["body"]
+        return cached.get("payload")
+
+    def _read_cache(
+        self,
+        url: str,
+        expect_json: bool,
+        *,
+        ttl_seconds: float | None = None,
+        negative_ttl_seconds: float | None = None,
+        allow_negative: bool = True,
+    ) -> FetchResult | None:
+        loaded = self._read_cache_record(url, expect_json)
+        if loaded is None:
+            return None
+        path, cached = loaded
+        neg_status = self._negative_entry_status(cached)
+        if neg_status is not None:
+            if not allow_negative:
+                return None
+            eff_neg_ttl = (
+                float(negative_ttl_seconds)
+                if negative_ttl_seconds is not None
+                else self.negative_cache_ttl_seconds
+            )
+            if not is_cache_entry_fresh(cached, eff_neg_ttl):
+                return None
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            clean = str(cached.get("url") or canonical_cache_url(url))
+            return FetchResult(
+                status_code=neg_status,
+                payload=None,
+                not_found=True,
+                transient_error=False,
+                error_message=f"HTTP {neg_status} (cached) for {clean}",
+                from_cache=True,
+                url=clean,
+            )
+
         effective_ttl = (
             ttl_seconds
             if ttl_seconds is not None
@@ -390,19 +635,26 @@ class AcademicHttpClient:
         )
         if not is_cache_entry_fresh(cached, effective_ttl):
             return None
-        content_type = cached.get("content_type")
-        if expect_json and content_type != "json":
-            return None
-        if not expect_json and content_type != "text":
-            return None
+        try:
+            os.utime(path, None)
+        except OSError:
+            pass
+        headers: dict[str, str] = {}
+        raw_etag = cached.get("etag")
+        if isinstance(raw_etag, str) and raw_etag.strip():
+            headers["etag"] = raw_etag.strip()
+        raw_lm = cached.get("last_modified")
+        if isinstance(raw_lm, str) and raw_lm.strip():
+            headers["last-modified"] = raw_lm.strip()
         return FetchResult(
             status_code=int(cached.get("status_code", 200)),
-            payload=cached.get("body"),
+            payload=self._extract_cached_payload(cached),
             not_found=False,
             transient_error=False,
             error_message=None,
             from_cache=True,
             url=str(cached.get("url") or canonical_cache_url(url)),
+            headers=headers,
         )
 
     def has_fresh_cache(
@@ -412,16 +664,94 @@ class AcademicHttpClient:
         expect_json: bool = True,
         cost_tier: str = "lookup",
         cache_ttl_seconds: float | None = None,
+        allow_negative: bool | None = None,
     ) -> bool:
         """Return True if ``url`` currently has a fresh unexpired entry in disk cache."""
         if not self.use_cache:
             return False
         ttl = self._resolve_cache_ttl(cost_tier, cache_ttl_seconds)
+        eff_allow_negative = self.cache_negative if allow_negative is None else allow_negative
         return self._read_cache(
             canonical_cache_url(url),
             expect_json=expect_json,
             ttl_seconds=ttl,
+            allow_negative=eff_allow_negative,
         ) is not None
+
+    def evict_cache(self, *, protect_name: str | None = None) -> dict[str, int]:
+        """Enforce bounded LRU cache limits on SHA-256 ``*.json`` cache files safely."""
+        if (
+            self.cache_dir is None
+            or self.cache_dir.is_symlink()
+            or not self.cache_dir.is_dir()
+        ):
+            return {
+                "evicted_count": 0,
+                "evicted_bytes": 0,
+                "remaining_entries": 0,
+                "remaining_bytes": 0,
+            }
+        with self._cache_lock:
+            entries: list[tuple[int, str, int, Path]] = []
+            total_bytes = 0
+            try:
+                with os.scandir(self.cache_dir) as it:
+                    for dirent in it:
+                        if not _SHA256_CACHE_FILE_RE.match(dirent.name):
+                            continue
+                        try:
+                            if dirent.is_symlink() or not dirent.is_file(follow_symlinks=False):
+                                continue
+                            st = dirent.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        entries.append((st.st_mtime_ns, dirent.name, st.st_size, Path(dirent.path)))
+                        total_bytes += st.st_size
+            except OSError:
+                return {
+                    "evicted_count": 0,
+                    "evicted_bytes": 0,
+                    "remaining_entries": 0,
+                    "remaining_bytes": 0,
+                }
+
+            remaining_count = len(entries)
+            if remaining_count <= self.max_cache_entries and total_bytes <= self.max_cache_bytes:
+                return {
+                    "evicted_count": 0,
+                    "evicted_bytes": 0,
+                    "remaining_entries": remaining_count,
+                    "remaining_bytes": total_bytes,
+                }
+
+            entries.sort(key=lambda item: (item[0], item[1]))
+            evicted_count = 0
+            evicted_bytes = 0
+            for _mtime_ns, name, size, fpath in entries:
+                if (
+                    remaining_count <= self.max_cache_entries
+                    and total_bytes <= self.max_cache_bytes
+                ):
+                    break
+                if protect_name is not None and name == protect_name:
+                    continue
+                try:
+                    if fpath.is_symlink():
+                        continue
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                evicted_count += 1
+                evicted_bytes += size
+                remaining_count -= 1
+                total_bytes = max(0, total_bytes - size)
+
+            return {
+                "evicted_count": evicted_count,
+                "evicted_bytes": evicted_bytes,
+                "remaining_entries": remaining_count,
+                "remaining_bytes": total_bytes,
+            }
 
     def _write_cache(
         self,
@@ -431,20 +761,32 @@ class AcademicHttpClient:
         status_code: int,
         expect_json: bool,
         extra_secrets: tuple[str, ...] = (),
+        etag: str | None = None,
+        last_modified: str | None = None,
+        negative_status: int | None = None,
     ) -> None:
         path = self._cache_file(url)
         if path is None:
             return
         clean_url = canonical_cache_url(url)
-        record = {
+        record: dict[str, Any] = {
             "url": redact_secrets(clean_url, extra_secrets=extra_secrets),
             "fetched_utc": utc_now_iso(),
             "status_code": status_code,
             "content_type": "json" if expect_json else "text",
             "body": payload,
         }
+        clean_etag = _clean_cache_validator_header(etag, extra_secrets=extra_secrets)
+        if clean_etag:
+            record["etag"] = clean_etag
+        clean_lm = _clean_cache_validator_header(last_modified, extra_secrets=extra_secrets)
+        if clean_lm:
+            record["last_modified"] = clean_lm
+        if negative_status is not None:
+            record["negative_status"] = int(negative_status)
         compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         write_text_utf8(path, compact)
+        self.evict_cache(protect_name=path.name)
 
     def _compose_url(self, url: str, params: dict[str, Any] | None) -> str:
         if not params:
@@ -499,12 +841,36 @@ class AcademicHttpClient:
         *,
         url_validator: Callable[[str], Any] | None = None,
     ) -> None:
-        validate_public_http_url(
-            target_url,
-            allowed_schemes=("http", "https"),
-            check_dns=self._should_check_dns(),
-            dns_resolver=self._dns_resolver,
-        )
+        if self._allow_loopback:
+            cleaned = target_url.strip()
+            if not cleaned:
+                raise ValueError("Outbound URL must not be empty.")
+            parts = urllib.parse.urlsplit(cleaned)
+            scheme = parts.scheme.lower()
+            if scheme not in ("http", "https"):
+                raise ValueError(
+                    f"Disallowed URL scheme {parts.scheme!r}; expected one of ('http', 'https')."
+                )
+            if parts.username is not None or parts.password is not None:
+                raise ValueError("Outbound URL must not contain embedded user credentials.")
+            host = (parts.hostname or "").strip().lower().rstrip(".")
+            if not host:
+                raise ValueError("Outbound URL is missing a valid hostname.")
+            if self._should_check_dns():
+                port = parts.port or (443 if scheme == "https" else 80)
+                resolve_and_validate_public_ips(
+                    host,
+                    port,
+                    allow_loopback=True,
+                    dns_resolver=self._dns_resolver,
+                )
+        else:
+            validate_public_http_url(
+                target_url,
+                allowed_schemes=("http", "https"),
+                check_dns=self._should_check_dns(),
+                dns_resolver=self._dns_resolver,
+            )
         if url_validator is not None:
             url_validator(target_url)
 
@@ -586,10 +952,11 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         cache_ttl_seconds: float | None = None,
+        cache_negative: bool | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
-        """Execute GET request with keyless caching, SSRF-safe redirects, retry, and redaction."""
+        """Execute GET with keyless cache, ETag/304 refresh, negative 404 cache, and SSRF safety."""
         full_url = self._compose_url(url, params)
         # Strip any accidental secret params from the wire URL too when bearer auth is used
         wire_url = sanitize_url(full_url) if bearer_secret is not None else full_url
@@ -605,13 +972,21 @@ class AcademicHttpClient:
 
         extra_secrets = self._extract_secret_values(req_headers, bearer_secret)
         effective_cache = self.use_cache if use_cache is None else use_cache
+        effective_cache_negative = (
+            self.cache_negative if cache_negative is None else cache_negative
+        )
         effective_ttl = self._resolve_cache_ttl(cost_tier, cache_ttl_seconds)
+
+        stale_entry: dict[str, Any] | None = None
+        stale_etag: str | None = None
+        stale_last_modified: str | None = None
 
         if effective_cache:
             cached = self._read_cache(
                 clean_url,
                 expect_json=expect_json,
                 ttl_seconds=effective_ttl,
+                allow_negative=effective_cache_negative,
             )
             if cached is not None:
                 if provider == "openalex":
@@ -622,6 +997,27 @@ class AcademicHttpClient:
                             key_configured=bearer_secret is not None,
                         )
                 return cached
+
+            # Stale positive entry with ETag / Last-Modified -> conditional revalidation
+            loaded_stale = self._read_cache_record(clean_url, expect_json=expect_json)
+            if loaded_stale is not None:
+                _, cand_stale = loaded_stale
+                if self._negative_entry_status(cand_stale) is None:
+                    raw_etag = cand_stale.get("etag")
+                    raw_lm = cand_stale.get("last_modified")
+                    has_etag = isinstance(raw_etag, str) and bool(raw_etag.strip())
+                    has_lm = isinstance(raw_lm, str) and bool(raw_lm.strip())
+                    if has_etag or has_lm:
+                        stale_entry = cand_stale
+                        lower_req_headers = {k.lower() for k in req_headers}
+                        if has_etag:
+                            stale_etag = str(raw_etag).strip()
+                            if "if-none-match" not in lower_req_headers:
+                                req_headers["If-None-Match"] = stale_etag
+                        if has_lm:
+                            stale_last_modified = str(raw_lm).strip()
+                            if "if-modified-since" not in lower_req_headers:
+                                req_headers["If-Modified-Since"] = stale_last_modified
 
         if provider:
             with self._state_lock:
@@ -683,7 +1079,59 @@ class AcademicHttpClient:
                         key_configured=bearer_secret is not None,
                     )
 
+            if status == 304 and stale_entry is not None:
+                stale_payload = self._extract_cached_payload(stale_entry)
+                cached_status = int(stale_entry.get("status_code", 200))
+                if cached_status < 200 or cached_status >= 300:
+                    cached_status = 200
+                refreshed_etag = resp_headers.get("etag") or stale_etag
+                refreshed_lm = resp_headers.get("last-modified") or stale_last_modified
+                if effective_cache:
+                    self._write_cache(
+                        clean_url,
+                        stale_payload,
+                        status_code=cached_status,
+                        expect_json=expect_json,
+                        extra_secrets=extra_secrets,
+                        etag=refreshed_etag,
+                        last_modified=refreshed_lm,
+                    )
+                safe_headers = {
+                    k.lower(): v
+                    for k, v in resp_headers.items()
+                    if k.lower() not in _UNSAFE_RESPONSE_HEADERS
+                }
+                if refreshed_etag and "etag" not in safe_headers:
+                    safe_headers["etag"] = refreshed_etag
+                if refreshed_lm and "last-modified" not in safe_headers:
+                    safe_headers["last-modified"] = refreshed_lm
+                safe_headers["x-cache-revalidated"] = "304"
+                return FetchResult(
+                    status_code=cached_status,
+                    payload=stale_payload,
+                    not_found=False,
+                    transient_error=False,
+                    error_message=None,
+                    from_cache=True,
+                    url=clean_url,
+                    headers=safe_headers,
+                )
+
             if status in (404, 410):
+                if effective_cache:
+                    if effective_cache_negative:
+                        self._write_cache(
+                            clean_url,
+                            None,
+                            status_code=status,
+                            expect_json=expect_json,
+                            extra_secrets=extra_secrets,
+                            negative_status=status,
+                        )
+                    elif stale_entry is not None:
+                        stale_path = self._cache_file(clean_url)
+                        if stale_path is not None:
+                            stale_path.unlink(missing_ok=True)
                 return FetchResult(
                     status_code=status,
                     payload=None,
@@ -767,6 +1215,8 @@ class AcademicHttpClient:
                     status_code=status,
                     expect_json=expect_json,
                     extra_secrets=extra_secrets,
+                    etag=resp_headers.get("etag"),
+                    last_modified=resp_headers.get("last-modified"),
                 )
 
             safe_headers = {
@@ -804,6 +1254,7 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         cache_ttl_seconds: float | None = None,
+        cache_negative: bool | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
@@ -816,6 +1267,7 @@ class AcademicHttpClient:
             cost_tier=cost_tier,
             use_cache=use_cache,
             cache_ttl_seconds=cache_ttl_seconds,
+            cache_negative=cache_negative,
             bearer_secret=bearer_secret,
             url_validator=url_validator,
         )
@@ -830,6 +1282,7 @@ class AcademicHttpClient:
         cost_tier: str = "lookup",
         use_cache: bool | None = None,
         cache_ttl_seconds: float | None = None,
+        cache_negative: bool | None = None,
         bearer_secret: SecretStr | None = None,
         url_validator: Callable[[str], Any] | None = None,
     ) -> FetchResult:
@@ -842,6 +1295,7 @@ class AcademicHttpClient:
             cost_tier=cost_tier,
             use_cache=use_cache,
             cache_ttl_seconds=cache_ttl_seconds,
+            cache_negative=cache_negative,
             bearer_secret=bearer_secret,
             url_validator=url_validator,
         )
@@ -1054,6 +1508,9 @@ class ProviderRecord:
     content_license: str | None = None
     jats_xml_available: bool = False
     jats_xml_url: str | None = None
+    has_grobid_xml: bool = False
+    grobid_xml_url: str | None = None
+    landing_page_url: str | None = None
     is_preprint: bool = False
     vor_status: VorStatus = "unknown"
     vor_doi: str | None = None

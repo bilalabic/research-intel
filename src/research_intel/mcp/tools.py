@@ -890,25 +890,13 @@ def audit_workspace(
     strict_flag = bool(strict)
     privacy_rep = scan_workspace_privacy(ws)
     consistency_rep = check_consistency(ws)
-    if strict_flag:
-        gate_privacy_rep: dict[str, Any] = privacy_rep
-    else:
-        prov_errors = [f for f in privacy_rep["errors"] if f.get("scope") == "provenance"]
-        prov_warnings = [f for f in privacy_rep["warnings"] if f.get("scope") == "provenance"]
-        gate_privacy_rep = {
-            "ok": len(prov_errors) == 0,
-            "errors": prov_errors,
-            "warnings": prov_warnings,
-            "scopes": {"provenance": privacy_rep["scopes"].get("provenance", {})},
-        }
-
     gates_rep = evaluate_gates(
         ws,
         stage=stage,
         strict=strict_flag,
         persist=True,
         consistency_report=consistency_rep,
-        privacy_report=gate_privacy_rep,
+        privacy_report=privacy_rep,
     )
 
     warnings_list: list[CliMessage] = []

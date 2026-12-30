@@ -613,6 +613,120 @@ def is_forbidden_host_literal(hostname: str) -> bool:
     return False
 
 
+def _is_loopback_ip(ip_str: str) -> bool:
+    """Return True iff ``ip_str`` parses as a loopback IP address (127.0.0.0/8 or ::1)."""
+    cleaned = ip_str.strip().strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
+
+
+def _canonical_ip_literal(ip_str: str) -> str | None:
+    """Return canonical IP literal string (unwrapping IPv4-mapped IPv6), or None if invalid."""
+    cleaned = ip_str.strip().strip("[]").split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
+def resolve_and_validate_public_ips(
+    host: str,
+    port: int,
+    *,
+    allow_loopback: bool = False,
+    dns_resolver: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Resolve ``host`` once and verify EVERY returned A/AAAA IP is public (or loopback if allowed).
+
+    Returns a deduplicated list of validated canonical IP literal strings suitable for direct
+    IP-pinned TCP connections (eliminating DNS #1 vs DNS #2 rebinding TOCTOU). Raises
+    ``ValueError`` fail-closed if the host literal or ANY resolved address is private,
+    link-local, multicast, reserved, unspecified, or IPv4-mapped private.
+    """
+    raw_host = host.strip().strip("[]").lower().rstrip(".")
+    if not raw_host:
+        raise ValueError("Outbound host must not be empty.")
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid outbound port {port!r}.") from exc
+    if port_num < 1 or port_num > 65535:
+        raise ValueError(f"Invalid outbound port {port_num}; expected 1..65535.")
+
+    parsed_literal = _parse_obfuscated_ip(raw_host)
+    if parsed_literal is not None:
+        literal_str = str(parsed_literal)
+        allowed = is_public_ip(literal_str) or (allow_loopback and _is_loopback_ip(literal_str))
+        if not allowed:
+            raise ValueError(
+                f"Blocked non-public or local outbound host {raw_host!r} (SSRF protection)."
+            )
+        canonical = _canonical_ip_literal(literal_str)
+        if canonical is None:
+            raise ValueError(
+                f"Blocked non-public or local outbound host {raw_host!r} (SSRF protection)."
+            )
+        return [canonical]
+
+    is_localhost_name = raw_host in {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+    } or raw_host.endswith(".localhost")
+    if is_localhost_name and not allow_loopback:
+        raise ValueError(
+            f"Blocked non-public or local outbound host {raw_host!r} (SSRF protection)."
+        )
+    if raw_host.endswith((".local", ".internal")):
+        raise ValueError(
+            f"Blocked non-public or local outbound host {raw_host!r} (SSRF protection)."
+        )
+
+    resolver = dns_resolver or socket.getaddrinfo
+    try:
+        infos = resolver(raw_host, port_num, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(
+            f"DNS resolution failed for outbound host {raw_host!r}: {type(exc).__name__}"
+        ) from exc
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for host {raw_host!r}.")
+
+    verified_ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        ip_val = str(sockaddr[0])
+        allowed = is_public_ip(ip_val) or (allow_loopback and _is_loopback_ip(ip_val))
+        if not allowed:
+            raise ValueError(
+                f"Blocked outbound host {raw_host!r}: resolved to non-public IP address "
+                "(SSRF protection)."
+            )
+        canonical = _canonical_ip_literal(ip_val)
+        if canonical is None:
+            raise ValueError(
+                f"Blocked outbound host {raw_host!r}: resolved to non-public IP address "
+                "(SSRF protection)."
+            )
+        if canonical not in seen:
+            seen.add(canonical)
+            verified_ips.append(canonical)
+
+    if not verified_ips:
+        raise ValueError(f"DNS resolution returned no addresses for host {raw_host!r}.")
+    return verified_ips
+
+
 def validate_public_http_url(
     url: str,
     *,
@@ -642,23 +756,12 @@ def validate_public_http_url(
 
     if check_dns:
         port = parts.port or (443 if scheme == "https" else 80)
-        resolver = dns_resolver or socket.getaddrinfo
-        try:
-            infos = resolver(host, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ValueError(
-                f"DNS resolution failed for outbound host {host!r}: {type(exc).__name__}"
-            ) from exc
-        if not infos:
-            raise ValueError(f"DNS resolution returned no addresses for host {host!r}.")
-        for info in infos:
-            sockaddr = info[4]
-            ip_val = str(sockaddr[0])
-            if not is_public_ip(ip_val):
-                raise ValueError(
-                    f"Blocked outbound host {host!r}: resolved to non-public IP address "
-                    "(SSRF protection)."
-                )
+        resolve_and_validate_public_ips(
+            host,
+            port,
+            allow_loopback=False,
+            dns_resolver=dns_resolver,
+        )
     return cleaned
 
 

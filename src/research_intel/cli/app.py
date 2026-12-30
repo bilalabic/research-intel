@@ -63,6 +63,9 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("research_intel.cli.cmd_screen", ("screen",)),
     # v2.3 pluggable command modules (Wave 4 critical appraisal & GRADE).
     ("research_intel.cli.cmd_appraisal", ("appraisal",)),
+    # v2.3 pluggable command modules (Wave 5 DX: shell completions & cache management).
+    ("research_intel.cli.cmd_completion", ("completion",)),
+    ("research_intel.cli.cmd_cache", ("cache",)),
 )
 
 # Lightweight stdlib command summaries used for fast lazy ``ri --help``.
@@ -109,6 +112,8 @@ _COMMAND_HELP: dict[str, str] = {
         "Run critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2), GRADE certainty, "
         "bilingual SoF tables, and Okabe-Ito plots."
     ),
+    "completion": "Generate bash, zsh, or PowerShell completion scripts from the live CLI parser.",
+    "cache": "Inspect status and safely prune disposable HTTP cache entries (.research/cache/).",
 }
 
 # Unconditionally value-taking options across CLI subcommands (fallback when parser isn't loaded).
@@ -153,11 +158,13 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--limit",
         "--locale",
         "--max-failure-rate",
+        "--max-mb",
         "--max-pages",
         "--max-spread",
         "--measure",
         "--model-id",
         "--notes",
+        "--older-than-days",
         "--out",
         "--out-root",
         "--pack",

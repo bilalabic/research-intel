@@ -54,6 +54,11 @@ from research_intel.schemas.common import (
     utc_now_iso,
 )
 from research_intel.schemas.state import GateCheckResult
+from research_intel.verify.hijacked_journals import (
+    HijackedJournalIndex,
+    HijackedJournalMatch,
+    load_hijacked_journal_index,
+)
 from research_intel.verify.reconcile import (
     ReconciliationResult,
     _is_preprint_doi,
@@ -229,6 +234,53 @@ def _bind_warning_source_id(
             out.append(w)
         else:
             out.append(w.model_copy(update={"source_id": source_id}))
+    return out
+
+
+def _collect_source_urls(
+    record: SourceRecord | None,
+    provider_records: Sequence[ProviderRecord] = (),
+) -> list[str]:
+    """Collect distinct candidate landing-page and OA PDF URLs for hijacked-domain screening."""
+    urls: list[str] = []
+    if record is not None:
+        for u in (record.csl.URL, record.files.oa_pdf_url):
+            if isinstance(u, str) and u.strip() and u.strip() not in urls:
+                urls.append(u.strip())
+    for pr in provider_records:
+        for u in (pr.url, pr.landing_page_url, pr.oa_pdf_url):
+            if isinstance(u, str) and u.strip() and u.strip() not in urls:
+                urls.append(u.strip())
+    return urls
+
+
+def _hijacked_journal_warnings(
+    source_id: str,
+    matches: Sequence[HijackedJournalMatch],
+) -> list[CliMessage]:
+    """Build advisory ``HIJACKED_JOURNAL_SUSPECTED`` warnings from matched clone domains."""
+    out: list[CliMessage] = []
+    for match in matches:
+        auth_hint = (
+            f" (authentic domain: {match.entry.authentic_domain})"
+            if match.entry.authentic_domain
+            else ""
+        )
+        out.append(
+            CliMessage(
+                code="HIJACKED_JOURNAL_SUSPECTED",
+                source_id=source_id,
+                message=(
+                    f"Advisory: Source URL host '{match.matched_host}' matches known "
+                    f"hijacked journal clone domain '{match.entry.hijacked_domain}' "
+                    f"for {match.entry.hijacked_journal_name}{auth_hint}."
+                ),
+                remediation=(
+                    "Verify the article directly on the authentic journal website or via "
+                    "Crossref/ISSN records before relying on this source."
+                ),
+            )
+        )
     return out
 
 
@@ -479,6 +531,7 @@ def verify_source(
     has_anchored_evidence: bool = False,
     http: AcademicHttpClient | None = None,
     rw_index: RetractionWatchIndex | None = None,
+    hijacked_index: HijackedJournalIndex | None = None,
 ) -> VerifySourceResult:
     """Run full Layer A deterministic verification and classify into v2.0 Tiered Evidence."""
     norm_doi = normalize_doi_strict(doi)
@@ -492,6 +545,9 @@ def verify_source(
     client = http or AcademicHttpClient(cache_dir=ws.cache_dir if ws is not None else None)
     mailto = _workspace_mailto(ws)
     active_rw = rw_index if rw_index is not None else load_retraction_watch_cache(ws)
+    active_hijacked = (
+        hijacked_index if hijacked_index is not None else load_hijacked_journal_index(ws)
+    )
 
     try:
         reconciliation = reconcile_source(
@@ -522,6 +578,7 @@ def verify_source(
             author=author,
             rw_index=active_rw,
             provider_records=reconciliation.records,
+            hijacked_index=active_hijacked,
         )
 
         catalog: SourceCatalog | None = ws.load_catalog() if ws is not None else None
@@ -557,6 +614,12 @@ def verify_source(
                 has_anchored_evidence=has_anchored_evidence,
             )
             warnings = _bind_warning_source_id(reconciliation.warnings, record.source_id)
+            hijacked_hits = active_hijacked.check_urls(
+                _collect_source_urls(record, reconciliation.records)
+            )
+            if hijacked_hits:
+                retraction.hijacked_matches = hijacked_hits
+                warnings.extend(_hijacked_journal_warnings(record.source_id, hijacked_hits))
             if existing_is_verified:
                 warnings.append(
                     CliMessage(
@@ -654,6 +717,12 @@ def verify_source(
             record.files.ingest_method = "abstract_only"
 
         warnings = _bind_warning_source_id(reconciliation.warnings, record.source_id)
+        hijacked_hits = active_hijacked.check_urls(
+            _collect_source_urls(record, reconciliation.records)
+        )
+        if hijacked_hits:
+            retraction.hijacked_matches = hijacked_hits
+            warnings.extend(_hijacked_journal_warnings(record.source_id, hijacked_hits))
         errors = []
         exit_code = ExitCode.OK
         ok = True
@@ -845,11 +914,12 @@ def verify_catalog(
     offline: bool = False,
     http: AcademicHttpClient | None = None,
     rw_index: RetractionWatchIndex | None = None,
+    hijacked_index: HijackedJournalIndex | None = None,
     max_workers: int | None = None,
 ) -> VerifyCatalogResult:
     """Verify all entries in ``sources/catalog.json`` and update ``CG2_SOURCES_VERIFIED``.
 
-    Always runs offline Retraction Watch CSV checks across the entire catalog.
+    Always runs offline Retraction Watch CSV and Hijacked Journal checks across the entire catalog.
     Runs online Layer A reconciliation for unverified/retryable ``candidate`` records (or all
     online-verifiable records when ``recheck=True`` and ``offline=False``, bypassing HTTP cache)
     using bounded concurrency (``max_workers<=4``) while preserving deterministic catalog
@@ -858,6 +928,9 @@ def verify_catalog(
     """
     catalog = ws.load_catalog()
     active_rw = rw_index if rw_index is not None else load_retraction_watch_cache(ws)
+    active_hijacked = (
+        hijacked_index if hijacked_index is not None else load_hijacked_journal_index(ws)
+    )
     mailto = _workspace_mailto(ws)
 
     own_http = http is None
@@ -1028,6 +1101,8 @@ def verify_catalog(
                     author=src_author,
                     rw_index=active_rw,
                     provider_records=provider_records,
+                    urls=_collect_source_urls(src, provider_records),
+                    hijacked_index=active_hijacked,
                 )
 
                 is_transient_recon = recon.status in _TRANSIENT_STATUSES
@@ -1143,7 +1218,7 @@ def verify_catalog(
                     src.verification.issues = list(recon.issues)
                     src.verification.checked_at = utc_now_iso()
             else:
-                # Always run offline Retraction Watch cross-check even without online recheck
+                # Always run offline Retraction Watch & Hijacked Journal checks
                 retraction = check_retraction(
                     doi=src_doi,
                     title=src_title,
@@ -1152,6 +1227,8 @@ def verify_catalog(
                     author=src_author,
                     rw_index=active_rw,
                     provider_records=[],
+                    urls=_collect_source_urls(src),
+                    hijacked_index=active_hijacked,
                 )
                 if retraction.status == "retracted":
                     src.verification.retraction_status = "retracted"
@@ -1211,6 +1288,12 @@ def verify_catalog(
                         src.verification.sources_consulted,
                         retraction.sources_consulted,
                     )
+
+            # Advisory hijacked journal clone domain check (never auto-retracts)
+            if retraction.hijacked_matches:
+                warnings.extend(
+                    _hijacked_journal_warnings(src.source_id, retraction.hijacked_matches)
+                )
 
             # Recompute tiered evidence
             tier, _, _ = classify_evidence_tier(src)

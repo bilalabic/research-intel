@@ -17,6 +17,7 @@ from typing import Any
 from pydantic import SecretStr
 
 from research_intel.discovery.http_client import (
+    OPENALEX_COST_PER_REQUEST,
     AcademicHttpClient,
     FetchResult,
     ProviderRecord,
@@ -28,14 +29,19 @@ from research_intel.discovery.http_client import (
     normalize_doi_strict,
     split_author_name,
 )
+from research_intel.ingest.grobid_adapter import parse_grobid_tei_bytes
+from research_intel.ingest.models import CanonicalDocument
 from research_intel.schemas.catalog import CslAuthor, CslType, RetractionStatus, VorStatus
 
 OPENALEX_API_BASE = "https://api.openalex.org"
+OPENALEX_CONTENT_BASE = "https://content.openalex.org"
+OPENALEX_FREE_DAILY_BUDGET_USD: float = 1.0
+OPENALEX_MAX_QUERY_BYTES: int = 8192
 
 DEFAULT_SELECT_FIELDS = (
     "id,doi,title,display_name,publication_year,type,authorships,"
     "primary_location,best_oa_location,locations,abstract_inverted_index,"
-    "is_retracted,ids,referenced_works,cited_by_count,biblio"
+    "is_retracted,ids,referenced_works,cited_by_count,biblio,has_content"
 )
 
 _OPENALEX_TYPE_MAP: dict[str, CslType] = {
@@ -291,6 +297,16 @@ def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
     best_oa: dict[str, Any] = raw_best_oa if isinstance(raw_best_oa, dict) else {}
     oa_pdf_url = best_oa.get("pdf_url") or primary.get("pdf_url")
     content_license = best_oa.get("license") or primary.get("license")
+    raw_landing = primary.get("landing_page_url") or best_oa.get("landing_page_url")
+    landing_page_url = (
+        str(raw_landing).strip() if isinstance(raw_landing, str) and raw_landing.strip() else None
+    )
+
+    raw_has_content = item.get("has_content")
+    has_grobid_xml = bool(
+        isinstance(raw_has_content, dict) and raw_has_content.get("grobid_xml")
+    )
+    grobid_xml_url = openalex_grobid_xml_url(item) if has_grobid_xml else None
 
     raw_biblio = item.get("biblio")
     biblio: dict[str, Any] = raw_biblio if isinstance(raw_biblio, dict) else {}
@@ -354,6 +370,9 @@ def parse_openalex_work(item: dict[str, Any]) -> ProviderRecord | None:
         arxiv_id=arxiv_id,
         oa_pdf_url=oa_pdf_url,
         content_license=content_license,
+        has_grobid_xml=has_grobid_xml,
+        grobid_xml_url=grobid_xml_url,
+        landing_page_url=landing_page_url,
         is_preprint=is_preprint,
         vor_status=vor_status,
         vor_doi=vor_doi,
@@ -547,3 +566,259 @@ def get_works_by_ids(
             if parsed is not None:
                 records.append(parsed)
     return records[:limit], res
+
+
+def estimate_openalex_query_cost(
+    query: str,
+    *,
+    per_page: int = 25,
+    max_pages: int = 1,
+    content_downloads: int = 0,
+    use_search: bool | None = None,
+    filter_only: bool = False,
+) -> dict[str, Any]:
+    """Offline dry-run cost estimator for OpenAlex 2026 usage-based credit pricing.
+
+    Performs ZERO network calls. Computes estimated USD spend using OpenAlex 2026 rates:
+    - singleton ``lookup``: ``$0.00``
+    - filtered ``list``: ``$0.0001`` / page
+    - full-text ``search``: ``$0.001`` / page
+    - hosted content downloads (PDF / GROBID TEI-XML): ``$0.01`` / work
+    """
+    cleaned_query = (query or "").strip()
+    query_bytes = len(cleaned_query.encode("utf-8"))
+    eff_per_page = max(1, min(int(per_page), 200))
+    eff_max_pages = max(0, int(max_pages))
+    eff_downloads = max(0, int(content_downloads))
+
+    if use_search is False or (use_search is None and (filter_only or not cleaned_query)):
+        cost_tier = "list"
+    else:
+        cost_tier = "search"
+
+    per_page_cost = OPENALEX_COST_PER_REQUEST.get(cost_tier, 0.001)
+    content_unit_cost = OPENALEX_COST_PER_REQUEST.get("grobid_xml", 0.01)
+    query_cost_usd = round(eff_max_pages * per_page_cost, 6)
+    content_cost_usd = round(eff_downloads * content_unit_cost, 6)
+    total_cost_usd = round(query_cost_usd + content_cost_usd, 6)
+    budget_fraction = round(total_cost_usd / OPENALEX_FREE_DAILY_BUDGET_USD, 6)
+    within_budget = total_cost_usd <= OPENALEX_FREE_DAILY_BUDGET_USD
+
+    warnings: list[str] = []
+    if query_bytes > OPENALEX_MAX_QUERY_BYTES:
+        warnings.append(
+            f"Query size ({query_bytes} bytes) exceeds OpenAlex 2026 8 KB limit "
+            f"({OPENALEX_MAX_QUERY_BYTES} bytes)."
+        )
+    if eff_per_page < 100 and eff_max_pages > 1:
+        warnings.append(
+            f"per_page={eff_per_page} across {eff_max_pages} pages incurs extra page requests; "
+            "use per_page=100 or 200 to minimize OpenAlex credit usage."
+        )
+    if not within_budget:
+        warnings.append(
+            f"Estimated spend (${total_cost_usd:.4f}) exceeds OpenAlex free daily budget "
+            f"(${OPENALEX_FREE_DAILY_BUDGET_USD:.2f}/day)."
+        )
+
+    return {
+        "query": cleaned_query,
+        "query_bytes": query_bytes,
+        "cost_tier": cost_tier,
+        "per_page": eff_per_page,
+        "max_pages": eff_max_pages,
+        "max_results_estimate": eff_per_page * eff_max_pages,
+        "content_downloads": eff_downloads,
+        "api_requests_est": eff_max_pages,
+        "query_cost_usd": query_cost_usd,
+        "content_cost_usd": content_cost_usd,
+        "total_cost_usd": total_cost_usd,
+        "daily_free_budget_usd": OPENALEX_FREE_DAILY_BUDGET_USD,
+        "budget_fraction": budget_fraction,
+        "within_free_daily_budget": within_budget,
+        "key_configured": get_openalex_api_key() is not None,
+        "warnings": warnings,
+    }
+
+
+def _is_trusted_openalex_url(raw: str) -> bool:
+    """Return True iff ``raw`` is an ``https://`` URL on ``*.openalex.org`` with no credentials."""
+    cleaned = raw.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00", "\\")):
+        return False
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port != 443:
+        return False
+    raw_host = parsed.hostname
+    if not raw_host:
+        return False
+    host = raw_host.strip().lower()
+    if not host or host.endswith(".") or host.startswith(".") or ".." in host:
+        return False
+    if host in {"content.openalex.org", "api.openalex.org"}:
+        return True
+    return host.endswith(".openalex.org") and len(host) > len(".openalex.org")
+
+
+def openalex_grobid_xml_url(work_or_id: dict[str, Any] | str) -> str | None:
+    """Resolve the OpenAlex 2026 hosted GROBID TEI-XML download URL for a work dict or ID."""
+    if isinstance(work_or_id, dict):
+        raw_urls = work_or_id.get("content_urls")
+        if isinstance(raw_urls, dict):
+            explicit = raw_urls.get("grobid_xml")
+            if isinstance(explicit, str) and _is_trusted_openalex_url(explicit):
+                return explicit.strip()
+        raw_ids = work_or_id.get("ids")
+        ids_dict = raw_ids if isinstance(raw_ids, dict) else {}
+        wid = clean_openalex_id(str(work_or_id.get("id") or ids_dict.get("openalex") or ""))
+        if wid:
+            return f"{OPENALEX_CONTENT_BASE}/works/{wid}.grobid-xml"
+        return None
+    wid = clean_openalex_id(str(work_or_id))
+    if wid:
+        return f"{OPENALEX_CONTENT_BASE}/works/{wid}.grobid-xml"
+    return None
+
+
+def fetch_openalex_grobid_xml(
+    work_or_id: dict[str, Any] | str,
+    client: AcademicHttpClient | None = None,
+    *,
+    http: AcademicHttpClient | None = None,
+    source_id: str | None = None,
+    doc_id: str | None = None,
+    api_key: SecretStr | None = None,
+    use_cache: bool | None = None,
+    require_has_content: bool = True,
+    reject_dtd: bool = True,
+) -> tuple[CanonicalDocument | None, FetchResult]:
+    """Fetch OpenAlex 2026 hosted GROBID TEI-XML and parse into a ``CanonicalDocument``.
+
+    Checks ``has_content.grobid_xml`` before downloading (when ``require_has_content=True``),
+    sends ``OPENALEX_API_KEY`` strictly via ``Authorization: Bearer`` header, and parses the
+    XML through ``ingest/grobid_adapter.py:parse_grobid_tei_bytes()`` with DTD/ENTITY hardening.
+    """
+    active_http = client or http
+    own_http = active_http is None
+    if active_http is None:
+        active_http = AcademicHttpClient()
+
+    secret = _resolve_secret(api_key)
+    try:
+        work_payload: dict[str, Any] | None = None
+        work_id: str | None = None
+
+        if isinstance(work_or_id, dict):
+            work_payload = work_or_id
+            raw_ids = work_payload.get("ids")
+            ids_dict = raw_ids if isinstance(raw_ids, dict) else {}
+            work_id = clean_openalex_id(
+                str(work_payload.get("id") or ids_dict.get("openalex") or "")
+            )
+        else:
+            raw_str = str(work_or_id).strip()
+            if not raw_str:
+                return None, FetchResult(
+                    status_code=None,
+                    payload=None,
+                    not_found=True,
+                    error_message="Empty OpenAlex work identifier.",
+                )
+            work_id = clean_openalex_id(raw_str)
+            if work_id:
+                _, meta_res = lookup_work_id(
+                    active_http,
+                    work_id,
+                    api_key=secret,
+                    use_cache=use_cache,
+                )
+            else:
+                norm_doi = normalize_doi_strict(raw_str)
+                if not norm_doi:
+                    return None, FetchResult(
+                        status_code=None,
+                        payload=None,
+                        not_found=True,
+                        error_message=f"Invalid OpenAlex ID or DOI: {work_or_id!r}",
+                    )
+                _, meta_res = lookup_doi(
+                    active_http,
+                    norm_doi,
+                    api_key=secret,
+                    use_cache=use_cache,
+                )
+            if not meta_res.ok or not isinstance(meta_res.payload, dict):
+                return None, meta_res
+            work_payload = meta_res.payload
+            raw_ids = work_payload.get("ids")
+            ids_dict = raw_ids if isinstance(raw_ids, dict) else {}
+            work_id = work_id or clean_openalex_id(
+                str(work_payload.get("id") or ids_dict.get("openalex") or "")
+            )
+
+        raw_has_content = work_payload.get("has_content")
+        has_grobid = bool(
+            isinstance(raw_has_content, dict) and raw_has_content.get("grobid_xml")
+        )
+        if require_has_content and not has_grobid:
+            return None, FetchResult(
+                status_code=None,
+                payload=None,
+                not_found=True,
+                transient_error=False,
+                error_message=(
+                    f"OpenAlex work {work_id or '<unknown>'} does not advertise "
+                    "has_content.grobid_xml=true."
+                ),
+            )
+
+        content_url = openalex_grobid_xml_url(work_payload) or (
+            openalex_grobid_xml_url(work_id) if work_id else None
+        )
+        if not content_url or not _is_trusted_openalex_url(content_url):
+            return None, FetchResult(
+                status_code=None,
+                payload=None,
+                not_found=True,
+                transient_error=False,
+                error_message="Cannot determine trusted OpenAlex GROBID TEI-XML content URL.",
+            )
+
+        xml_secret = secret if _is_trusted_openalex_url(content_url) else None
+        xml_res = active_http.get_text(
+            content_url,
+            headers={"Accept": "application/xml, text/xml;q=0.9"},
+            provider="openalex",
+            cost_tier="grobid_xml",
+            use_cache=use_cache,
+            bearer_secret=xml_secret,
+        )
+        if not xml_res.ok or not isinstance(xml_res.payload, str):
+            return None, xml_res
+
+        doc = parse_grobid_tei_bytes(
+            xml_res.payload,
+            source_id=source_id,
+            doc_id=doc_id,
+            reject_dtd=reject_dtd,
+        )
+        if work_id:
+            doc.metadata["openalex_id"] = work_id
+        doc.metadata["grobid_source"] = "openalex_content_api"
+        return doc, xml_res
+    finally:
+        if own_http:
+            active_http.close()

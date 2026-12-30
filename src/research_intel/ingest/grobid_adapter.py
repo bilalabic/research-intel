@@ -13,6 +13,7 @@ from lxml import etree
 
 from research_intel.core.io_utils import sha256_bytes, sha256_file
 from research_intel.core.security import (
+    has_xml_dtd_or_entity,
     is_mocked_httpx_client,
     redact_secrets,
     sanitize_url,
@@ -413,11 +414,17 @@ def parse_tei_xml(
     source_id: str | None = None,
     doc_sha256: str | None = None,
     doc_id: str | None = None,
+    reject_dtd: bool = False,
 ) -> CanonicalDocument:
     """Parse GROBID TEI-XML safely (XXE-disabled lxml) into a multi-page CanonicalDocument."""
     raw_bytes = tei_xml.encode("utf-8") if isinstance(tei_xml, str) else tei_xml
     if not raw_bytes or not raw_bytes.strip():
         raise ValueError("GROBID TEI-XML payload is empty.")
+    if reject_dtd and has_xml_dtd_or_entity(raw_bytes):
+        raise ValueError(
+            "Disallowed XML DTD or ENTITY declaration in GROBID TEI-XML payload "
+            "(XXE/billion-laughs protection)."
+        )
 
     digest = doc_sha256 or sha256_bytes(raw_bytes)
     parser = etree.XMLParser(
@@ -680,6 +687,39 @@ def parse_tei_xml(
         tables=tables,
         metadata=metadata,
         warnings=warnings,
+    )
+
+
+def parse_grobid_tei_bytes(
+    tei_bytes: bytes | str,
+    *,
+    source_id: str | None = None,
+    doc_sha256: str | None = None,
+    doc_id: str | None = None,
+    reject_dtd: bool = True,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+) -> CanonicalDocument:
+    """Parse GROBID TEI-XML bytes into a ``CanonicalDocument`` with DTD/ENTITY hardening.
+
+    Enforces a strict byte-size ceiling and fail-closed ``<!DOCTYPE`` / ``<!ENTITY``
+    rejection by default (``reject_dtd=True``) before handing bytes to the XXE-safe
+    ``lxml`` parser.
+    """
+    raw_bytes = tei_bytes.encode("utf-8") if isinstance(tei_bytes, str) else bytes(tei_bytes)
+    if not raw_bytes or not raw_bytes.strip():
+        raise ValueError("GROBID TEI-XML payload is empty.")
+    bound = max(1024, int(max_bytes))
+    if len(raw_bytes) > bound:
+        raise ValueError(
+            f"GROBID TEI-XML payload exceeds maximum allowed size "
+            f"({len(raw_bytes)} > {bound} bytes)."
+        )
+    return parse_tei_xml(
+        raw_bytes,
+        source_id=source_id,
+        doc_sha256=doc_sha256,
+        doc_id=doc_id,
+        reject_dtd=reject_dtd,
     )
 
 

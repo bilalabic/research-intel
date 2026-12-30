@@ -4,10 +4,12 @@ Implements:
 - Stateless ``_meta`` handling supporting canonical SEP-2575 ``io.modelcontextprotocol/*``
   keys alongside backward-compatible bare keys with bounded ``clientCapabilities``.
 - Mandatory ``server/discover`` RPC plus SEP-2549 ``ttlMs`` / ``cacheScope`` (``"private"``)
-  metadata across ``server/discover``, ``tools/list``, ``resources/list``, and ``resources/read``.
+  metadata across ``server/discover``, ``tools/list``, ``resources/list``, ``resources/read``,
+  ``skills/list``, ``skills/get``, ``tasks/list``, and ``tasks/get``.
 - SEP-2322 ``resultType`` (``"complete"`` / ``"input_required"``) & MRTR helper alongside
   backward-compatible ``elicitation/create`` Form-mode confirmation payloads.
-- MCP Apps (``io.modelcontextprotocol/ui``) capability advertisement & ``ui://`` reads.
+- MCP Apps (``io.modelcontextprotocol/ui``), SEP-2640 Skills (``io.modelcontextprotocol/skills``),
+  and SEP-2663 Async Tasks (``io.modelcontextprotocol/tasks``) capability advertisement and RPCs.
 - Explicit rejection (JSON-RPC ``-32601``) of deprecated MCP ``2026-07-28`` primitives:
   ``roots/list``, ``sampling/createMessage``, ``logging/setLevel``.
 """
@@ -19,13 +21,14 @@ import html
 import json
 import logging
 import math
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from research_intel import __version__
 from research_intel.core.cli_envelope import sanitize_json_value
-from research_intel.core.security import redact_secrets
+from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
 from research_intel.mcp.tools import (
     MAX_QUERY_LENGTH,
     TOOL_NAMES,
@@ -49,6 +52,25 @@ VALID_CACHE_SCOPES: frozenset[str] = frozenset({"public", "private"})
 DEFAULT_UI_RESOURCE_URI = "ui://research-intel/evidence-explorer"
 DEFAULT_UI_RESOURCE_MIME = "text/html;profile=mcp-app"
 MCP_UI_EXTENSION_ID = "io.modelcontextprotocol/ui"
+MCP_SKILLS_EXTENSION_ID = "io.modelcontextprotocol/skills"
+MCP_TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks"
+
+SKILL_URI_PREFIX = "skill://"
+SKILL_RESOURCE_MIME = "text/markdown; charset=utf-8"
+_KEBAB_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
+_SKILL_REF_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+_SKILL_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+
+_MCP_TASK_STATUS_MAP: dict[str, str] = {
+    "pending": "working",
+    "running": "working",
+    "passed": "completed",
+    "failed": "failed",
+    "cancelled": "cancelled",
+}
+VALID_MCP_TASK_STATUSES: frozenset[str] = frozenset(
+    {"working", "completed", "failed", "cancelled"}
+)
 
 META_PROTOCOL_VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 META_CLIENT_INFO_KEY = "io.modelcontextprotocol/clientInfo"
@@ -643,8 +665,370 @@ def _is_valid_jsonrpc_id(req_id: Any) -> bool:
     return False
 
 
+def _locate_skills_root(explicit_root: Path | None = None) -> Path | None:
+    """Locate canonical read-only flat ``.agents/skills`` directory (source or wheel bundle)."""
+    if explicit_root is not None:
+        raw = Path(explicit_root)
+        if raw.is_symlink():
+            return None
+        resolved = raw.resolve()
+        return resolved if resolved.is_dir() else None
+
+    candidates: list[Path] = []
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidates.append(parent / ".agents" / "skills")
+
+    try:
+        from research_intel.core.cli_helpers import bundled_assets_root
+
+        bundled = bundled_assets_root()
+        if bundled is not None:
+            candidates.append(bundled / ".agents" / "skills")
+    except Exception:  # noqa: BLE001
+        pass
+
+    cwd = Path.cwd().resolve()
+    candidates.append(cwd / ".agents" / "skills")
+    for parent in cwd.parents:
+        candidates.append(parent / ".agents" / "skills")
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand.is_symlink():
+            continue
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        # Ensure directory contains at least one canonical flat SKILL.md
+        try:
+            has_skill = any(
+                not entry.is_symlink()
+                and entry.is_dir()
+                and not (entry / "SKILL.md").is_symlink()
+                and (entry / "SKILL.md").is_file()
+                for entry in resolved.iterdir()
+            )
+        except OSError:
+            continue
+        if has_skill:
+            return resolved
+    return None
+
+
+def _parse_skill_frontmatter_safe(text: str) -> dict[str, Any]:
+    """Parse YAML frontmatter from ``SKILL.md`` using bounded safe YAML loader."""
+    match = _SKILL_FRONTMATTER_RE.match(text)
+    if match is None:
+        return {}
+    try:
+        from research_intel.core.io_utils import safe_load_yaml
+
+        loaded = safe_load_yaml(match.group(1))
+    except Exception:  # noqa: BLE001
+        return {}
+    return dict(loaded) if isinstance(loaded, dict) else {}
+
+
+def _validate_skill_name(raw: Any) -> str:
+    """Validate a strict kebab-case SEP-2640 skill name, rejecting any path traversal."""
+    if not isinstance(raw, str):
+        raise ValueError("Skill 'name' must be a non-empty kebab-case string.")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 64
+        or "\x00" in cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _KEBAB_SKILL_NAME_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid or unsafe skill name {raw!r}; expected flat kebab-case.")
+    return cleaned
+
+
+def _validate_skill_reference_name(raw: Any) -> str:
+    """Validate a strict flat kebab-case ``references/<name>.md`` filename."""
+    if not isinstance(raw, str):
+        raise ValueError("Skill reference name must be a non-empty Markdown filename.")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or "\x00" in cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _SKILL_REF_NAME_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid or unsafe skill reference filename {raw!r}.")
+    return cleaned
+
+
+def _list_skill_references(
+    skill_dir: Path,
+    skill_name: str,
+    *,
+    include_content: bool = False,
+) -> list[dict[str, Any]]:
+    """Return path-confined, non-symlink ``references/*.md`` descriptors for one skill."""
+    refs_dir = skill_dir / "references"
+    if refs_dir.is_symlink() or not refs_dir.is_dir():
+        return []
+    try:
+        refs_root = resolve_safe_path(skill_dir, "references")
+    except PathEscapeError:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in sorted(refs_root.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if not _SKILL_REF_NAME_RE.match(entry.name):
+            continue
+        try:
+            confined = resolve_safe_path(refs_root, entry.name)
+            st = confined.stat()
+        except (PathEscapeError, OSError):
+            continue
+        ref_obj: dict[str, Any] = {
+            "name": entry.name,
+            "path": f"references/{entry.name}",
+            "uri": f"{SKILL_URI_PREFIX}{skill_name}/references/{entry.name}",
+            "mimeType": SKILL_RESOURCE_MIME,
+            "sizeBytes": int(st.st_size),
+        }
+        if include_content:
+            try:
+                ref_obj["content"] = confined.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+        items.append(ref_obj)
+    return items
+
+
+def _discover_canonical_skills(
+    skills_root: Path | None,
+    *,
+    cache_scope: str,
+    ttl_ms: int,
+) -> list[dict[str, Any]]:
+    """Discover all canonical flat skills under ``skills_root`` with SEP-2640 descriptors."""
+    root = _locate_skills_root(skills_root)
+    if root is None:
+        return []
+
+    skills: list[dict[str, Any]] = []
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not _KEBAB_SKILL_NAME_RE.match(entry.name):
+            continue
+        raw_skill_dir = root / entry.name
+        if raw_skill_dir.is_symlink():
+            continue
+        try:
+            skill_dir = resolve_safe_path(root, entry.name)
+        except PathEscapeError:
+            continue
+        raw_skill_md = skill_dir / "SKILL.md"
+        if raw_skill_md.is_symlink():
+            continue
+        try:
+            skill_md = resolve_safe_path(skill_dir, "SKILL.md")
+        except PathEscapeError:
+            continue
+        if skill_dir.is_symlink() or skill_md.is_symlink() or not skill_md.is_file():
+            continue
+        try:
+            raw_text = skill_md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        fm = _parse_skill_frontmatter_safe(raw_text)
+        fm_name = str(fm.get("name") or entry.name).strip()
+        if fm_name != entry.name:
+            continue
+        desc = str(fm.get("description") or "").strip()
+        descriptor: dict[str, Any] = {
+            "name": entry.name,
+            "description": desc,
+            "uri": f"{SKILL_URI_PREFIX}{entry.name}",
+            "mimeType": SKILL_RESOURCE_MIME,
+            "cacheScope": cache_scope,
+            "ttlMs": ttl_ms,
+        }
+        if isinstance(fm.get("license"), str) and fm["license"].strip():
+            descriptor["license"] = fm["license"].strip()
+        if isinstance(fm.get("compatibility"), str) and fm["compatibility"].strip():
+            descriptor["compatibility"] = fm["compatibility"].strip()
+        if isinstance(fm.get("metadata"), dict):
+            descriptor["metadata"] = redact_recursive(fm["metadata"])
+        skills.append(descriptor)
+    return skills
+
+
+def _read_skill_bundle(
+    skills_root: Path | None,
+    skill_name: str,
+    *,
+    include_references: bool = False,
+) -> dict[str, Any]:
+    """Read path-confined ``SKILL.md`` and ``references/*.md`` listing for one validated skill."""
+    safe_name = _validate_skill_name(skill_name)
+    root = _locate_skills_root(skills_root)
+    if root is None:
+        raise FileNotFoundError("Canonical skills directory '.agents/skills' was not found.")
+
+    raw_dir = root / safe_name
+    if raw_dir.is_symlink():
+        raise ValueError(f"Symlinked skill directory rejected: {safe_name!r}")
+    skill_dir = resolve_safe_path(root, safe_name)
+    if not skill_dir.is_dir():
+        raise FileNotFoundError(f"Skill {safe_name!r} not found.")
+
+    raw_md = skill_dir / "SKILL.md"
+    if raw_md.is_symlink():
+        raise ValueError(f"Symlinked SKILL.md rejected for skill {safe_name!r}.")
+    skill_md = resolve_safe_path(skill_dir, "SKILL.md")
+    if not skill_md.is_file():
+        raise FileNotFoundError(f"SKILL.md not found for skill {safe_name!r}.")
+
+    content = skill_md.read_text(encoding="utf-8")
+    fm = _parse_skill_frontmatter_safe(content)
+    refs = _list_skill_references(skill_dir, safe_name, include_content=include_references)
+    return {
+        "name": safe_name,
+        "uri": f"{SKILL_URI_PREFIX}{safe_name}",
+        "description": str(fm.get("description") or "").strip(),
+        "mimeType": SKILL_RESOURCE_MIME,
+        "content": content,
+        "frontmatter": redact_recursive(fm),
+        "references": refs,
+    }
+
+
+def _read_skill_reference(
+    skills_root: Path | None,
+    skill_name: str,
+    ref_filename: str,
+) -> tuple[str, str]:
+    """Read one path-confined ``references/<ref_filename>`` file for a validated skill."""
+    safe_name = _validate_skill_name(skill_name)
+    safe_ref = _validate_skill_reference_name(ref_filename)
+    root = _locate_skills_root(skills_root)
+    if root is None:
+        raise FileNotFoundError("Canonical skills directory '.agents/skills' was not found.")
+
+    raw_dir = root / safe_name
+    if raw_dir.is_symlink():
+        raise ValueError(f"Symlinked skill directory rejected: {safe_name!r}")
+    skill_dir = resolve_safe_path(root, safe_name)
+    if not skill_dir.is_dir():
+        raise FileNotFoundError(f"Skill {safe_name!r} not found.")
+
+    raw_refs = skill_dir / "references"
+    if raw_refs.is_symlink():
+        raise ValueError(f"Symlinked references directory rejected for skill {safe_name!r}.")
+    refs_dir = resolve_safe_path(skill_dir, "references")
+    if not refs_dir.is_dir():
+        raise FileNotFoundError(f"Skill {safe_name!r} has no references directory.")
+
+    raw_ref_file = refs_dir / safe_ref
+    if raw_ref_file.is_symlink():
+        raise ValueError(f"Symlinked reference file rejected: {safe_ref!r}")
+    ref_path = resolve_safe_path(refs_dir, safe_ref)
+    if not ref_path.is_file():
+        raise FileNotFoundError(f"Reference {safe_ref!r} not found for skill {safe_name!r}.")
+
+    uri = f"{SKILL_URI_PREFIX}{safe_name}/references/{safe_ref}"
+    return uri, ref_path.read_text(encoding="utf-8")
+
+
+def _batch_run_to_mcp_task(run: Any) -> dict[str, Any]:
+    """Map a ``BatchRunState`` checkpoint into an MCP SEP-2663 task object."""
+    raw_status = str(getattr(run, "status", "pending")).strip().lower()
+    mcp_status = _MCP_TASK_STATUS_MAP.get(raw_status, "working")
+
+    steps = list(getattr(run, "steps", []) or [])
+    total_steps = len(steps)
+    completed_steps = sum(
+        1 for s in steps if getattr(s, "status", "pending") in {"passed", "failed", "skipped"}
+    )
+    if total_steps > 0:
+        percent = round((completed_steps / total_steps) * 100.0, 2)
+    else:
+        percent = 100.0 if mcp_status in {"completed", "failed", "cancelled"} else 0.0
+
+    step_summaries: list[dict[str, Any]] = []
+    for s in steps:
+        err_val = getattr(s, "error", None)
+        step_summaries.append(
+            {
+                "stepId": str(getattr(s, "step_id", "")),
+                "kind": str(getattr(s, "kind", "")),
+                "status": str(getattr(s, "status", "pending")),
+                "exitCode": getattr(s, "exit_code", None),
+                "durationMs": float(getattr(s, "duration_ms", 0.0) or 0.0),
+                "required": bool(getattr(s, "required", True)),
+                "error": redact_secrets(str(err_val)) if err_val else None,
+            }
+        )
+
+    started_at = str(getattr(run, "started_at", ""))
+    finished_at = getattr(run, "finished_at", None)
+    updated_at = str(finished_at) if finished_at else started_at
+    exit_code = int(getattr(run, "exit_code", 0))
+
+    task_result: dict[str, Any] | None = None
+    task_error: dict[str, Any] | None = None
+    if mcp_status == "completed":
+        task_result = {
+            "batchName": str(getattr(run, "batch_name", "")),
+            "exitCode": exit_code,
+            "specSha256": str(getattr(run, "spec_sha256", "")),
+            "resumed": bool(getattr(run, "resumed", False)),
+            "provenanceEventId": getattr(run, "provenance_event_id", None),
+            "steps": step_summaries,
+        }
+    elif mcp_status == "failed":
+        failed_steps = [s for s in step_summaries if s["status"] == "failed"]
+        err_msg = (
+            "; ".join(f"{s['stepId']}: {s['error'] or 'failed'}" for s in failed_steps)
+            or f"Batch task '{getattr(run, 'run_id', '')}' failed with exit code {exit_code}."
+        )
+        task_error = {
+            "code": "BATCH_TASK_FAILED",
+            "exitCode": exit_code,
+            "message": redact_secrets(err_msg),
+            "failedSteps": failed_steps,
+        }
+
+    payload: dict[str, Any] = {
+        "taskId": str(getattr(run, "run_id", "")),
+        "name": str(getattr(run, "batch_name", "")),
+        "status": mcp_status,
+        "progress": {
+            "completed": completed_steps,
+            "total": total_steps,
+            "percent": percent,
+        },
+        "createdAt": started_at,
+        "updatedAt": updated_at,
+        "resumed": bool(getattr(run, "resumed", False)),
+        "result": task_result,
+        "error": task_error,
+    }
+    redacted: dict[str, Any] = redact_recursive(payload)
+    return redacted
+
+
 def _build_server_capabilities() -> dict[str, Any]:
-    """Build MCP 2026-07-28 ``capabilities`` including MCP Apps ``io.modelcontextprotocol/ui``."""
+    """Build MCP 2026-07-28 capabilities including UI, Skills (SEP-2640), and Tasks (SEP-2663)."""
     return {
         "tools": {"listChanged": False},
         "resources": {"subscribe": False, "listChanged": False},
@@ -652,7 +1036,16 @@ def _build_server_capabilities() -> dict[str, Any]:
         "extensions": {
             MCP_UI_EXTENSION_ID: {
                 "mimeTypes": [DEFAULT_UI_RESOURCE_MIME],
-            }
+            },
+            MCP_SKILLS_EXTENSION_ID: {
+                "listChanged": False,
+                "uriSchemes": ["skill"],
+                "methods": ["skills/list", "skills/get"],
+            },
+            MCP_TASKS_EXTENSION_ID: {
+                "listChanged": False,
+                "methods": ["tasks/list", "tasks/get"],
+            },
         },
     }
 
@@ -670,6 +1063,7 @@ class McpProtocolDispatcher:
         rw_index: RetractionWatchIndex | None = None,
         http_provider: Callable[[Path], AcademicHttpClient] | None = None,
         rw_index_provider: Callable[[Path], RetractionWatchIndex | None] | None = None,
+        skills_root: Path | str | None = None,
     ) -> None:
         cleaned_scope = str(cache_scope).strip()
         if cleaned_scope not in VALID_CACHE_SCOPES:
@@ -684,6 +1078,9 @@ class McpProtocolDispatcher:
         self._rw_index = rw_index
         self._http_provider = http_provider
         self._rw_index_provider = rw_index_provider
+        self._skills_root: Path | None = (
+            Path(skills_root) if skills_root is not None else None
+        )
         self._tool_defs_by_name: dict[str, dict[str, Any]] = {
             t["name"]: t for t in get_tool_definitions()
         }
@@ -692,9 +1089,27 @@ class McpProtocolDispatcher:
         """Return the 5 coarse-grained MCP tool descriptors."""
         return get_tool_definitions()
 
+    def list_skills(self) -> list[dict[str, Any]]:
+        """Return all canonical flat SEP-2640 skill descriptors."""
+        return _discover_canonical_skills(
+            self._skills_root,
+            cache_scope=self.cache_scope,
+            ttl_ms=self.discover_ttl_ms,
+        )
+
     def list_resources(self) -> list[dict[str, Any]]:
-        """Return MCP Apps UI resource descriptors via lazy ``apps_ui`` delegation."""
-        return _load_ui_resources_lazy()
+        """Return MCP Apps UI resources plus SEP-2640 ``skill://<name>`` resource descriptors."""
+        resources = list(_load_ui_resources_lazy())
+        for skill in self.list_skills():
+            resources.append(
+                {
+                    "uri": skill["uri"],
+                    "name": skill["name"],
+                    "description": skill["description"],
+                    "mimeType": SKILL_RESOURCE_MIME,
+                }
+            )
+        return resources
 
     def build_discover_payload(self, request_meta: dict[str, Any] | None = None) -> dict[str, Any]:
         """Build the mandatory MCP 2026-07-28 ``server/discover`` response object."""
@@ -710,6 +1125,7 @@ class McpProtocolDispatcher:
             "capabilities": _build_server_capabilities(),
             "tools": self.list_tools(),
             "resources": self.list_resources(),
+            "skills": self.list_skills(),
             "_meta": _build_response_meta(request_meta or {}),
         }
 
@@ -848,6 +1264,18 @@ class McpProtocolDispatcher:
         if method == "resources/read":
             return self._handle_resources_read(req_id, params, response_meta)
 
+        if method == "skills/list":
+            return self._handle_skills_list(req_id, params, response_meta)
+
+        if method == "skills/get":
+            return self._handle_skills_get(req_id, params, response_meta)
+
+        if method == "tasks/list":
+            return self._handle_tasks_list(req_id, params, response_meta)
+
+        if method == "tasks/get":
+            return self._handle_tasks_get(req_id, params, response_meta)
+
         if method == "elicitation/create":
             return self._handle_elicitation_create(req_id, params, response_meta)
 
@@ -855,6 +1283,291 @@ class McpProtocolDispatcher:
             req_id,
             METHOD_NOT_FOUND,
             f"Method {method!r} is not supported by research-intel MCP {MCP_PROTOCOL_VERSION}.",
+        )
+
+    def _handle_skills_list(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        del params
+        return jsonrpc_result(
+            req_id,
+            {
+                "skills": self.list_skills(),
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
+        )
+
+    def _handle_skills_get(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_name = params.get("name")
+        include_refs = bool(params.get("includeReferences", False))
+        raw_ref = params.get("reference")
+        try:
+            safe_name = _validate_skill_name(raw_name)
+        except ValueError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_SKILL_NAME"},
+            )
+
+        if raw_ref is not None:
+            try:
+                safe_ref = _validate_skill_reference_name(raw_ref)
+                ref_uri, ref_text = _read_skill_reference(self._skills_root, safe_name, safe_ref)
+            except (ValueError, PathEscapeError) as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "INVALID_SKILL_REFERENCE"},
+                )
+            except FileNotFoundError as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "SKILL_REFERENCE_NOT_FOUND", "name": safe_name},
+                )
+            except OSError as exc:
+                _logger.warning(
+                    "MCP skills/get reference read failed: %s", redact_secrets(str(exc))
+                )
+                return jsonrpc_error(
+                    req_id,
+                    INTERNAL_ERROR,
+                    "Internal server error while reading skill reference.",
+                )
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "name": safe_name,
+                    "reference": safe_ref,
+                    "uri": ref_uri,
+                    "mimeType": SKILL_RESOURCE_MIME,
+                    "content": ref_text,
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "_meta": response_meta,
+                },
+            )
+
+        try:
+            bundle = _read_skill_bundle(
+                self._skills_root,
+                safe_name,
+                include_references=include_refs,
+            )
+        except (ValueError, PathEscapeError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_SKILL_NAME"},
+            )
+        except FileNotFoundError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "SKILL_NOT_FOUND", "name": safe_name},
+            )
+        except OSError as exc:
+            _logger.warning("MCP skills/get read failed: %s", redact_secrets(str(exc)))
+            return jsonrpc_error(
+                req_id,
+                INTERNAL_ERROR,
+                f"Internal server error while reading skill {safe_name!r}.",
+            )
+
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                **bundle,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
+        )
+
+    def _handle_tasks_list(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        status_filter = params.get("status")
+        if status_filter is not None:
+            if not isinstance(status_filter, str) or status_filter not in VALID_MCP_TASK_STATUSES:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    (
+                        f"Invalid task status filter {status_filter!r}; expected one of "
+                        f"{sorted(VALID_MCP_TASK_STATUSES)}."
+                    ),
+                    data={"code": "INVALID_TASK_STATUS"},
+                )
+
+        raw_limit = params.get("limit", 50)
+        if (
+            isinstance(raw_limit, bool)
+            or not isinstance(raw_limit, int)
+            or not (1 <= raw_limit <= 200)
+        ):
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "tasks/list 'limit' must be an integer between 1 and 200.",
+                data={"code": "INVALID_TASK_LIMIT"},
+            )
+
+        ws_arg = params.get("workspace_root")
+        try:
+            ws = open_confined_workspace(
+                ws_arg,
+                allowed_workspace_root=self.allowed_workspace_root,
+            )
+        except WorkspaceBoundaryError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except FileNotFoundError:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "Workspace not found within allowed_workspace_root for tasks/list.",
+                data={"code": "WORKSPACE_NOT_FOUND"},
+            )
+
+        from research_intel.batch.runner import list_batch_runs
+
+        runs = list_batch_runs(ws)
+        tasks = [_batch_run_to_mcp_task(run) for run in runs]
+        if status_filter is not None:
+            tasks = [t for t in tasks if t["status"] == status_filter]
+        tasks = tasks[:raw_limit]
+
+        return jsonrpc_result(
+            req_id,
+            {
+                "tasks": tasks,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
+        )
+
+    def _handle_tasks_get(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        raw_task_id = params.get("taskId")
+        if not isinstance(raw_task_id, str) or not raw_task_id.strip():
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "tasks/get requires a non-empty string 'taskId'.",
+                data={"code": "INVALID_TASK_ID"},
+            )
+
+        from research_intel.batch.runner import (
+            BatchRunnerError,
+            BatchRunNotFoundError,
+            InvalidRunIdError,
+            load_batch_run,
+            validate_run_id,
+        )
+
+        try:
+            safe_run_id = validate_run_id(raw_task_id)
+        except (InvalidRunIdError, ValueError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_TASK_ID"},
+            )
+
+        ws_arg = params.get("workspace_root")
+        try:
+            ws = open_confined_workspace(
+                ws_arg,
+                allowed_workspace_root=self.allowed_workspace_root,
+            )
+        except WorkspaceBoundaryError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "WORKSPACE_BOUNDARY_VIOLATION"},
+            )
+        except FileNotFoundError:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                "Workspace not found within allowed_workspace_root for tasks/get.",
+                data={"code": "WORKSPACE_NOT_FOUND"},
+            )
+
+        try:
+            run = load_batch_run(ws, safe_run_id)
+        except BatchRunNotFoundError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "TASK_NOT_FOUND", "taskId": safe_run_id},
+            )
+        except (InvalidRunIdError, PathEscapeError, ValueError) as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": "INVALID_TASK_ID"},
+            )
+        except BatchRunnerError as exc:
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                str(exc),
+                data={"code": exc.code},
+            )
+        except OSError as exc:
+            _logger.warning("MCP tasks/get read failed: %s", redact_secrets(str(exc)))
+            return jsonrpc_error(
+                req_id,
+                INTERNAL_ERROR,
+                f"Internal server error while loading task {safe_run_id!r}.",
+            )
+
+        task_obj = _batch_run_to_mcp_task(run)
+        return jsonrpc_result(
+            req_id,
+            {
+                "resultType": RESULT_TYPE_COMPLETE,
+                **task_obj,
+                "ttlMs": self.discover_ttl_ms,
+                "cacheScope": self.cache_scope,
+                "_meta": response_meta,
+            },
         )
 
     def _handle_tools_call(
@@ -941,6 +1654,122 @@ class McpProtocolDispatcher:
             },
         )
 
+    def _handle_skill_resource_read(
+        self,
+        req_id: Any,
+        uri: str,
+        response_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Handle ``resources/read`` for SEP-2640 ``skill://<name>`` (and reference) URIs."""
+        remainder = uri[len(SKILL_URI_PREFIX) :]
+        if (
+            not remainder
+            or "?" in remainder
+            or "#" in remainder
+            or "\\" in remainder
+            or ".." in remainder
+            or remainder.startswith("/")
+            or remainder.endswith("/")
+        ):
+            return jsonrpc_error(
+                req_id,
+                INVALID_PARAMS,
+                f"Invalid or unsafe skill URI {uri!r}.",
+                data={"code": "INVALID_SKILL_URI"},
+            )
+
+        segments = remainder.split("/")
+        if len(segments) == 1:
+            try:
+                bundle = _read_skill_bundle(self._skills_root, segments[0])
+            except (ValueError, PathEscapeError) as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "INVALID_SKILL_NAME"},
+                )
+            except FileNotFoundError as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "SKILL_NOT_FOUND"},
+                )
+            except OSError as exc:
+                _logger.warning("MCP skill resource read failed: %s", redact_secrets(str(exc)))
+                return jsonrpc_error(
+                    req_id,
+                    INTERNAL_ERROR,
+                    "Internal server error while reading skill resource.",
+                )
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "contents": [
+                        {
+                            "uri": bundle["uri"],
+                            "mimeType": SKILL_RESOURCE_MIME,
+                            "text": bundle["content"],
+                        }
+                    ],
+                    "_meta": response_meta,
+                },
+            )
+
+        if len(segments) == 3 and segments[1] == "references":
+            try:
+                ref_uri, ref_text = _read_skill_reference(
+                    self._skills_root, segments[0], segments[2]
+                )
+            except (ValueError, PathEscapeError) as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "INVALID_SKILL_URI"},
+                )
+            except FileNotFoundError as exc:
+                return jsonrpc_error(
+                    req_id,
+                    INVALID_PARAMS,
+                    str(exc),
+                    data={"code": "SKILL_REFERENCE_NOT_FOUND"},
+                )
+            except OSError as exc:
+                _logger.warning("MCP skill ref resource read failed: %s", redact_secrets(str(exc)))
+                return jsonrpc_error(
+                    req_id,
+                    INTERNAL_ERROR,
+                    "Internal server error while reading skill reference resource.",
+                )
+            return jsonrpc_result(
+                req_id,
+                {
+                    "resultType": RESULT_TYPE_COMPLETE,
+                    "ttlMs": self.discover_ttl_ms,
+                    "cacheScope": self.cache_scope,
+                    "contents": [
+                        {
+                            "uri": ref_uri,
+                            "mimeType": SKILL_RESOURCE_MIME,
+                            "text": ref_text,
+                        }
+                    ],
+                    "_meta": response_meta,
+                },
+            )
+
+        return jsonrpc_error(
+            req_id,
+            INVALID_PARAMS,
+            f"Unsupported skill resource URI {uri!r}; expected 'skill://<name>'.",
+            data={"code": "INVALID_SKILL_URI"},
+        )
+
     def _handle_resources_read(
         self,
         req_id: Any,
@@ -948,13 +1777,19 @@ class McpProtocolDispatcher:
         response_meta: dict[str, Any],
     ) -> dict[str, Any]:
         uri = params.get("uri")
+        if isinstance(uri, str) and uri.startswith(SKILL_URI_PREFIX):
+            return self._handle_skill_resource_read(req_id, uri, response_meta)
+
         expected_uri = _resolve_ui_resource_uri()
         if not isinstance(uri, str) or uri != expected_uri:
             return jsonrpc_error(
                 req_id,
                 INVALID_PARAMS,
-                f"Unknown resource URI {uri!r}; supported URI is {expected_uri!r}.",
-                data={"supportedUris": [expected_uri]},
+                (
+                    f"Unknown resource URI {uri!r}; supported URIs are {expected_uri!r} "
+                    "and 'skill://<name>'."
+                ),
+                data={"supportedUris": [expected_uri, f"{SKILL_URI_PREFIX}<name>"]},
             )
 
         ws_arg = params.get("workspace_root")
@@ -1118,6 +1953,8 @@ __all__ = [
     "MAX_CLIENT_CAPABILITIES_BYTES",
     "MAX_JSON_NESTING_DEPTH",
     "MCP_PROTOCOL_VERSION",
+    "MCP_SKILLS_EXTENSION_ID",
+    "MCP_TASKS_EXTENSION_ID",
     "MCP_UI_EXTENSION_ID",
     "META_CLIENT_CAPABILITIES_KEY",
     "META_CLIENT_INFO_KEY",
@@ -1129,8 +1966,11 @@ __all__ = [
     "PARSE_ERROR",
     "RESULT_TYPE_COMPLETE",
     "RESULT_TYPE_INPUT_REQUIRED",
+    "SKILL_RESOURCE_MIME",
+    "SKILL_URI_PREFIX",
     "UNSUPPORTED_PROTOCOL_VERSION_ERROR",
     "VALID_CACHE_SCOPES",
+    "VALID_MCP_TASK_STATUSES",
     "build_confirmation_elicitation",
     "build_form_elicitation",
     "build_mrtr_input_required",

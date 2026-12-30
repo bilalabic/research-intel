@@ -46,6 +46,13 @@ DEFAULT_MAX_STDIO_LINE_BYTES = DEFAULT_MAX_BODY_BYTES
 DEFAULT_HTTP_TIMEOUT_SEC = 15.0
 DEFAULT_MAX_CONNECTIONS = 32
 
+OAUTH_PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
+OAUTH_BEARER_METHODS_SUPPORTED: tuple[str, ...] = ("header",)
+OAUTH_SCOPES_SUPPORTED: tuple[str, ...] = (
+    "research-intel:read",
+    "research-intel:write",
+)
+
 _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::", "*", ""})
 
@@ -893,10 +900,12 @@ def _make_streamable_http_handler(
 
             if hdr_name is not None:
                 expected_name: Any = None
-                if body_method in {"tools/call", "prompts/get"}:
+                if body_method in {"tools/call", "prompts/get", "skills/get"}:
                     expected_name = body_params.get("name")
                 elif body_method == "resources/read":
                     expected_name = body_params.get("uri")
+                elif body_method == "tasks/get":
+                    expected_name = body_params.get("taskId")
                 if not isinstance(expected_name, str) or hdr_name != expected_name:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -919,11 +928,54 @@ def _make_streamable_http_handler(
 
             return True
 
+        def _build_oauth_protected_resource_metadata(self) -> dict[str, Any]:
+            """Build RFC 9728 OAuth 2.1 Protected Resource Metadata from validated Host."""
+            host_header = (self.headers.get("Host") or "").strip()
+            parsed_host = _parse_host_header(host_header)
+            if parsed_host is not None:
+                hostname, port = parsed_host
+                host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+                authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+            else:
+                raw_host, bound_port = self._app.server_address[:2]
+                bound_str = (
+                    raw_host.decode("utf-8", errors="replace")
+                    if isinstance(raw_host, (bytes, bytearray))
+                    else str(raw_host)
+                )
+                host_fmt = f"[{bound_str}]" if ":" in bound_str else bound_str
+                authority = f"{host_fmt}:{bound_port}"
+
+            return {
+                "resource": f"http://{authority}/mcp",
+                "bearer_methods_supported": list(OAUTH_BEARER_METHODS_SUPPORTED),
+                "scopes_supported": list(OAUTH_SCOPES_SUPPORTED),
+                "resource_name": "Research Intelligence Kit MCP Server",
+                "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+            }
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host_and_origin():
                 return
 
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path in {
+                OAUTH_PROTECTED_RESOURCE_PATH,
+                f"{OAUTH_PROTECTED_RESOURCE_PATH}/mcp",
+            }:
+                cors_headers: dict[str, str] | None = None
+                if self._validated_origin is not None:
+                    cors_headers = {
+                        "Access-Control-Allow-Origin": self._validated_origin,
+                        "Vary": "Origin",
+                    }
+                self._send_json(
+                    HTTPStatus.OK,
+                    self._build_oauth_protected_resource_metadata(),
+                    extra_headers=cors_headers,
+                )
+                return
+
             if parsed.path in {"/mcp", "/sse", "/messages"}:
                 self._send_json(
                     HTTPStatus.METHOD_NOT_ALLOWED,
@@ -1244,6 +1296,9 @@ __all__ = [
     "DEFAULT_MAX_CONNECTIONS",
     "DEFAULT_MAX_STDIO_LINE_BYTES",
     "McpRequestHandler",
+    "OAUTH_BEARER_METHODS_SUPPORTED",
+    "OAUTH_PROTECTED_RESOURCE_PATH",
+    "OAUTH_SCOPES_SUPPORTED",
     "STDIO_TRUST_WARNING_PREFIX",
     "StreamableHttpMcpServer",
     "create_streamable_http_app",

@@ -39,6 +39,11 @@ from research_intel.discovery.http_client import (
 )
 from research_intel.schemas.catalog import AuthoritySource, RetractionStatus
 from research_intel.schemas.common import utc_now_iso
+from research_intel.verify.hijacked_journals import (
+    HijackedJournalIndex,
+    HijackedJournalMatch,
+    default_hijacked_journal_index,
+)
 
 RETRACTION_WATCH_CSV_URL = (
     "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv"
@@ -147,6 +152,7 @@ class RetractionCheckResult:
     sources_consulted: list[AuthoritySource] = field(default_factory=list)
     signals: list[str] = field(default_factory=list)
     reinstated: bool = False
+    hijacked_matches: list[HijackedJournalMatch] = field(default_factory=list)
 
 
 @dataclass
@@ -727,8 +733,10 @@ def check_retraction(
     author: str | None = None,
     rw_index: RetractionWatchIndex | None = None,
     provider_records: Sequence[ProviderRecord] = (),
+    urls: Sequence[str] = (),
+    hijacked_index: HijackedJournalIndex | None = None,
 ) -> RetractionCheckResult:
-    """Cross-check offline Retraction Watch CSV, Crossref, OpenAlex, and Europe PMC signals."""
+    """Cross-check Retraction Watch CSV, Crossref, OpenAlex, EPMC, and hijacked domains."""
     status: RetractionStatus = "unchecked"
     reasons: list[str] = []
     signals: list[str] = []
@@ -766,9 +774,13 @@ def check_retraction(
         elif status == "unchecked":
             status = "clean"
 
+    candidate_urls: list[str] = [u for u in urls if isinstance(u, str) and u.strip()]
     for rec in provider_records:
         if rec.provider not in sources_consulted:
             sources_consulted.append(rec.provider)
+        for u in (rec.url, rec.landing_page_url, rec.oa_pdf_url):
+            if isinstance(u, str) and u.strip():
+                candidate_urls.append(u.strip())
         if rec.retraction_status != "unchecked":
             prev_rank = _status_rank(status)
             new_rank = _status_rank(rec.retraction_status)
@@ -787,6 +799,18 @@ def check_retraction(
                 reasons.append(detail)
                 signals.append(detail)
 
+    hijacked_matches: list[HijackedJournalMatch] = []
+    if candidate_urls:
+        active_hijacked = (
+            hijacked_index if hijacked_index is not None else default_hijacked_journal_index()
+        )
+        hijacked_matches = active_hijacked.check_urls(candidate_urls)
+        for match in hijacked_matches:
+            signals.append(
+                f"HIJACKED_JOURNAL_SUSPECTED: {match.matched_host} "
+                f"(matches {match.entry.hijacked_domain}: {match.entry.hijacked_journal_name})"
+            )
+
     return RetractionCheckResult(
         status=status,
         reason="; ".join(dict.fromkeys(reasons)) if reasons else None,
@@ -797,4 +821,5 @@ def check_retraction(
         sources_consulted=sources_consulted,
         signals=signals,
         reinstated=reinstated,
+        hijacked_matches=hijacked_matches,
     )

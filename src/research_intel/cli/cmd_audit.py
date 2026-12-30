@@ -502,7 +502,8 @@ def handle_check_all(args: argparse.Namespace) -> int:
         consistency_rep = check_consistency(ws)
         check_durations_ms["consistency"] = _timed_ms(t0)
 
-    # 3. Capability Gates CG1..CG5 (reusing pre-computed consistency/synthetic/privacy reports).
+    # 3. Capability Gates CG1..CG5 (reusing pre-computed consistency/synthetic/privacy reports;
+    #    _eval_cg5 automatically scopes privacy_report to 'provenance' when strict=False per G2).
     gates_rep: dict[str, Any] | None = None
     if "gates" not in skip_set:
         t0 = time.perf_counter()

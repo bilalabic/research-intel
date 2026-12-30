@@ -584,12 +584,16 @@ def _validate_ri_snippet(
 
 
 def _is_portable_skill_or_prompt(rel: str, path: Path) -> bool:
-    """Return True for installed SKILL.md files and role prompt specs that must use bare ``ri``."""
+    """Return True for SKILL.md, references/*.md, and role prompts requiring bare ``ri``."""
+    norm = rel.replace("\\", "/")
+    is_md = path.suffix.lower() == ".md"
     if path.name == "SKILL.md" and (
-        rel.startswith(".agents/skills/") or rel.startswith("packs/")
+        norm.startswith(".agents/skills/") or norm.startswith("packs/")
     ):
         return True
-    return rel.startswith("specs/roles/prompts/") and path.suffix.lower() == ".md"
+    if is_md and (path.parent.name == "references" or "/references/" in norm):
+        return True
+    return norm.startswith("specs/roles/prompts/") and is_md
 
 
 def _iter_json_strings(obj: Any, prefix: str = "") -> Iterable[tuple[str, str]]:
@@ -836,11 +840,11 @@ def check_ci_g9_cli_and_doc_grammar_drift(
             if ignore_block or (in_fence and ignore_this_fence) or "ci-g9:ignore" in raw_line:
                 continue
 
-            # Ban hardcoded `uv run ri` inside portable SKILL.md files and role prompts.
+            # Ban hardcoded `uv run ri` inside portable SKILL.md, references/*.md, and role prompts.
             if is_portable and _UV_RUN_RI_RE.search(raw_line):
                 violations.append(
                     f"{rel}:{line_no}: Hardcoded 'uv run ri' is forbidden in portable "
-                    "skills and role prompts; use bare 'ri' instead."
+                    "skills, references, and role prompts; use bare 'ri' instead."
                 )
 
             # Check dead legacy v0.1 tools/*.py and broken export.stats symbols everywhere.

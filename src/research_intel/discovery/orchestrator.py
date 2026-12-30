@@ -23,7 +23,7 @@ from research_intel.core.provenance import record_event
 from research_intel.core.security import redact_secrets
 from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
-from research_intel.discovery import arxiv, crossref, europe_pmc, openalex
+from research_intel.discovery import arxiv, crossref, europe_pmc, openalex, opencitations
 from research_intel.discovery.dedup import (
     GrayZonePair,
     append_dedup_log,
@@ -220,6 +220,9 @@ def _merge_provider_records(primary: ProviderRecord, secondary: ProviderRecord) 
         "content_license",
         "jats_xml_available",
         "jats_xml_url",
+        "has_grobid_xml",
+        "grobid_xml_url",
+        "landing_page_url",
         "is_preprint",
         "vor_status",
         "vor_doi",
@@ -670,6 +673,7 @@ def snowball(
     save: bool = False,
     http: AcademicHttpClient | None = None,
     max_workers: int = 4,
+    use_opencitations_fallback: bool = True,
 ) -> SnowballResult:
     """Perform citation snowballing (forward ``cited_by`` and/or backward ``references``)."""
     catalog = ws.load_catalog()
@@ -688,6 +692,8 @@ def snowball(
     warnings: list[CliMessage] = []
     cited_by_records: list[ProviderRecord] = []
     reference_records: list[ProviderRecord] = []
+    oc_cited_by_count = 0
+    oc_references_count = 0
 
     try:
         seed_doi = normalize_doi(seed.identifiers.doi or seed.csl.DOI)
@@ -719,9 +725,10 @@ def snowball(
                     )
                 )
 
-        def _fetch_cited_by() -> tuple[list[ProviderRecord], list[CliMessage]]:
+        def _fetch_cited_by() -> tuple[list[ProviderRecord], list[CliMessage], int]:
             out_recs: list[ProviderRecord] = []
             out_warns: list[CliMessage] = []
+            oc_count = 0
             if oa_id:
                 recs, cb_res = openalex.get_cited_by(client, oa_id, limit=limit)
                 if cb_res.ok:
@@ -735,7 +742,33 @@ def snowball(
                             ),
                         )
                     )
-            else:
+
+            if not out_recs and seed_doi and use_opencitations_fallback:
+                oc_recs, oc_res = opencitations.get_citations(client, seed_doi, limit=limit)
+                if oc_res.ok and oc_recs:
+                    out_recs.extend(oc_recs)
+                    oc_count = len(oc_recs)
+                    out_warns.append(
+                        CliMessage(
+                            code="OPENCITATIONS_FALLBACK_USED",
+                            message=(
+                                "OpenCitations Index v2 (CC0) fallback recovered "
+                                f"{oc_count} forward citation(s) for {seed_doi}."
+                            ),
+                        )
+                    )
+                elif not oc_res.ok and not oc_res.not_found:
+                    out_warns.append(
+                        CliMessage(
+                            code="OPENCITATIONS_CITED_BY_FAILED",
+                            message=redact_secrets(
+                                f"OpenCitations cited_by fallback failed for {seed_doi}: "
+                                f"{oc_res.error_message}"
+                            ),
+                        )
+                    )
+
+            if not oa_id and not out_recs:
                 out_warns.append(
                     CliMessage(
                         code="NO_OPENALEX_ID",
@@ -745,11 +778,12 @@ def snowball(
                         ),
                     )
                 )
-            return out_recs, out_warns
+            return out_recs, out_warns, oc_count
 
-        def _fetch_references() -> tuple[list[ProviderRecord], list[CliMessage]]:
+        def _fetch_references() -> tuple[list[ProviderRecord], list[CliMessage], int]:
             out_recs: list[ProviderRecord] = []
             out_warns: list[CliMessage] = []
+            oc_count = 0
             if oa_work and oa_work.referenced_openalex_ids:
                 recs, ref_res = openalex.get_works_by_ids(
                     client,
@@ -786,25 +820,49 @@ def snowball(
                             ),
                         )
                     )
-            return out_recs, out_warns
+            if not out_recs and seed_doi and use_opencitations_fallback:
+                oc_refs, oc_res = opencitations.get_references(client, seed_doi, limit=limit)
+                if oc_res.ok and oc_refs:
+                    out_recs.extend(oc_refs)
+                    oc_count = len(oc_refs)
+                    out_warns.append(
+                        CliMessage(
+                            code="OPENCITATIONS_FALLBACK_USED",
+                            message=(
+                                "OpenCitations Index v2 (CC0) fallback recovered "
+                                f"{oc_count} backward reference(s) for {seed_doi}."
+                            ),
+                        )
+                    )
+                elif not oc_res.ok and not oc_res.not_found:
+                    out_warns.append(
+                        CliMessage(
+                            code="OPENCITATIONS_REFERENCES_FAILED",
+                            message=redact_secrets(
+                                f"OpenCitations references fallback failed for {seed_doi}: "
+                                f"{oc_res.error_message}"
+                            ),
+                        )
+                    )
+            return out_recs, out_warns, oc_count
 
         if direction == "both" and effective_workers > 1:
             with ThreadPoolExecutor(max_workers=min(effective_workers, 2)) as pool:
                 fut_cb = pool.submit(_fetch_cited_by)
                 fut_ref = pool.submit(_fetch_references)
-                cb_recs, cb_warns = fut_cb.result()
-                ref_recs, ref_warns = fut_ref.result()
+                cb_recs, cb_warns, oc_cited_by_count = fut_cb.result()
+                ref_recs, ref_warns, oc_references_count = fut_ref.result()
             cited_by_records.extend(cb_recs)
             warnings.extend(cb_warns)
             reference_records.extend(ref_recs)
             warnings.extend(ref_warns)
         else:
             if direction in ("both", "cited_by"):
-                cb_recs, cb_warns = _fetch_cited_by()
+                cb_recs, cb_warns, oc_cited_by_count = _fetch_cited_by()
                 cited_by_records.extend(cb_recs)
                 warnings.extend(cb_warns)
             if direction in ("both", "references"):
-                ref_recs, ref_warns = _fetch_references()
+                ref_recs, ref_warns, oc_references_count = _fetch_references()
                 reference_records.extend(ref_recs)
                 warnings.extend(ref_warns)
 
@@ -846,6 +904,9 @@ def snowball(
         if gray_zone_pairs:
             write_gray_zone_packet(ws, gray_zone_pairs, operation="snowball")
 
+        oc_used = (oc_cited_by_count + oc_references_count) > 0
+        snowball_providers = ["openalex", "crossref"] + (["opencitations"] if oc_used else [])
+
         ev = record_event(
             ws,
             activity_type="api_discovery",
@@ -869,7 +930,7 @@ def snowball(
             branch="other_methods",
             source_kind="snowball",
             query=f"snowball:{direction}:{seed.source_id}",
-            providers=["openalex", "crossref"],
+            providers=snowball_providers,
             raw_count=non_seed_raw_count,
             dedup_count=len(candidates),
             saved_count=saved_count,
@@ -897,6 +958,9 @@ def snowball(
                 "max_workers": effective_workers,
                 "dedup_vetoed_count": vetoed_count,
                 "dedup_gray_zone_count": len(gray_zone_pairs),
+                "opencitations_fallback_used": oc_used,
+                "opencitations_cited_by_count": oc_cited_by_count,
+                "opencitations_references_count": oc_references_count,
             },
             provenance_event_id=ev.prov_id,
         )
