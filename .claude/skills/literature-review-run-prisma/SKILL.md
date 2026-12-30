@@ -1,6 +1,6 @@
 ---
 name: literature-review-run-prisma
-description: Design, execute, dual-screen, extract, synthesize, and audit a PRISMA 2020 / RAISE (2025/2026) / Cochrane-Campbell-JBI-CEE 2025 systematic literature review in Turkish or English using `packs/literature-review/rules/prisma-2020.json`, isolated `fast`-tier `prisma-screener` dual screening (`ri screen`, optional leak-free SAFE `--prioritize`), mandatory human tie-breaks, PABAK/Gwet's AC1 & hypergeometric stopping telemetry (`ri screen stats --target-recall R`), dual-branch Mermaid/SVG flow export (`ri export prisma-flow`), and `ri check living-watch`.
+description: Design, execute, dual-screen, extract, appraise (RoB 2 / ROBINS-I v2 / QUADAS-2 & GRADE SoF via `ri appraisal`), synthesize, and audit a PRISMA 2020 / RAISE (2025/2026) / Cochrane-Campbell-JBI-CEE 2025 systematic literature review in Turkish or English using `packs/literature-review/rules/prisma-2020.json`, isolated `fast`-tier `prisma-screener` dual screening (`ri screen`, optional leak-free SAFE `--prioritize`), mandatory human tie-breaks, PABAK/Gwet's AC1 & hypergeometric stopping telemetry (`ri screen stats --target-recall R`), dual-branch Mermaid/SVG flow export (`ri export prisma-flow`), and `ri check living-watch`.
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
@@ -13,7 +13,7 @@ metadata:
 # Run PRISMA 2020 Systematic Literature Review (RAISE 2025/2026 & Cochrane/Campbell/JBI/CEE 2025)
 
 Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol` -> `search` -> `screen` -> `extract` -> `synthesize` -> `audit`) using **3-Layer Tiered Orchestration**:
-- **Layer 0 (`Python ri`):** Tamper-sealed screening packets with optional leak-free SAFE active-learning prioritization (`ri screen prepare --prioritize --ranker auto|cnb|logreg|rubric`), prevalence-paradox-aware reliability & advisory SAFE + hypergeometric stopping telemetry (`ri screen stats --target-recall R`), dual-branch Mermaid + Okabe-Ito SVG flow export (`ri export prisma-flow`), 5-hop living surveillance (`ri check living-watch`), and fail-closed arithmetic/integrity checks (`ri pack check --strict`, `ri check all --strict`).
+- **Layer 0 (`Python ri`):** Tamper-sealed screening packets with optional leak-free SAFE active-learning prioritization (`ri screen prepare --prioritize --ranker auto|cnb|logreg|rubric`), prevalence-paradox-aware reliability & advisory SAFE + hypergeometric stopping telemetry (`ri screen stats --target-recall R`), deterministic study-level critical appraisal & GRADE certainty (`ri appraisal record|list|grade|plot` for RoB 2, ROBINS-I v2, QUADAS-2, bilingual GRADE SoF tables, and Okabe-Ito Traffic-Light/Summary Bar 4-file plot bundles), dual-branch Mermaid + Okabe-Ito SVG flow export (`ri export prisma-flow`), 5-hop living surveillance (`ri check living-watch`), and fail-closed arithmetic/integrity checks (`ri pack check --strict`, `ri check all --strict`).
 - **Layer 1 (Parallel `fast`-tier `prisma-screener` subagents):** Independent, vote-blind Slot A (high-sensitivity) vs. Slot B (strict PICO/SPIDER) screening.
 - **Layer 2 (`deep`-tier conflict comparison + mandatory human tie-break):** Side-by-side discrepancy framing handed to a human resolver (`resolver_kind: "human"`).
 
@@ -21,7 +21,7 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
 
 - Initializing or switching a workspace to the `literature-review` Domain Pack (`tr` or `en`).
 - Drafting a reproducible review protocol (`outputs/drafts/review-protocol.md`) and locking `sources/screening_rubric.json`.
-- Running isolated dual-screener title/abstract and full-text screening (`ri screen`, with optional leak-free SAFE `--prioritize`), computing Cohen's kappa + PABAK + Gwet's AC1 + advisory hypergeometric stopping telemetry (`ri screen stats --target-recall R`), exporting dual-branch PRISMA 2020 flow diagrams (`ri export prisma-flow`), or auditing PRISMA 2020 / RAISE (2025/2026) / Cochrane-Campbell-JBI-CEE 2025 compliance.
+- Running isolated dual-screener title/abstract and full-text screening (`ri screen`, with optional leak-free SAFE `--prioritize`), computing Cohen's kappa + PABAK + Gwet's AC1 + advisory hypergeometric stopping telemetry (`ri screen stats --target-recall R`), recording study-level Risk-of-Bias appraisals (RoB 2, ROBINS-I v2, QUADAS-2) and GRADE certainty Summary-of-Findings tables & Okabe-Ito plots (`ri appraisal`), exporting dual-branch PRISMA 2020 flow diagrams (`ri export prisma-flow`), or auditing PRISMA 2020 / RAISE (2025/2026) / Cochrane-Campbell-JBI-CEE 2025 compliance.
 
 ## Step-by-Step Procedure
 
@@ -74,8 +74,16 @@ Guide the researcher through the cyclic 6-stage PRISMA 2020 workflow (`protocol`
        ri screen resolve --input .research/tmp/resolutions.json --json
        ```
 
-5. **Stage 4–5 — Tiered Extraction, Synthesis & Quantitative Meta-Analysis (`extract`, `synthesize`):**
+5. **Stage 4–5 — Tiered Extraction, Risk-of-Bias Appraisal, Synthesis & GRADE Certainty (`extract`, `synthesize`):**
    - Delegate full-text extraction of included studies to `extract-paper-evidence` (parallel `fast`-tier `paper-reader` workers -> sequential `ri evidence add`, `CG3_EVIDENCE_LINKED`), preserving exact `L1_FULLTEXT_SPAN`, `L2_ABSTRACT_ONLY`, and `L3_METADATA_CITED` tiers.
+   - **Critical Appraisal (Cochrane RoB 2 / ROBINS-I v2 / QUADAS-2) & GRADE Certainty (`ri appraisal`):** Record study-level domain judgments into `sources/appraisal.jsonl` (fail-closed against unverified/blocked `source_id` records), summarize aggregate judgments, render Okabe-Ito 4-file Traffic-Light & Summary Bar plot bundles, and evaluate outcome-level GRADE certainty with bilingual Summary-of-Findings (SoF) table export:
+     ```powershell
+     ri appraisal record --input .research/tmp/appraisals.json --json
+     ri appraisal list --tool rob2 --json
+     ri appraisal plot --tool rob2 --locale en --traffic-light-out outputs/figures/rob2_traffic --summary-out outputs/figures/rob2_summary --json
+     ri appraisal grade --input .research/tmp/grade.json --sof-out outputs/tables/grade-sof.md --locale en --out analysis/grade.json --json
+     ```
+     *(Supports `--tool rob2|robins_i_v2|quadas2` and `--locale tr|en`; `ri appraisal grade` supports automatic RoB/meta-analysis seeding across GRADE downgrade/upgrade domains.)*
    - Delegate thematic comparison, contradiction mapping, structural graph/SPOF analytics (`ri synthesis analyze`), 4-class citation polarity (`prepare-citation-context` / `record-citation-context`), and claim registration to `synthesize-literature-claims`; when quantitative pooling is feasible, delegate random/fixed-effects meta-analysis and forest/funnel plots (`ri stats meta`) to `analyze-and-visualize-data`; then draft `outputs/drafts/systematic-review.md` via `write-and-publish-manuscript`.
    - Hand off to `audit-and-review-research` for Layer B claim entailment (`CG4_CLAIMS_AUDITED`). Re-enter `search` / `screen` cyclically whenever snowballing or living updates add records.
 
