@@ -6,7 +6,7 @@ compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with u
 metadata:
   layer: pack
   pack_id: tubitak-2209a
-  version: "2.3.0"
+  version: "2.4.0"
   gates: "CG4_CLAIMS_AUDITED,CG5_PACK_VALIDATED"
 ---
 

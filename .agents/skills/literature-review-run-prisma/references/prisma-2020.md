@@ -132,11 +132,13 @@ Every `"exclude"` vote or tie-break in `sources/screening.jsonl` MUST specify ex
 }
 ```
 
-### 4.4 Leak-Free SAFE Priority Screening (`--prioritize`) & Advisory Stopping Telemetry (`--target-recall`)
+### 4.4 Leak-Free SAFE Priority Screening (`--prioritize`), Unbiased Calibration (`--random-sample`) & Advisory Stopping Telemetry (`--target-recall`)
 
 ```powershell
 ri screen prepare --stage title_abstract --slot a --prioritize --ranker auto --json
 ri screen prepare --stage title_abstract --slot b --prioritize --ranker auto --json
+ri screen prepare --stage title_abstract --slot a --random-sample 20 --json
+ri screen prepare --stage title_abstract --slot b --random-sample 20 --json
 ri screen stats --target-recall 0.95 --json
 ```
 
@@ -144,7 +146,7 @@ ri screen stats --target-recall 0.95 --json
   1. *Phase 1 (Cold Start, `rubric`):* Bilingual TR/EN TF-IDF cosine similarity against the locked `sources/screening_rubric.json` eligibility text.
   2. *Phase 2 (`cnb`):* Dynamic-balanced Complement Naive Bayes once initial finalized includes/excludes exist.
   3. *Phase 3 (`logreg`):* Class-balanced L2 Logistic Regression once `>=10` finalized includes and `>=50` finalized consensus decisions exist.
-- **0% Cross-Slot Leakage Guarantee:** Trains strictly on finalized consensus over the non-blocked stage pool with deterministic `source_id` tie-breaking, so Slot `a` and Slot `b` receive identical prioritized batches without leaking unfinalized sibling votes.
+- **0% Cross-Slot Leakage & Unbiased Prevalence Calibration (`--random-sample K`):** `--prioritize` trains strictly on finalized consensus over the non-blocked stage pool with deterministic `source_id` tie-breaking, so Slot `a` and Slot `b` receive identical prioritized batches without leaking unfinalized sibling votes. `--random-sample K` draws `K` deterministic, slot-invariant uniform-random calibration records so `ri screen stats` computes an unbiased prevalence estimate free from active-learning upward selection bias.
 - **Strictly Advisory Stopping Telemetry (`ri screen stats --target-recall 0.95 --json`):** Reports the SAFE 4-criterion readiness tracker (`min_screened_pct`, `consecutive_irrelevant`, `model_switched`, `key_papers_found`) and the **Callaghan & Müller-Hansen conservative hypergeometric stopping p-value** for target recall `R` (default `0.95`). Stopping telemetry NEVER auto-excludes unscreened records; any early stopping requires documented human protocol approval under RAISE (2025/2026) and Cochrane/Campbell/JBI/CEE 2025 guidance.
 
 ### 4.5 Full-Text Pre-Ingestion, `agreed_exclude` Spot-Checks & Localized Flow Export
@@ -153,15 +155,16 @@ ri screen stats --target-recall 0.95 --json
 - **Human Spot-Check on `agreed_exclude` Records:** Audit a random sample of unanimous dual-screener exclusions (`human_verification_sample_rate`, typically 5–10%); if any study was falsely excluded, override it transparently via `ri screen resolve` with `resolver_kind: "human"` and explicit rationale.
 - **Localized PRISMA 2020 Flow Labels (`--locale auto|tr|en`):** Pass `--locale auto` (default: uses `workspace.json` `locale`), `--locale tr`, or `--locale en` to `ri export prisma-flow` to generate clean Turkish or English box labels in both HTML-free Mermaid and Okabe-Ito SVG.
 
-## 5. Critical Appraisal (RoB 2 / ROBINS-I v2 / QUADAS-2) & GRADE Certainty (`ri appraisal`)
+## 5. Trustworthiness (`INSPECT-SR`), Critical Appraisal (RoB 2 / ROBINS-I v2 / QUADAS-2) & GRADE Certainty (`ri appraisal`)
 
-Record study-level critical appraisals into `sources/appraisal.jsonl` (verified against `sources/catalog.json`; fails closed on unknown or blocked `source_id`), generate Okabe-Ito 4-file Traffic-Light & Summary Bar plots, and compute outcome-level GRADE certainty + bilingual Summary-of-Findings (SoF) Markdown tables:
+Record study-level trustworthiness and critical appraisals into `sources/appraisal.jsonl` (verified against `sources/catalog.json`; fails closed on unknown or blocked `source_id`), generate Okabe-Ito 4-file Traffic-Light & Summary Bar plots, and compute outcome-level GRADE certainty (with optional `--auto-ois`) + bilingual Summary-of-Findings (SoF) Markdown tables:
 
 ```powershell
+ri appraisal record --tool inspect_sr --source-id <source_id> --auto-seed --json
 ri appraisal record --input .research/tmp/appraisals.json --json
 ri appraisal list --tool rob2 --json
 ri appraisal plot --tool rob2 --locale en --traffic-light-out outputs/figures/rob2_traffic --summary-out outputs/figures/rob2_summary --json
-ri appraisal grade --input .research/tmp/grade.json --sof-out outputs/tables/grade-sof.md --locale en --out analysis/grade.json --json
+ri appraisal grade --input .research/tmp/grade.json --auto-ois --sof-out outputs/tables/grade-sof.md --locale en --out analysis/grade.json --json
 ```
 
 ### 5.1 Supported Instruments & Domain IDs
@@ -171,6 +174,7 @@ ri appraisal grade --input .research/tmp/grade.json --sof-out outputs/tables/gra
 | `rob2` (Cochrane RoB 2) | `D1` Randomization · `D2` Deviations · `D3` Missing data · `D4` Measurement · `D5` Reported result | `low`, `some_concerns`, `high` |
 | `robins_i_v2` (ROBINS-I v2) | `D1` Confounding · `D2` Classification · `D3` Selection · `D4` Deviations · `D5` Missing data · `D6` Measurement · `D7` Reported result | `low`, `moderate`, `serious`, `critical`, `no_information` |
 | `quadas2` (QUADAS-2) | RoB `D1`..`D4` (Patient selection, Index test, Reference standard, Flow/timing) + Applicability `A1`..`A3` | `low`, `unclear`, `high` |
+| `inspect_sr` (INSPECT-SR) | Trustworthiness `D1` Post-publication notices · `D2` Study conduct, governance & transparency · `D3` Text and figures · `D4` Study results (supports `--auto-seed` from retraction, hijacked-journal, and forensic signals) | `low_concerns`, `some_concerns`, `serious_concerns`, `not_applicable` |
 
 ### 5.2 Example `StudyAppraisalRecord` Payload (`ri appraisal record --input ...`)
 

@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+import research_intel
 from research_intel.cli import app as cli_app
 from research_intel.cli import cmd_audit
 from research_intel.cli.app import (
@@ -90,8 +91,8 @@ def test_pyproject_wheel_force_include_zero_bloat_and_version_lock() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
-    # v2.3.0 release gate: version bumped to 2.3.0
-    assert data["project"]["version"] == "2.3.0"
+    # Dynamic version SSOT lock: pyproject.toml matches research_intel.__version__
+    assert data["project"]["version"] == research_intel.__version__
 
     # CI-G8: exact 11 original runtime dependencies, 0 new runtime deps, 0 forbidden
     deps = data["project"]["dependencies"]
@@ -125,6 +126,7 @@ def test_pyproject_wheel_force_include_zero_bloat_and_version_lock() -> None:
 
 def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
     ri_exe = _find_ri_executable()
+    expected_version_banner = f"research-intel {research_intel.__version__}"
 
     # Warm once, then measure warm latency
     first = subprocess.run(
@@ -136,7 +138,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
         timeout=10,
     )
     assert first.returncode == 0
-    assert "research-intel 2.3.0" in first.stdout
+    assert expected_version_banner in first.stdout
 
     t0 = time.perf_counter()
     warm = subprocess.run(
@@ -149,7 +151,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
     )
     warm_ms = (time.perf_counter() - t0) * 1000.0
     assert warm.returncode == 0
-    assert "research-intel 2.3.0" in warm.stdout
+    assert expected_version_banner in warm.stdout
     warm_limit_ms = 2000.0 if (sys.platform == "win32" or os.environ.get("CI")) else 500.0
     assert warm_ms < warm_limit_ms, (
         f"Warm ri --version took {warm_ms:.1f} ms (expected < {warm_limit_ms:.0f} ms)"
@@ -166,7 +168,7 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
             timeout=10,
         )
         assert proc.returncode == 0, proc.stderr
-        assert "research-intel 2.3.0" in proc.stdout
+        assert expected_version_banner in proc.stdout
         assert "RuntimeWarning" not in proc.stderr
 
 

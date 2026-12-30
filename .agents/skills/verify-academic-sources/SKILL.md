@@ -5,7 +5,7 @@ license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.3.0"
+  version: "2.4.0"
   gates: "CG2_SOURCES_VERIFIED"
 ---
 

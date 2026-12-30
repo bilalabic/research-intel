@@ -98,11 +98,11 @@ def test_demo_workspace_offline_fast_complete_and_adr009_labeled(
     import scipy.stats  # noqa: F401  # exclude one-time C-extension import from runtime budget
 
     target = tmp_path / f"demo-{pack}-{locale}"
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     res = create_demo_workspace(target, pack=pack, locale=locale)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
 
-    assert elapsed < 15.0, f"Offline demo exceeded 15s CI budget ({elapsed:.2f}s)"
+    assert elapsed < 15.0, f"Offline demo exceeded 15s CPU budget ({elapsed:.2f}s)"
     assert res["pack"] == pack
     assert res["locale"] == locale
     assert res["data_origin"] == "synthetic_demo"

@@ -19,11 +19,12 @@
 - **Effect-Size Measures (`--measure`):** `auto` (infers from payload), `generic` (pre-computed `yi`/`vi` or `se`), `smd` (Hedges' `g`), `md` (mean difference), `log_or`, `log_rr`, `rd` (risk difference), `fisher_z` (correlations).
 - **Between-Study $\tau^2$ Estimators (`--estimator`):** `reml` (Restricted Maximum Likelihood, default), `dl` (DerSimonian-Laird), `pm` (Paule-Mandel), `sj` (Sidik-Jonkman).
 - **Confidence Intervals (`--ci`):** `mkh` (modified Hartung-Knapp-Sidik-Jonkman, default) or `wald`.
-- **Diagnostics & Publication Plots:** Heterogeneity (`Q`, `I^2`, `H^2`, `tau^2` + Q-profile CI, IntHout 95% prediction interval), small-study bias (Egger regression, Begg-Mazumdar rank test, Duval-Tweedie L0 trim-and-fill), Baujat influence & leave-one-out sensitivity, and automatic 4-file Okabe-Ito Forest (`--forest-out PATH`) and Contour-Enhanced Funnel (`--funnel-out PATH`) bundles.
+- **Subgroup, Meta-Regression, Binary Pooling & Clustered Effects:** `--subgroup-col COL` (Borenstein-Higgins subgroup analysis & stratified Forest Plot), `--moderators MOD ...` (weighted meta-regression), `--binary-method ivw|mh|peto` (with `--exclude-double-zero` for Mantel-Haenszel / Peto pooling), and `--cluster-col COL` (with `--rho 0.6` for Pustejovsky-Tipton CHE-RVE CR2 Satterthwaite).
+- **Diagnostics & Publication Plots:** Heterogeneity (`Q`, `I^2`, `H^2`, `tau^2` + Q-profile CI, IntHout 95% prediction interval), small-study bias & sensitivity (**Egger**, **Begg-Mazumdar**, **Duval-Tweedie L0 trim-and-fill**, **Peters**, **Harbord**, **Pustejovsky-Rodgers**, **PET-PEESE**, **Mathur-VanderWeele S-value**, **Atal Meta-Fragility Index `MFI`**), Baujat influence & leave-one-out sensitivity, and automatic 4-file Okabe-Ito Forest (`--forest-out PATH`), Contour-Enhanced Funnel (`--funnel-out PATH`), and Meta-Regression Bubble (`--bubble-out PATH`) bundles.
 
-## 2. Clean-Room MIT Forensic Statistical Integrity Audit — All 15 Checks (`ri check stats-integrity`)
+## 2. Clean-Room MIT Forensic Statistical Integrity Audit — All 19 Checks (`ri check stats-integrity`)
 
-Run `ri check stats-integrity --strict --json` across manuscripts (`--docs`) or structured UTF-8 JSON/YAML forensic payloads (`--input <file.json>` / `--stdin`). Select subsets via `--checks`; configure scale/rounding via `--items <k>`, `--scale-min <L> --scale-max <U>`, `--binary`, `--rounding up_or_down|half_up|half_even|half_down`, `--lang tr|en|auto`, `--alpha 0.05`.
+Run `ri check stats-integrity --strict --json` across manuscripts (`--docs`) or structured UTF-8 JSON/YAML forensic payloads (`--input <file.json>` / `--stdin`). Select subsets via `--checks`; configure scale/rounding via `--items <k>`, `--scale-min <L> --scale-max <U>`, `--binary`, `--exact-sprite`, `--rounding up_or_down|half_up|half_even|half_down`, `--lang tr|en|auto`, `--alpha 0.05`.
 
 ### Core 6 Checks
 
@@ -34,7 +35,7 @@ Run `ri check stats-integrity --strict --json` across manuscripts (`--docs`) or 
 5. **`df`:** Degrees-of-freedom feasibility `df <= N - 1` (`DF_EXCEEDS_N_ADVISORY`, `IMPOSSIBLE_STAT`).
 6. **`claim_numbers`:** Claim-vs-evidence numeric reconciliation (`CLAIM_NUMBER_CONTRADICTION`); `--update-claims` persists `deterministic_numbers_ok=False` in `knowledge/claims.jsonl` to gate `CG4_CLAIMS_AUDITED` fail-closed.
 
-### Forensic 9 Checks
+### Forensic 13 Checks
 
 7. **`debit`:** Binary `{0, 1}` `(M, SD)` algebraic consistency (`FORENSICS_DEBIT_INCONSISTENT`; `--binary` elevates to `ERROR`).
 8. **`bhatia_davis`:** Finite-$n$ bounded-scale maximum variance inequality (`FORENSICS_BHATIA_DAVIS_EXCEEDED`; pairing `--scale-min` + `--scale-max` elevates violations to `ERROR`).
@@ -42,9 +43,13 @@ Run `ri check stats-integrity --strict --json` across manuscripts (`--docs`) or 
 10. **`anchor`:** Subgroup-to-overall one-way ANOVA pooled-mean & variance decomposition consistency (`FORENSICS_ANCHOR_MISMATCH`).
 11. **`tortured_phrases`:** Curated CC-BY-4.0 paper-mill synonym-spinner detector (e.g., *"counterfeit consciousness"*, *"bosom peril"*; `FORENSICS_TORTURED_PHRASE`).
 12. **`duplicate_stats`:** Verbatim multi-decimal `(M, SD)` repetition across `>=3` groups/rows in tables (`FORENSICS_DUPLICATE_SUMMARY_STATS`).
-13. **`sprite`:** Bounded, deterministic seeded pure-NumPy integer-distribution reconstruction (`--scale-min`, `--scale-max`, `--items`, `--input`/`--stdin`): separates mathematical impossibility (`FORENSICS_SPRITE_IMPOSSIBLE`) from advisory bounded search misses (`FORENSICS_SPRITE_NO_SOLUTION`).
+13. **`sprite`:** Bounded, deterministic seeded pure-NumPy integer-distribution reconstruction (`--scale-min`, `--scale-max`, `--items`, `--input`/`--stdin`): separates mathematical impossibility (`FORENSICS_SPRITE_IMPOSSIBLE`) from advisory bounded search misses (`FORENSICS_SPRITE_NO_SOLUTION`); passing **`--exact-sprite`** enables exhaustive CLOSURE-lite branch-and-bound DFS with Popoviciu **Horns index** bounds (`n <= 60`, effective scale width `<= 11`).
 14. **`carlisle_stouffer`:** Advisory RCT baseline Table 1 p-value uniformity audit (`FORENSICS_CARLISLE_TOO_SIMILAR`, `FORENSICS_CARLISLE_TOO_DIFFERENT`) — always interpret transparently with the correlated-covariate caveat.
 15. **`port`:** Correlation-matrix positive-semidefiniteness (Weyl perturbation tolerance for printed decimal rounding, Cauchy-Schwarz, diagonal/range bounds) and upper/lower triangle symmetry (`FORENSICS_PORT_NON_PSD`, `FORENSICS_PORT_ASYMMETRIC`).
+16. **`group_f`:** Group-summary `(n_i, M_i, SD_i)` one-way ANOVA $F$-statistic recalculation and SD-vs-SE consistency audit.
+17. **`regression_table`:** Regression coefficient / SE / `t` / `z` / 95% CI / $p$-value table self-consistency audit.
+18. **`contingency_2x2`:** $2 \times 2$ contingency-table cell counts vs. reported odds ratio, risk ratio, $\chi^2$, Fisher exact $p$, and confidence interval audit.
+19. **`z_curve`:** Advisory Z-curve 2.0 expected discovery rate (EDR) vs. observed discovery rate (ODR) and expected replication rate (ERR) selection-bias diagnostic.
 
 ## Publication Figure Standards (`research_intel.export.figstyle`)
 

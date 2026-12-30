@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="220" viewBox="0 0 1200 220" role="img" aria-labelledby="t d">
+<title id="t">Research Intelligence Kit (research-intel)</title>
+<desc id="d">Deterministic Layer 0 Scientific Kernel, Zero LLM SDKs, Claude Code, Codex, and Antigravity.</desc>
+<defs>
+<linearGradient id="bg" x2="1" y2="1"><stop offset="0" stop-color="#0f172a"/><stop offset=".56" stop-color="#102a3c"/><stop offset="1" stop-color="#134e4a"/></linearGradient>
+<radialGradient id="gl" cx=".88" cy=".32" r=".42"><stop offset="0" stop-color="#2dd4bf" stop-opacity=".22"/><stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/></radialGradient>
+<linearGradient id="ss" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+<linearGradient id="bf" x2="1" y2="1"><stop offset="0" stop-color="#1e293b" stop-opacity=".85"/><stop offset="1" stop-color="#0f172a" stop-opacity=".92"/></linearGradient>
+<style>
+.s{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.c{fill:#0f172a;fill-opacity:.58;stroke-opacity:.44}
+</style>
+</defs>
+<rect x=".75" y=".75" width="1198.5" height="218.5" rx="16" fill="url(#bg)" stroke="#2dd4bf" stroke-opacity=".34" stroke-width="1.5"/>
+<rect x="1.5" y="1.5" width="1197" height="217" rx="15" fill="url(#gl)"/>
+<g opacity=".38" stroke-linecap="round">
+<path d="M1090 36V184" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>
+<path d="M1028 58h88M1014 84h82M1042 110h96M1022 136h82" stroke="#38bdf8" stroke-width="1.8"/>
+<g fill="#38bdf8"><rect x="1064" y="53" width="10" height="10" rx="2"/><rect x="1048" y="78" width="12" height="12" rx="2"/><rect x="1084" y="105" width="10" height="10" rx="2"/><rect x="1056" y="130" width="12" height="12" rx="2"/></g>
+<polygon points="1046,166 1072,157 1098,166 1072,175" fill="#2dd4bf" stroke="#5eead4" stroke-width="1.2"/>
+<path d="M1018 184h134" stroke="#fbbf24" stroke-width="2" stroke-dasharray="6 4"/>
+</g>
+<g transform="translate(46,50)">
+<rect width="120" height="120" rx="24" fill="url(#bf)" stroke="#38bdf8" stroke-opacity=".34" stroke-width="1.5"/>
+<path d="M60 18L96 32V61C96 84 80 99 60 106C40 99 24 84 24 61V32Z" fill="#0f172a" fill-opacity=".72" stroke="url(#ss)" stroke-width="2.6" stroke-linejoin="round"/>
+<g stroke-width="2"><path d="M42 47L60 62" stroke="#38bdf8" stroke-opacity=".85"/><path d="M78 47L60 62" stroke="#2dd4bf" stroke-opacity=".85"/><path d="M60 62V85" stroke="#5eead4" stroke-opacity=".9"/></g>
+<circle cx="42" cy="47" r="5" fill="#38bdf8"/><circle cx="78" cy="47" r="5" fill="#2dd4bf"/><circle cx="60" cy="86" r="4.5" fill="#fbbf24"/>
+<polygon points="60,51 71,62 60,73 49,62" fill="#0f172a" stroke="#5eead4" stroke-width="2.2"/>
+<path d="M55.5 62.2l3.3 3.3 6.4-6.9" fill="none" stroke="#5eead4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<g class="s">
+<text x="196" y="54" class="m" font-size="11.5" font-weight="600" letter-spacing="1.6" fill="#5eead4">LAYER 0 SCIENTIFIC KERNEL</text>
+<text x="196" y="94" font-size="35" font-weight="700" fill="#f8fafc" letter-spacing="-.5">Research Intelligence Kit <tspan dx="6" class="m" font-size="20" font-weight="600" fill="#5eead4" letter-spacing="0">(research-intel)</tspan></text>
+<text x="196" y="128" font-size="15.5" fill="#cbd5e1">Deterministic Layer 0 Scientific Kernel · Zero LLM SDKs · Claude Code · Codex · Antigravity</text>
+</g>
+<g class="s" font-size="12.5" font-weight="600" fill="#e2e8f0">
+<g transform="translate(196,150)"><rect width="170" height="30" rx="15" class="c" stroke="#2dd4bf"/><circle cx="16" cy="15" r="3.5" fill="#2dd4bf"/><text x="27" y="19.3">Fail-Closed Evidence</text></g>
+<g transform="translate(376,150)"><rect width="120" height="30" rx="15" class="c" stroke="#38bdf8"/><circle cx="16" cy="15" r="3.5" fill="#38bdf8"/><text x="27" y="19.3">PRISMA 2020</text></g>
+<g transform="translate(506,150)"><rect width="126" height="30" rx="15" class="c" stroke="#fbbf24"/><circle cx="16" cy="15" r="3.5" fill="#fbbf24"/><text x="27" y="19.3">Meta-Analysis</text></g>
+<g transform="translate(642,150)"><rect width="160" height="30" rx="15" class="c" stroke="#fb923c"/><circle cx="16" cy="15" r="3.5" fill="#fb923c"/><text x="27" y="19.3">19 Forensic Checks</text></g>
+<g transform="translate(812,150)"><rect width="142" height="30" rx="15" class="c" stroke="#a78bfa"/><circle cx="16" cy="15" r="3.5" fill="#a78bfa"/><text x="27" y="19.3">MCP 2026-07-28</text></g>
+</g>
+</svg>

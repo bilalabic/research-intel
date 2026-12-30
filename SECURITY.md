@@ -8,9 +8,9 @@
 
 | Version | Security Support Status | Notes |
 | :--- | :--- | :--- |
-| `2.3.x` | **Supported** | Active security fixes and hardening |
-| `2.2.x` | End of life | Upgrade to `2.3.x` (`SCHEMA_VERSION = "2.0.0"` compatible) |
-| `<= 2.1.x` | End of life | Upgrade to `2.3.x` |
+| `2.4.x` | **Supported** | Current release — active security fixes, CycloneDX SBOM & SLSA build provenance |
+| `2.3.x` | Maintenance (security only) | Upgrade to `2.4.x` (`SCHEMA_VERSION = "2.0.0"` compatible) |
+| `<= 2.2.x` | End of life | Upgrade to `2.4.x` |
 
 ---
 
@@ -24,7 +24,7 @@ Report suspected vulnerabilities privately using **GitHub Security Advisories**:
 
 Include in your report:
 
-1. Affected component, CLI command, or module path (e.g., `src/research_intel/core/security.py`, `mcp/transports.py`).
+1. Affected component, CLI command, or module path (e.g., `src/research_intel/core/security.py`, `src/research_intel/core/http_transport.py`, `mcp/transports.py`).
 2. Affected version (`ri --version`) and OS / Python version.
 3. Minimal offline reproduction steps or proof-of-concept payload.
 4. Impact assessment (e.g., SSRF bypass, path traversal, secret exposure, prompt-injection escape, gate bypass).
@@ -49,7 +49,7 @@ Include in your report:
 
 ### 3.2 Network, SSRF & DNS-Rebinding Defense
 
-- All outbound academic API requests traverse `PinnedPublicTransport` / `PinnedPublicBackend` (`src/research_intel/core/security.py`, `src/research_intel/discovery/http_client.py`), which performs single-lookup public-IP validation and pins the TCP connection to the validated IP while preserving TLS SNI and `Host` headers (eliminating DNS-rebinding TOCTOU).
+- All outbound academic API requests traverse `PinnedPublicTransport` / `PinnedPublicBackend` (`src/research_intel/core/http_transport.py`, `src/research_intel/core/security.py`, `src/research_intel/discovery/http_client.py`), which performs single-lookup public-IP validation and pins the TCP connection to the validated IP while preserving TLS SNI and `Host` headers (eliminating DNS-rebinding TOCTOU).
 - Private/loopback/link-local IPv4 & IPv6 ranges are blocked (except explicit local Zotero loopback `127.0.0.1:23119`), HTTPS-to-HTTP downgrades are rejected, and sensitive headers are stripped across cross-origin redirects.
 - Ethical discovery boundaries (`ADR-010`) permanently forbid HTML scraping and block automated harvesting of `tez.yok.gov.tr`.
 
