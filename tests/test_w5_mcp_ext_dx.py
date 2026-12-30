@@ -8,6 +8,7 @@ import argparse
 import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -888,9 +889,19 @@ def test_ri_completion_bash_zsh_powershell_and_out_file(
         ):
             assert expected in script
 
-    # Generated bash completion passes real `bash -n` syntax validation
-    proc = subprocess.run(["bash", "-n"], input=bash_s, text=True, capture_output=True, check=False)
-    assert proc.returncode == 0, proc.stderr
+    # Generated bash completion passes real `bash -n` syntax validation on POSIX hosts
+    bash_bin = shutil.which("bash") if sys.platform != "win32" else None
+    if bash_bin is not None:
+        proc = subprocess.run(
+            [bash_bin, "-n"],
+            input=bash_s,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
 
     assert zsh_s.startswith("#compdef ri\n")
     assert "compdef _ri ri" in zsh_s

@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -641,9 +644,15 @@ def test_custom_user_and_workspace_packs_discovery_precedence_and_security(
     outside_dir = tmp_path / "outside-pack"
     _create_declarative_pack(outside_dir, "sym-pack", {"required_sections": []})
     sym_link = ws.root / ".research" / "packs" / "sym-pack"
-    sym_link.symlink_to(outside_dir, target_is_directory=True)
-    with pytest.raises(PathEscapeError):
-        pack_root("sym-pack", workspace_root=ws.root)
+    sym_link_created = False
+    try:
+        sym_link.symlink_to(outside_dir, target_is_directory=True)
+        sym_link_created = True
+    except (OSError, NotImplementedError):
+        sym_link_created = False
+    if sym_link_created:
+        with pytest.raises(PathEscapeError):
+            pack_root("sym-pack", workspace_root=ws.root)
 
     # Path traversal inside document_candidates fails closed
     trav_res = validate_declarative_pack(
@@ -668,7 +677,10 @@ def test_registry_rejects_internal_and_intermediate_symlinks(tmp_path: Path) -> 
     real_rules = file_sym_dir / "rules" / "real-rules.json"
     rules_link = file_sym_dir / "rules" / "custom-rules.json"
     rules_link.rename(real_rules)
-    rules_link.symlink_to(real_rules)
+    try:
+        rules_link.symlink_to(real_rules)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks require elevated privileges on Windows")
 
     with pytest.raises(PathEscapeError, match="Symlinked"):
         load_pack_rules("sym-internal-file", workspace_root=ws.root)
@@ -682,7 +694,10 @@ def test_registry_rejects_internal_and_intermediate_symlinks(tmp_path: Path) -> 
     real_rules_dir = dir_sym_pack / "real_rules"
     rules_dir_link = dir_sym_pack / "rules"
     rules_dir_link.rename(real_rules_dir)
-    rules_dir_link.symlink_to(real_rules_dir, target_is_directory=True)
+    try:
+        rules_dir_link.symlink_to(real_rules_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks require elevated privileges on Windows")
 
     with pytest.raises(PathEscapeError, match="Symlinked"):
         load_pack_rules("sym-internal-dir", workspace_root=ws.root)
@@ -861,11 +876,17 @@ def test_dual_plugin_bundling_includes_agents_constitution_and_mcp_configs_deter
     )
     outside = tmp_path / "outside-agents.md"
     write_text_utf8(outside, "# Outside\n")
-    (fake_repo / "AGENTS.md").symlink_to(outside)
-    with pytest.raises(PluginBuildError) as exc_info:
-        build_plugins(fake_repo, tmp_path / "sym_out", pack_ids=[])
-    assert exc_info.value.code == "SYMLINK_FORBIDDEN"
-    assert exc_info.value.exit_code == ExitCode.GATE_BLOCKED
+    created_symlink = False
+    try:
+        (fake_repo / "AGENTS.md").symlink_to(outside)
+        created_symlink = True
+    except (OSError, NotImplementedError):
+        created_symlink = False
+    if created_symlink:
+        with pytest.raises(PluginBuildError) as exc_info:
+            build_plugins(fake_repo, tmp_path / "sym_out", pack_ids=[])
+        assert exc_info.value.code == "SYMLINK_FORBIDDEN"
+        assert exc_info.value.exit_code == ExitCode.GATE_BLOCKED
 
 
 # ---------------------------------------------------------------------------
@@ -887,9 +908,26 @@ def test_references_have_zero_uv_run_ri_and_verify_local_script_contract() -> No
 
     script_path = REPO_ROOT / "scripts" / "verify-local.sh"
     assert script_path.is_file()
-    mode = script_path.stat().st_mode
-    assert bool(mode & stat.S_IXUSR), "scripts/verify-local.sh must be executable"
-    assert os.access(script_path, os.X_OK)
+    if sys.platform != "win32":
+        mode = script_path.stat().st_mode
+        assert bool(mode & stat.S_IXUSR), "scripts/verify-local.sh must be executable"
+        assert os.access(script_path, os.X_OK)
+    else:
+        git_bin = shutil.which("git")
+        if git_bin is not None:
+            git_proc = subprocess.run(
+                [git_bin, "ls-files", "-s", "scripts/verify-local.sh"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if git_proc.returncode == 0 and git_proc.stdout.strip():
+                assert git_proc.stdout.startswith("100755 "), (
+                    f"scripts/verify-local.sh must be 100755 in git index: {git_proc.stdout!r}"
+                )
 
     script_text = _assert_pure_lf_no_bom(script_path)
     assert script_text.startswith("#!/usr/bin/env bash\n")

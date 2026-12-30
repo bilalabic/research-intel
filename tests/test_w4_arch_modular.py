@@ -527,6 +527,8 @@ def test_extracted_modules_import_cleanly_in_any_order() -> None:
             [sys.executable, "-c", f"import {mod_name}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         assert proc.returncode == 0, f"Circular/import error for {mod_name}: {proc.stderr}"

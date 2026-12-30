@@ -20,6 +20,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import sqlite3
@@ -187,6 +188,8 @@ def test_lazy_zero_import_of_optional_ml_and_vec_packages() -> None:
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
     )
     payload = json.loads(proc.stdout)
@@ -920,7 +923,7 @@ def test_build_semantic_index_include_passages_opt_in_from_workspace_docs(
     assert hits
     assert {h.source_id for h in hits} == {"src-parsed-ok"}
     assert index_db_path(ws).is_file()
-    with sqlite3.connect(str(index_db_path(ws))) as conn:
+    with contextlib.closing(sqlite3.connect(str(index_db_path(ws)))) as conn:
         ret_flags = conn.execute(
             "SELECT is_excluded FROM docs_vec_meta "
             "WHERE kind = 'passage' AND source_id = 'src-parsed-ret'"
@@ -1006,7 +1009,7 @@ def test_passage_only_incremental_upsert_rejects_dimension_mismatch_and_keeps_in
         index_passages_semantic(ws, [p8], embedder=emb_8d, replace_existing=False)
 
     # Existing 4-dim passage index must remain completely intact (no mixed blobs, dims == '4').
-    with sqlite3.connect(str(index_db_path(ws))) as conn:
+    with contextlib.closing(sqlite3.connect(str(index_db_path(ws)))) as conn:
         dim_row = conn.execute(
             "SELECT value FROM index_meta WHERE key = 'semantic_dimensions'"
         ).fetchone()
@@ -1022,7 +1025,7 @@ def test_passage_only_incremental_upsert_rejects_dimension_mismatch_and_keeps_in
     # Full passage-only replacement (replace_existing=True) may cleanly re-dimension to 8-dim.
     st8 = index_passages_semantic(ws, [p8], embedder=emb_8d, replace_existing=True)
     assert st8.dimensions == 8
-    with sqlite3.connect(str(index_db_path(ws))) as conn:
+    with contextlib.closing(sqlite3.connect(str(index_db_path(ws)))) as conn:
         dim_row = conn.execute(
             "SELECT value FROM index_meta WHERE key = 'semantic_dimensions'"
         ).fetchone()

@@ -1638,8 +1638,8 @@ class TestLiveBuildPluginsCompletionAndCache:
         assert "complete -o default -F _ri_completions ri" in bash_proc.stdout
         assert "Traceback" not in bash_proc.stderr
 
-        # Pipe check via `bash -n` when bash is available on the host OS
-        bash_bin = shutil.which("bash")
+        # Pipe check via `bash -n` when bash is available on POSIX hosts
+        bash_bin = shutil.which("bash") if sys.platform != "win32" else None
         if bash_bin is not None:
             syntax_proc = _run_subprocess([bash_bin, "-n"], stdin_text=bash_proc.stdout)
             assert syntax_proc.returncode == 0, (

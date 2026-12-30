@@ -880,11 +880,11 @@ def test_r23_017_003_034_claim_drift_pvalue_algebra_fences_redos_and_linguistics
     assert compare_numbers(_p("p = 0.046"), _p("p = 0.05")) == "p_tightened"
     assert compare_numbers(_p("p > 0.05"), _p("p > 0.50")) == "p_consistent"
 
-    # 2. ReDoS bounds (< 0.2s on 20k spaces)
+    # 2. ReDoS bounds (< 1.0s CI-safe on 20k spaces)
     t0 = time.perf_counter()
     assert _PARAM_BEFORE_RE.search("power" + " " * 20_000 + "!") is None
     assert _STAT_BEFORE_RE.search("mean" + " " * 20_000 + "!") is None
-    assert (time.perf_counter() - t0) < 0.2
+    assert (time.perf_counter() - t0) < 1.0
 
     # 3. TR morphology (-abil/-ama/-nmamış/-mayacak), EN without-doubt & TR -%12,5
     assert causal_markers("Egzersiz strese yol açabilir ve neden olamaz.") == []

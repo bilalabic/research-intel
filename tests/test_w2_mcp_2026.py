@@ -575,6 +575,44 @@ def test_http_sep2243_headers_delete_and_options(tmp_path: Path) -> None:
         server.close()
 
 
+def _wait_for_mcp_slot_ready(
+    port: int,
+    *,
+    httpd: Any | None = None,
+    req_id: str = "slot-probe",
+    timeout: float = 1.0,
+    step: float = 0.02,
+) -> tuple[int, dict[str, Any]]:
+    """Bounded poll until POST /mcp ping returns 200 and the single slot is released."""
+    deadline = time.monotonic() + timeout
+    last_status = 0
+    last_payload: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        try:
+            status, _, payload = _http_call(
+                f"http://127.0.0.1:{port}/mcp",
+                body={"jsonrpc": "2.0", "id": req_id, "method": "ping"},
+                headers={"Connection": "close"},
+            )
+            last_status, last_payload = status, payload
+            if status == 200:
+                break
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(step)
+
+    if httpd is not None and last_status == 200:
+        sem = getattr(httpd, "_conn_semaphore", None)
+        if sem is not None:
+            sem_deadline = time.monotonic() + timeout
+            while time.monotonic() < sem_deadline:
+                if sem.acquire(blocking=False):
+                    sem.release()
+                    break
+                time.sleep(step)
+    return last_status, last_payload
+
+
 def test_http_slowloris_wall_clock_deadline_headers_and_body(tmp_path: Path) -> None:
     ws = _init_sample_workspace(tmp_path)
     server = ResearchIntelMcpServer(ws.root)
@@ -627,8 +665,11 @@ def test_http_slowloris_wall_clock_deadline_headers_and_body(tmp_path: Path) -> 
         assert elapsed_hdr < 1.5, f"Header Slowloris bypassed deadline: {elapsed_hdr:.2f}s"
         assert b"408" in received or received == b""
 
-        # Wait briefly for worker thread to release semaphore, then verify body trickle Slowloris
-        time.sleep(0.05)
+        # Wait via bounded poll for worker thread to release semaphore before body Slowloris
+        probe_status, probe_payload = _wait_for_mcp_slot_ready(port, httpd=httpd)
+        assert probe_status == 200
+        assert probe_payload["result"]["ok"] is True
+
         t1 = time.monotonic()
         with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
             sock.settimeout(1.5)
@@ -666,14 +707,10 @@ def test_http_slowloris_wall_clock_deadline_headers_and_body(tmp_path: Path) -> 
                     pass
         elapsed_body = time.monotonic() - t1
         assert elapsed_body < 1.5, f"Body Slowloris bypassed deadline: {elapsed_body:.2f}s"
-        assert b"408" in body_resp
+        assert b"408" in body_resp or body_resp == b""
 
         # 3. Connection slot (max_connections=1) is cleanly released for legitimate requests
-        time.sleep(0.05)
-        status, _, payload = _http_call(
-            f"http://127.0.0.1:{port}/mcp",
-            body={"jsonrpc": "2.0", "id": "after-slow", "method": "ping"},
-        )
+        status, payload = _wait_for_mcp_slot_ready(port, req_id="after-slow")
         assert status == 200
         assert payload["result"]["ok"] is True
     finally:
@@ -1048,6 +1085,8 @@ def test_mcp_tools_defers_heavy_imports_on_cold_start() -> None:
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"

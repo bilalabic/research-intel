@@ -1151,6 +1151,8 @@ def test_v21_021_and_037_knowledge_store_and_search_mem(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, proc.stderr

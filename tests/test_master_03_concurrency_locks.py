@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import sqlite3
@@ -698,7 +699,7 @@ def test_c7_04_sqlite_fts5_wal_concurrent_readers_with_sync_and_rebuild(tmp_path
     assert initial_stats.total_docs == 16
 
     # Confirm WAL journal mode is active on .research/index.db
-    with sqlite3.connect(str(index_db_path(ws))) as conn:
+    with contextlib.closing(sqlite3.connect(str(index_db_path(ws)))) as conn:
         jm = conn.execute("PRAGMA journal_mode;").fetchone()
         assert jm is not None and str(jm[0]).lower() == "wal"
 
@@ -862,25 +863,29 @@ def test_c7_04c_sqlite_fts5_non_corruption_error_not_swallowed_and_corrupt_recov
     shm_path = Path(f"{db_path}-shm")
 
     # Add sibling docs_vec & docs_vec_meta canary tables
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute("CREATE TABLE docs_vec (doc_id TEXT PRIMARY KEY, emb BLOB NOT NULL);")
-        conn.execute(
-            "CREATE TABLE docs_vec_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        )
-        conn.execute("INSERT INTO docs_vec (doc_id, emb) VALUES ('src-lock-0001', X'01020304');")
-        conn.execute("INSERT INTO docs_vec_meta (key, value) VALUES ('model', 'canary-v1');")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        with conn:
+            conn.execute("CREATE TABLE docs_vec (doc_id TEXT PRIMARY KEY, emb BLOB NOT NULL);")
+            conn.execute(
+                "CREATE TABLE docs_vec_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            )
+            conn.execute(
+                "INSERT INTO docs_vec (doc_id, emb) VALUES ('src-lock-0001', X'01020304');"
+            )
+            conn.execute("INSERT INTO docs_vec_meta (key, value) VALUES ('model', 'canary-v1');")
+            conn.commit()
 
     # Keep a live WAL reader open while writing a frame so -wal/-shm sidecars exist on disk
     reader_conn = sqlite3.connect(str(db_path), isolation_level=None)
     try:
         reader_conn.execute("BEGIN;")
         assert reader_conn.execute("SELECT COUNT(*) FROM docs_content;").fetchone()[0] == 1
-        with sqlite3.connect(str(db_path)) as writer_conn:
-            writer_conn.execute(
-                "INSERT INTO docs_vec_meta (key, value) VALUES ('wal_frame', 'live');"
-            )
-            writer_conn.commit()
+        with contextlib.closing(sqlite3.connect(str(db_path))) as writer_conn:
+            with writer_conn:
+                writer_conn.execute(
+                    "INSERT INTO docs_vec_meta (key, value) VALUES ('wal_frame', 'live');"
+                )
+                writer_conn.commit()
 
         assert wal_path.is_file(), "Expected live -wal sidecar while reader holds snapshot"
         assert shm_path.is_file(), "Expected live -shm sidecar while reader holds snapshot"
@@ -910,7 +915,7 @@ def test_c7_04c_sqlite_fts5_non_corruption_error_not_swallowed_and_corrupt_recov
         assert shm_path.is_file() and shm_path.stat().st_ino == shm_ino_before
 
         # Sibling docs_vec* tables remain intact
-        with sqlite3.connect(str(db_path)) as check_conn:
+        with contextlib.closing(sqlite3.connect(str(db_path))) as check_conn:
             vec_row = check_conn.execute(
                 "SELECT emb FROM docs_vec WHERE doc_id = 'src-lock-0001';"
             ).fetchone()

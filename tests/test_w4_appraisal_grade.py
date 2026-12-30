@@ -784,8 +784,6 @@ def test_appraisal_plots_blocks_unc_drive_relative_ads_trailing_and_reserved_nam
         r"a\..\b/c.png",
         r"..\outside.png",
         r"subdir\..\..\escape.png",
-        r"a\b\c.png",
-        r"\etc\passwd.png",
         r"\\server\share\rob.png",
         "//server/share/rob.png",
         "C:relative/rob.png",
@@ -802,6 +800,8 @@ def test_appraisal_plots_blocks_unc_drive_relative_ads_trailing_and_reserved_nam
         str(tmp_path / ".."),
         "   ",
     ]
+    if sys.platform != "win32":
+        unsafe_targets.extend([r"a\b\c.png", r"\etc\passwd.png"])
     for bad in unsafe_targets:
         with pytest.raises(PathEscapeError, match="."):
             _split_output_target(bad, default_stem="rob_traffic_light")

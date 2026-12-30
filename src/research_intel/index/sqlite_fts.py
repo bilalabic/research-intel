@@ -14,6 +14,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -1118,9 +1119,39 @@ def _write_index_meta(
     )
 
 
+_RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
+
+
+def _is_retryable_win_unlink_error(exc: OSError) -> bool:
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return int(winerror) in _RETRYABLE_WINERRORS
+    return isinstance(exc, PermissionError) and sys.platform == "win32"
+
+
+def _unlink_sidecar_with_retry(
+    path: Path,
+    *,
+    max_attempts: int = 5,
+    base_delay_sec: float = 0.01,
+) -> None:
+    """Unlink a SQLite sidecar file, retrying transient Windows WinError 5/32 locks."""
+    attempts = max(1, int(max_attempts))
+    delay = max(0.0, float(base_delay_sec))
+    for attempt in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            if attempt + 1 >= attempts or not _is_retryable_win_unlink_error(exc):
+                raise
+            time.sleep(delay * (2**attempt))
+
+
 def _cleanup_sqlite_sidecars(path: Path) -> None:
     for suffix in ("", "-journal", "-wal", "-shm"):
-        Path(f"{path}{suffix}").unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
 
 
 def _full_build_atomic(ws: Workspace, *, t0: float) -> IndexBuildStats:
@@ -1185,8 +1216,8 @@ def _full_build_atomic(ws: Workspace, *, t0: float) -> IndexBuildStats:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
         for sidecar_suffix in ("-wal", "-shm"):
-            Path(f"{tmp_path}{sidecar_suffix}").unlink(missing_ok=True)
-            Path(f"{target}{sidecar_suffix}").unlink(missing_ok=True)
+            _unlink_sidecar_with_retry(Path(f"{tmp_path}{sidecar_suffix}"))
+            _unlink_sidecar_with_retry(Path(f"{target}{sidecar_suffix}"))
         atomic_replace(tmp_path, target)
     except BaseException:
         _cleanup_sqlite_sidecars(tmp_path)

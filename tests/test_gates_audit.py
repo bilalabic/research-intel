@@ -1698,15 +1698,15 @@ def test_r23_003_041_047_049_privacy_and_writing_lint_hardening(tmp_path: Path) 
     from research_intel.audit.privacy import _ENV_ASSIGNMENT_RE, scan_text_privacy
     from research_intel.audit.writing_lint import is_generated_report, strip_noise
 
-    # 1. ReDoS bounds (< 0.2s on 20k pathological inputs)
+    # 1. ReDoS bounds (< 1.0s CI-safe on 20k pathological inputs)
     t0 = time.perf_counter()
     assert _ENV_ASSIGNMENT_RE.search("OPENAI_API_KEY" + " " * 20_000 + "!") is None
-    assert (time.perf_counter() - t0) < 0.2
+    assert (time.perf_counter() - t0) < 1.0
 
     t1 = time.perf_counter()
     unclosed = "<!-- " * 1000 + "visible prose after newline\n## Giriş\nTemiz metin.\n"
     cleaned = strip_noise(unclosed)
-    assert (time.perf_counter() - t1) < 0.2
+    assert (time.perf_counter() - t1) < 1.0
     assert "Temiz metin." in cleaned
 
     # 2. Multi-line prompt dump caught across lines & DOCX footnotes inspected

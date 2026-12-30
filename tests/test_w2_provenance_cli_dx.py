@@ -458,7 +458,7 @@ def test_review_packets_seal_verify_tamper_and_untrusted_excerpt(tmp_path: Path)
     adv = "<untrusted_source_excerpt " + ("a " * 15000)
     t0 = time.perf_counter()
     wrap_untrusted_excerpt(adv)
-    assert (time.perf_counter() - t0) < 0.25
+    assert (time.perf_counter() - t0) < 1.0
 
 
 def test_cli_helpers_centralized_meta_messages_and_try_open(

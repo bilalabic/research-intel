@@ -22,6 +22,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import sqlite3
@@ -282,10 +283,11 @@ def test_r23_006_semantic_vec_excludes_blocked_and_screened_out_fail_closed(
     assert "ev-postret-01" in vec_inc_ids
 
     # Legacy DB safety: simulate an old v2.2 docs_vec_meta lacking is_excluded column
-    with sqlite3.connect(str(index_db_path(ws))) as conn:
-        conn.execute("DROP INDEX IF EXISTS idx_docs_vec_meta_excl;")
-        conn.execute("ALTER TABLE docs_vec_meta DROP COLUMN is_excluded;")
-        conn.commit()
+    with contextlib.closing(sqlite3.connect(str(index_db_path(ws)))) as conn:
+        with conn:
+            conn.execute("DROP INDEX IF EXISTS idx_docs_vec_meta_excl;")
+            conn.execute("ALTER TABLE docs_vec_meta DROP COLUMN is_excluded;")
+            conn.commit()
     vec_legacy = query_vector_index(
         ws, "formative feedback rubric validity", embedder=emb, limit=20
     )
