@@ -59,7 +59,31 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$
 _SINGLE_COL_SEP_RE = re.compile(r"^\s*\|\s*:?-{3,}:?\s*\|\s*$")
 
 GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset({"ai-disclosure.md", "living-watch.md"})
+GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
+    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
+)
+GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
+_PROTECTED_MANUSCRIPT_NAMES: frozenset[str] = frozenset(
+    {
+        "manuscript.md",
+        "paper.md",
+        "draft.md",
+        "proposal.md",
+        "report.md",
+        "thesis.md",
+        "results.md",
+        "systematic-review.md",
+        "review-protocol.md",
+        "tybs-application.md",
+        "final-report.md",
+        "article.md",
+        "dissertation.md",
+        "grant.md",
+    }
+)
+_PROTECTED_MANUSCRIPT_DIRS: frozenset[str] = frozenset(
+    {"drafts", "manuscript", "chapters", "sections", "final", "paper", "thesis", "proposal"}
+)
 
 _NOT_AUTHORS: frozenset[str] = frozenset(
     {
@@ -580,10 +604,59 @@ def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
     return marker[0] == fence_char and len(marker) >= fence_len
 
 
-def strip_fenced_blocks(text: str, *, preserve_newlines: bool = True) -> str:
-    """Strip CommonMark fenced code blocks (```` ``` ```` / ``~~~``), keeping line numbers."""
+def strip_fenced_blocks(
+    text: str,
+    *,
+    preserve_newlines: bool = True,
+    preserve_offsets: bool = False,
+) -> str:
+    """Strip CommonMark fenced code blocks (```` ``` ```` / ``~~~``).
+
+    - ``preserve_offsets=True`` replaces every non-newline character inside fenced blocks
+      (including opening/closing fence lines) with spaces, keeping exact 1-based line
+      numbers, original line endings, and character offsets (``len(out) == len(text)``).
+    - ``preserve_newlines=True`` (default when ``preserve_offsets=False``) collapses fenced
+      lines to empty lines so 1-based line numbers remain aligned.
+    """
     if not text:
         return ""
+    if preserve_offsets:
+        out_offsets: list[str] = []
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        pos = 0
+        n = len(text)
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                raw_line = text[pos:]
+                pos = n
+            else:
+                raw_line = text[pos : nl + 1]
+                pos = nl + 1
+            if raw_line.endswith("\r\n"):
+                body, ending = raw_line[:-2], "\r\n"
+            elif raw_line.endswith("\n"):
+                body, ending = raw_line[:-1], "\n"
+            else:
+                body, ending = raw_line, ""
+            if not in_fence:
+                opened = _match_fence_open(body)
+                if opened is not None:
+                    in_fence = True
+                    fence_char, fence_len = opened
+                    out_offsets.append((" " * len(body)) + ending)
+                    continue
+                out_offsets.append(raw_line)
+            else:
+                if _is_fence_close(body, fence_char, fence_len):
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+                out_offsets.append((" " * len(body)) + ending)
+        return "".join(out_offsets)
+
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
     in_fence = False
@@ -613,17 +686,28 @@ def strip_fenced_blocks(text: str, *, preserve_newlines: bool = True) -> str:
     return "".join(out)
 
 
+def _is_protected_manuscript_path(path: Path) -> bool:
+    name = path.name.lower()
+    if name in _PROTECTED_MANUSCRIPT_NAMES:
+        return True
+    return any(part.lower() in _PROTECTED_MANUSCRIPT_DIRS for part in path.parts[:-1])
+
+
 def is_generated_report(
     path: Path | str,
     text: str | None = None,
     *,
+    explicit: bool = False,
     allow_marker: bool = True,
 ) -> bool:
     """Return True if ``path`` is a machine-generated system report (living-watch/ai-disclosure)."""
     target = Path(path)
-    if target.name.lower() in GENERATED_REPORT_FILENAMES:
+    name = target.name.lower()
+    if name in GENERATED_REPORT_FILENAMES:
         return True
-    if not allow_marker:
+    if name.endswith(".md") and name.startswith(GENERATED_REPORT_PREFIXES):
+        return True
+    if explicit or not allow_marker or _is_protected_manuscript_path(target):
         return False
     if text is None:
         try:

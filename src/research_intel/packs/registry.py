@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from research_intel.core.io_utils import read_json, sha256_file
-from research_intel.core.security import resolve_safe_path
+from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.schemas.pack import PackManifest
 
 ALLOWED_VALIDATOR_ENTRY_POINTS: frozenset[str] = frozenset(
@@ -22,6 +22,7 @@ ALLOWED_VALIDATOR_ENTRY_POINTS: frozenset[str] = frozenset(
         "research_intel.packs.generic_validators:validate_imrad_article",
         "research_intel.packs.generic_validators:validate_prisma_review",
         "research_intel.packs.generic_validators:validate_thesis_workspace",
+        "research_intel.packs.declarative:validate_declarative_pack",
     }
 )
 
@@ -65,21 +66,141 @@ def default_packs_dir() -> Path:
     return cwd_candidate
 
 
-def pack_root(pack_id: str, *, packs_dir: Path | str | None = None) -> Path:
-    """Resolve and verify the root directory of an installed Domain Pack."""
-    base = Path(packs_dir).resolve() if packs_dir is not None else default_packs_dir()
-    if not pack_id or "/" in pack_id or "\\" in pack_id or pack_id in {".", ".."}:
+def user_packs_dir() -> Path:
+    """Return the per-user custom packs directory (``~/.research-intel/packs``), confined safely."""
+    home = Path.home().resolve()
+    ri_home = home / ".research-intel"
+    if ri_home.is_symlink():
+        raise PathEscapeError("Symlinked ~/.research-intel directory is forbidden for user packs")
+    packs_path = ri_home / "packs"
+    if packs_path.is_symlink():
+        raise PathEscapeError(
+            "Symlinked ~/.research-intel/packs directory is forbidden for user packs"
+        )
+    return resolve_safe_path(home, ".research-intel/packs")
+
+
+def workspace_packs_dir(workspace_root: Path | str) -> Path:
+    """Return ``<workspace>/.research/packs`` confined strictly inside ``workspace_root``."""
+    raw_ws = Path(workspace_root)
+    if raw_ws.is_symlink():
+        raise PathEscapeError("Symlinked workspace root is forbidden for custom packs")
+    ws_resolved = raw_ws.resolve()
+    dot_research = ws_resolved / ".research"
+    if dot_research.is_symlink():
+        raise PathEscapeError("Symlinked .research directory is forbidden for custom packs")
+    packs_path = dot_research / "packs"
+    if packs_path.is_symlink():
+        raise PathEscapeError("Symlinked .research/packs directory is forbidden for custom packs")
+    return resolve_safe_path(ws_resolved, ".research/packs")
+
+
+def _detect_cwd_workspace_root() -> Path | None:
+    """Locate the nearest ancestor of cwd containing ``workspace.json`` without importing core."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return None
+    for candidate in (cwd, *cwd.parents):
+        if (candidate / "workspace.json").is_file():
+            return candidate
+    return None
+
+
+def pack_search_dirs(
+    *,
+    packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
+) -> list[Path]:
+    """Return ordered, deduplicated Domain Pack search roots (workspace > user > built-in).
+
+    When ``packs_dir`` is explicitly provided without ``workspace_root``, search stays hermetic
+    to ``[packs_dir]`` for deterministic unit-test and override isolation.
+    """
+    dirs: list[Path] = []
+
+    if workspace_root is not None:
+        dirs.append(workspace_packs_dir(workspace_root))
+    elif packs_dir is None:
+        detected_ws = _detect_cwd_workspace_root()
+        if detected_ws is not None:
+            dirs.append(workspace_packs_dir(detected_ws))
+
+    if packs_dir is not None:
+        dirs.append(Path(packs_dir).resolve())
+    else:
+        if include_user_packs:
+            try:
+                dirs.append(user_packs_dir())
+            except RuntimeError:
+                pass
+        dirs.append(default_packs_dir())
+
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            unique.append(d)
+    return unique
+
+
+def pack_root(
+    pack_id: str,
+    *,
+    packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
+) -> Path:
+    """Resolve and verify the root directory of an installed or custom user Domain Pack."""
+    if (
+        not pack_id
+        or "\x00" in pack_id
+        or "/" in pack_id
+        or "\\" in pack_id
+        or pack_id in {".", ".."}
+    ):
         raise ValueError(f"Invalid pack_id: {pack_id!r}")
-    root = resolve_safe_path(base, pack_id)
-    manifest_path = root / "pack.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"Pack {pack_id!r} not found (missing {manifest_path})")
-    return root
+
+    search_dirs = pack_search_dirs(
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+        include_user_packs=include_user_packs,
+    )
+    for base in search_dirs:
+        if base.is_symlink():
+            raise PathEscapeError(f"Symlinked packs directory is forbidden: {base}")
+        if not base.is_dir():
+            continue
+        raw_entry = base / pack_id
+        if raw_entry.is_symlink():
+            raise PathEscapeError(f"Symlinked pack directory is forbidden: {pack_id!r}")
+        root = resolve_safe_path(base, pack_id)
+        manifest_path = root / "pack.json"
+        if manifest_path.is_symlink():
+            raise PathEscapeError(f"Symlinked pack.json is forbidden for {pack_id!r}")
+        if manifest_path.is_file():
+            return root
+
+    searched_desc = ", ".join(str(d) for d in search_dirs)
+    raise FileNotFoundError(f"Pack {pack_id!r} not found (searched: {searched_desc})")
 
 
-def get_pack(pack_id: str, *, packs_dir: Path | str | None = None) -> PackManifest:
-    """Load and validate ``packs/<pack_id>/pack.json`` via ``PackManifest``."""
-    root = pack_root(pack_id, packs_dir=packs_dir)
+def get_pack(
+    pack_id: str,
+    *,
+    packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
+) -> PackManifest:
+    """Load and validate ``<pack_root>/pack.json`` via ``PackManifest``."""
+    root = pack_root(
+        pack_id,
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+        include_user_packs=include_user_packs,
+    )
     raw = read_json(root / "pack.json")
     manifest = PackManifest.model_validate(raw)
     if manifest.pack_id != pack_id:
@@ -89,21 +210,91 @@ def get_pack(pack_id: str, *, packs_dir: Path | str | None = None) -> PackManife
     return manifest
 
 
-def list_packs(*, packs_dir: Path | str | None = None) -> list[PackManifest]:
-    """Discover and validate all installed Domain Packs under ``packs/*/pack.json``."""
-    base = Path(packs_dir).resolve() if packs_dir is not None else default_packs_dir()
-    if not base.is_dir():
-        return []
+def list_packs(
+    *,
+    packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
+) -> list[PackManifest]:
+    """Discover and validate all installed and custom user Domain Packs."""
+    search_dirs = pack_search_dirs(
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+        include_user_packs=include_user_packs,
+    )
+    manifests_by_id: dict[str, PackManifest] = {}
+    for base in search_dirs:
+        if base.is_symlink():
+            raise PathEscapeError(f"Symlinked packs directory is forbidden: {base}")
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir(), key=lambda p: p.name):
+            if entry.name in manifests_by_id:
+                continue
+            if entry.is_symlink():
+                if (entry / "pack.json").is_file():
+                    raise PathEscapeError(
+                        f"Symlinked pack directory is forbidden: {entry.name!r}"
+                    )
+                continue
+            if not entry.is_dir():
+                continue
+            manifest_path = entry / "pack.json"
+            if manifest_path.is_symlink():
+                raise PathEscapeError(f"Symlinked pack.json is forbidden for {entry.name!r}")
+            if not manifest_path.is_file():
+                continue
+            manifests_by_id[entry.name] = get_pack(
+                entry.name,
+                packs_dir=base,
+                include_user_packs=False,
+            )
+    return [manifests_by_id[k] for k in sorted(manifests_by_id)]
 
-    manifests: list[PackManifest] = []
-    for entry in sorted(base.iterdir(), key=lambda p: p.name):
-        if not entry.is_dir():
+
+def _assert_no_symlinks_under_root(root: Path, rel: Path | str, *, label: str) -> None:
+    """Reject symlinks at ``root / rel`` or any intermediate path component before resolve()."""
+    rel_str = str(rel)
+    if "\x00" in rel_str:
+        raise PathEscapeError(f"Symlink check rejected NUL byte in {label}: {rel!r}")
+    norm_rel = rel_str.replace("\\", "/") if os.name != "nt" else rel_str
+    rel_path = Path(norm_rel)
+
+    if rel_path.is_absolute():
+        rel_parts: tuple[str, ...] | None = None
+        for base in (root, root.resolve()):
+            try:
+                rel_parts = rel_path.relative_to(base).parts
+                break
+            except ValueError:
+                pass
+        if rel_parts is None:
+            return
+        parts_to_walk = rel_parts
+    else:
+        parts_to_walk = rel_path.parts
+
+    cur = root
+    for part in parts_to_walk:
+        if not part or part == ".":
             continue
-        manifest_path = entry / "pack.json"
-        if not manifest_path.is_file():
+        if part == "..":
+            if cur == root:
+                raise PathEscapeError(f"{label} escapes pack root: {rel!r}")
+            cur = cur.parent
             continue
-        manifests.append(get_pack(entry.name, packs_dir=base))
-    return manifests
+        cur = cur / part
+        if cur.is_symlink():
+            raise PathEscapeError(f"Symlinked {label} is forbidden: {rel!r}")
+
+
+def _resolve_pack_path_no_symlinks(root: Path, rel: Path | str, *, label: str) -> Path:
+    """Resolve ``rel`` inside ``root`` while rejecting target or intermediate symlinks."""
+    _assert_no_symlinks_under_root(root, rel, label=label)
+    resolved = resolve_safe_path(root, rel)
+    if resolved.is_symlink():
+        raise PathEscapeError(f"Symlinked {label} is forbidden: {rel!r}")
+    return resolved
 
 
 def load_pack_rules(
@@ -111,12 +302,24 @@ def load_pack_rules(
     rules_rel: str | None = None,
     *,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
 ) -> dict[str, Any]:
     """Load a pack's default or named JSON rules file safely inside ``pack_root``."""
-    manifest = get_pack(pack_id, packs_dir=packs_dir)
-    root = pack_root(pack_id, packs_dir=packs_dir)
+    manifest = get_pack(
+        pack_id,
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+        include_user_packs=include_user_packs,
+    )
+    root = pack_root(
+        pack_id,
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+        include_user_packs=include_user_packs,
+    )
     rel = rules_rel or manifest.default_rules
-    rules_path = resolve_safe_path(root, rel)
+    rules_path = _resolve_pack_path_no_symlinks(root, rel, label="pack rules file")
     if not rules_path.is_file():
         raise FileNotFoundError(f"Pack rules file not found: {rules_path}")
     data = read_json(rules_path)
@@ -152,6 +355,8 @@ def validate_pack_manifest(
     pack_id: str,
     *,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
+    include_user_packs: bool = True,
     require_skills: bool = False,
 ) -> dict[str, Any]:
     """Validate a Domain Pack's manifest, bundled asset hashes, and validator entry points."""
@@ -160,7 +365,12 @@ def validate_pack_manifest(
     checks: dict[str, Any] = {}
 
     try:
-        root = pack_root(pack_id, packs_dir=packs_dir)
+        root = pack_root(
+            pack_id,
+            packs_dir=packs_dir,
+            workspace_root=workspace_root,
+            include_user_packs=include_user_packs,
+        )
     except (FileNotFoundError, ValueError) as exc:
         return {
             "ok": False,
@@ -171,7 +381,12 @@ def validate_pack_manifest(
         }
 
     try:
-        manifest = get_pack(pack_id, packs_dir=packs_dir)
+        manifest = get_pack(
+            pack_id,
+            packs_dir=packs_dir,
+            workspace_root=workspace_root,
+            include_user_packs=include_user_packs,
+        )
         checks["manifest"] = {"ok": True, "version": manifest.version}
     except (ValidationError, ValueError, FileNotFoundError) as exc:
         errors.append(f"Invalid pack.json manifest: {exc}")
@@ -185,7 +400,9 @@ def validate_pack_manifest(
 
     # 1. Default rules file
     try:
-        default_rules_path = resolve_safe_path(root, manifest.default_rules)
+        default_rules_path = _resolve_pack_path_no_symlinks(
+            root, manifest.default_rules, label="pack default rules file"
+        )
         if not default_rules_path.is_file():
             errors.append(f"Default rules file missing: {manifest.default_rules}")
             checks["default_rules"] = {"ok": False, "path": manifest.default_rules}
@@ -207,7 +424,9 @@ def validate_pack_manifest(
     rules_status: dict[str, Any] = {}
     for entry in manifest.rules_catalog:
         try:
-            rpath = resolve_safe_path(root, entry.path)
+            rpath = _resolve_pack_path_no_symlinks(
+                root, entry.path, label="pack rules catalog file"
+            )
             if not rpath.is_file():
                 errors.append(f"Rules catalog file missing: {entry.path}")
                 rules_status[entry.id] = {"ok": False, "reason": "missing"}
@@ -235,7 +454,7 @@ def validate_pack_manifest(
     tpl_status: dict[str, Any] = {}
     for tpl in manifest.templates:
         try:
-            tpath = resolve_safe_path(root, tpl.path)
+            tpath = _resolve_pack_path_no_symlinks(root, tpl.path, label="pack template file")
             if not tpath.is_file():
                 errors.append(f"Template file missing: {tpl.path}")
                 tpl_status[tpl.id] = {"ok": False, "reason": "missing"}
@@ -262,7 +481,7 @@ def validate_pack_manifest(
     rubric_status: dict[str, Any] = {}
     for rub in manifest.rubrics:
         try:
-            rub_path = resolve_safe_path(root, rub.path)
+            rub_path = _resolve_pack_path_no_symlinks(root, rub.path, label="pack rubric file")
             exists = rub_path.is_file()
             if not exists:
                 errors.append(f"Rubric/checklist file missing: {rub.path}")
@@ -287,12 +506,16 @@ def validate_pack_manifest(
     skill_status: dict[str, Any] = {}
     for sk in manifest.skills:
         try:
-            sk_path = resolve_safe_path(root, sk.source_path)
+            sk_path = _resolve_pack_path_no_symlinks(
+                root, sk.source_path, label="pack skill file"
+            )
             exists = sk_path.is_file()
             missing_refs: list[str] = []
             if exists:
                 for ref_rel in sk.references:
-                    ref_path = resolve_safe_path(sk_path.parent, ref_rel)
+                    ref_path = _resolve_pack_path_no_symlinks(
+                        sk_path.parent, ref_rel, label="pack skill reference file"
+                    )
                     if not ref_path.is_file():
                         missing_refs.append(ref_rel)
             if not exists:

@@ -1,0 +1,233 @@
+{
+  "$defs": {
+    "ClaimEntailment": {
+      "additionalProperties": false,
+      "description": "Deterministic + Layer B entailment verification state for a claim.",
+      "properties": {
+        "checked_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checked At"
+        },
+        "deterministic_numbers_ok": {
+          "default": true,
+          "title": "Deterministic Numbers Ok",
+          "type": "boolean"
+        },
+        "overreach_flags": {
+          "items": {
+            "enum": [
+              "correlation_as_causation",
+              "small_sample_overgeneralization",
+              "synthetic_as_real",
+              "missing_limitation",
+              "preprint_as_peer_reviewed",
+              "unsupported_magnitude",
+              "tier_overclaim"
+            ],
+            "type": "string"
+          },
+          "title": "Overreach Flags",
+          "type": "array"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rationale"
+        },
+        "status": {
+          "$ref": "#/$defs/EntailmentStatus",
+          "default": "PENDING"
+        },
+        "tier_overclaim_ok": {
+          "default": true,
+          "title": "Tier Overclaim Ok",
+          "type": "boolean"
+        },
+        "verifier_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verifier Model"
+        }
+      },
+      "title": "ClaimEntailment",
+      "type": "object"
+    },
+    "EntailmentStatus": {
+      "description": "Entailment lifecycle status stored on a ``ClaimRecord``.",
+      "enum": [
+        "PENDING",
+        "SUPPORTED",
+        "PARTIALLY_SUPPORTED",
+        "OVERREACH",
+        "UNSUPPORTED_NEI",
+        "CONTRADICTED"
+      ],
+      "title": "EntailmentStatus",
+      "type": "string"
+    },
+    "EvidenceLink": {
+      "additionalProperties": false,
+      "description": "Directed link between a claim and an ``EvidenceUnit``.",
+      "properties": {
+        "evidence_id": {
+          "pattern": "^ev-[a-z0-9_-]{6,64}$",
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "evidence_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "relation": {
+          "enum": [
+            "supports",
+            "contradicts",
+            "qualifies"
+          ],
+          "title": "Relation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "relation"
+      ],
+      "title": "EvidenceLink",
+      "type": "object"
+    },
+    "EvidenceTier": {
+      "description": "Tiered evidence levels (ADR-009): L1/L2/L3 verified + two fail-closed blocks.",
+      "enum": [
+        "L1_FULLTEXT_SPAN",
+        "L2_ABSTRACT_ONLY",
+        "L3_METADATA_CITED",
+        "UNVERIFIED_BLOCKED",
+        "RETRACTED_BLOCKED"
+      ],
+      "title": "EvidenceTier",
+      "type": "string"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/claims.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Single atomic claim line in ``knowledge/claims.jsonl`` matching ``claims.schema.json``.",
+  "properties": {
+    "claim_id": {
+      "pattern": "^clm-[a-z0-9_-]{6,64}$",
+      "title": "Claim Id",
+      "type": "string"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "entailment": {
+      "$ref": "#/$defs/ClaimEntailment"
+    },
+    "evidence_links": {
+      "items": {
+        "$ref": "#/$defs/EvidenceLink"
+      },
+      "minItems": 1,
+      "title": "Evidence Links",
+      "type": "array"
+    },
+    "modality": {
+      "enum": [
+        "descriptive",
+        "correlational",
+        "causal",
+        "methodological",
+        "research_gap",
+        "hypothesis",
+        "limitation"
+      ],
+      "title": "Modality",
+      "type": "string"
+    },
+    "question_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Question Id"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "scope_caveats": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Scope Caveats",
+      "type": "array"
+    },
+    "statement": {
+      "maxLength": 2000,
+      "minLength": 10,
+      "title": "Statement",
+      "type": "string"
+    },
+    "strongest_evidence_tier": {
+      "$ref": "#/$defs/EvidenceTier"
+    },
+    "target_artifacts": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Target Artifacts",
+      "type": "array"
+    },
+    "updated_at": {
+      "title": "Updated At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "claim_id",
+    "statement",
+    "modality",
+    "strongest_evidence_tier",
+    "evidence_links"
+  ],
+  "title": "ClaimRecord",
+  "type": "object"
+}

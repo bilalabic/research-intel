@@ -63,7 +63,11 @@ def validate_active_pack(
     warnings: list[str] = []
     checks: dict[str, Any] = {}
 
-    manifest_report = validate_pack_manifest(pack_id, packs_dir=packs_dir)
+    manifest_report = validate_pack_manifest(
+        pack_id,
+        packs_dir=packs_dir,
+        workspace_root=ws.root,
+    )
     checks["manifest"] = manifest_report["checks"]
     errors.extend(manifest_report["errors"])
     warnings.extend(manifest_report["warnings"])
@@ -77,7 +81,7 @@ def validate_active_pack(
             "checks": checks,
         }
 
-    manifest = get_pack(pack_id, packs_dir=packs_dir)
+    manifest = get_pack(pack_id, packs_dir=packs_dir, workspace_root=ws.root)
 
     # 1. Locale compatibility check
     locale_ok = config.locale in manifest.supported_locales

@@ -2,7 +2,7 @@
 
 ## 1. Two-Tier Quality Gate (Mechanical Floor + Semantic Manuscript Critique)
 
-`uv run ri check writing <file.md> --lang en --strict --json` is **ONLY a fast mechanical floor** (regex detection of promotional buzzwords, vague fillers, placeholder tokens, and extreme sentence lengths via `writing-en.json`). Passing regex lint NEVER certifies scientific writing quality. Immediately follow with the Host Agent's **5-Axis Semantic Manuscript Critique**:
+`ri check writing <file.md> --lang en --strict --json` is **ONLY a fast mechanical floor** (regex detection of promotional buzzwords, vague fillers, placeholder tokens, and extreme sentence lengths via `writing-en.json`). Passing regex lint NEVER certifies scientific writing quality. Immediately follow with the Host Agent's **5-Axis Semantic Manuscript Critique**:
 
 | Semantic Failure Mode | Typical Defect Missed by Regex Lint | Required Remediation |
 | :--- | :--- | :--- |
@@ -28,4 +28,4 @@
 - **Methods:** Reproducible protocol (design, participants/data, instruments/baselines, variables, pre-specified statistical tests, ethics/random seeds).
 - **Results:** Objective quantitative/qualitative findings tied to numbered tables/figures without speculative commentary.
 - **Discussion:** Interpretation calibrated by evidence tier (`L1`/`L2`/`L3`), explicit **Limitations**, comparison with contradicting/supporting literature, and realistic implications.
-- **Citation Hygiene:** Run `uv run ri check writing <file.md> --lang en --strict --json` and verify 1:1 citation-to-catalog parity before DOCX/PDF export.
+- **Citation Hygiene:** Run `ri check writing <file.md> --lang en --strict --json` and verify 1:1 citation-to-catalog parity before DOCX/PDF export.

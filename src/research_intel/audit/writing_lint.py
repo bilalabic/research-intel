@@ -10,17 +10,20 @@ from typing import Any
 
 from research_intel.core.io_utils import read_text_utf8
 from research_intel.core.text import (
+    GENERATED_REPORT_MARKER,
     fold_tr,
     parse_markdown_sections,
     parse_pipe_tables,
+    strip_fenced_blocks,
     strip_markdown,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
 )
 from research_intel.core.workspace import Workspace
 from research_intel.rules import SUPPORTED_WRITING_LOCALES, load_writing_rules
 from research_intel.schemas.common import Locale
 
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 _INLINE_TRIPLE_TICK_RE = re.compile(r"```[^`\n]*+```")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 _NUM_PREFIX_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*")
@@ -28,12 +31,6 @@ _TRAILING_WEIGHT_RE = re.compile(r"(?:%\s*\d+[.,]?\d*|\d+[.,]?\d*\s*%)\s*$")
 _LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
 _WS_RE = re.compile(r"\s+")
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
-
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
-)
-_GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
 
 # Zero-dep Academ-AI undeclared LLM copy-paste artifact patterns (EN + TR)
 _LLM_ARTIFACT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -81,44 +78,18 @@ def _compile_rule_regex(pattern: str, *, ignore_case: bool = True) -> re.Pattern
         return None
 
 
-def is_generated_report(path: Path, text: str | None = None) -> bool:
+def is_generated_report(path: Path | str, text: str | None = None) -> bool:
     """Return True if ``path`` is an allowlisted machine-generated system report."""
-    del text  # Restrict skipping strictly to allowlisted report filenames (prevents line-1 bypass)
-    name = path.name.lower()
-    if name in _GENERATED_REPORT_FILENAMES:
-        return True
-    return name.endswith(".md") and name.startswith(_GENERATED_REPORT_PREFIXES)
+    # Restrict skipping strictly to allowlisted report filenames (prevents line-1 marker bypass)
+    return _core_is_generated_report(path, text, allow_marker=False)
 
 
 def _strip_fenced_code_lines(text: str) -> str:
     """Blank CommonMark fenced code blocks line-by-line preserving exact line counts."""
-    lines = text.split("\n")
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    out: list[str] = []
-    for line in lines:
-        if not in_fence:
-            fm = _FENCE_OPEN_RE.match(line)
-            if fm:
-                marker, info = fm.group(1), fm.group(2)
-                if marker[0] == "`" and "`" in info:
-                    # Single-line inline triple-backtick span, NOT a multiline fence block
-                    out.append(_INLINE_TRIPLE_TICK_RE.sub(lambda m: " " * len(m.group(0)), line))
-                    continue
-                in_fence = True
-                fence_char, fence_len = marker[0], len(marker)
-                out.append("")
-                continue
-            out.append(line)
-        else:
-            cm = _FENCE_CLOSE_RE.match(line)
-            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            out.append("")
-    return "\n".join(out)
+    stripped = strip_fenced_blocks(text, preserve_newlines=True)
+    if "```" not in stripped:
+        return stripped
+    return _INLINE_TRIPLE_TICK_RE.sub(lambda m: " " * len(m.group(0)), stripped)
 
 
 def _strip_html_comments_linear(text: str) -> str:

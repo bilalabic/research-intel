@@ -1,0 +1,241 @@
+{
+  "$defs": {
+    "CapabilityGatesMap": {
+      "additionalProperties": false,
+      "description": "All five core non-linear capability gates (CG1..CG5).",
+      "properties": {
+        "CG1_WORKSPACE_VALID": {
+          "$ref": "#/$defs/GateCheckResult"
+        },
+        "CG2_SOURCES_VERIFIED": {
+          "$ref": "#/$defs/GateCheckResult"
+        },
+        "CG3_EVIDENCE_LINKED": {
+          "$ref": "#/$defs/GateCheckResult"
+        },
+        "CG4_CLAIMS_AUDITED": {
+          "$ref": "#/$defs/GateCheckResult"
+        },
+        "CG5_PACK_VALIDATED": {
+          "$ref": "#/$defs/GateCheckResult"
+        }
+      },
+      "title": "CapabilityGatesMap",
+      "type": "object"
+    },
+    "GateCheckResult": {
+      "additionalProperties": false,
+      "description": "Status snapshot for a single capability gate (``$defs/gate_status``).",
+      "properties": {
+        "blocking_issues_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Blocking Issues Count",
+          "type": "integer"
+        },
+        "checked_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Checked At"
+        },
+        "last_prov_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Prov Id"
+        },
+        "status": {
+          "$ref": "#/$defs/GateState",
+          "default": "pending"
+        }
+      },
+      "title": "GateCheckResult",
+      "type": "object"
+    },
+    "GateState": {
+      "description": "Status of an individual capability gate (serializes to schema v2.0 lowercase values).",
+      "enum": [
+        "passed",
+        "failed",
+        "pending",
+        "waived_with_human_approval"
+      ],
+      "title": "GateState",
+      "type": "string"
+    },
+    "PackStageState": {
+      "additionalProperties": false,
+      "description": "Optional Domain Pack stage tracking when the active pack declares ``workflow_stages``.",
+      "properties": {
+        "completed_stages": {
+          "items": {
+            "maxLength": 64,
+            "minLength": 2,
+            "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+            "type": "string"
+          },
+          "title": "Completed Stages",
+          "type": "array"
+        },
+        "current_stage": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Current Stage",
+          "type": "string"
+        },
+        "pack_id": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Pack Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pack_id",
+        "current_stage"
+      ],
+      "title": "PackStageState",
+      "type": "object"
+    },
+    "WorkflowCounters": {
+      "additionalProperties": false,
+      "description": "Summary counters for sources, evidence units, and claims.",
+      "properties": {
+        "blocked_sources": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Blocked Sources",
+          "type": "integer"
+        },
+        "claims_blocking_entailment": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Claims Blocking Entailment",
+          "type": "integer"
+        },
+        "claims_total": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Claims Total",
+          "type": "integer"
+        },
+        "evidence_units": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Evidence Units",
+          "type": "integer"
+        },
+        "l1_fulltext_sources": {
+          "default": 0,
+          "minimum": 0,
+          "title": "L1 Fulltext Sources",
+          "type": "integer"
+        },
+        "l2_abstract_sources": {
+          "default": 0,
+          "minimum": 0,
+          "title": "L2 Abstract Sources",
+          "type": "integer"
+        },
+        "l3_metadata_sources": {
+          "default": 0,
+          "minimum": 0,
+          "title": "L3 Metadata Sources",
+          "type": "integer"
+        },
+        "total_sources": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total Sources",
+          "type": "integer"
+        }
+      },
+      "title": "WorkflowCounters",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/state.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical ``state/workflow.json`` model matching ``state.schema.json`` v2.0.0.",
+  "properties": {
+    "capability_gates": {
+      "$ref": "#/$defs/CapabilityGatesMap"
+    },
+    "counters": {
+      "$ref": "#/$defs/WorkflowCounters"
+    },
+    "last_index_rebuild_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Index Rebuild At"
+    },
+    "last_retraction_sync_at": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Retraction Sync At"
+    },
+    "pack_stage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PackStageState"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "updated_at": {
+      "title": "Updated At",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 64,
+      "minLength": 2,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "title": "Workspace Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "workspace_id"
+  ],
+  "title": "WorkflowState",
+  "type": "object"
+}

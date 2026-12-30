@@ -1,0 +1,245 @@
+{
+  "$defs": {
+    "ActivePackRef": {
+      "additionalProperties": false,
+      "description": "Reference to the active Domain Pack configured for a workspace.",
+      "properties": {
+        "pack_id": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Pack Id",
+          "type": "string"
+        },
+        "pack_version": {
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "title": "Pack Version",
+          "type": "string"
+        },
+        "rules_file": {
+          "minLength": 1,
+          "title": "Rules File",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pack_id",
+        "pack_version",
+        "rules_file"
+      ],
+      "title": "ActivePackRef",
+      "type": "object"
+    },
+    "PrivacyPolicy": {
+      "additionalProperties": false,
+      "description": "Mandatory workspace privacy and KVKK/ethics settings.",
+      "properties": {
+        "block_secrets_in_cache": {
+          "const": true,
+          "default": true,
+          "title": "Block Secrets In Cache",
+          "type": "boolean"
+        },
+        "ethics_approval_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ethics Approval Ref"
+        },
+        "ethics_approval_required": {
+          "default": false,
+          "title": "Ethics Approval Required",
+          "type": "boolean"
+        },
+        "kvkk_personal_data_present": {
+          "default": false,
+          "title": "Kvkk Personal Data Present",
+          "type": "boolean"
+        },
+        "scrub_provenance_git": {
+          "const": true,
+          "default": true,
+          "title": "Scrub Provenance Git",
+          "type": "boolean"
+        }
+      },
+      "title": "PrivacyPolicy",
+      "type": "object"
+    },
+    "Researcher": {
+      "additionalProperties": false,
+      "description": "Researcher / advisor / reviewer entry in workspace metadata.",
+      "properties": {
+        "affiliation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Affiliation"
+        },
+        "display_name": {
+          "minLength": 1,
+          "title": "Display Name",
+          "type": "string"
+        },
+        "orcid": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Orcid"
+        },
+        "role": {
+          "enum": [
+            "lead",
+            "co_researcher",
+            "advisor",
+            "reviewer"
+          ],
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "display_name"
+      ],
+      "title": "Researcher",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/workspace.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical ``workspace.json`` model matching ``workspace.schema.json`` v2.0.0.",
+  "properties": {
+    "active_pack": {
+      "$ref": "#/$defs/ActivePackRef"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "engine_compat": {
+      "default": ">=1.0.0",
+      "pattern": "^>=?[0-9]+\\.[0-9]+\\.[0-9]+.*$",
+      "title": "Engine Compat",
+      "type": "string"
+    },
+    "institution_aliases": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "title": "Institution Aliases",
+      "type": "object"
+    },
+    "locale": {
+      "default": "tr",
+      "enum": [
+        "tr",
+        "en"
+      ],
+      "title": "Locale",
+      "type": "string"
+    },
+    "pack_config": {
+      "additionalProperties": true,
+      "title": "Pack Config",
+      "type": "object"
+    },
+    "privacy_policy": {
+      "$ref": "#/$defs/PrivacyPolicy"
+    },
+    "project_type": {
+      "default": "empirical_study",
+      "enum": [
+        "empirical_study",
+        "software_system",
+        "experiment_lab",
+        "survey_field",
+        "systematic_review",
+        "theoretical_method",
+        "mixed_methods"
+      ],
+      "title": "Project Type",
+      "type": "string"
+    },
+    "researchers": {
+      "items": {
+        "$ref": "#/$defs/Researcher"
+      },
+      "title": "Researchers",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "secondary_locales": {
+      "items": {
+        "enum": [
+          "tr",
+          "en"
+        ],
+        "type": "string"
+      },
+      "title": "Secondary Locales",
+      "type": "array"
+    },
+    "skill_distribution_mode": {
+      "default": "global",
+      "enum": [
+        "global",
+        "local"
+      ],
+      "title": "Skill Distribution Mode",
+      "type": "string"
+    },
+    "title": {
+      "maxLength": 300,
+      "minLength": 3,
+      "title": "Title",
+      "type": "string"
+    },
+    "updated_at": {
+      "title": "Updated At",
+      "type": "string"
+    },
+    "workspace_id": {
+      "maxLength": 64,
+      "minLength": 2,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "title": "Workspace Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "workspace_id",
+    "title",
+    "active_pack"
+  ],
+  "title": "WorkspaceConfig",
+  "type": "object"
+}

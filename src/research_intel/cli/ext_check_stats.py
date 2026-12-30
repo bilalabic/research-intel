@@ -23,6 +23,9 @@ _VALID_CHECKS: tuple[str, ...] = (
     "anchor",
     "tortured_phrases",
     "duplicate_stats",
+    "sprite",
+    "carlisle_stouffer",
+    "port",
 )
 _VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 _VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
@@ -94,6 +97,9 @@ def _render_human(rep: dict[str, Any], *, label: str) -> str:
         "anchor_checked",
         "tortured_phrases_found",
         "duplicate_stat_tuples_found",
+        "sprite_checked",
+        "carlisle_stouffer_checked",
+        "port_checked",
     ):
         if summary.get(extra_key):
             kv_rows.append((extra_key, summary[extra_key]))
@@ -134,6 +140,7 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
     )
     from research_intel.core.cli_envelope import emit_result
     from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.core.io_utils import load_structured_input
     from research_intel.schemas.common import CliMessage, ExitCode
 
     command = "ri check stats-integrity"
@@ -145,6 +152,16 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
 
     ws_id, locale, gates = _ws_meta(ws)
     try:
+        raw_input = getattr(args, "input", None)
+        use_stdin = bool(getattr(args, "stdin", False))
+        forensics_input: Any = None
+        if raw_input is not None and use_stdin:
+            raise ValueError("Specify either --input <file> or --stdin, not both.")
+        if use_stdin or (raw_input is not None and str(raw_input) == "-"):
+            forensics_input = load_structured_input(None, use_stdin=True)
+        elif raw_input is not None:
+            forensics_input = raw_input
+
         rep = run_stats_integrity(
             ws,
             docs=getattr(args, "docs", None),
@@ -159,6 +176,7 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
             scale_min=getattr(args, "scale_min", None),
             scale_max=getattr(args, "scale_max", None),
             binary_asserted=bool(getattr(args, "binary", False)),
+            forensics_input=forensics_input,
         )
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(
@@ -174,8 +192,8 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
                     code="STATS_INTEGRITY_INPUT_ERROR",
                     message=str(exc),
                     remediation=(
-                        "Verify '--docs', '--workspace', '--checks', '--alpha', '--items', "
-                        "'--scale-min', and '--scale-max'."
+                        "Verify '--docs', '--input', '--stdin', '--workspace', '--checks', "
+                        "'--alpha', '--items', '--scale-min', and '--scale-max'."
                     ),
                 )
             ],
@@ -222,6 +240,7 @@ def register_subcommands(
         help=(
             "Audit APA/TR statistical results (statcheck), GRIM/A-GRIMMER, DEBIT, "
             "Bhatia-Davis range-bound SD, group t-recalc/SD-vs-SE, ANCHOR pooled variance, "
+            "SPRITE, Carlisle-Stouffer baseline balance, PORT correlation-matrix PSD, "
             "tortured phrases, duplicate table stats, pipe-table sums, df<=N-1, and claims."
         ),
     )
@@ -231,6 +250,20 @@ def register_subcommands(
         default=None,
         metavar="FILE",
         help="Explicit Markdown document path(s) to audit (defaults to outputs/*.md).",
+    )
+    p.add_argument(
+        "--input",
+        default=None,
+        metavar="FILE",
+        help=(
+            "Optional JSON/YAML forensic payload file for direct SPRITE, Carlisle-Stouffer, "
+            "or PORT correlation-matrix audits (PowerShell-safe)."
+        ),
+    )
+    p.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read structured JSON/YAML forensic payload from stdin instead of --input FILE.",
     )
     p.add_argument(
         "--claims",
@@ -273,14 +306,14 @@ def register_subcommands(
         "--rounding",
         choices=list(_VALID_ROUNDING),
         default="up_or_down",
-        help="Rounding policy for GRIM/A-GRIMMER/DEBIT/Bhatia-Davis (default: up_or_down).",
+        help="Rounding policy for GRIM/A-GRIMMER/DEBIT/Bhatia-Davis/SPRITE (default: up_or_down).",
     )
     p.add_argument(
         "--items",
         type=int,
         default=None,
         help=(
-            "Scale items per respondent for GRIM/A-GRIMMER (default: 1; passing --items "
+            "Scale items per respondent for GRIM/A-GRIMMER/SPRITE (default: 1; passing --items "
             "explicitly asserts integer-valued item data and elevates failures to ERROR)."
         ),
     )
@@ -290,7 +323,7 @@ def register_subcommands(
         default=None,
         metavar="LOWER",
         help=(
-            "Explicit lower scale bound for Bhatia-Davis range-bound SD check "
+            "Explicit lower scale bound for Bhatia-Davis / SPRITE checks "
             "(must be paired with --scale-max; elevates violations to ERROR)."
         ),
     )
@@ -300,7 +333,7 @@ def register_subcommands(
         default=None,
         metavar="UPPER",
         help=(
-            "Explicit upper scale bound for Bhatia-Davis range-bound SD check "
+            "Explicit upper scale bound for Bhatia-Davis / SPRITE checks "
             "(must be paired with --scale-min; elevates violations to ERROR)."
         ),
     )

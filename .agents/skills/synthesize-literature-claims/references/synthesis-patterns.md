@@ -5,7 +5,7 @@
 Instead of deploying a vector database or embedding service for `<2,000`-record workspaces, split retrieval cleanly between Layer 1 recall and Layer 2 cognition:
 
 1. **Broad Lexical Recall (Layer 1 — Zero Latency):**
-   - Run `uv run ri index query "<query>" --kind evidence --limit 40 --json` (or `ri search "<query>" --kind evidence --limit 40 --json`).
+   - Run `ri index query "<query>" --kind evidence --limit 40 --json` (or `ri search "<query>" --kind evidence --limit 40 --json`).
    - For bilingual (`tr`/`en`) studies, run one Turkish query and one English query per concept block so neither language is blind to the other.
 2. **Semantic Reranking Criteria (Layer 2 — Host Agent):**
    Score each candidate in the top-40 pool along four axes and retain the top 8–15 highest-value units per theme:
@@ -76,7 +76,7 @@ Write `.research/tmp/synthesis_graph.json` (UTF-8, pure LF) referencing ONLY rea
 Validate, persist (`knowledge/synthesis_graph.json`), and render the Markdown Contradiction Matrix + HTML-free Mermaid diagram:
 
 ```powershell
-uv run ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
+ri synthesis validate --input .research/tmp/synthesis_graph.json --out knowledge/synthesis/contradiction-matrix.md --json
 ```
 
 ## 4. Thematic Synthesis & Four Rigorous Gap-Argument Patterns

@@ -9,6 +9,8 @@ comma formatting when ``locale="tr"``, and unmistakable synthetic watermarking w
 from __future__ import annotations
 
 import math
+import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -23,10 +25,11 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.patches import Patch, Polygon
 
-from research_intel.core.security import PathEscapeError
+from research_intel.core.security import PathEscapeError, is_windows_reserved_name
 from research_intel.export import figstyle
 
 _BUNDLE_SUFFIXES: frozenset[str] = frozenset({".png", ".svg", ".csv", ".json"})
+_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
 _HAS_ARIAL: bool | None = None
 
 _MEASURE_LABELS_EN: dict[str, str] = {
@@ -70,11 +73,29 @@ def _split_output_target(output_path: Path | str, *, default_stem: str) -> tuple
     raw = str(output_path).strip()
     if not raw:
         raise PathEscapeError("Plot output path must not be empty.")
-    target = Path(raw)
-    if ".." in target.parts:
+    if "\x00" in raw:
+        raise PathEscapeError("Plot output path must not contain null bytes.")
+    if raw.startswith(("\\\\", "//")):
+        raise PathEscapeError(
+            f"UNC or network path is forbidden in plot output path: {output_path!r}"
+        )
+    if _DRIVE_RELATIVE_RE.match(raw):
+        raise PathEscapeError(
+            f"Drive-relative path is forbidden in plot output path: {output_path!r}"
+        )
+    # Normalize Windows backslash separators before traversal check so payloads like
+    # ``a\\..\\b/c.png`` are blocked consistently on POSIX as well as Windows (G4).
+    normalized = raw.replace("\\", "/")
+    if ".." in Path(normalized).parts or ".." in [seg for seg in normalized.split("/") if seg]:
         raise PathEscapeError(
             f"Parent traversal ('..') is forbidden in plot output path: {output_path!r}"
         )
+    if sys.platform != "win32" and "\\" in raw:
+        raise PathEscapeError(
+            f"Backslash ('\\\\') is forbidden in POSIX plot output path: {output_path!r}"
+        )
+
+    target = Path(raw)
     if target.exists() and target.is_dir():
         out_dir = target
         stem = default_stem
@@ -86,7 +107,15 @@ def _split_output_target(output_path: Path | str, *, default_stem: str) -> tuple
         stem = target.name
 
     stem = stem.strip()
-    if not stem or stem in {".", ".."} or "/" in stem or "\\" in stem:
+    if (
+        not stem
+        or stem in {".", ".."}
+        or "/" in stem
+        or "\\" in stem
+        or ":" in stem
+        or stem != stem.rstrip(". \t\r\n")
+        or is_windows_reserved_name(stem)
+    ):
         raise PathEscapeError(
             f"Invalid figure filename stem derived from {output_path!r}: {stem!r}"
         )

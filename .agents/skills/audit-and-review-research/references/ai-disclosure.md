@@ -3,7 +3,7 @@
 All AI-assisted research events are logged as flat, privacy-scrubbed W3C PROV-O events in `logs/provenance.jsonl` (zero secrets, emails, TCKN, or raw prompt dumps) and exported deterministically via:
 
 ```powershell
-uv run ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
+ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
 ```
 
 ## Supported Disclosure Standards

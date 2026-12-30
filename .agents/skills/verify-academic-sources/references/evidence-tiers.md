@@ -22,7 +22,7 @@
 
 ## Post-Verification Living Surveillance & 5-Hop Impact Tracing
 
-Run `uv run ri check living-watch --sync-retractions --strict --json` (default `--offline`; pass `--online` for live registry re-checks, `--all-flagged` to audit persisting notices, and `--report-md outputs/living-watch.md` for a PRISMA-LSR surveillance report).
+Run `ri check living-watch --sync-retractions --strict --json` (default `--offline`; pass `--online` for live registry re-checks, `--all-flagged` to audit persisting notices, and `--report-md outputs/living-watch.md` for a PRISMA-LSR surveillance report).
 
 ### Delta Codes & Fail-Closed Policy
 

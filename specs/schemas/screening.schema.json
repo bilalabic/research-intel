@@ -1,0 +1,184 @@
+{
+  "$id": "https://research-intel.local/specs/schemas/screening.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Append-only ledger line in ``sources/screening.jsonl``.",
+  "properties": {
+    "actor_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+      "title": "Actor Id",
+      "type": "string"
+    },
+    "actor_kind": {
+      "enum": [
+        "human",
+        "llm_model"
+      ],
+      "title": "Actor Kind",
+      "type": "string"
+    },
+    "batch_id": {
+      "anyOf": [
+        {
+          "pattern": "^scr-(?:ta|ft)-[a-f0-9]{12}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Batch Id"
+    },
+    "batch_sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Batch Sha256"
+    },
+    "confidence": {
+      "anyOf": [
+        {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Confidence"
+    },
+    "decision": {
+      "enum": [
+        "include",
+        "exclude",
+        "uncertain"
+      ],
+      "title": "Decision",
+      "type": "string"
+    },
+    "exclusion_reason": {
+      "anyOf": [
+        {
+          "enum": [
+            "wrong_population_sample",
+            "wrong_intervention_phenomenon",
+            "wrong_comparator",
+            "wrong_outcome_evaluation",
+            "wrong_study_design_research_type",
+            "wrong_setting_or_timeframe",
+            "wrong_language",
+            "wrong_publication_type",
+            "duplicate_record",
+            "retracted_or_corrupted",
+            "full_text_not_retrieved",
+            "other_specified"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Exclusion Reason"
+    },
+    "model_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Model Id"
+    },
+    "rationale": {
+      "anyOf": [
+        {
+          "maxLength": 1000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rationale"
+    },
+    "record_id": {
+      "pattern": "^scrrec-[a-z0-9_-]{8,80}$",
+      "title": "Record Id",
+      "type": "string"
+    },
+    "record_type": {
+      "enum": [
+        "vote",
+        "resolution"
+      ],
+      "title": "Record Type",
+      "type": "string"
+    },
+    "recorded_at": {
+      "title": "Recorded At",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "slot": {
+      "anyOf": [
+        {
+          "enum": [
+            "a",
+            "b"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Slot"
+    },
+    "source_id": {
+      "pattern": "^src-[a-z0-9_-]{4,64}$",
+      "title": "Source Id",
+      "type": "string"
+    },
+    "stage": {
+      "enum": [
+        "title_abstract",
+        "full_text"
+      ],
+      "title": "Stage",
+      "type": "string"
+    }
+  },
+  "required": [
+    "record_id",
+    "record_type",
+    "stage",
+    "source_id",
+    "actor_id",
+    "actor_kind",
+    "decision"
+  ],
+  "title": "ScreeningRecord",
+  "type": "object"
+}

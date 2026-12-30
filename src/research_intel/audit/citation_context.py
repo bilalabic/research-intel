@@ -24,26 +24,40 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import secrets
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from research_intel.audit.entailment import wrap_untrusted_excerpt
+from research_intel.core.errors import IntegrityBlockedError, UsageOrSchemaError
 from research_intel.core.io_utils import (
-    read_json,
     read_jsonl,
     read_text_utf8,
     sha256_bytes,
     workspace_file_lock,
-    write_json,
     write_jsonl,
 )
 from research_intel.core.provenance import record_event
+from research_intel.core.review_packets import (
+    ReviewPacketBlockedError,
+    ReviewPacketError,
+    canonical_packet_digest,
+    generate_batch_id,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
-from research_intel.core.text import fold_tr
+from research_intel.core.text import (
+    GENERATED_REPORT_MARKER as GENERATED_REPORT_MARKER,
+)
+from research_intel.core.text import (
+    fold_tr,
+    strip_fenced_blocks,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.knowledge.synthesis_graph import SynthesisGraph, load_synthesis_graph
 from research_intel.schemas.catalog import SourceCatalog, SourceRecord
@@ -59,37 +73,11 @@ from research_intel.schemas.common import ExitCode, utc_now_iso
 from research_intel.schemas.evidence import EvidenceUnit
 
 CITATION_CONTEXTS_FILENAME = "citation_contexts.jsonl"
+_CCTX_DIGEST_EXCLUDE: frozenset[str] = frozenset({"batch_sha256"})
 
 CODE_POLARITY_CONFLICT = "CITATION_POLARITY_CONFLICT"
 CODE_METHOD_NO_FULLTEXT = "METHOD_BORROWED_WITHOUT_FULLTEXT"
 CODE_ONE_SIDED_SYNTHESIS = "ONE_SIDED_SYNTHESIS"
-
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
-)
-_GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
-_MANUSCRIPT_PROTECTED_NAMES: frozenset[str] = frozenset(
-    {
-        "manuscript.md",
-        "paper.md",
-        "draft.md",
-        "proposal.md",
-        "report.md",
-        "thesis.md",
-        "results.md",
-        "systematic-review.md",
-        "review-protocol.md",
-        "tybs-application.md",
-        "final-report.md",
-        "article.md",
-        "dissertation.md",
-        "grant.md",
-    }
-)
-_MANUSCRIPT_PROTECTED_DIRS: frozenset[str] = frozenset(
-    {"drafts", "manuscript", "chapters", "sections", "final", "paper", "thesis", "proposal"}
-)
 _CLM_ANCHOR_RE = re.compile(r"<!--\s*clm\s*:\s*([^>]{1,400}?)\s*-->", re.IGNORECASE)
 _CLM_ID_TOKEN_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
 _COMMENT_ONLY_RE = re.compile(r"^(?:\s*<!--[^>]*-->\s*)+$")
@@ -181,8 +169,6 @@ _ABBREV_TOKENS: frozenset[str] = frozenset(
     }
 )
 
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 _PANDOC_CITE_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _PAREN_CITE_RE = re.compile(
@@ -286,8 +272,10 @@ _SECTION_ROLE_KEYWORDS: tuple[tuple[SectionRole, tuple[str, ...]], ...] = (
 )
 
 
-class CitationContextError(Exception):
+class CitationContextError(UsageOrSchemaError):
     """Structured error raised during citation context preparation or recording."""
+
+    default_code: str = "CITATION_CONTEXT_ERROR"
 
     def __init__(
         self,
@@ -297,14 +285,14 @@ class CitationContextError(Exception):
         exit_code: ExitCode = ExitCode.USAGE_ERROR,
         details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = exit_code
-        self.details = dict(details or {})
+        super().__init__(message, code=code, exit_code=exit_code, details=details)
 
 
-class CitationContextBlockedError(CitationContextError):
+class CitationContextBlockedError(CitationContextError, IntegrityBlockedError):
     """Fail-closed integrity, tamper, or strict-gate error returning Exit 4."""
+
+    default_code: str = "CITATION_CONTEXT_BLOCKED"
+    default_exit_code: ExitCode = ExitCode.GATE_BLOCKED
 
     def __init__(
         self,
@@ -340,18 +328,11 @@ def load_citation_contexts(ws: Workspace) -> list[CitationContextRecord]:
 
 def compute_citation_context_packet_sha256(packet: CitationContextPacket) -> str:
     """Canonical SHA-256 over every immutable packet field (excluding ``batch_sha256``)."""
-    raw = json.dumps(
-        packet.model_dump(mode="json", exclude={"batch_sha256"}),
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return sha256_bytes(raw.encode("utf-8"))
+    return canonical_packet_digest(packet, exclude_fields=_CCTX_DIGEST_EXCLUDE)
 
 
 def _generate_batch_id() -> str:
-    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-    return f"cctx-{stamp}-{secrets.token_hex(4)}"
+    return generate_batch_id("cctx", token_bytes=4)
 
 
 def _make_context_id(doc_path: str, line_no: int, source_id: str, marker: str, idx: int) -> str:
@@ -473,41 +454,14 @@ def _source_author_year_index(catalog: SourceCatalog) -> tuple[
     return by_citekey, by_author_year
 
 
-def _is_allowlisted_generated_report(path: Path) -> bool:
-    name = path.name.lower()
-    if name in _GENERATED_REPORT_FILENAMES:
-        return True
-    return name.endswith(".md") and name.startswith(_GENERATED_REPORT_PREFIXES)
-
-
-def _is_protected_manuscript_path(path: Path) -> bool:
-    name = path.name.lower()
-    if name in _MANUSCRIPT_PROTECTED_NAMES:
-        return True
-    parent_parts = {p.lower() for p in path.parts[:-1]}
-    return bool(parent_parts & _MANUSCRIPT_PROTECTED_DIRS)
-
-
 def _is_generated_report(
-    path: Path,
+    path: Path | str,
     text: str | None = None,
     *,
     explicit: bool = False,
 ) -> bool:
     """Return True for allowlisted generated reports; protect explicit/manuscript drafts."""
-    if _is_allowlisted_generated_report(path):
-        return True
-    if explicit or _is_protected_manuscript_path(path):
-        return False
-    if text is None:
-        try:
-            with path.open("rb") as fh:
-                head = fh.read(256).decode("utf-8-sig", errors="ignore")
-        except OSError:
-            return False
-    else:
-        head = text.lstrip("\ufeff")[:256]
-    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+    return _core_is_generated_report(path, text, explicit=explicit, allow_marker=True)
 
 
 def _extract_claim_anchors(text: str) -> list[str]:
@@ -742,9 +696,6 @@ def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
     """Yield ``(start_line_no, heading, paragraph_text)`` skipping CommonMark fenced blocks."""
     paragraphs: list[tuple[int, str | None, str]] = []
     heading: str | None = None
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
     buf: list[str] = []
     buf_start = 1
 
@@ -756,24 +707,8 @@ def _iter_markdown_paragraphs(text: str) -> list[tuple[int, str | None, str]]:
                 paragraphs.append((buf_start, heading, joined))
             buf = []
 
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        if not in_fence:
-            fm = _FENCE_OPEN_RE.match(line)
-            if fm:
-                marker, info = fm.group(1), fm.group(2)
-                # CommonMark §4.5: backtick info string with backticks is inline (e.g. ```x```)
-                if not (marker[0] == "`" and "`" in info):
-                    _flush()
-                    in_fence = True
-                    fence_char, fence_len = marker[0], len(marker)
-                    continue
-        else:
-            cm = _FENCE_CLOSE_RE.match(line)
-            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            continue
+    stripped = strip_fenced_blocks(text, preserve_newlines=True)
+    for line_no, line in enumerate(stripped.splitlines(), start=1):
         hm = _HEADING_RE.match(line)
         if hm:
             _flush()
@@ -951,13 +886,13 @@ def prepare_citation_context(
         workspace_id=config.workspace_id,
         items=deduped,
     )
-    digest = compute_citation_context_packet_sha256(packet)
-    packet = packet.model_copy(update={"batch_sha256": digest})
-
-    out_dir = citation_context_packets_dir(ws)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    packet_path = resolve_safe_path(out_dir, f"{batch_id}.json")
-    write_json(packet_path, packet)
+    packet_path, digest, _sealed = seal_and_write_packet(
+        citation_context_packets_dir(ws),
+        batch_id,
+        packet,
+        digest_field="batch_sha256",
+        exclude_fields=_CCTX_DIGEST_EXCLUDE,
+    )
     return {
         "batch_id": batch_id,
         "batch_sha256": digest,
@@ -1109,54 +1044,38 @@ def record_citation_context(
         if isinstance(result_payload, CitationContextResultPayload)
         else CitationContextResultPayload.model_validate(result_payload)
     )
+    config = ws.load_config()
     try:
-        packet_path = resolve_safe_path(
-            citation_context_packets_dir(ws), f"{payload.batch_id}.json"
+        _packet_path, raw_packet, expected_sha = load_and_verify_packet(
+            citation_context_packets_dir(ws),
+            payload.batch_id,
+            expected_sha256=payload.batch_sha256,
+            expected_workspace_id=config.workspace_id,
+            digest_field="batch_sha256",
+            exclude_fields=_CCTX_DIGEST_EXCLUDE,
         )
-    except ValueError as exc:
-        raise CitationContextBlockedError(
-            f"Unsafe batch_id rejected: {exc}", code="INVALID_BATCH_ID"
-        ) from exc
-    if not packet_path.is_file():
+    except ReviewPacketError as exc:
         raise CitationContextBlockedError(
             f"Prepared citation-context packet not found for batch_id '{payload.batch_id}'.",
             code="CITATION_CONTEXT_BATCH_NOT_FOUND",
             details={"batch_id": payload.batch_id},
-        )
+        ) from exc
+    except ReviewPacketBlockedError as exc:
+        mapped_code = "WORKSPACE_MISMATCH" if exc.code == "WORKSPACE_ID_MISMATCH" else exc.code
+        raise CitationContextBlockedError(
+            str(exc),
+            code=mapped_code,
+            details=dict(exc.details) or {"batch_id": payload.batch_id},
+        ) from exc
+
     try:
-        packet = CitationContextPacket.model_validate(read_json(packet_path))
+        packet = CitationContextPacket.model_validate(raw_packet)
     except Exception as exc:  # noqa: BLE001
         raise CitationContextBlockedError(
             f"Stored citation-context packet '{payload.batch_id}' is corrupt or tampered: {exc}",
             code="PACKET_CORRUPT",
             details={"batch_id": payload.batch_id},
         ) from exc
-
-    config = ws.load_config()
-    if packet.workspace_id != config.workspace_id:
-        raise CitationContextBlockedError(
-            f"Packet workspace_id '{packet.workspace_id}' does not match active workspace.",
-            code="WORKSPACE_MISMATCH",
-        )
-    expected_sha = compute_citation_context_packet_sha256(packet)
-    if packet.batch_sha256 != expected_sha:
-        raise CitationContextBlockedError(
-            f"Stored packet '{payload.batch_id}' failed integrity verification "
-            "(on-disk packet modified after preparation).",
-            code="PACKET_TAMPERED",
-            details={"batch_id": payload.batch_id},
-        )
-    if payload.batch_sha256 != expected_sha:
-        raise CitationContextBlockedError(
-            f"Citation-context payload batch_sha256 mismatch for '{payload.batch_id}': "
-            "packet may be stale, tampered, or prompt-injected.",
-            code="BATCH_SHA256_MISMATCH",
-            details={
-                "batch_id": payload.batch_id,
-                "expected_sha256": expected_sha,
-                "received_sha256": payload.batch_sha256,
-            },
-        )
 
     item_by_id = {item.context_id: item for item in packet.items}
     expected_set = set(item_by_id)

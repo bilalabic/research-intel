@@ -51,7 +51,7 @@ import bisect
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import (
     ROUND_HALF_DOWN,
@@ -65,18 +65,29 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from research_intel.audit.forensics_extra import (
+    CARLISLE_CORRELATION_CAVEAT,
     FORENSICS_CHECKS,
     FORENSICS_REMEDIATION,
+    CarlisleStoufferResult,
+    PortMatrixResult,
+    SpriteResult,
     anchor_variance_check,
+    audit_forensics_payload,
     bhatia_davis_check,
+    carlisle_stouffer_check,
     debit_check,
     group_t_recalc_check,
+    port_matrix_check,
     scan_anchor_tables,
     scan_bhatia_davis_text,
+    scan_carlisle_stouffer_tables,
     scan_debit_text,
     scan_duplicate_summary_tuples,
     scan_group_t_text,
+    scan_port_tables,
+    scan_sprite_text,
     scan_tortured_phrases,
+    sprite_check,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -1684,6 +1695,8 @@ class PipeTable:
     headers: list[str]
     rows: list[list[str]]
     context: str
+    context_before: str = ""
+    context_after: str = ""
 
 
 def _is_separator_row(line: str) -> bool:
@@ -1724,6 +1737,8 @@ def parse_pipe_tables(text: str) -> list[PipeTable]:
                     headers=headers,
                     rows=rows,
                     context="\n".join(before + after),
+                    context_before="\n".join(before),
+                    context_after="\n".join(after),
                 )
             )
             i = j
@@ -2422,6 +2437,7 @@ def audit_text(
     scale_min: float | Decimal | None = None,
     scale_max: float | Decimal | None = None,
     binary_asserted: bool = False,
+    allow_inferred_sprite: bool | None = None,
 ) -> dict[str, Any]:
     """Audit one document's text; returns findings, per-result records and counters."""
     if not isinstance(text, str):
@@ -2473,7 +2489,13 @@ def audit_text(
         findings.extend(g_f)
 
     tables: list[PipeTable] = []
-    if "sums" in active or "anchor" in active or "duplicate_stats" in active:
+    if (
+        "sums" in active
+        or "anchor" in active
+        or "duplicate_stats" in active
+        or "port" in active
+        or "carlisle_stouffer" in active
+    ):
         tables = parse_pipe_tables(nt)
     if "sums" in active:
         for tbl in tables:
@@ -2492,6 +2514,7 @@ def audit_text(
         )
 
     debit_n = bd_n = group_t_n = anchor_n = tortured_n = dup_n = 0
+    sprite_n = cs_n = port_n = 0
     if "debit" in active:
         d_f, debit_n = scan_debit_text(
             nt,
@@ -2525,6 +2548,29 @@ def audit_text(
         dup_f = scan_duplicate_summary_tuples(nt, lang=resolved_lang, doc=doc, tables=tables)
         dup_n = len(dup_f)
         findings.extend(dup_f)
+    if "sprite" in active:
+        infer_sprite = (
+            bool(allow_inferred_sprite)
+            if allow_inferred_sprite is not None
+            else (checks is not None and "sprite" in active)
+        )
+        sp_f, sprite_n = scan_sprite_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            items=items,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            allow_inferred_bounds=infer_sprite,
+            doc=doc,
+        )
+        findings.extend(sp_f)
+    if "carlisle_stouffer" in active and tables:
+        cs_f, cs_n = scan_carlisle_stouffer_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(cs_f)
+    if "port" in active and tables:
+        port_f, port_n = scan_port_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(port_f)
 
     findings.sort(key=lambda f: (f.get("line") or 0, f["code"]))
     return {
@@ -2545,6 +2591,9 @@ def audit_text(
             "anchor_checked": anchor_n,
             "tortured_phrases_found": tortured_n,
             "duplicate_stat_tuples_found": dup_n,
+            "sprite_checked": sprite_n,
+            "carlisle_stouffer_checked": cs_n,
+            "port_checked": port_n,
         },
     }
 
@@ -2973,12 +3022,14 @@ def run_stats_integrity(
     scale_min: float | Decimal | None = None,
     scale_max: float | Decimal | None = None,
     binary_asserted: bool = False,
+    forensics_input: Mapping[str, Any] | Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run the full stats-integrity audit over documents and (optionally) claims."""
-    from research_intel.core.io_utils import read_text_utf8
+    """Run the full stats-integrity audit over documents, payloads, and (optionally) claims."""
+    from research_intel.core.io_utils import load_structured_input, read_text_utf8
     from research_intel.schemas.common import ExitCode
 
     active = _resolve_checks(checks)
+    explicit_sprite = checks is not None and "sprite" in active
     if lang not in VALID_LANGS:
         raise ValueError(f"lang must be one of {VALID_LANGS}")
     if not (isinstance(alpha, (int, float)) and math.isfinite(alpha) and 0.0 < alpha < 1.0):
@@ -3000,8 +3051,11 @@ def run_stats_integrity(
     run_claims = bool(claims) if claims is not None else (
         workspace is not None and workspace.claims_path.is_file() and "claim_numbers" in active
     )
-    if not doc_paths and not run_claims and workspace is None:
-        raise ValueError("No documents to audit; pass '--docs FILE ...' or '--workspace DIR'.")
+    if not doc_paths and not run_claims and forensics_input is None and workspace is None:
+        raise ValueError(
+            "No documents or structured payload to audit; pass '--docs FILE ...', "
+            "'--input FILE'/'--stdin', or '--workspace DIR'."
+        )
 
     findings: list[dict[str, Any]] = []
     docs_out: list[dict[str, Any]] = []
@@ -3018,6 +3072,9 @@ def run_stats_integrity(
         "anchor_checked": 0,
         "tortured_phrases_found": 0,
         "duplicate_stat_tuples_found": 0,
+        "sprite_checked": 0,
+        "carlisle_stouffer_checked": 0,
+        "port_checked": 0,
     }
     text_checks = [c for c in active if c != "claim_numbers"]
     for path in doc_paths:
@@ -3047,6 +3104,7 @@ def run_stats_integrity(
             scale_min=lo_bound,
             scale_max=hi_bound,
             binary_asserted=binary_asserted,
+            allow_inferred_sprite=explicit_sprite,
         )
         findings.extend(rep["findings"])
         for rec in rep["stat_results"]:
@@ -3054,6 +3112,33 @@ def run_stats_integrity(
         for k in counters:
             counters[k] += int(rep["counters"].get(k, 0))
         docs_out.append({"doc": label, "lang": rep["lang"], **rep["counters"]})
+
+    forensics_results: dict[str, list[dict[str, Any]]] = {}
+    if forensics_input is not None:
+        if isinstance(forensics_input, Mapping):
+            payload_obj: Any = forensics_input
+            payload_doc = "<input>"
+        else:
+            p_in = Path(forensics_input)
+            if not p_in.is_absolute() and workspace is not None:
+                cand = workspace.root / p_in
+                p_in = cand if cand.exists() else p_in
+            payload_obj = load_structured_input(p_in)
+            payload_doc = _doc_label(workspace, p_in)
+        f_rep = audit_forensics_payload(
+            payload_obj,
+            checks=active,
+            rounding=rounding,
+            items=items or 1,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            doc=payload_doc,
+        )
+        findings.extend(f_rep["findings"])
+        forensics_results = f_rep["results"]
+        for k, val in f_rep["counters"].items():
+            if k in counters:
+                counters[k] += int(val)
 
     claims_rep: dict[str, Any] = {
         "claims_checked": 0,
@@ -3093,6 +3178,7 @@ def run_stats_integrity(
         },
         "findings": findings,
         "stat_results": stat_records,
+        "forensics_results": forensics_results,
         "claims_contradicted": claims_rep["claims_contradicted"],
         "claims_updated": claims_rep["claims_updated"],
         "provenance_event_id": claims_rep["provenance_event_id"],
@@ -3100,19 +3186,25 @@ def run_stats_integrity(
 
 
 __all__ = [
+    "CARLISLE_CORRELATION_CAVEAT",
     "REMEDIATION",
     "STAT_FAMILIES",
     "VALID_CHECKS",
     "VALID_LANGS",
     "VALID_ROUNDING",
+    "CarlisleStoufferResult",
     "KeyedValue",
     "ParsedNumber",
     "PipeTable",
+    "PortMatrixResult",
+    "SpriteResult",
     "StatResult",
     "anchor_variance_check",
     "audit_claims",
+    "audit_forensics_payload",
     "audit_text",
     "bhatia_davis_check",
+    "carlisle_stouffer_check",
     "check_table",
     "compare_claim_numbers",
     "compute_p_value",
@@ -3128,8 +3220,13 @@ __all__ = [
     "normalize_text",
     "parse_number",
     "parse_pipe_tables",
+    "port_matrix_check",
     "run_stats_integrity",
+    "scan_carlisle_stouffer_tables",
     "scan_duplicate_summary_tuples",
+    "scan_port_tables",
+    "scan_sprite_text",
     "scan_tortured_phrases",
     "split_f_df",
+    "sprite_check",
 ]

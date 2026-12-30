@@ -1,0 +1,440 @@
+{
+  "$defs": {
+    "CapabilityGateId": {
+      "description": "Five non-linear, domain-independent core capability gates (CG1..CG5).",
+      "enum": [
+        "CG1_WORKSPACE_VALID",
+        "CG2_SOURCES_VERIFIED",
+        "CG3_EVIDENCE_LINKED",
+        "CG4_CLAIMS_AUDITED",
+        "CG5_PACK_VALIDATED"
+      ],
+      "title": "CapabilityGateId",
+      "type": "string"
+    },
+    "DisclosurePolicy": {
+      "additionalProperties": false,
+      "description": "AI/ÜYZ disclosure policy for a Domain Pack.",
+      "properties": {
+        "default_format": {
+          "default": "generic",
+          "enum": [
+            "tubitak-uyz",
+            "ieee",
+            "elsevier",
+            "generic"
+          ],
+          "title": "Default Format",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "standard_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Standard Ref"
+        }
+      },
+      "title": "DisclosurePolicy",
+      "type": "object"
+    },
+    "PackRubricSpec": {
+      "additionalProperties": false,
+      "description": "Checklist or review rubric bundled in a Domain Pack.",
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "path": {
+          "pattern": "^checklists/.+\\.(md|json)$",
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path"
+      ],
+      "title": "PackRubricSpec",
+      "type": "object"
+    },
+    "PackSkillSpec": {
+      "additionalProperties": false,
+      "description": "Declarative skill entry materialized flat by ``ri install-skills``.",
+      "properties": {
+        "materialized_name": {
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)+$",
+          "title": "Materialized Name",
+          "type": "string"
+        },
+        "references": {
+          "items": {
+            "type": "string"
+          },
+          "title": "References",
+          "type": "array"
+        },
+        "source_path": {
+          "pattern": "^skills/[a-z0-9-]+/SKILL\\.md$",
+          "title": "Source Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_path",
+        "materialized_name"
+      ],
+      "title": "PackSkillSpec",
+      "type": "object"
+    },
+    "PackTemplateSpec": {
+      "additionalProperties": false,
+      "description": "Template asset declared by a Domain Pack.",
+      "properties": {
+        "format": {
+          "enum": [
+            "markdown",
+            "docx",
+            "csl",
+            "latex",
+            "json"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "path": {
+          "pattern": "^templates/.+$",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sha256"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "format"
+      ],
+      "title": "PackTemplateSpec",
+      "type": "object"
+    },
+    "PackValidatorSpec": {
+      "additionalProperties": false,
+      "description": "Deterministic Python validator entry point bound to a capability gate.",
+      "properties": {
+        "entry_point": {
+          "pattern": "^research_intel\\.packs\\.[a-zA-Z0-9_.]+:[a-zA-Z][a-zA-Z0-9_]*$",
+          "title": "Entry Point",
+          "type": "string"
+        },
+        "fail_closed": {
+          "title": "Fail Closed",
+          "type": "boolean"
+        },
+        "gate": {
+          "$ref": "#/$defs/CapabilityGateId"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "entry_point",
+        "gate",
+        "fail_closed"
+      ],
+      "title": "PackValidatorSpec",
+      "type": "object"
+    },
+    "RulesCatalogEntry": {
+      "additionalProperties": false,
+      "description": "Versioned rule JSON file bundled in a Domain Pack.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "path": {
+          "pattern": "^rules/.+\\.json$",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "sha256"
+      ],
+      "title": "RulesCatalogEntry",
+      "type": "object"
+    },
+    "SectionEquivalenceRule": {
+      "additionalProperties": false,
+      "description": "Semantic cross-document section mapping rule (fixes legacy BUG-07).",
+      "properties": {
+        "document_patterns": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "minProperties": 1,
+          "title": "Document Patterns",
+          "type": "object"
+        },
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "role": {
+          "minLength": 1,
+          "title": "Role",
+          "type": "string"
+        },
+        "title_keywords": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Title Keywords",
+          "type": "array"
+        }
+      },
+      "required": [
+        "role",
+        "label",
+        "document_patterns"
+      ],
+      "title": "SectionEquivalenceRule",
+      "type": "object"
+    },
+    "WorkflowStageSpec": {
+      "additionalProperties": false,
+      "description": "Single stage inside a Domain Pack's optional ``workflow_stages`` graph.",
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 2,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "required_capability_gates": {
+          "items": {
+            "$ref": "#/$defs/CapabilityGateId"
+          },
+          "title": "Required Capability Gates",
+          "type": "array"
+        },
+        "title": {
+          "minLength": 2,
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "title": "WorkflowStageSpec",
+      "type": "object"
+    },
+    "WorkflowStagesConfig": {
+      "additionalProperties": false,
+      "description": "Optional linear or cyclic workflow stage graph declared by a Domain Pack.",
+      "properties": {
+        "mode": {
+          "enum": [
+            "linear",
+            "cyclic"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "stages": {
+          "items": {
+            "$ref": "#/$defs/WorkflowStageSpec"
+          },
+          "minItems": 1,
+          "title": "Stages",
+          "type": "array"
+        }
+      },
+      "required": [
+        "mode",
+        "stages"
+      ],
+      "title": "WorkflowStagesConfig",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/pack.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical ``packs/<pack-id>/pack.json`` model matching ``pack.schema.json`` v2.0.0.",
+  "properties": {
+    "default_rules": {
+      "pattern": "^rules/.+\\.json$",
+      "title": "Default Rules",
+      "type": "string"
+    },
+    "disclosure_policy": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DisclosurePolicy"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "display_name": {
+      "maxLength": 120,
+      "minLength": 2,
+      "title": "Display Name",
+      "type": "string"
+    },
+    "engine_compat": {
+      "minLength": 3,
+      "title": "Engine Compat",
+      "type": "string"
+    },
+    "pack_id": {
+      "maxLength": 64,
+      "minLength": 2,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "title": "Pack Id",
+      "type": "string"
+    },
+    "rubrics": {
+      "items": {
+        "$ref": "#/$defs/PackRubricSpec"
+      },
+      "title": "Rubrics",
+      "type": "array"
+    },
+    "rules_catalog": {
+      "items": {
+        "$ref": "#/$defs/RulesCatalogEntry"
+      },
+      "title": "Rules Catalog",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "section_equivalence_map": {
+      "items": {
+        "$ref": "#/$defs/SectionEquivalenceRule"
+      },
+      "title": "Section Equivalence Map",
+      "type": "array"
+    },
+    "skills": {
+      "items": {
+        "$ref": "#/$defs/PackSkillSpec"
+      },
+      "title": "Skills",
+      "type": "array"
+    },
+    "supported_locales": {
+      "items": {
+        "enum": [
+          "tr",
+          "en"
+        ],
+        "type": "string"
+      },
+      "minItems": 1,
+      "title": "Supported Locales",
+      "type": "array"
+    },
+    "templates": {
+      "items": {
+        "$ref": "#/$defs/PackTemplateSpec"
+      },
+      "title": "Templates",
+      "type": "array"
+    },
+    "validators": {
+      "items": {
+        "$ref": "#/$defs/PackValidatorSpec"
+      },
+      "title": "Validators",
+      "type": "array"
+    },
+    "version": {
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "title": "Version",
+      "type": "string"
+    },
+    "workflow_stages": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkflowStagesConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "pack_id",
+    "display_name",
+    "version",
+    "engine_compat",
+    "supported_locales",
+    "default_rules"
+  ],
+  "title": "PackManifest",
+  "type": "object"
+}

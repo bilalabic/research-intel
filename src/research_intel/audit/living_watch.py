@@ -42,9 +42,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from research_intel.core.errors import UsageOrSchemaError
 from research_intel.core.io_utils import read_json, read_jsonl, read_text_utf8, write_text_utf8
 from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
-from research_intel.core.text import extract_citations, fold_tr, normalize_doi
+from research_intel.core.text import (
+    GENERATED_REPORT_MARKER,
+    extract_citations,
+    fold_tr,
+    normalize_doi,
+    strip_fenced_blocks,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import SCHEMA_VERSION, ExitCode, VerificationStatus, utc_now_iso
 
@@ -119,22 +129,15 @@ _ID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])((?:clm|ev|src)-[a-z0-9_-]{4,64})"
 _ANCHOR_RE = re.compile(r"<!--\s*clm:\s*([^>]{1,400}?)\s*-->", re.IGNORECASE)
 _CITEKEY_RE = re.compile(r"(?<![\w.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _DOI_RE = re.compile(r"(?<![\w/.])(10\.\d{4,9}/[^\s\])>,;\"'<]{1,200})")
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
-)
-_GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
 
 
-class LivingWatchError(ValueError):
+class LivingWatchError(UsageOrSchemaError):
     """Usage-level living-watch failure (e.g. report path escaping the workspace)."""
 
+    default_code: str = "LIVING_WATCH_ERROR"
+
     def __init__(self, message: str, *, code: str = "LIVING_WATCH_ERROR") -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = ExitCode.USAGE_ERROR
+        super().__init__(message, code=code, exit_code=ExitCode.USAGE_ERROR)
 
 
 # ---------------------------------------------------------------------------
@@ -714,12 +717,9 @@ def _collect_graph_hits(graph: Any, affected_ids: set[str]) -> dict[str, list[di
     return hits
 
 
-def _is_generated_report(path: Path, text: str | None = None) -> bool:
-    del text  # Restrict skipping strictly to allowlisted generated-report filenames
-    name = path.name.lower()
-    if name in _GENERATED_REPORT_FILENAMES:
-        return True
-    return name.endswith(".md") and name.startswith(_GENERATED_REPORT_PREFIXES)
+def _is_generated_report(path: Path | str, text: str | None = None) -> bool:
+    # Restrict skipping strictly to allowlisted generated-report filenames
+    return _core_is_generated_report(path, text, allow_marker=False)
 
 
 def _iter_output_docs(ws: Workspace) -> list[Path]:
@@ -769,25 +769,10 @@ def _scan_outputs(
             continue
         rel = _rel_posix(ws, doc)
         section = "(document start)"
-        in_fence = False
-        fence_char = ""
-        fence_len = 0
         seen: set[tuple[int, str, str]] = set()
-        for line_no, raw_line in enumerate(text.split("\n"), start=1):
-            if not in_fence:
-                fm = _FENCE_OPEN_RE.match(raw_line)
-                if fm:
-                    marker, info = fm.group(1), fm.group(2)
-                    if not (marker[0] == "`" and "`" in info):
-                        in_fence = True
-                        fence_char, fence_len = marker[0], len(marker)
-                        continue
-            else:
-                cm = _FENCE_CLOSE_RE.match(raw_line)
-                if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
-                    in_fence = False
-                    fence_char = ""
-                    fence_len = 0
+        stripped_text = strip_fenced_blocks(text, preserve_newlines=True)
+        for line_no, raw_line in enumerate(stripped_text.split("\n"), start=1):
+            if not raw_line:
                 continue
             title = _heading_title(raw_line)
             if title is not None:

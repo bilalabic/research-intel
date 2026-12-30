@@ -14,16 +14,14 @@ Workflow:
 
 from __future__ import annotations
 
+import hmac
 import json
-import re
-import secrets
 from collections import Counter
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any
 
+from research_intel.core.errors import IntegrityBlockedError, UsageOrSchemaError
 from research_intel.core.io_utils import (
-    read_json,
     read_jsonl,
     sha256_bytes,
     workspace_file_lock,
@@ -31,6 +29,15 @@ from research_intel.core.io_utils import (
     write_jsonl,
 )
 from research_intel.core.provenance import record_event
+from research_intel.core.review_packets import (
+    ReviewPacketBlockedError,
+    ReviewPacketError,
+    canonical_packet_digest,
+    generate_batch_id,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import redact_secrets, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.claims import (
@@ -65,13 +72,13 @@ BLOCKING_OVERREACH_FLAGS: frozenset[str] = frozenset(
         "synthetic_as_real",
     }
 )
-
-_OPEN_EXCERPT_TAG_RE = re.compile(r"<\s*untrusted_source_excerpt(?:\s[^>]*|/)?>", re.IGNORECASE)
-_CLOSE_EXCERPT_TAG_RE = re.compile(r"<\s*/\s*untrusted_source_excerpt(?:\s[^>]*)?>", re.IGNORECASE)
+_ENTAILMENT_DIGEST_EXCLUDE: frozenset[str] = frozenset({"batch_sha256", "created_at"})
 
 
-class EntailmentError(Exception):
+class EntailmentError(UsageOrSchemaError):
     """Structured error raised during Layer B entailment preparation or recording."""
+
+    default_code: str = "ENTAILMENT_ERROR"
 
     def __init__(
         self,
@@ -81,14 +88,14 @@ class EntailmentError(Exception):
         exit_code: ExitCode = ExitCode.USAGE_ERROR,
         details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = exit_code
-        self.details = dict(details or {})
+        super().__init__(message, code=code, exit_code=exit_code, details=details)
 
 
-class EntailmentBlockedError(EntailmentError):
+class EntailmentBlockedError(EntailmentError, IntegrityBlockedError):
     """Fail-closed integrity or tamper error returning ``ExitCode.GATE_BLOCKED (4)``."""
+
+    default_code: str = "ENTAILMENT_BLOCKED"
+    default_exit_code: ExitCode = ExitCode.GATE_BLOCKED
 
     def __init__(
         self,
@@ -100,31 +107,13 @@ class EntailmentBlockedError(EntailmentError):
         super().__init__(message, code=code, exit_code=ExitCode.GATE_BLOCKED, details=details)
 
 
-def wrap_untrusted_excerpt(text: str) -> str:
-    """Wrap untrusted paper text in ``<untrusted_source_excerpt>`` delimiters safely."""
-    sanitized = _OPEN_EXCERPT_TAG_RE.sub("&lt;untrusted_source_excerpt&gt;", text)
-    sanitized = _CLOSE_EXCERPT_TAG_RE.sub("&lt;/untrusted_source_excerpt&gt;", sanitized)
-    return f"<untrusted_source_excerpt>{sanitized}</untrusted_source_excerpt>"
-
-
 def compute_packet_sha256(packet: EntailmentBatchPacket) -> str:
     """Compute canonical SHA-256 digest over the immutable content of an entailment batch."""
-    canonical_obj = {
-        "schema_version": packet.schema_version,
-        "batch_id": packet.batch_id,
-        "workspace_id": packet.workspace_id,
-        "rubric_version": packet.rubric_version,
-        "data_boundary_notice": packet.data_boundary_notice,
-        "items": [item.model_dump(mode="json") for item in packet.items],
-    }
-    raw = json.dumps(canonical_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return sha256_bytes(raw.encode("utf-8"))
+    return canonical_packet_digest(packet, exclude_fields=_ENTAILMENT_DIGEST_EXCLUDE)
 
 
 def _generate_batch_id() -> str:
-    stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-    token = secrets.token_hex(4)
-    return f"batch-{stamp}-{token}"
+    return generate_batch_id("batch", token_bytes=4)
 
 
 def _load_evidence_map(ws: Workspace) -> dict[str, EvidenceUnit]:
@@ -320,12 +309,14 @@ def prepare_entailment(
         workspace_id=config.workspace_id,
         items=items,
     )
-    digest = compute_packet_sha256(packet)
+    packet_path, digest, _sealed = seal_and_write_packet(
+        ws.entailment_dir,
+        batch_id,
+        packet,
+        digest_field="batch_sha256",
+        exclude_fields=_ENTAILMENT_DIGEST_EXCLUDE,
+    )
     packet = packet.model_copy(update={"batch_sha256": digest})
-
-    ws.entailment_dir.mkdir(parents=True, exist_ok=True)
-    packet_path = resolve_safe_path(ws.entailment_dir, f"{batch_id}.json")
-    write_json(packet_path, packet)
 
     return {
         "batch_id": batch_id,
@@ -455,58 +446,38 @@ def record_entailment(
             else EntailmentResultPayload.model_validate(compare_payload)
         )
 
+    config = ws.load_config()
     try:
-        packet_path = resolve_safe_path(ws.entailment_dir, f"{payload.batch_id}.json")
-    except ValueError as exc:
-        raise EntailmentBlockedError(
-            f"Unsafe batch_id rejected: {exc}",
-            code="INVALID_BATCH_ID",
-        ) from exc
-
-    if not packet_path.is_file():
+        _packet_path, raw_packet, expected_sha = load_and_verify_packet(
+            ws.entailment_dir,
+            payload.batch_id,
+            expected_sha256=payload.batch_sha256,
+            expected_workspace_id=config.workspace_id,
+            digest_field="batch_sha256",
+            exclude_fields=_ENTAILMENT_DIGEST_EXCLUDE,
+        )
+    except ReviewPacketError as exc:
         raise EntailmentBlockedError(
             f"Prepared entailment packet not found for batch_id '{payload.batch_id}'.",
             code="ENTAILMENT_BATCH_NOT_FOUND",
             details={"batch_id": payload.batch_id},
-        )
+        ) from exc
+    except ReviewPacketBlockedError as exc:
+        mapped_code = "WORKSPACE_MISMATCH" if exc.code == "WORKSPACE_ID_MISMATCH" else exc.code
+        raise EntailmentBlockedError(
+            str(exc),
+            code=mapped_code,
+            details=dict(exc.details) or {"batch_id": payload.batch_id},
+        ) from exc
 
     try:
-        stored_packet = EntailmentBatchPacket.model_validate(read_json(packet_path))
+        stored_packet = EntailmentBatchPacket.model_validate(raw_packet)
     except Exception as exc:
         raise EntailmentBlockedError(
             f"Stored entailment packet '{payload.batch_id}' is corrupt or tampered: {exc}",
             code="PACKET_CORRUPT",
             details={"batch_id": payload.batch_id},
         ) from exc
-
-    config = ws.load_config()
-    if stored_packet.workspace_id != config.workspace_id:
-        raise EntailmentBlockedError(
-            f"Packet workspace_id '{stored_packet.workspace_id}' does not match "
-            f"active workspace '{config.workspace_id}'.",
-            code="WORKSPACE_MISMATCH",
-        )
-
-    expected_sha = compute_packet_sha256(stored_packet)
-    if stored_packet.batch_sha256 != expected_sha:
-        raise EntailmentBlockedError(
-            f"Stored packet '{payload.batch_id}' failed integrity verification "
-            "(on-disk packet modified after preparation).",
-            code="PACKET_TAMPERED",
-            details={"batch_id": payload.batch_id},
-        )
-
-    if payload.batch_sha256 != expected_sha:
-        raise EntailmentBlockedError(
-            f"Entailment result batch_sha256 mismatch for '{payload.batch_id}': "
-            "packet may be stale, tampered, or prompt-injected.",
-            code="BATCH_SHA256_MISMATCH",
-            details={
-                "batch_id": payload.batch_id,
-                "expected_sha256": expected_sha,
-                "received_sha256": payload.batch_sha256,
-            },
-        )
 
     packet_item_by_id = {item.claim_id: item for item in stored_packet.items}
     expected_claim_ids = [item.claim_id for item in stored_packet.items]
@@ -526,7 +497,7 @@ def record_entailment(
                     "compare_batch_id": cmp_payload.batch_id,
                 },
             )
-        if cmp_payload.batch_sha256 != expected_sha:
+        if not hmac.compare_digest(cmp_payload.batch_sha256, expected_sha):
             raise EntailmentBlockedError(
                 f"Compare payload batch_sha256 mismatch for '{payload.batch_id}'.",
                 code="BATCH_SHA256_MISMATCH",

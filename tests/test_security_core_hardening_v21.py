@@ -294,8 +294,8 @@ def test_v21_002_pack_entry_point_allowlist_and_official_packs(
             fail_closed=True,
         )
 
-    # All 6 built-in allowlisted entry points resolve and are callable
-    assert len(ALLOWED_VALIDATOR_ENTRY_POINTS) == 6
+    # All 7 built-in allowlisted entry points resolve and are callable
+    assert len(ALLOWED_VALIDATOR_ENTRY_POINTS) == 7
     for ep in sorted(ALLOWED_VALIDATOR_ENTRY_POINTS):
         assert callable(resolve_entry_point(ep))
 

@@ -56,7 +56,7 @@ After Round 1 discovery + `ri verify catalog --json`, inspect the verified title
 | `ri tr-discover harman-oai --base-url <https://...> --save --json` | Allowlisted institutional repository / ULAKBİM Harman OAI-PMH v2.0 | University open archives and Turkish institutional repositories |
 | `ri tr-discover s2-batch --input <ids.json> --save --json` | `POST /graph/v1/paper/batch` via `S2_API_KEY` (`x-api-key` header) | Enriching verified DOIs/IDs with abstracts and citation counts |
 
-For books, legislation, standards, or library portal exports (`.bib` / `.ris` / `.json`), use `uv run ri discover import --input <file> --reason <reason> --json` and reconcile via `uv run ri verify catalog --json`.
+For books, legislation, standards, or library portal exports (`.bib` / `.ris` / `.json`), use `ri discover import --input <file> --reason <reason> --json` and reconcile via `ri verify catalog --json`.
 
 ## 6. Effort Scaling & Stopping Discipline
 

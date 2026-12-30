@@ -2,7 +2,7 @@
 
 ## 1. İki Katmanlı Yazım Denetimi (Mekanik Taban + Anlamsal Eleştiri)
 
-`uv run ri check writing <dosya.md> --lang tr --strict --json` komutu **yalnızca hızlı bir mekanik tabandır** (`writing-tr.json` düzenli ifade kurallarıyla abartı, belirsizlik, uzun cümle ve yer tutucuları yakalar). Mekanik tabandan geçmek metnin bilimsel olarak kusursuz olduğu anlamına gelmez; güçlü Host Agent ardından aşağıdaki **5 Anlamsal Eleştiri** eksenini tek tek denetler:
+`ri check writing <dosya.md> --lang tr --strict --json` komutu **yalnızca hızlı bir mekanik tabandır** (`writing-tr.json` düzenli ifade kurallarıyla abartı, belirsizlik, uzun cümle ve yer tutucuları yakalar). Mekanik tabandan geçmek metnin bilimsel olarak kusursuz olduğu anlamına gelmez; güçlü Host Agent ardından aşağıdaki **5 Anlamsal Eleştiri** eksenini tek tek denetler:
 
 | Anlamsal Risk | Türkçe Metinde Tipik Belirti | Doğru Akademik Düzeltme |
 | :--- | :--- | :--- |

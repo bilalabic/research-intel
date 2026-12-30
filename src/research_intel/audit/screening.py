@@ -24,6 +24,7 @@ Every committing step appends a privacy-scrubbed ``ProvenanceEvent`` with
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import secrets
@@ -36,7 +37,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from research_intel.audit.entailment import wrap_untrusted_excerpt
+from research_intel.core.errors import IntegrityBlockedError, UsageOrSchemaError
 from research_intel.core.io_utils import (
     read_json,
     read_jsonl,
@@ -47,6 +48,14 @@ from research_intel.core.io_utils import (
     write_text_utf8,
 )
 from research_intel.core.provenance import record_event
+from research_intel.core.review_packets import (
+    ReviewPacketBlockedError,
+    ReviewPacketError,
+    canonical_packet_digest,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import redact_secrets, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceRecord
@@ -86,10 +95,13 @@ _SCREEN_OUT_OVERRIDABLE: frozenset[str] = frozenset(
 _AGREEMENT_CATEGORIES: tuple[str, str] = ("include", "exclude")
 _SCREENING_3CLASS_CATEGORIES: tuple[str, str, str] = ("include", "exclude", "uncertain")
 _VALID_RANKERS: tuple[str, ...] = ("auto", "cnb", "logreg", "rubric")
+_SCREENING_DIGEST_EXCLUDE: frozenset[str] = frozenset({"batch_sha256"})
 
 
-class ScreeningError(Exception):
+class ScreeningError(UsageOrSchemaError):
     """Structured screening error (default exit code 2)."""
+
+    default_code: str = "SCREENING_ERROR"
 
     def __init__(
         self,
@@ -99,14 +111,14 @@ class ScreeningError(Exception):
         exit_code: ExitCode = ExitCode.USAGE_ERROR,
         details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = exit_code
-        self.details = dict(details or {})
+        super().__init__(message, code=code, exit_code=exit_code, details=details)
 
 
-class ScreeningBlockedError(ScreeningError):
+class ScreeningBlockedError(ScreeningError, IntegrityBlockedError):
     """Fail-closed integrity / independence violation returning ``ExitCode.GATE_BLOCKED``."""
+
+    default_code: str = "SCREENING_BLOCKED"
+    default_exit_code: ExitCode = ExitCode.GATE_BLOCKED
 
     def __init__(
         self,
@@ -150,12 +162,12 @@ def _canonical_sha256(obj: Any) -> str:
 
 def compute_rubric_sha256(rubric: ScreeningRubric) -> str:
     """Canonical SHA-256 over the rubric content (excluding ``created_at``)."""
-    return _canonical_sha256(rubric.model_dump(mode="json", exclude={"created_at"}))
+    return canonical_packet_digest(rubric, exclude_fields={"created_at"})
 
 
 def compute_screening_packet_sha256(packet: ScreeningPacket) -> str:
     """Canonical SHA-256 over every immutable packet field (excluding ``batch_sha256``)."""
-    return _canonical_sha256(packet.model_dump(mode="json", exclude={"batch_sha256"}))
+    return canonical_packet_digest(packet, exclude_fields=_SCREENING_DIGEST_EXCLUDE)
 
 
 def load_rubric(ws: Workspace) -> ScreeningRubric | None:
@@ -790,13 +802,14 @@ def prepare_screening(
         slot_instructions=SLOT_INSTRUCTIONS[slot],
         items=items,
     )
-    digest = compute_screening_packet_sha256(packet)
-    packet = packet.model_copy(update={"batch_sha256": digest})
-
-    out_dir = screening_packets_dir(ws)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    packet_path = resolve_safe_path(out_dir, f"{batch_id}-{slot}.json")
-    write_json(packet_path, packet)
+    packet_path, digest, _sealed = seal_and_write_packet(
+        screening_packets_dir(ws),
+        batch_id,
+        packet,
+        digest_field="batch_sha256",
+        filename=f"{batch_id}-{slot}.json",
+        exclude_fields=_SCREENING_DIGEST_EXCLUDE,
+    )
     out: dict[str, Any] = {
         "batch_id": batch_id,
         "batch_sha256": digest,
@@ -821,33 +834,33 @@ def prepare_screening(
 
 def _load_verified_packet(ws: Workspace, batch_id: str, slot: str) -> tuple[ScreeningPacket, str]:
     try:
-        packet_path = resolve_safe_path(screening_packets_dir(ws), f"{batch_id}-{slot}.json")
-    except ValueError as exc:
-        raise ScreeningBlockedError(
-            f"Unsafe screening batch_id rejected: {exc}", code="INVALID_BATCH_ID"
-        ) from exc
-    if not packet_path.is_file():
+        _packet_path, raw_packet, expected = load_and_verify_packet(
+            screening_packets_dir(ws),
+            batch_id,
+            digest_field="batch_sha256",
+            filename=f"{batch_id}-{slot}.json",
+            exclude_fields=_SCREENING_DIGEST_EXCLUDE,
+        )
+    except ReviewPacketError as exc:
         raise ScreeningBlockedError(
             f"Prepared screening packet not found for batch '{batch_id}' slot '{slot}'.",
             code="SCREENING_BATCH_NOT_FOUND",
             details={"batch_id": batch_id, "slot": slot},
-        )
+        ) from exc
+    except ReviewPacketBlockedError as exc:
+        raise ScreeningBlockedError(
+            str(exc),
+            code=exc.code,
+            details={"batch_id": batch_id, "slot": slot},
+        ) from exc
     try:
-        packet = ScreeningPacket.model_validate(read_json(packet_path))
+        packet = ScreeningPacket.model_validate(raw_packet)
     except Exception as exc:  # noqa: BLE001
         raise ScreeningBlockedError(
             f"Stored screening packet '{batch_id}-{slot}' is corrupt or tampered: {exc}",
             code="PACKET_CORRUPT",
             details={"batch_id": batch_id, "slot": slot},
         ) from exc
-    expected = compute_screening_packet_sha256(packet)
-    if packet.batch_sha256 != expected:
-        raise ScreeningBlockedError(
-            f"Stored screening packet '{batch_id}-{slot}' failed SHA-256 integrity verification "
-            "(modified after preparation).",
-            code="PACKET_TAMPERED",
-            details={"batch_id": batch_id, "slot": slot},
-        )
     if packet.batch_id != batch_id or packet.slot != slot:
         raise ScreeningBlockedError(
             "Screening packet identity does not match its file name.",
@@ -875,7 +888,7 @@ def record_screening(
             f"Packet workspace_id '{packet.workspace_id}' does not match active workspace.",
             code="WORKSPACE_MISMATCH",
         )
-    if vote_payload.batch_sha256 != expected_sha:
+    if not hmac.compare_digest(vote_payload.batch_sha256, expected_sha):
         raise ScreeningBlockedError(
             f"Screening payload batch_sha256 mismatch for '{vote_payload.batch_id}': packet may "
             "be stale, tampered, or prompt-injected.",
@@ -893,7 +906,7 @@ def record_screening(
             "No screening rubric found (sources/screening_rubric.json).",
             code="SCREENING_RUBRIC_MISSING",
         )
-    if compute_rubric_sha256(rubric) != packet.rubric_sha256:
+    if not hmac.compare_digest(compute_rubric_sha256(rubric), packet.rubric_sha256):
         raise ScreeningBlockedError(
             "The active screening rubric changed after this packet was prepared.",
             code="RUBRIC_CHANGED_SINCE_PREPARE",

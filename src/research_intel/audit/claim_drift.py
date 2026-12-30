@@ -40,18 +40,32 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from research_intel.audit.entailment import wrap_untrusted_excerpt
-from research_intel.core.io_utils import read_json, read_jsonl, read_text_utf8, write_json
+from research_intel.core.errors import UsageOrSchemaError
+from research_intel.core.io_utils import read_json, read_jsonl, read_text_utf8
+from research_intel.core.review_packets import (
+    generate_batch_id,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
-from research_intel.core.text import extract_citations, fold_tr
+from research_intel.core.text import (
+    GENERATED_REPORT_MARKER as GENERATED_REPORT_MARKER,
+)
+from research_intel.core.text import (
+    extract_citations,
+    fold_tr,
+    strip_fenced_blocks,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import SCHEMA_VERSION, ExitCode, utc_now_iso
 
@@ -67,12 +81,6 @@ UNANCHORED_QUANTITATIVE_CLAIM = "UNANCHORED_QUANTITATIVE_CLAIM"
 CLAIM_ANCHOR_UNKNOWN = "CLAIM_ANCHOR_UNKNOWN"
 DRIFT_WAIVER_MISSING_REASON = "DRIFT_WAIVER_MISSING_REASON"
 DRIFT_WAIVER_FORBIDDEN_ON_ERROR = "DRIFT_WAIVER_FORBIDDEN_ON_ERROR"
-
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md", "living-watch-report.md"}
-)
-_GENERATED_REPORT_PREFIXES: tuple[str, ...] = ("ai-disclosure-", "living-watch-")
 
 _MAX_DOC_BYTES = 5 * 1024 * 1024
 _MAX_SENTENCE_CHARS = 1500
@@ -145,8 +153,6 @@ _WORD_RE = re.compile(r"[a-z0-9]++")
 _RAW_WORD_RE = re.compile(r"[^\W\d_][\w'-]*+", re.UNICODE)
 _CITEKEY_RE = re.compile(r"(?<![\w.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _CLAIM_ID_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})[ \t]*$")
 _INLINE_CODE_RE = re.compile(r"(`++)[^`\n]{0,1000}?\1")
 _LIST_MARKER_RE = re.compile(r"^\s{0,6}(?:[-*+]|\d{1,3}[.)])\s+")
 
@@ -280,13 +286,13 @@ _ANAPHORA_RE = re.compile(
 _ENTITY_RE = re.compile(r"\b[A-ZÇĞİÖŞÜ][A-Za-z0-9çğıöşüÇĞİÖŞÜ-]{1,40}\b")
 
 
-class ClaimDriftError(ValueError):
+class ClaimDriftError(UsageOrSchemaError):
     """Usage-level claim-drift failure (missing docs, path escape, oversized input)."""
 
+    default_code: str = "CLAIM_DRIFT_INPUT_ERROR"
+
     def __init__(self, message: str, *, code: str = "CLAIM_DRIFT_INPUT_ERROR") -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = ExitCode.USAGE_ERROR
+        super().__init__(message, code=code, exit_code=ExitCode.USAGE_ERROR)
 
 
 # ---------------------------------------------------------------------------
@@ -443,31 +449,7 @@ def _heading_title(line: str) -> str | None:
 
 def _blank_fenced_code(text: str) -> str:
     """Blank CommonMark fenced code blocks preserving exact byte/char offsets and newlines."""
-    lines = text.split("\n")
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    out: list[str] = []
-    for line in lines:
-        if not in_fence:
-            fm = _FENCE_OPEN_RE.match(line)
-            if fm:
-                marker, info = fm.group(1), fm.group(2)
-                # CommonMark §4.5: backtick info string cannot hold backticks (inline ```x```)
-                if not (marker[0] == "`" and "`" in info):
-                    in_fence = True
-                    fence_char, fence_len = marker[0], len(marker)
-                    out.append(" " * len(line))
-                    continue
-            out.append(line)
-        else:
-            cm = _FENCE_CLOSE_RE.match(line)
-            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
-            out.append(" " * len(line))
-    return "\n".join(out)
+    return strip_fenced_blocks(text, preserve_offsets=True)
 
 
 def _blank_inline_code(text: str) -> str:
@@ -743,13 +725,9 @@ def _parse_number(raw: str, locale: str, *, is_stat: bool = False) -> tuple[Deci
     return Decimal(int_part + "." + frac), len(frac)
 
 
-def _is_generated_report(path: Path, text: str | None = None) -> bool:
+def _is_generated_report(path: Path | str, text: str | None = None) -> bool:
     """Return True strictly for allowlisted machine-generated system report filenames."""
-    del text
-    name = path.name.lower()
-    if name in _GENERATED_REPORT_FILENAMES:
-        return True
-    return name.endswith(".md") and name.startswith(_GENERATED_REPORT_PREFIXES)
+    return _core_is_generated_report(path, text, allow_marker=False)
 
 
 def _declared_table_numbers(blanked_text: str) -> set[str]:
@@ -1824,7 +1802,7 @@ def load_knowledge_context(ws: Workspace) -> KnowledgeContext:
 
 
 def _new_batch_id() -> str:
-    return f"drift-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
+    return generate_batch_id("drift", token_bytes=3)
 
 
 def write_drift_packet(
@@ -1876,9 +1854,7 @@ def write_drift_packet(
                 "evidence_excerpts": excerpts,
             }
         )
-    canonical = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    packet_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    packet = {
+    packet_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "packet_kind": "claim_drift_review",
         "batch_id": batch_id,
@@ -1894,11 +1870,36 @@ def write_drift_packet(
         ),
         "items": items,
         "waived_items": result["waived_items"],
-        "items_sha256": packet_sha,
     }
-    target = ws.research_dir / DRIFT_PACKET_DIRNAME / f"{batch_id}.json"
-    write_json(target, packet)
+    target, packet_sha, _sealed = seal_and_write_packet(
+        ws.research_dir / DRIFT_PACKET_DIRNAME,
+        batch_id,
+        packet_payload,
+        digest_field="items_sha256",
+    )
     return batch_id, _rel_posix(ws, target), packet_sha
+
+
+def verify_drift_packet(
+    ws: Workspace,
+    batch_id: str,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Load and cryptographically verify a sealed claim-drift review packet (constant-time)."""
+    ws_id: str | None = None
+    try:
+        ws_id = ws.load_config().workspace_id
+    except Exception:  # noqa: BLE001
+        ws_id = None
+    _target, packet, _digest = load_and_verify_packet(
+        ws.research_dir / DRIFT_PACKET_DIRNAME,
+        batch_id,
+        expected_sha256=expected_sha256,
+        expected_workspace_id=ws_id,
+        digest_field="items_sha256",
+    )
+    return packet
 
 
 def run_claim_drift(
@@ -2038,4 +2039,6 @@ __all__ = [
     "parse_document",
     "run_claim_drift",
     "section_role",
+    "verify_drift_packet",
+    "write_drift_packet",
 ]

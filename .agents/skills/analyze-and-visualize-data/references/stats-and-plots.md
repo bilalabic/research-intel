@@ -15,7 +15,7 @@
 
 ## Clean-Room MIT Statistical Consistency Audit (`ri check stats-integrity`)
 
-Run `uv run ri check stats-integrity --strict --json` (and `--items <k> --rounding up_or_down|half_up|half_even|half_down` when auditing Likert/integer item scales):
+Run `ri check stats-integrity --strict --json` (and `--items <k> --rounding up_or_down|half_up|half_even|half_down` when auditing Likert/integer item scales):
 
 1. **Bilingual `statcheck` P-Value Recalculation (`t`, `F`, `chi2`, `r`, `z`, `Q`):** Parses both English APA (`t(48) = 2.41, p = .020`) and structural Turkish decimal-comma (`F(2; 57) = 4,18, p = 0,020`) syntax without destructive global comma replacement, applying half-ULP `Decimal` rounding intervals to separate genuine `STATCHECK_DECISION_ERROR` / `STATCHECK_INCONSISTENCY` defects from legitimate rounding (`STATCHECK_ROUNDING_TOLERANCE`).
 2. **Exact `Decimal` GRIM & 3-Stage A-GRIMMER:** Tests whether reported means (`GRIM_INCONSISTENT`) and standard deviations (`GRIMMER_INCONSISTENT`, plus `ddof=0` `GRIMMER_POPULATION_SD_SUSPECTED` detection) are algebraically possible for sample size `n` and scale item count `--items 1` (or `k`).

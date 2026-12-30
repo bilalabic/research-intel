@@ -20,4 +20,4 @@
 5. **`title`, `keywords`, `abstract`, `section_min_chars`, `references`:** Verify against both `T03` and live TYBS screens (label screen-only observations clearly in `source`).
 6. **`work_plan` & `brand_ban`:** Contribution sum (`100`), forbidden steps list, `T02 §4.1.8` brand-ban scope (including `Başlık`).
 7. **`evaluation`, `eligibility`, `pre_screening`, `monitoring`, `ethics`, `ai_use`, `ai_disclosure`:** Confirm section references (`§`) match the updated PDF numbering.
-8. **Post-Update Smoke Check:** Run `uv run ri pack validate tubitak-2209a --json` and `uv run pytest tests/test_pack_tubitak.py` to confirm zero schema or validator regressions.
+8. **Post-Update Smoke Check:** Run `ri pack validate tubitak-2209a --json` and `uv run pytest tests/test_pack_tubitak.py` to confirm zero schema or validator regressions.

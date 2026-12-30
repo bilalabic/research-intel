@@ -1,0 +1,343 @@
+{
+  "$defs": {
+    "EvidenceTier": {
+      "description": "Tiered evidence levels (ADR-009): L1/L2/L3 verified + two fail-closed blocks.",
+      "enum": [
+        "L1_FULLTEXT_SPAN",
+        "L2_ABSTRACT_ONLY",
+        "L3_METADATA_CITED",
+        "UNVERIFIED_BLOCKED",
+        "RETRACTED_BLOCKED"
+      ],
+      "title": "EvidenceTier",
+      "type": "string"
+    },
+    "SourceSpan": {
+      "additionalProperties": false,
+      "description": "Deterministic anchor pointing to a passage/cell in a parsed document or abstract.",
+      "properties": {
+        "anchor_status": {
+          "default": "unverified",
+          "enum": [
+            "exact_match",
+            "normalized_match",
+            "abstract_matched",
+            "metadata_attested",
+            "legacy_unanchored",
+            "fuzzy_match",
+            "mismatch",
+            "unverified"
+          ],
+          "title": "Anchor Status",
+          "type": "string"
+        },
+        "bbox": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bbox"
+        },
+        "char_end": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Char End"
+        },
+        "char_start": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Char Start"
+        },
+        "doc_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doc Sha256"
+        },
+        "match_diagnostics": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Match Diagnostics"
+        },
+        "match_score": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Match Score"
+        },
+        "page_end": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End"
+        },
+        "page_end_char": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page End Char"
+        },
+        "page_no": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page No"
+        },
+        "parser_engine": {
+          "default": "pypdfium2",
+          "enum": [
+            "jats_xml",
+            "pypdfium2",
+            "pdfplumber",
+            "docling",
+            "grobid",
+            "api_abstract",
+            "metadata_attestation",
+            "legacy_import"
+          ],
+          "title": "Parser Engine",
+          "type": "string"
+        },
+        "section_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section Path"
+        },
+        "xpath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Xpath"
+        }
+      },
+      "title": "SourceSpan",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/evidence.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Single evidence line in ``knowledge/evidence.jsonl`` matching ``evidence.schema.json``.",
+  "properties": {
+    "anchor": {
+      "$ref": "#/$defs/SourceSpan"
+    },
+    "anchor_verified": {
+      "default": false,
+      "title": "Anchor Verified",
+      "type": "boolean"
+    },
+    "created_at": {
+      "title": "Created At",
+      "type": "string"
+    },
+    "data_origin": {
+      "default": "literature_extracted",
+      "enum": [
+        "literature_extracted",
+        "real_measured",
+        "synthetic_demo"
+      ],
+      "title": "Data Origin",
+      "type": "string"
+    },
+    "evidence_id": {
+      "pattern": "^ev-[a-z0-9_-]{6,64}$",
+      "title": "Evidence Id",
+      "type": "string"
+    },
+    "evidence_tier": {
+      "$ref": "#/$defs/EvidenceTier"
+    },
+    "kind": {
+      "enum": [
+        "quote",
+        "finding",
+        "table_cell",
+        "metric",
+        "method_detail",
+        "sample_info",
+        "limitation",
+        "conflict_of_interest",
+        "abstract_summary",
+        "metadata_attestation"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_id": {
+      "pattern": "^src-[a-z0-9_-]{4,64}$",
+      "title": "Source Id",
+      "type": "string"
+    },
+    "structured_values": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": "Structured Values",
+      "type": "object"
+    },
+    "surrounding_context": {
+      "anyOf": [
+        {
+          "maxLength": 6000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Surrounding Context"
+    },
+    "verbatim_quote": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Verbatim Quote",
+      "type": "string"
+    }
+  },
+  "required": [
+    "evidence_id",
+    "source_id",
+    "evidence_tier",
+    "kind",
+    "verbatim_quote"
+  ],
+  "title": "EvidenceUnit",
+  "type": "object"
+}

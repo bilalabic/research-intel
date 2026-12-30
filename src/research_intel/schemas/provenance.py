@@ -33,6 +33,7 @@ ActivityType = Literal[
     "claim_drift_audit",
     "screening_review",
     "citation_context_audit",
+    "appraisal_audit",
 ]
 
 AgentKind = Literal["human", "deterministic_tool", "llm_model"]

@@ -61,6 +61,8 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # v2.1 pluggable command modules (Wave A synthesis + Wave B screening slot).
     ("research_intel.cli.cmd_synthesis", ("synthesis",)),
     ("research_intel.cli.cmd_screen", ("screen",)),
+    # v2.3 pluggable command modules (Wave 4 critical appraisal & GRADE).
+    ("research_intel.cli.cmd_appraisal", ("appraisal",)),
 )
 
 # Lightweight stdlib command summaries used for fast lazy ``ri --help``.
@@ -77,7 +79,10 @@ _COMMAND_HELP: dict[str, str] = {
     "claim": "Add and list evidence-linked scientific claims.",
     "search": "Fast Turkish-folded in-memory search across sources, evidence, and claims.",
     "export": "Export BibTeX, CSL-JSON, citations, XLSX matrix, DOCX, PDF, and disclosures.",
-    "check": "Run deterministic capability gates, writing lint, consistency, report, and privacy.",
+    "check": (
+        "Run capability gates, stats integrity, living watch, claim drift, consistency, "
+        "writing lint, report, and privacy."
+    ),
     "audit": "Layer B context-isolated entailment and citation-context verification bridges.",
     "pack": "Manage and validate declarative Domain Packs (e.g. tubitak-2209a, journal-article).",
     "migrate-legacy": "Safely migrate a legacy v0.1 tubitak-2209a-kit workspace to v2.0.",
@@ -85,15 +90,25 @@ _COMMAND_HELP: dict[str, str] = {
     "sync-adapters": "Synchronize and audit 3-host skill mirrors and CI portability gates.",
     "tr-discover": "Discover Turkish literature via DergiPark, TR Dizin, and YOK HITL workflows.",
     "index": "Manage and query the disposable SQLite + FTS5 derived search index.",
-    "stats": "Run deterministic statistical tests (Wilson, Holm, McNemar, Kappa, t-test, ANOVA).",
+    "stats": (
+        "Run statistical tests (Wilson, Holm, McNemar, Kappa, t-test, ANOVA) and "
+        "FE/RE meta-analysis with Forest/Funnel plots."
+    ),
     "interop": "Interoperate with Zotero, Better BibTeX, Obsidian vaults, and Pandoc bundles.",
     "compile-roles": "Compile declarative role specs into Claude Code, Codex, and Antigravity.",
     "build-plugins": "Build portable dual-host Claude/Codex plugin bundles with zero symlinks.",
     "eval": "Run deterministic MAST trace scans, 3-host parity checks, and eval suites.",
     "mcp": "Serve or inspect the local Research Intelligence MCP server and host configs.",
     "batch": "Validate and execute deterministic resumable batch workflow manifests.",
-    "synthesis": "Validate, persist, and render Argument & Contradiction Synthesis Graphs.",
+    "synthesis": (
+        "Validate, persist, analyze (centrality/SPOF), and render Argument & Contradiction "
+        "Synthesis Graphs."
+    ),
     "screen": "Run PRISMA 2020 isolated dual-screener workflows and agreement statistics.",
+    "appraisal": (
+        "Run critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2), GRADE certainty, "
+        "bilingual SoF tables, and Okabe-Ito plots."
+    ),
 }
 
 # Unconditionally value-taking options across CLI subcommands (fallback when parser isn't loaded).
@@ -108,6 +123,7 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--batch-size",
         "--cache-dir",
         "--checks",
+        "--ci",
         "--collection",
         "--compare-input",
         "--csl",
@@ -117,9 +133,12 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--doc",
         "--docs",
         "--doi",
+        "--estimator",
         "--fields",
+        "--forest-out",
         "--format",
         "--from-date",
+        "--funnel-out",
         "--gate",
         "--home",
         "--host",
@@ -136,6 +155,7 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--max-failure-rate",
         "--max-pages",
         "--max-spread",
+        "--measure",
         "--model-id",
         "--notes",
         "--out",
@@ -147,6 +167,7 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--port",
         "--project-type",
         "--providers",
+        "--ranker",
         "--reason",
         "--report-md",
         "--rollback",
@@ -154,21 +175,29 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--rules-file",
         "--run-id",
         "--save-id",
+        "--scale-max",
+        "--scale-min",
         "--scope",
         "--set",
         "--skill-mode",
         "--skip",
         "--slot",
+        "--sof-out",
         "--source-id",
         "--spec",
         "--stage",
         "--style",
+        "--summary-out",
+        "--target-recall",
         "--task-id",
         "--template",
         "--thesis-types",
         "--tier",
         "--title",
+        "--tool",
+        "--top",
         "--traces-dir",
+        "--traffic-light-out",
         "--transport",
         "--until-date",
         "--url",
@@ -702,7 +731,7 @@ def _create_root_parser() -> tuple[
         prog="ri",
         description=(
             "Research Intelligence Kit - deterministic academic research kernel "
-            "(zero LLM calls in Layer 1)."
+            "(zero LLM calls in Layer 0)."
         ),
     )
     parser.add_argument(
