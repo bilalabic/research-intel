@@ -84,7 +84,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "demo",
         parents=[GLOBAL_PARENT_PARSER],
         help=(
-            "Create a 60-second 100% offline SENTETİK/synthetic_demo workspace with PRISMA SVG, "
+            "Create a 60-second fully offline SENTETİK/synthetic_demo workspace with PRISMA SVG, "
             "Synthesis Graph, RoB 2, statcheck catch, and interactive HTML Evidence Dossier."
         ),
     )
