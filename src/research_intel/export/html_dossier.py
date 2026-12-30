@@ -70,10 +70,71 @@ OKABE_ITO: dict[str, str] = {
 }
 
 _XML_DECL_RE = re.compile(r"^\s*<\?xml[^>]*\?>\s*", re.IGNORECASE)
-_SVG_UNSAFE_TAG_RE = re.compile(
-    r"<\s*(?:script|foreignObject|iframe|object|embed)\b[^>]*>.*?</\s*(?:script|foreignObject|iframe|object|embed)\s*>",
-    re.IGNORECASE | re.DOTALL,
+_SVG_FORBIDDEN_TAGS: frozenset[str] = frozenset(
+    {"script", "foreignobject", "iframe", "object", "embed", "handler", "listener"}
 )
+_SVG_DANGEROUS_SCHEME_PREFIXES: tuple[str, ...] = (
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+)
+
+
+def _xml_local_name(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1].lower()
+    return tag.lower()
+
+
+def _sanitize_inline_svg(svg_raw: str) -> str | None:
+    """Structurally parse and sanitize inline SVG via non-network lxml XMLParser."""
+    stripped = _XML_DECL_RE.sub("", svg_raw).strip()
+    if not stripped:
+        return None
+    low = stripped.lower()
+    if "<!entity" in low or "<!doctype" in low:
+        return None
+
+    from lxml import etree
+
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        huge_tree=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    try:
+        root = etree.fromstring(stripped.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError:
+        return None
+
+    if _xml_local_name(root.tag) != "svg":
+        return None
+
+    for elem in list(root.iter()):
+        if elem is root:
+            continue
+        if _xml_local_name(elem.tag) in _SVG_FORBIDDEN_TAGS:
+            parent = elem.getparent()
+            if parent is not None:
+                parent.remove(elem)
+
+    for elem in root.iter():
+        for attr_name in list(elem.attrib.keys()):
+            local_attr = _xml_local_name(attr_name)
+            attr_val = str(elem.attrib.get(attr_name, ""))
+            compact_val = "".join(ch for ch in attr_val.lower() if ord(ch) > 0x20)
+            if local_attr.startswith("on") or any(
+                compact_val.startswith(prefix) for prefix in _SVG_DANGEROUS_SCHEME_PREFIXES
+            ):
+                del elem.attrib[attr_name]
+
+    serialized = etree.tostring(root, encoding="unicode", method="xml")
+    return redact_secrets(serialized)
 
 
 def _esc(value: Any) -> str:
@@ -295,9 +356,7 @@ def _collect_prisma(ws: Workspace, locale: Locale) -> dict[str, Any]:
     svg_raw = res.get("svg")
     inline_svg: str | None = None
     if isinstance(svg_raw, str) and svg_raw.strip():
-        stripped = _XML_DECL_RE.sub("", svg_raw).strip()
-        stripped = _SVG_UNSAFE_TAG_RE.sub("", stripped)
-        inline_svg = redact_secrets(stripped)
+        inline_svg = _sanitize_inline_svg(svg_raw)
 
     return {
         "available": bool(inline_svg and total_identified > 0),
