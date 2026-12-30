@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -40,6 +41,7 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -76,6 +78,7 @@ DEFAULT_DIAMETER_THRESHOLD: float = 0.70
 
 _MAX_NON_ID_BUCKET_EXHAUSTIVE: int = 24
 _MAX_ID_BUCKET_EXHAUSTIVE: int = 16
+_EXACT_DIAMETER_PAIR_CAP: int = 64
 _MERSENNE_PRIME: int = (1 << 31) - 1
 
 # Deterministic MinHash universal-hash coefficients (16 hashes -> 4 bands x 4 rows)
@@ -424,6 +427,10 @@ class _DedupProfile:
     is_generic_editorial: bool
     part_marker: str | None
     minhash_bands: tuple[tuple[int, ...], ...]
+    title_token_set: frozenset[str] = field(default_factory=frozenset)
+    author_surname_set: frozenset[str] = field(default_factory=frozenset)
+    venue_token_set: frozenset[str] = field(default_factory=frozenset)
+    title_compact: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -569,14 +576,9 @@ def compute_minhash_bands(
     )
 
 
-def jaro_winkler(s1: str, s2: str, *, prefix_weight: float = 0.1) -> float:
-    """Compute exact pure-Python Jaro-Winkler similarity in ``[0.0, 1.0]``."""
-    if s1 == s2:
-        return 1.0 if s1 else 0.0
+@lru_cache(maxsize=32768)
+def _jaro_winkler_cached(s1: str, s2: str, prefix_weight: float) -> float:
     len1, len2 = len(s1), len(s2)
-    if len1 == 0 or len2 == 0:
-        return 0.0
-
     match_distance = max(len1, len2) // 2 - 1
     if match_distance < 0:
         match_distance = 0
@@ -584,17 +586,28 @@ def jaro_winkler(s1: str, s2: str, *, prefix_weight: float = 0.1) -> float:
     s1_matches = [False] * len1
     s2_matches = [False] * len2
     matches = 0
+    next_pos: dict[str, int] = {}
 
-    for i in range(len1):
-        start = max(0, i - match_distance)
-        end = min(i + match_distance + 1, len2)
-        ch1 = s1[i]
-        for j in range(start, end):
-            if not s2_matches[j] and ch1 == s2[j]:
-                s1_matches[i] = True
-                s2_matches[j] = True
-                matches += 1
-                break
+    for i, ch1 in enumerate(s1):
+        start = i - match_distance
+        if start < 0:
+            start = 0
+        min_start = next_pos.get(ch1, 0)
+        if min_start > start:
+            start = min_start
+        end = i + match_distance + 1
+        if end > len2:
+            end = len2
+        if start >= end:
+            continue
+        pos = s2.find(ch1, start, end)
+        if pos != -1:
+            s1_matches[i] = True
+            s2_matches[pos] = True
+            next_pos[ch1] = pos + 1
+            matches += 1
+        else:
+            next_pos[ch1] = end
 
     if matches == 0:
         return 0.0
@@ -625,14 +638,26 @@ def jaro_winkler(s1: str, s2: str, *, prefix_weight: float = 0.1) -> float:
     return min(1.0, jaro + prefix_len * prefix_weight * (1.0 - jaro))
 
 
+def jaro_winkler(s1: str, s2: str, *, prefix_weight: float = 0.1) -> float:
+    """Compute exact pure-Python Jaro-Winkler similarity in ``[0.0, 1.0]``."""
+    if s1 == s2:
+        return 1.0 if s1 else 0.0
+    if not s1 or not s2:
+        return 0.0
+    if s1 > s2:
+        s1, s2 = s2, s1
+    return _jaro_winkler_cached(s1, s2, prefix_weight)
+
+
 def _token_jaccard(a: Sequence[str] | frozenset[str], b: Sequence[str] | frozenset[str]) -> float:
     sa = a if isinstance(a, frozenset) else frozenset(a)
     sb = b if isinstance(b, frozenset) else frozenset(b)
     if not sa or not sb:
         return 0.0
     inter = len(sa & sb)
-    union = len(sa | sb)
-    return inter / union if union else 0.0
+    if inter == 0:
+        return 0.0
+    return inter / (len(sa) + len(sb) - inter)
 
 
 def _title_similarity(a: _DedupProfile, b: _DedupProfile) -> float:
@@ -640,13 +665,16 @@ def _title_similarity(a: _DedupProfile, b: _DedupProfile) -> float:
         return 0.0
     if a.title_norm == b.title_norm:
         return 1.0
-    a_compact = a.title_norm.replace(" ", "")
-    b_compact = b.title_norm.replace(" ", "")
+    a_compact = a.title_compact or a.title_norm.replace(" ", "")
+    b_compact = b.title_compact or b.title_norm.replace(" ", "")
     if a_compact == b_compact and len(a_compact) >= 12:
         # Pure hyphenation/compound spacing difference (e.g., "meta-analytic" vs "metaanalytic")
         return 0.99
     jw = jaro_winkler(a.title_norm, b.title_norm)
-    jac = _token_jaccard(a.title_tokens, b.title_tokens)
+    jac = _token_jaccard(
+        a.title_token_set or a.title_tokens,
+        b.title_token_set or b.title_tokens,
+    )
     score = 0.5 * jw + 0.5 * jac
     # Subtitle-truncation boost only when shorter title is substantive (>=24 chars & >=65% ratio)
     short, long_ = (
@@ -666,7 +694,10 @@ def _title_similarity(a: _DedupProfile, b: _DedupProfile) -> float:
 def _author_similarity(a: _DedupProfile, b: _DedupProfile) -> float | None:
     if not a.author_surnames or not b.author_surnames:
         return None
-    jac = _token_jaccard(a.author_surnames, b.author_surnames)
+    jac = _token_jaccard(
+        a.author_surname_set or a.author_surnames,
+        b.author_surname_set or b.author_surnames,
+    )
     first_match = (
         1.0
         if (a.first_author_surname and a.first_author_surname == b.first_author_surname)
@@ -698,7 +729,10 @@ def _venue_similarity(a: _DedupProfile, b: _DedupProfile) -> float | None:
     if a.venue_norm == b.venue_norm:
         return 1.0
     jw = jaro_winkler(a.venue_norm, b.venue_norm)
-    jac = _token_jaccard(a.venue_norm.split(), b.venue_norm.split())
+    jac = _token_jaccard(
+        a.venue_token_set or a.venue_norm.split(),
+        b.venue_token_set or b.venue_norm.split(),
+    )
     return 0.5 * jw + 0.5 * jac
 
 
@@ -841,6 +875,10 @@ def _build_profile(record: ProviderRecord | SourceRecord, index: int) -> _DedupP
         is_generic_editorial=is_generic,
         part_marker=part_marker,
         minhash_bands=minhash,
+        title_token_set=frozenset(title_tokens),
+        author_surname_set=frozenset(surnames),
+        venue_token_set=frozenset(venue_norm.split()) if venue_norm else frozenset(),
+        title_compact=title_norm.replace(" ", ""),
     )
 
 
@@ -1284,13 +1322,354 @@ def _generate_candidate_pairs(profiles: Sequence[_DedupProfile]) -> set[tuple[in
 # ---------------------------------------------------------------------------
 
 
+def _eval_signature(p: _DedupProfile) -> tuple[Any, ...]:
+    """Exact equivalence key covering every field read by ``_evaluate_profiles`` and vetoes."""
+    return (
+        p.doi,
+        p.linked_dois,
+        p.pmid,
+        p.pmcid,
+        p.arxiv_base,
+        p.yok_thesis_no,
+        p.trdizin_id,
+        p.dergipark_oai_id,
+        p.openalex_id,
+        p.s2_paper_id,
+        p.isbn,
+        p.title_norm,
+        p.author_surnames,
+        p.first_author_surname,
+        p.year,
+        p.venue_norm,
+        p.volume,
+        p.start_page,
+        p.abstract_tokens,
+        p.is_preprint,
+        p.is_editorial_or_notice,
+        p.is_generic_editorial,
+        p.part_marker,
+        p.language,
+        p.has_tr_diacritics,
+    )
+
+
+def _profile_has_any_id(p: _DedupProfile) -> bool:
+    return bool(
+        p.doi
+        or p.linked_dois
+        or p.arxiv_base
+        or p.pmid
+        or p.pmcid
+        or p.yok_thesis_no
+        or p.trdizin_id
+        or p.dergipark_oai_id
+        or p.openalex_id
+        or p.s2_paper_id
+        or p.isbn
+    )
+
+
+def _profile_has_veto_meta(p: _DedupProfile) -> bool:
+    return bool(
+        p.is_editorial_or_notice
+        or p.is_generic_editorial
+        or p.part_marker
+        or (p.volume and p.start_page)
+    )
+
+
+def _has_potential_exact_id(a: _DedupProfile, b: _DedupProfile) -> bool:
+    if a.doi and b.doi and a.doi == b.doi:
+        return True
+    if _are_linked_preprint_vor(a, b):
+        return True
+    if a.pmid and b.pmid and a.pmid == b.pmid:
+        return True
+    if a.pmcid and b.pmcid and a.pmcid == b.pmcid:
+        return True
+    if a.yok_thesis_no and b.yok_thesis_no and a.yok_thesis_no == b.yok_thesis_no:
+        return True
+    if a.trdizin_id and b.trdizin_id and a.trdizin_id == b.trdizin_id:
+        return True
+    if a.dergipark_oai_id and b.dergipark_oai_id and a.dergipark_oai_id == b.dergipark_oai_id:
+        return True
+    if a.openalex_id and b.openalex_id and a.openalex_id == b.openalex_id:
+        return True
+    if a.s2_paper_id and b.s2_paper_id and a.s2_paper_id == b.s2_paper_id:
+        return True
+    return bool(a.isbn and b.isbn and a.isbn == b.isbn)
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = len(a) if len(a) <= len(b) else len(b)
+    if limit == 0 or a[0] != b[0]:
+        return 0
+    # Fast binary search on slice equality (C-level memcmp)
+    lo, hi = 1, limit
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[:mid] == b[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _jaro_winkler_prefix_lb(cp: int, len_a: int, len_b: int) -> float:
+    """Return a mathematically sound lower bound on ``jaro_winkler(a, b)`` from prefix length.
+
+    For any two strings sharing a common prefix of length ``cp > 0``, greedy Jaro matching pairs
+    each prefix position ``0 <= i < cp`` with itself and zero transpositions among those ``cp``
+    characters. Hence total matches ``m >= cp`` and half-transpositions ``t <= (m - cp) / 2``,
+    giving ``jaro(a, b) >= (c * m + cp / (2 * m) + 0.5) / 3`` where ``c = 1/len_a + 1/len_b``.
+    Minimizing this strictly convex function over ``m >= cp`` yields an exact closed-form lower
+    bound that is non-decreasing in ``cp`` and non-increasing in ``len_a`` and ``len_b``.
+    """
+    if cp <= 0 or len_a <= 0 or len_b <= 0:
+        return 0.0
+    c = (1.0 / len_a) + (1.0 / len_b)
+    two_c_cp = 2.0 * c * cp
+    if two_c_cp >= 1.0:
+        jaro_lb = ((cp / len_a) + (cp / len_b) + 1.0) / 3.0
+    else:
+        jaro_lb = (math.sqrt(two_c_cp) + 0.5) / 3.0
+    pref = cp if cp < 4 else 4
+    return min(1.0, jaro_lb + (pref * 0.1) * (1.0 - jaro_lb))
+
+
+def _apply_composite_caps(
+    title_v: float,
+    venue_w: float,
+    base_weighted: float,
+    weight_sum: float,
+    *,
+    author_sim: float | None,
+    year_diff: int | None,
+    preprint_diff: bool,
+    auto_merge_threshold: float,
+    gray_zone_threshold: float,
+    eps: float = 0.0,
+) -> float:
+    comp = (0.45 * title_v + base_weighted + venue_w) / weight_sum if weight_sum > 0 else 0.0
+    if author_sim is None:
+        if title_v >= 0.95 and (year_diff is None or year_diff <= 1):
+            comp = min(comp, 0.94)
+        else:
+            comp = min(comp, 0.88)
+    max_auto_year_gap = 3 if preprint_diff else 1
+    if year_diff is not None and year_diff > max_auto_year_gap:
+        comp = min(
+            comp,
+            max(0.0, gray_zone_threshold - 0.05) if year_diff > 3 else 0.85,
+        )
+    if preprint_diff and comp >= gray_zone_threshold:
+        comp = min(comp, auto_merge_threshold - 0.02)
+    comp += eps
+    return round(min(1.0, max(0.0, comp)), 4)
+
+
+def _fast_diameter_bounds(
+    a: _DedupProfile,
+    b: _DedupProfile,
+    *,
+    auto_merge_threshold: float,
+    gray_zone_threshold: float,
+    skip_exact_id_check: bool = False,
+) -> tuple[float, float] | None:
+    """Return sound ``(score_lb, score_ub)`` on non-ID composite score without ``jaro_winkler``.
+
+    Returns ``None`` whenever an exact-ID match, subtitle-truncation boost, non-monotone custom
+    preprint cap threshold, or bilingual volume/page gray-zone rule could apply (forcing exact
+    ``_evaluate_profiles``).
+    """
+    if not skip_exact_id_check and _has_potential_exact_id(a, b):
+        return None
+    preprint_diff = a.is_preprint != b.is_preprint
+    if preprint_diff and (
+        auto_merge_threshold - 0.02 < gray_zone_threshold
+        or auto_merge_threshold - 0.02 < 0.0
+        or auto_merge_threshold - 0.02 > 1.0
+    ):
+        return None
+
+    ta = a.title_norm
+    tb = b.title_norm
+    exact_title = False
+    if not ta or not tb:
+        title_lb = 0.0
+        title_ub = 0.0
+        exact_title = True
+    elif ta == tb:
+        title_lb = 1.0
+        title_ub = 1.0
+        exact_title = True
+    else:
+        ac = a.title_compact or ta.replace(" ", "")
+        bc = b.title_compact or tb.replace(" ", "")
+        if ac == bc and len(ac) >= 12:
+            title_lb = 0.99
+            title_ub = 0.99
+            exact_title = True
+        else:
+            la = len(ta)
+            lb = len(tb)
+            if la <= lb:
+                short_str, long_str = ta, tb
+                short_len, long_len = la, lb
+            else:
+                short_str, long_str = tb, ta
+                short_len, long_len = lb, la
+            len_ratio = short_len / long_len
+            if short_len >= 24 and len_ratio >= 0.65 and long_str.startswith(short_str + " "):
+                return None
+
+            sa = a.title_token_set
+            sb = b.title_token_set
+            if sa and sb:
+                inter = len(sa & sb)
+                jac = (inter / (len(sa) + len(sb) - inter)) if inter else 0.0
+            else:
+                jac = _token_jaccard(a.title_tokens, b.title_tokens)
+
+            cp = _common_prefix_len(ta, tb)
+            pref = cp if cp < 4 else 4
+            jaro_ub = (2.0 + len_ratio) / 3.0
+            jw_ub = min(1.0, jaro_ub + (pref * 0.1) * (1.0 - jaro_ub))
+            title_ub = 0.5 * jw_ub + 0.5 * jac
+
+            jw_lb = _jaro_winkler_prefix_lb(cp, la, lb)
+            title_lb = 0.5 * jw_lb + 0.5 * jac
+
+    author_sim = _author_similarity(a, b)
+    year_sim, year_diff = _year_similarity(a, b)
+    page_abs_sim = _page_abstract_similarity(a, b)
+
+    # Bilingual vol/page rule can yield 0.82-0.86 even when title_sim < 0.75
+    if (
+        title_lb < 0.75
+        and a.volume
+        and b.volume
+        and a.volume == b.volume
+        and a.start_page
+        and b.start_page
+        and a.start_page == b.start_page
+        and year_diff is not None
+        and year_diff <= 1
+        and author_sim is not None
+        and author_sim >= 0.50
+    ):
+        return None
+
+    weight_sum = 0.45
+    base_weighted = 0.0
+    if author_sim is not None:
+        weight_sum += 0.25
+        base_weighted += 0.25 * author_sim
+    if year_sim is not None:
+        weight_sum += 0.10
+        base_weighted += 0.10 * year_sim
+    venue_lb = 0.0
+    venue_ub = 0.0
+    has_venue_w = bool(a.venue_norm and b.venue_norm and not preprint_diff)
+    if has_venue_w:
+        weight_sum += 0.10
+        venue_ub = 0.10
+        venue_lb = 0.10 if a.venue_norm == b.venue_norm else 0.0
+    if page_abs_sim is not None:
+        weight_sum += 0.10
+        base_weighted += 0.10 * page_abs_sim
+
+    title_lb_safe = title_lb if exact_title else max(0.0, title_lb - 1e-12)
+    title_ub_safe = title_ub if exact_title else min(1.0, title_ub + 1e-12)
+
+    score_lb = _apply_composite_caps(
+        title_lb_safe,
+        venue_lb,
+        base_weighted,
+        weight_sum,
+        author_sim=author_sim,
+        year_diff=year_diff,
+        preprint_diff=preprint_diff,
+        auto_merge_threshold=auto_merge_threshold,
+        gray_zone_threshold=gray_zone_threshold,
+        eps=-1e-12,
+    )
+    score_ub = _apply_composite_caps(
+        title_ub_safe,
+        venue_ub,
+        base_weighted,
+        weight_sum,
+        author_sim=author_sim,
+        year_diff=year_diff,
+        preprint_diff=preprint_diff,
+        auto_merge_threshold=auto_merge_threshold,
+        gray_zone_threshold=gray_zone_threshold,
+        eps=1e-12,
+    )
+    return score_lb, score_ub
+
+
 class _DiameterGuardedUnionFind:
     """Disjoint-set forest refusing merges that violate hard vetoes or diameter floor."""
 
-    def __init__(self, n: int) -> None:
+    def __init__(self, n: int, profiles: Sequence[_DedupProfile] | None = None) -> None:
         self.parent = list(range(n))
         self.members: dict[int, list[int]] = {i: [i] for i in range(n)}
         self.edge_rules: dict[int, list[tuple[str, float]]] = {i: [] for i in range(n)}
+        self.unique_reps: dict[int, dict[tuple[Any, ...], int]] = {}
+        self.unique_rep_indices: dict[int, list[int]] = {}
+        self.pmids: dict[int, set[str]] = {}
+        self.yok_nos: dict[int, set[str]] = {}
+        self.has_any_id: dict[int, bool] = {}
+        self.has_veto_meta: dict[int, bool] = {}
+        self.lcp: dict[int, str] = {}
+        self.max_title_len: dict[int, int] = {}
+        self.common_title_tokens: dict[int, frozenset[str]] = {}
+        self.max_title_tokens: dict[int, int] = {}
+        self.uniform_title: dict[int, str | None] = {}
+        self.preprint_flag: dict[int, bool | None] = {}
+        self.has_authors: dict[int, bool | None] = {}
+        self.common_authors: dict[int, frozenset[str]] = {}
+        self.max_authors: dict[int, int] = {}
+        self.uniform_first_author: dict[int, str | None] = {}
+        self.has_year: dict[int, bool | None] = {}
+        self.min_year: dict[int, int] = {}
+        self.max_year: dict[int, int] = {}
+        self.has_venue: dict[int, bool | None] = {}
+        self.uniform_venue: dict[int, str | None] = {}
+        self.has_any_page_abs: dict[int, bool] = {}
+        if profiles is not None:
+            self._init_profile_meta(profiles)
+
+    def _init_profile_meta(self, profiles: Sequence[_DedupProfile]) -> None:
+        if self.unique_reps:
+            return
+        for i, p in enumerate(profiles):
+            self.unique_reps[i] = {_eval_signature(p): i}
+            self.unique_rep_indices[i] = [i]
+            self.pmids[i] = {p.pmid} if p.pmid else set()
+            self.yok_nos[i] = {p.yok_thesis_no} if p.yok_thesis_no else set()
+            self.has_any_id[i] = _profile_has_any_id(p)
+            self.has_veto_meta[i] = _profile_has_veto_meta(p)
+            self.lcp[i] = p.title_norm
+            self.max_title_len[i] = len(p.title_norm)
+            toks = p.title_token_set or frozenset(p.title_tokens)
+            self.common_title_tokens[i] = toks
+            self.max_title_tokens[i] = len(toks)
+            self.uniform_title[i] = p.title_norm
+            self.preprint_flag[i] = p.is_preprint
+            self.has_authors[i] = bool(p.author_surnames)
+            auths = p.author_surname_set or frozenset(p.author_surnames)
+            self.common_authors[i] = auths
+            self.max_authors[i] = len(auths)
+            self.uniform_first_author[i] = p.first_author_surname
+            self.has_year[i] = p.year is not None
+            yr = p.year if p.year is not None else 0
+            self.min_year[i] = yr
+            self.max_year[i] = yr
+            self.has_venue[i] = bool(p.venue_norm)
+            self.uniform_venue[i] = p.venue_norm
+            self.has_any_page_abs[i] = bool(p.start_page) or len(p.abstract_tokens) >= 8
 
     def find(self, x: int) -> int:
         root = x
@@ -1301,6 +1680,121 @@ class _DiameterGuardedUnionFind:
             self.parent[x] = root
             x = nxt
         return root
+
+    def _cluster_diameter_certified(
+        self,
+        ru: int,
+        rv: int,
+        *,
+        diameter_threshold: float,
+        auto_merge_threshold: float,
+        gray_zone_threshold: float,
+    ) -> float | None:
+        """Return a sound cluster-wide score lower bound ``>= diameter_threshold`` if certified.
+
+        Returns ``None`` whenever any ID/veto/bilingual rule could apply, a cluster mixes
+        preprint/author/year presence, or the cluster-wide lower bound is below
+        ``diameter_threshold`` (deferring to the exact ``unique_reps(ru) x unique_reps(rv)`` loop).
+        """
+        if self.has_any_id[ru] and self.has_any_id[rv]:
+            return None
+        if self.has_veto_meta[ru] or self.has_veto_meta[rv]:
+            return None
+        pf_u, pf_v = self.preprint_flag[ru], self.preprint_flag[rv]
+        if pf_u is None or pf_v is None:
+            return None
+        preprint_diff = pf_u != pf_v
+        if preprint_diff and (
+            auto_merge_threshold - 0.02 < gray_zone_threshold
+            or auto_merge_threshold - 0.02 < 0.0
+            or auto_merge_threshold - 0.02 > 1.0
+        ):
+            return None
+
+        ha_u, ha_v = self.has_authors[ru], self.has_authors[rv]
+        hy_u, hy_v = self.has_year[ru], self.has_year[rv]
+        if ha_u is None or ha_v is None or hy_u is None or hy_v is None:
+            return None
+
+        ut_u, ut_v = self.uniform_title[ru], self.uniform_title[rv]
+        if ut_u is not None and ut_u == ut_v:
+            title_lb = 1.0 if ut_u else 0.0
+            exact_title = True
+        else:
+            cp_uv = _common_prefix_len(self.lcp[ru], self.lcp[rv])
+            jw_lb = _jaro_winkler_prefix_lb(
+                cp_uv, self.max_title_len[ru], self.max_title_len[rv]
+            )
+            k_common = len(self.common_title_tokens[ru] & self.common_title_tokens[rv])
+            denom = self.max_title_tokens[ru] + self.max_title_tokens[rv] - k_common
+            jac_lb = (k_common / denom) if (k_common and denom > 0) else 0.0
+            # Cap at 0.99 when titles are not guaranteed identical (compact-title equality -> 0.99)
+            title_lb = min(0.99, 0.5 * jw_lb + 0.5 * jac_lb)
+            exact_title = False
+
+        weight_sum = 0.45
+        base_weighted = 0.0
+
+        author_sim_lb: float | None = None
+        if ha_u and ha_v:
+            k_a = len(self.common_authors[ru] & self.common_authors[rv])
+            denom_a = self.max_authors[ru] + self.max_authors[rv] - k_a
+            jac_a_lb = (k_a / denom_a) if (k_a and denom_a > 0) else 0.0
+            ufa_u, ufa_v = self.uniform_first_author[ru], self.uniform_first_author[rv]
+            first_a_lb = 1.0 if (ufa_u and ufa_u == ufa_v) else 0.0
+            author_sim_lb = 0.6 * jac_a_lb + 0.4 * first_a_lb
+            weight_sum += 0.25
+            base_weighted += 0.25 * author_sim_lb
+
+        max_ydiff: int | None = None
+        if hy_u and hy_v:
+            d1 = abs(self.max_year[ru] - self.min_year[rv])
+            d2 = abs(self.max_year[rv] - self.min_year[ru])
+            max_ydiff = d1 if d1 >= d2 else d2
+            if max_ydiff > 3 and (gray_zone_threshold - 0.05) > 0.85:
+                return None
+            if max_ydiff == 0:
+                year_lb = 1.0
+            elif max_ydiff == 1:
+                year_lb = 0.6
+            elif max_ydiff <= 3 and preprint_diff:
+                year_lb = 0.4
+            else:
+                year_lb = 0.0
+            weight_sum += 0.10
+            base_weighted += 0.10 * year_lb
+
+        venue_w = 0.0
+        if not preprint_diff:
+            hv_u, hv_v = self.has_venue[ru], self.has_venue[rv]
+            if hv_u is True and hv_v is True:
+                weight_sum += 0.10
+                uv_u, uv_v = self.uniform_venue[ru], self.uniform_venue[rv]
+                if uv_u and uv_u == uv_v:
+                    venue_w = 0.10
+            elif hv_u is not False and hv_v is not False:
+                # Mixed venue presence: S / (w + 0.10) <= min(S / w, (S + 0.10 * v) / (w + 0.10))
+                weight_sum += 0.10
+
+        if self.has_any_page_abs[ru] and self.has_any_page_abs[rv]:
+            # Sound lower bound for any page/abstract score in [0, 1] or None: add 0.10 to denom
+            weight_sum += 0.10
+
+        score_lb = _apply_composite_caps(
+            title_lb if exact_title else max(0.0, title_lb - 1e-12),
+            venue_w,
+            base_weighted,
+            weight_sum,
+            author_sim=author_sim_lb,
+            year_diff=max_ydiff,
+            preprint_diff=preprint_diff,
+            auto_merge_threshold=auto_merge_threshold,
+            gray_zone_threshold=gray_zone_threshold,
+            eps=-1e-12,
+        )
+        if score_lb >= diameter_threshold:
+            return score_lb
+        return None
 
     def try_union(
         self,
@@ -1314,33 +1808,100 @@ class _DiameterGuardedUnionFind:
         auto_merge_threshold: float,
         gray_zone_threshold: float,
     ) -> tuple[bool, float]:
-        """Attempt to union clusters of ``u`` and ``v`` with complete-linkage diameter guard."""
+        """Attempt to union clusters of ``u`` and ``v`` with lossless complete-linkage guard."""
+        if not self.unique_reps:
+            self._init_profile_meta(profiles)
+
         ru, rv = self.find(u), self.find(v)
         if ru == rv:
             return True, ev.score
 
-        mem_u = self.members[ru]
-        mem_v = self.members[rv]
+        check_u = self.unique_rep_indices[ru]
+        check_v = self.unique_rep_indices[rv]
+        pair_count = len(check_u) * len(check_v)
         min_cross = ev.score
 
-        for a_idx in mem_u:
-            for b_idx in mem_v:
-                key = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
-                cross_ev = eval_cache.get(key)
-                if cross_ev is None:
-                    cross_ev = _evaluate_profiles(
-                        profiles[key[0]],
-                        profiles[key[1]],
-                        auto_merge_threshold=auto_merge_threshold,
-                        gray_zone_threshold=gray_zone_threshold,
-                    )
-                    eval_cache[key] = cross_ev
-                if cross_ev.veto_reason is not None:
-                    return False, 0.0
-                if not cross_ev.is_exact_id and cross_ev.score < diameter_threshold:
-                    return False, cross_ev.score
-                if cross_ev.score < min_cross:
-                    min_cross = cross_ev.score
+        if pair_count > _EXACT_DIAMETER_PAIR_CAP:
+            # O(1) cluster-level hard-veto short-circuits for disjoint PMID / YÖK numbers
+            pmids_u, pmids_v = self.pmids[ru], self.pmids[rv]
+            if pmids_u and pmids_v and pmids_u != pmids_v:
+                return False, 0.0
+            yok_u, yok_v = self.yok_nos[ru], self.yok_nos[rv]
+            if yok_u and yok_v and yok_u != yok_v:
+                return False, 0.0
+
+        cert_lb = (
+            self._cluster_diameter_certified(
+                ru,
+                rv,
+                diameter_threshold=diameter_threshold,
+                auto_merge_threshold=auto_merge_threshold,
+                gray_zone_threshold=gray_zone_threshold,
+            )
+            if pair_count > 4
+            else None
+        )
+        if cert_lb is not None:
+            if cert_lb < min_cross:
+                min_cross = cert_lb
+        else:
+            use_fast_bounds = pair_count > _EXACT_DIAMETER_PAIR_CAP
+            no_exact_ids_possible = not (self.has_any_id[ru] and self.has_any_id[rv])
+            no_vetoes_possible = no_exact_ids_possible and not (
+                self.has_veto_meta[ru] or self.has_veto_meta[rv]
+            )
+
+            for a_idx in check_u:
+                for b_idx in check_v:
+                    key = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+                    cross_ev = eval_cache.get(key)
+                    if cross_ev is None:
+                        pa, pb = profiles[key[0]], profiles[key[1]]
+                        if use_fast_bounds:
+                            bounds = _fast_diameter_bounds(
+                                pa,
+                                pb,
+                                auto_merge_threshold=auto_merge_threshold,
+                                gray_zone_threshold=gray_zone_threshold,
+                                skip_exact_id_check=no_exact_ids_possible,
+                            )
+                            if bounds is not None:
+                                lb, ub = bounds
+                                if lb >= diameter_threshold:
+                                    if (
+                                        not no_vetoes_possible
+                                        and _check_hard_vetoes(pa, pb, has_exact_id=False)
+                                        is not None
+                                    ):
+                                        return False, 0.0
+                                    if lb < min_cross:
+                                        min_cross = lb
+                                    continue
+                                if ub < diameter_threshold:
+                                    # Rejecting pair (O(1) event): exact eval yields exact score
+                                    cross_ev = _evaluate_profiles(
+                                        pa,
+                                        pb,
+                                        auto_merge_threshold=auto_merge_threshold,
+                                        gray_zone_threshold=gray_zone_threshold,
+                                    )
+                                    eval_cache[key] = cross_ev
+                                    if cross_ev.veto_reason is not None:
+                                        return False, 0.0
+                                    return False, cross_ev.score
+                        cross_ev = _evaluate_profiles(
+                            pa,
+                            pb,
+                            auto_merge_threshold=auto_merge_threshold,
+                            gray_zone_threshold=gray_zone_threshold,
+                        )
+                        eval_cache[key] = cross_ev
+                    if cross_ev.veto_reason is not None:
+                        return False, 0.0
+                    if not cross_ev.is_exact_id and cross_ev.score < diameter_threshold:
+                        return False, cross_ev.score
+                    if cross_ev.score < min_cross:
+                        min_cross = cross_ev.score
 
         # Deterministic root selection: always attach larger root index to smaller root index
         keep, drop = (ru, rv) if ru < rv else (rv, ru)
@@ -1349,6 +1910,67 @@ class _DiameterGuardedUnionFind:
         self.members[keep].sort()
         self.edge_rules[keep].extend(self.edge_rules.pop(drop))
         self.edge_rules[keep].append((ev.match_rule, ev.score))
+        self.pmids[keep].update(self.pmids.pop(drop))
+        self.yok_nos[keep].update(self.yok_nos.pop(drop))
+        self.has_any_id[keep] = self.has_any_id[keep] or self.has_any_id.pop(drop)
+        self.has_veto_meta[keep] = self.has_veto_meta[keep] or self.has_veto_meta.pop(drop)
+        lcp_keep = self.lcp[keep]
+        lcp_drop = self.lcp.pop(drop)
+        if lcp_keep != lcp_drop:
+            cp_merge = _common_prefix_len(lcp_keep, lcp_drop)
+            self.lcp[keep] = lcp_keep[:cp_merge]
+        max_len_drop = self.max_title_len.pop(drop)
+        if max_len_drop > self.max_title_len[keep]:
+            self.max_title_len[keep] = max_len_drop
+        self.common_title_tokens[keep] = (
+            self.common_title_tokens[keep] & self.common_title_tokens.pop(drop)
+        )
+        max_tok_drop = self.max_title_tokens.pop(drop)
+        if max_tok_drop > self.max_title_tokens[keep]:
+            self.max_title_tokens[keep] = max_tok_drop
+        drop_utitle = self.uniform_title.pop(drop)
+        if self.uniform_title[keep] != drop_utitle:
+            self.uniform_title[keep] = None
+        drop_pf = self.preprint_flag.pop(drop)
+        if self.preprint_flag[keep] != drop_pf:
+            self.preprint_flag[keep] = None
+        drop_ha = self.has_authors.pop(drop)
+        if self.has_authors[keep] != drop_ha:
+            self.has_authors[keep] = None
+        self.common_authors[keep] = self.common_authors[keep] & self.common_authors.pop(drop)
+        max_auth_drop = self.max_authors.pop(drop)
+        if max_auth_drop > self.max_authors[keep]:
+            self.max_authors[keep] = max_auth_drop
+        drop_ufa = self.uniform_first_author.pop(drop)
+        if self.uniform_first_author[keep] != drop_ufa:
+            self.uniform_first_author[keep] = None
+        drop_hy = self.has_year.pop(drop)
+        if self.has_year[keep] != drop_hy:
+            self.has_year[keep] = None
+        min_yr_drop = self.min_year.pop(drop)
+        if min_yr_drop < self.min_year[keep]:
+            self.min_year[keep] = min_yr_drop
+        max_yr_drop = self.max_year.pop(drop)
+        if max_yr_drop > self.max_year[keep]:
+            self.max_year[keep] = max_yr_drop
+        drop_hv = self.has_venue.pop(drop)
+        if self.has_venue[keep] != drop_hv:
+            self.has_venue[keep] = None
+        drop_uv = self.uniform_venue.pop(drop)
+        if self.uniform_venue[keep] != drop_uv:
+            self.uniform_venue[keep] = None
+        self.has_any_page_abs[keep] = self.has_any_page_abs[keep] or self.has_any_page_abs.pop(drop)
+        drop_reps = self.unique_reps.pop(drop)
+        self.unique_rep_indices.pop(drop)
+        keep_reps = self.unique_reps[keep]
+        changed = False
+        for sig, idx in drop_reps.items():
+            prev = keep_reps.get(sig)
+            if prev is None or idx < prev:
+                keep_reps[sig] = idx
+                changed = True
+        if changed:
+            self.unique_rep_indices[keep] = sorted(keep_reps.values())
         return True, min_cross
 
 
@@ -1394,7 +2016,7 @@ def deduplicate_records(
     # Process exact persistent-ID matches first, then highest composite score deterministically
     auto_edges.sort(key=lambda item: (not item[2].is_exact_id, -item[2].score, item[0], item[1]))
 
-    uf = _DiameterGuardedUnionFind(n)
+    uf = _DiameterGuardedUnionFind(n, profiles=profiles)
     diameter_blocked: list[tuple[int, int, PairEvaluation, float]] = []
     for i, j, ev in auto_edges:
         merged, min_cross = uf.try_union(

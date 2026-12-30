@@ -13,60 +13,19 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from typing import Any
 
 import numpy as np
 from scipy import stats
 
+from research_intel.core.stats_primitives import (
+    Proportion,
+    wilson_ci,
+    worst_case_margin,
+)
 
-@dataclass(frozen=True)
-class Proportion:
-    """Proportion point estimate with Wilson score confidence interval."""
-
-    successes: int
-    n: int
-    estimate: float
-    low: float
-    high: float
-    method: str = "wilson"
-    confidence: float = 0.95
-
-
-def wilson_ci(successes: int, n: int, confidence: float = 0.95) -> Proportion:
-    """Exact closed-form Wilson (1927) score interval for a binomial proportion."""
-    if n <= 0 or not 0 <= successes <= n:
-        raise ValueError("Require n > 0 and 0 <= successes <= n.")
-    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
-        raise ValueError("Require finite 0 < confidence < 1.")
-
-    p_hat = successes / n
-    z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
-    z2 = z * z
-    denom = 1.0 + z2 / n
-    center = (p_hat + z2 / (2.0 * n)) / denom
-    half = (z / denom) * math.sqrt((p_hat * (1.0 - p_hat) / n) + (z2 / (4.0 * n * n)))
-    low = max(0.0, center - half)
-    high = min(1.0, center + half)
-    return Proportion(
-        successes=successes,
-        n=n,
-        estimate=p_hat,
-        low=float(low),
-        high=float(high),
-        method="wilson",
-        confidence=confidence,
-    )
-
-
-def worst_case_margin(n: int, confidence: float = 0.95) -> float:
-    """Normal-approximation half-width at p=0.5 (for sample-size planning)."""
-    if n <= 0:
-        raise ValueError("Require n > 0.")
-    if not math.isfinite(confidence) or not (0.0 < confidence < 1.0):
-        raise ValueError("Require finite 0 < confidence < 1.")
-    z = float(stats.norm.ppf(1.0 - (1.0 - confidence) / 2.0))
-    return float(z * math.sqrt(0.25 / n))
+_REEXPORTED_STATS_PRIMITIVES = (Proportion, wilson_ci, worst_case_margin)
 
 
 def holm(pvalues: Sequence[float], alpha: float = 0.05) -> list[dict[str, Any]]:

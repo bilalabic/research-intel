@@ -29,6 +29,7 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
+from research_intel.core.http_transport import SsrfBlockedError, build_pinned_httpx_client
 from research_intel.core.io_utils import (
     read_json,
     sha256_bytes,
@@ -637,7 +638,8 @@ def _make_pooled_s2_client(
     timeout: float = 20.0,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> httpx.Client:
-    return httpx.Client(
+    return build_pinned_httpx_client(
+        allow_loopback=False,
         timeout=timeout,
         follow_redirects=False,
         limits=httpx.Limits(
@@ -646,6 +648,7 @@ def _make_pooled_s2_client(
             keepalive_expiry=30.0,
         ),
         headers={"User-Agent": user_agent},
+        trust_env=False,
     )
 
 
@@ -725,6 +728,21 @@ def _execute_s2_request(
                                 )
                             chunks.append(chunk)
                         raw_body = b"".join(chunks)
+                except SsrfBlockedError as exc:
+                    safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                    _warn_stderr(
+                        f"Semantic Scholar {method} {wire_url} -> {safe_err}",
+                        extra_secrets=extra_secrets,
+                        emit=emit_stderr_warnings,
+                    )
+                    return FetchResult(
+                        status_code=None,
+                        payload=None,
+                        not_found=False,
+                        transient_error=False,
+                        error_message=safe_err,
+                        url=wire_url,
+                    )
                 except ValueError as exc:
                     safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
                     _warn_stderr(

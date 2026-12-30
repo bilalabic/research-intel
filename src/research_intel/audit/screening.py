@@ -1281,7 +1281,7 @@ def screening_stats(
         KEY_PAPER_TAGS,
         compute_stopping_telemetry,
     )
-    from research_intel.export.stats_agreement import (
+    from research_intel.core.stats_primitives import (
         KAPPA_PREVALENCE_PARADOX_WARNING,
         gwet_ac1,
         pabak,

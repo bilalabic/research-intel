@@ -24,10 +24,6 @@ from typing import Literal
 from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.workspace import Workspace
 
-HIJACKED_JOURNALS_ATTRIBUTION = (
-    "Retraction Watch Hijacked Journal Checker "
-    "(Anna Abalkina / Retraction Watch / Center for Scientific Integrity)."
-)
 HIJACKED_CACHE_FILENAME = "hijacked_journals.csv"
 MAX_HIJACKED_CSV_BYTES: int = 25 * 1024 * 1024  # 25 MiB ceiling for local CSV overlays
 

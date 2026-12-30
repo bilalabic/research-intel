@@ -3,21 +3,17 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import load_structured_input
-from research_intel.core.security import redact_secrets
-from research_intel.core.workspace import Workspace
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
-from research_intel.verify.retraction import (
-    RETRACTION_WATCH_CSV_URL,
-    sync_retraction_watch,
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, Locale
+
+_DEFAULT_RETRACTION_WATCH_CSV_URL = (
+    "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv"
 )
-from research_intel.verify.service import verify_catalog, verify_source
 
 
 def _open_workspace(
@@ -25,6 +21,11 @@ def _open_workspace(
     *,
     required: bool = False,
 ) -> tuple[Workspace | None, str | None, Locale | None, dict[str, str] | None, CliMessage | None]:
+    from pydantic import ValidationError
+
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage
+
     ws: Workspace | None = None
     try:
         if explicit_ws is not None:
@@ -82,6 +83,9 @@ def _open_workspace(
 
 
 def handle_verify_root(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     return emit_result(
         "ri verify",
         ok=False,
@@ -98,6 +102,11 @@ def handle_verify_root(args: argparse.Namespace) -> int:
 
 
 def handle_verify_source(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.verify.service import verify_source
+
     as_json = bool(getattr(args, "json", False))
     payload: dict[str, Any] = {}
     if getattr(args, "input", None) is not None or bool(getattr(args, "stdin", False)):
@@ -200,6 +209,10 @@ def handle_verify_source(args: argparse.Namespace) -> int:
 
 
 def handle_verify_catalog(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.verify.service import verify_catalog
+
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, _, ws_err = _open_workspace(
         getattr(args, "workspace", None),
@@ -254,6 +267,11 @@ def handle_verify_catalog(args: argparse.Namespace) -> int:
 
 
 def handle_verify_retractions(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.verify.retraction import sync_retraction_watch
+
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, ws_err = _open_workspace(
         getattr(args, "workspace", None),
@@ -390,7 +408,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_ret.add_argument(
         "--url",
-        default=RETRACTION_WATCH_CSV_URL,
+        default=_DEFAULT_RETRACTION_WATCH_CSV_URL,
         help="Remote Retraction Watch CSV URL (defaults to Crossref GitLab CSV).",
     )
     p_ret.set_defaults(handler=handle_verify_retractions)

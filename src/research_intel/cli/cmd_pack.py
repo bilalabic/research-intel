@@ -6,20 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
-
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result, render_table
-from research_intel.core.cli_helpers import (
-    make_missing_subcommand_handler,
-    open_workspace_and_config,
-)
-from research_intel.core.workspace import Workspace
-from research_intel.packs.registry import get_pack, list_packs, validate_pack_manifest
-from research_intel.packs.runner import validate_active_pack
-from research_intel.schemas.common import CliMessage, ExitCode, utc_now_iso
-from research_intel.schemas.state import PackStageState
-from research_intel.schemas.workspace import ActivePackRef
 
 _DEFAULT_PACK_ID = "tubitak-2209a"
 
@@ -29,6 +16,10 @@ def _resolve_optional_workspace_root(
     command: str,
 ) -> tuple[Path | None, int | None]:
     """Resolve ``--workspace`` (failing closed if missing) or detect cwd workspace gracefully."""
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     explicit_ws = getattr(args, "workspace", None)
     ws_root = Workspace.find_root(explicit_ws)
     if explicit_ws is not None and ws_root is None:
@@ -49,6 +40,12 @@ def _resolve_optional_workspace_root(
 
 
 def handle_pack_list(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from research_intel.core.cli_envelope import emit_result, render_table
+    from research_intel.core.pack_registry import list_packs
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     ws_root, err_code = _resolve_optional_workspace_root(args, "ri pack list")
@@ -128,6 +125,12 @@ def handle_pack_list(args: argparse.Namespace) -> int:
 
 
 def handle_pack_validate(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.core.pack_registry import validate_pack_manifest
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     pack_id: str | None = getattr(args, "pack_id", None)
@@ -201,6 +204,15 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
 
 
 def handle_pack_enable(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.core.pack_registry import get_pack
+    from research_intel.schemas.common import CliMessage, ExitCode, utc_now_iso
+    from research_intel.schemas.state import PackStageState
+    from research_intel.schemas.workspace import ActivePackRef
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     pack_id = str(args.pack_id).strip()
@@ -286,6 +298,11 @@ def handle_pack_enable(args: argparse.Namespace) -> int:
 
 
 def handle_pack_check(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.packs.runner import validate_active_pack
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     ws, config, err_code = open_workspace_and_config(args, "ri pack check")
@@ -331,8 +348,14 @@ def handle_pack_check(args: argparse.Namespace) -> int:
 
 
 def handle_pack_watch(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.pack_registry import get_pack
+    from research_intel.core.workspace import Workspace
     from research_intel.packs.tubitak_2209a import PACK_ID as TUBITAK_2209A_PACK_ID
     from research_intel.packs.tubitak_2209a import watch_call_sources
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -447,13 +470,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Manage and validate declarative Domain Packs (e.g., tubitak-2209a).",
     )
-    p_pack.set_defaults(
-        handler=make_missing_subcommand_handler(
+
+    def _missing_pack_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
             p_pack,
             "ri pack",
             valid_subcommands=("list", "validate", "enable", "check", "watch"),
-        )
-    )
+        )(args)
+
+    p_pack.set_defaults(handler=_missing_pack_subcommand)
     pack_sub = p_pack.add_subparsers(
         dest="pack_action",
         metavar="<list|validate|enable|check|watch>",

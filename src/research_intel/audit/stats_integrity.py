@@ -48,6 +48,7 @@ Capabilities (V21-042):
 from __future__ import annotations
 
 import bisect
+import functools
 import math
 import re
 import unicodedata
@@ -89,13 +90,12 @@ from research_intel.audit.forensics_extra import (
     scan_tortured_phrases,
     sprite_check,
 )
+from research_intel.core.text import is_generated_report as _core_is_generated_report
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from research_intel.core.workspace import Workspace
 
 Severity = Literal["ERROR", "WARNING", "INFO"]
-RoundingMode = Literal["up_or_down", "half_up", "half_even", "half_down"]
-LangChoice = Literal["tr", "en", "auto"]
 
 SEVERITY_ERROR: Severity = "ERROR"
 SEVERITY_WARNING: Severity = "WARNING"
@@ -732,35 +732,73 @@ def _scipy_stats() -> Any:
     return _SCIPY_STATS
 
 
+_INV_SQRT2 = math.sqrt(0.5)
+
+
+def _compute_p_value_uncached(
+    test: str,
+    stat: float,
+    df1: float | None,
+    df2: float | None,
+) -> float:
+    if test == "z":
+        p = math.erfc(abs(stat) * _INV_SQRT2)
+    elif test in {"chi2", "Q"} and df1 == 1.0:
+        if math.isnan(stat):
+            return 1.0
+        p = 1.0 if stat <= 0.0 else math.erfc(math.sqrt(stat * 0.5))
+    else:
+        st = _scipy_stats()
+        a = abs(stat)
+        if test == "t":
+            p = 2.0 * float(st.t.sf(a, float(df1 or 0)))
+        elif test == "F":
+            p = float(st.f.sf(stat, float(df1 or 0), float(df2 or 0)))
+        elif test in {"chi2", "Q"}:
+            p = float(st.chi2.sf(stat, float(df1 or 0)))
+        elif test == "r":
+            if a >= 1.0:
+                p = 0.0
+            else:
+                dfv = float(df1 or 0)
+                tval = a * math.sqrt(dfv / max(1e-300, 1.0 - a * a))
+                p = 2.0 * float(st.t.sf(tval, dfv))
+        else:
+            raise ValueError(f"Unsupported test family {test!r}")
+    if not math.isfinite(p):
+        return 1.0
+    return min(1.0, max(0.0, p))
+
+
+@functools.lru_cache(maxsize=8192)
+def _compute_p_value_cached(
+    test: str,
+    stat: float,
+    df1: float | None,
+    df2: float | None,
+) -> float:
+    return _compute_p_value_uncached(test, stat, df1, df2)
+
+
 def compute_p_value(
     test: str,
     stat: float,
     df1: float | None = None,
     df2: float | None = None,
 ) -> float:
-    """Two-tailed (t, z, r) or upper-tail (F, chi2, Q) p-value via ``scipy.stats``."""
-    st = _scipy_stats()
-    a = abs(float(stat))
-    if test == "t":
-        p = 2.0 * float(st.t.sf(a, float(df1 or 0)))
-    elif test == "z":
-        p = 2.0 * float(st.norm.sf(a))
-    elif test == "F":
-        p = float(st.f.sf(float(stat), float(df1 or 0), float(df2 or 0)))
-    elif test in {"chi2", "Q"}:
-        p = float(st.chi2.sf(float(stat), float(df1 or 0)))
-    elif test == "r":
-        if a >= 1.0:
-            p = 0.0
-        else:
-            dfv = float(df1 or 0)
-            tval = a * math.sqrt(dfv / max(1e-300, 1.0 - a * a))
-            p = 2.0 * float(st.t.sf(tval, dfv))
-    else:
-        raise ValueError(f"Unsupported test family {test!r}")
-    if not math.isfinite(p):
-        return 1.0
-    return min(1.0, max(0.0, p))
+    """Two-tailed (t, z, r) or upper-tail (F, chi2, Q) p-value (fast erfc + scipy LRU)."""
+    stat_f = float(stat)
+    d1_f = float(df1) if df1 is not None else None
+    d2_f = float(df2) if df2 is not None else None
+    if test in {"t", "z", "r"}:
+        stat_f = abs(stat_f)
+    if (
+        math.isnan(stat_f)
+        or (d1_f is not None and math.isnan(d1_f))
+        or (d2_f is not None and math.isnan(d2_f))
+    ):
+        return _compute_p_value_uncached(test, stat_f, d1_f, d2_f)
+    return _compute_p_value_cached(test, stat_f, d1_f, d2_f)
 
 
 def _one_tailed_allowed(res: StatResult) -> bool:
@@ -2178,7 +2216,8 @@ def _scan_paragraph_sizes(
         if len(big) != 1:
             continue
         total_n = next(iter(big))
-        assert total_n is not None
+        if total_n is None:
+            raise RuntimeError("Unexpected None sample size after filtering.")
         if run_sums:
             pos = 0
             for sent in _SENTENCE_SPLIT_RE.split(para):
@@ -2620,10 +2659,6 @@ _STRUCT_KEY_MAP: dict[str, str] = {
     "eta2": "η2", "eta_squared": "η2", "eta_p2": "ηp2", "omega2": "ω2", "proportion": "prop",
 }
 _PCT_PROP_CTX_RE = re.compile(r"%|yüzde|percent|varyans|variance|\br\s*2\b|r²", re.IGNORECASE)
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md"}
-)
 
 
 @dataclass(frozen=True)
@@ -2966,17 +3001,6 @@ def audit_claims(
 # ---------------------------------------------------------------------------
 
 
-def _is_generated_report(path: Path) -> bool:
-    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
-        return True
-    try:
-        with path.open("rb") as fh:
-            head = fh.read(256).decode("utf-8-sig", errors="ignore")
-    except OSError:
-        return False
-    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
-
-
 def _resolve_docs(ws: Workspace | None, docs: Sequence[Path | str] | None) -> list[Path]:
     if docs:
         resolved: list[Path] = []
@@ -2994,7 +3018,9 @@ def _resolve_docs(ws: Workspace | None, docs: Sequence[Path | str] | None) -> li
     if not ws.outputs_dir.is_dir():
         return []
     return sorted(
-        p for p in ws.outputs_dir.rglob("*.md") if p.is_file() and not _is_generated_report(p)
+        p
+        for p in ws.outputs_dir.rglob("*.md")
+        if p.is_file() and not _core_is_generated_report(p, allow_marker=False)
     )
 
 

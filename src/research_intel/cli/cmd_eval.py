@@ -4,32 +4,23 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import load_structured_input, write_json
-from research_intel.core.workspace import Workspace
-from research_intel.evals.inspect_tasks import (
-    is_inspect_ai_available,
-    list_eval_tasks,
-    score_trajectory_offline,
-)
-from research_intel.evals.mast_scanner import DEFAULT_MAX_FAILURE_RATE, scan_mast_health
-from research_intel.evals.metrics import (
-    citation_metrics,
-    evaluate_l3_gates,
-    judge_calibration_kappa,
-    pass_at_k,
-    pass_hat_k,
-)
-from research_intel.evals.parity import DEFAULT_MAX_SCORE_SPREAD, score_three_host_parity
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import Locale
+
+_DEFAULT_MAX_FAILURE_RATE: float = 0.05
+_DEFAULT_MAX_SCORE_SPREAD: float = 10.0
 
 
 def _try_open_workspace(
     explicit: str | None,
 ) -> tuple[Workspace | None, str | None, str | None, Locale | None]:
+    from research_intel.core.workspace import Workspace
+
     ws: Workspace | None = None
     if explicit is not None:
         try:
@@ -55,30 +46,21 @@ def _try_open_workspace(
 
 def _maybe_write_out(out_arg: str | None, data: dict[str, Any]) -> None:
     if out_arg:
+        from research_intel.core.io_utils import write_json
+
         out_path = Path(out_arg).resolve()
         write_json(out_path, data)
         data["output_path"] = str(out_path)
 
 
-def _missing_subcommand(args: argparse.Namespace) -> int:
-    return emit_result(
-        "ri eval",
-        ok=False,
-        exit_code=ExitCode.USAGE_ERROR,
-        as_json=bool(getattr(args, "json", False)),
-        errors=[
-            CliMessage(
-                code="MISSING_SUBCOMMAND",
-                message=(
-                    "Specify an eval subcommand: 'list-tasks', 'metrics', 'mast', "
-                    "'parity', or 'score-offline'."
-                ),
-            )
-        ],
-    )
-
-
 def handle_eval_list_tasks(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.evals.inspect_tasks import (
+        is_inspect_ai_available,
+        list_eval_tasks,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri eval list-tasks"
     as_json = bool(getattr(args, "json", False))
     _, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
@@ -122,6 +104,17 @@ def handle_eval_list_tasks(args: argparse.Namespace) -> int:
 
 
 def handle_eval_metrics(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.evals.metrics import (
+        citation_metrics,
+        evaluate_l3_gates,
+        judge_calibration_kappa,
+        pass_at_k,
+        pass_hat_k,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri eval metrics"
     as_json = bool(getattr(args, "json", False))
     _, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
@@ -298,6 +291,10 @@ def handle_eval_metrics(args: argparse.Namespace) -> int:
 
 
 def handle_eval_mast(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.evals.mast_scanner import scan_mast_health
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri eval mast"
     as_json = bool(getattr(args, "json", False))
     ws, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
@@ -403,6 +400,11 @@ def handle_eval_mast(args: argparse.Namespace) -> int:
 
 
 def handle_eval_parity(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.evals.parity import score_three_host_parity
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri eval parity"
     as_json = bool(getattr(args, "json", False))
     _, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
@@ -510,6 +512,11 @@ def handle_eval_parity(args: argparse.Namespace) -> int:
 
 
 def handle_eval_score_offline(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.evals.inspect_tasks import score_trajectory_offline
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri eval score-offline"
     as_json = bool(getattr(args, "json", False))
     _, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
@@ -626,7 +633,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
             "and L3 offline scorer."
         ),
     )
-    p_eval.set_defaults(handler=_missing_subcommand)
+
+    def _missing_eval_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
+            p_eval,
+            "ri eval",
+            valid_subcommands=("list-tasks", "metrics", "mast", "parity", "score-offline"),
+        )(args)
+
+    p_eval.set_defaults(handler=_missing_eval_subcommand)
     sub = p_eval.add_subparsers(
         dest="eval_action",
         metavar="<list-tasks|metrics|mast|parity|score-offline>",
@@ -667,8 +684,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_mast.add_argument(
         "--max-failure-rate",
         type=float,
-        default=DEFAULT_MAX_FAILURE_RATE,
-        help=f"Maximum allowed MAST trial failure rate (default: {DEFAULT_MAX_FAILURE_RATE}).",
+        default=_DEFAULT_MAX_FAILURE_RATE,
+        help=f"Maximum allowed MAST trial failure rate (default: {_DEFAULT_MAX_FAILURE_RATE}).",
     )
     p_mast.add_argument("--out", default=None, help="Optional output JSON file path.")
     p_mast.set_defaults(handler=handle_eval_mast)
@@ -682,8 +699,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_parity.add_argument(
         "--max-spread",
         type=float,
-        default=DEFAULT_MAX_SCORE_SPREAD,
-        help=f"Max allowed cross-host quality score spread (default: {DEFAULT_MAX_SCORE_SPREAD}).",
+        default=_DEFAULT_MAX_SCORE_SPREAD,
+        help=f"Max allowed cross-host quality score spread (default: {_DEFAULT_MAX_SCORE_SPREAD}).",
     )
     p_parity.set_defaults(handler=handle_eval_parity)
 

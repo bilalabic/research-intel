@@ -5,9 +5,10 @@ from __future__ import annotations
 import csv
 import io
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
+from cycler import cycler
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -42,7 +43,7 @@ STYLE: dict[str, Any] = {
     "axes.spines.right": False,
     "axes.grid": True,
     "grid.alpha": 0.3,
-    "axes.prop_cycle": matplotlib.cycler(color=PALETTE),
+    "axes.prop_cycle": cycler(color=PALETTE),
     "figure.dpi": 100,
     "savefig.dpi": 300,
     "savefig.bbox": "tight",
@@ -59,7 +60,7 @@ _CSV_FORMULA_TRIGGERS: tuple[str, ...] = ("=", "+", "-", "@")
 
 def apply() -> None:
     """Apply Okabe-Ito publication styling to matplotlib rcParams."""
-    plt.rcParams.update(STYLE)
+    cast(Any, plt.rcParams).update(STYLE)
 
 
 def turkish_decimal(ax: Any, *, axis: str = "y", decimals: int = 2) -> None:

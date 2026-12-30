@@ -57,24 +57,6 @@ MastMode = Literal[
 ]
 MastSeverity = Literal["warning", "error", "critical"]
 
-# Canonical Cemri et al. (NeurIPS 2025, arXiv:2503.13657) 14-mode MAST taxonomy
-MAST_TAXONOMY: dict[MastMode, str] = {
-    "FM-1.1": "Disobey task specification",
-    "FM-1.2": "Disobey role specification",
-    "FM-1.3": "Step repetition",
-    "FM-1.4": "Loss of conversation history",
-    "FM-1.5": "Unaware of termination conditions",
-    "FM-2.1": "Conversation reset",
-    "FM-2.2": "Fail to ask for clarification",
-    "FM-2.3": "Task derailment",
-    "FM-2.4": "Information withholding",
-    "FM-2.5": "Ignored other agent's input",
-    "FM-2.6": "Reasoning-action mismatch",
-    "FM-3.1": "Premature termination",
-    "FM-3.2": "No or incomplete verification",
-    "FM-3.3": "Incorrect verification",
-}
-
 CODE_TO_MAST_MODE: dict[str, MastMode] = {
     "FM1_MISSING_GATE_VERIFICATION": "FM-1.1",
     "FM1_CONCURRENCY_EXCEEDED": "FM-1.1",

@@ -1375,7 +1375,8 @@ def carlisle_stouffer_check(
             raw_ps.append(p_f)
             var_details.append({"name": f"var_{idx + 1}", "p_raw": p_f, "test": "precomputed"})
     else:
-        assert variables is not None
+        if variables is None:
+            raise ValueError("Provide either 'p_values' or 'variables'.")
         if isinstance(variables, (str, bytes)):
             raise ValueError("variables must be a sequence of baseline variable records.")
         for idx, item in enumerate(variables):

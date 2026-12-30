@@ -21,7 +21,11 @@ from research_intel.ingest.models import (
     DocumentSection,
     ExtractedTable,
 )
-from research_intel.ingest.pdf_light import LOW_TEXT_DENSITY_CHARS_PER_PAGE
+from research_intel.ingest.pdf_light import (
+    LOW_TEXT_DENSITY_CHARS_PER_PAGE,
+    MAX_PDF_BYTES,
+    MAX_PDF_PAGES,
+)
 from research_intel.schemas.evidence import SourceSpan
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -333,6 +337,7 @@ def convert_docling_dict(
     doc_sha256: str,
     doc_id: str | None = None,
     low_text_density_threshold: int = LOW_TEXT_DENSITY_CHARS_PER_PAGE,
+    max_pages: int = MAX_PDF_PAGES,
 ) -> CanonicalDocument:
     """Convert an IBM Docling ``export_to_dict()`` payload into a ``CanonicalDocument``.
 
@@ -344,6 +349,7 @@ def convert_docling_dict(
     if not isinstance(doc_dict, dict):
         raise ValueError("doc_dict must be a dictionary exported from DoclingDocument.")
 
+    page_limit = max(1, int(max_pages))
     page_sizes = _extract_page_sizes(doc_dict)
     raw_texts = doc_dict.get("texts") or []
     raw_tables = doc_dict.get("tables") or []
@@ -473,6 +479,10 @@ def convert_docling_dict(
 
     # Determine full page range (union of declared pages, text pages, and table pages)
     page_numbers = sorted(set(page_sizes) | set(page_items) | set(tables_by_page))
+    if len(page_numbers) > page_limit:
+        raise ValueError(
+            f"Docling document has {len(page_numbers)} pages, exceeding guardrail of {page_limit}."
+        )
     pages: list[DocumentPage] = []
     full_chunks: list[str] = []
     page_line_spans: dict[str, list[list[float | int]]] = {}
@@ -646,12 +656,45 @@ def _export_docling_document(doc_obj: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported Docling document object: {type(doc_obj).__name__}")
 
 
+def _check_pdf_file_guardrails(target: Path, *, max_bytes: int, max_pages: int) -> None:
+    """Enforce fail-closed file size and PDF page-count bounds before Docling ingestion."""
+    byte_limit = max(1, int(max_bytes))
+    page_limit = max(1, int(max_pages))
+    file_size = target.stat().st_size
+    if file_size == 0:
+        raise ValueError(f"PDF file is empty: {target.name}")
+    if file_size > byte_limit:
+        raise ValueError(
+            f"PDF file {target.name!r} exceeds maximum allowed size "
+            f"({file_size} bytes > {byte_limit} bytes)."
+        )
+
+    import pypdfium2 as pdfium
+
+    pdf_doc: Any | None = None
+    try:
+        pdf_doc = pdfium.PdfDocument(str(target))
+        n_pages = len(pdf_doc)
+    except Exception:  # noqa: BLE001
+        return
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
+
+    if n_pages > page_limit:
+        raise ValueError(
+            f"PDF {target.name!r} has {n_pages} pages, exceeding guardrail of {page_limit}."
+        )
+
+
 def parse_pdf_docling(
     pdf_path: Path | str,
     *,
     source_id: str | None = None,
     ocr_for_scanned_only: bool = True,
     doc_id: str | None = None,
+    max_bytes: int = MAX_PDF_BYTES,
+    max_pages: int = MAX_PDF_PAGES,
 ) -> CanonicalDocument:
     """Parse a PDF using optional Tier 2 IBM Docling ONNX (lazy-imported).
 
@@ -659,10 +702,13 @@ def parse_pdf_docling(
     for born-digital PDFs and automatically retries with ``do_ocr=True`` only if low text
     density is detected.
     """
+    target = Path(pdf_path)
+    if target.is_file():
+        _check_pdf_file_guardrails(target, max_bytes=max_bytes, max_pages=max_pages)
+
     if not is_docling_available():
         raise OptionalDependencyMissingError("docling", extra="parse")
 
-    target = Path(pdf_path)
     if not target.is_file():
         raise FileNotFoundError(f"PDF file not found: {target}")
 
@@ -694,6 +740,7 @@ def parse_pdf_docling(
             source_id=source_id,
             doc_sha256=digest,
             doc_id=doc_id,
+            max_pages=max_pages,
         )
         parsed.metadata["filename"] = target.name
         parsed.metadata["ocr_enabled"] = do_ocr

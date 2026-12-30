@@ -5,8 +5,13 @@ from __future__ import annotations
 import difflib
 import re
 import unicodedata
-import urllib.parse
 from pathlib import Path
+
+from research_intel.schemas._primitives import (
+    _DOI_PREFIX_RE,
+    _DOI_QUERY_RE,
+    normalize_doi,
+)
 
 _TR_ASCII_MAP = str.maketrans(
     {
@@ -48,15 +53,12 @@ _WORD_ALPHA_RE = re.compile(r"[^\W\d_]+")
 _UPPER_I_VOWEL_HIATUS_RE = re.compile(r"I[aeiou]")
 
 _HTML_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9:_-]*+(?:\s++[^<>]*+)?/?>")
-_DOI_PREFIX_RE = re.compile(
-    r"^(?:https?://(?:(?:dx|www)\.)?doi\.org/|urn:doi:\s*|doi:\s*)",
-    re.IGNORECASE,
-)
-_DOI_QUERY_RE = re.compile(r"\?(?:[^#\s]*=[^#\s]*|utm_[^\s]*).*$", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})[ \t]*$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _SINGLE_COL_SEP_RE = re.compile(r"^\s*\|\s*:?-{3,}:?\s*\|\s*$")
+
+_REEXPORTED_DOI_PRIMITIVES = (_DOI_PREFIX_RE, _DOI_QUERY_RE, normalize_doi)
 
 GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
 GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
@@ -248,35 +250,6 @@ def text_similarity(a: str | None, b: str | None) -> float:
     if len(short) >= 30 and short in long_:
         return 0.95
     return difflib.SequenceMatcher(None, na, nb).ratio()
-
-
-def normalize_doi(doi: str | None) -> str | None:
-    """Normalize a DOI by stripping resolver URLs, prefixes, queries, and unbalanced punctuation."""
-    if not doi:
-        return None
-    cleaned = doi.strip().strip("<>\"' ")
-    was_url = bool(re.match(r"^https?://", cleaned, re.IGNORECASE))
-    cleaned = _DOI_PREFIX_RE.sub("", cleaned).strip()
-    if was_url:
-        cleaned = cleaned.split("?", 1)[0].split("#", 1)[0]
-    else:
-        cleaned = _DOI_QUERY_RE.sub("", cleaned)
-    if "%" in cleaned:
-        cleaned = urllib.parse.unquote(cleaned)
-    cleaned = cleaned.strip()
-    while cleaned:
-        if cleaned[-1] in ".,;":
-            cleaned = cleaned[:-1]
-        elif cleaned[-1] == ")" and cleaned.count(")") > cleaned.count("("):
-            cleaned = cleaned[:-1]
-        elif cleaned[-1] == "]" and cleaned.count("]") > cleaned.count("["):
-            cleaned = cleaned[:-1]
-        else:
-            break
-    cleaned = cleaned.strip()
-    if not cleaned:
-        return None
-    return cleaned.lower()
 
 
 def _last_vowel(word: str) -> str | None:

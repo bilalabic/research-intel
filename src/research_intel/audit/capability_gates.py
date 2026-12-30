@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -182,12 +183,13 @@ def _eval_cg1(ws: Workspace) -> tuple[dict[str, Any], WorkspaceConfig | None, Wo
 def _load_output_citation_context(
     ws: Workspace,
     institution_aliases: dict[str, list[str]],
-) -> tuple[list[str], set[tuple[str, str]]]:
+) -> tuple[list[str], set[tuple[str, str]], list[tuple[Path, str]]]:
     """Read outputs/**/*.md and outputs/**/*.docx for citation / source reference checks."""
     texts: list[str] = []
     cited_author_years: set[tuple[str, str]] = set()
+    unreadable_docx: list[tuple[Path, str]] = []
     if not ws.outputs_dir.is_dir():
-        return texts, cited_author_years
+        return texts, cited_author_years, unreadable_docx
 
     for path in sorted(ws.outputs_dir.rglob("*")):
         if not path.is_file():
@@ -203,7 +205,8 @@ def _load_output_citation_context(
         elif suffix == ".docx":
             try:
                 text = "\n".join(_extract_docx_lines(path))
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                unreadable_docx.append((path, str(exc)))
                 continue
         else:
             continue
@@ -214,17 +217,25 @@ def _load_output_citation_context(
             cited_author_years.add((auth_fold, yr_low))
             if yr_low and yr_low[0].isdigit():
                 cited_author_years.add((auth_fold, yr_low[:4]))
-    return texts, cited_author_years
+    return texts, cited_author_years, unreadable_docx
 
 
 def _load_prisma_pre_screening_context(
     ws: Workspace,
     institution_aliases: dict[str, list[str]],
-) -> tuple[bool, set[str], set[str], set[str], list[str], set[tuple[str, str]]]:
+) -> tuple[
+    bool,
+    set[str],
+    set[str],
+    set[str],
+    list[str],
+    set[tuple[str, str]],
+    list[tuple[Path, str]],
+]:
     """Collect evidence/screening/output refs for PRISMA screening & exclusion verification.
 
     Returns ``(eligible, evidenced_ids, included_screening_ids, resolved_excluded_ids,
-    output_texts, cited_author_years)``.
+    output_texts, cited_author_years, unreadable_docx)``.
     A missing, 0-byte, or malformed ``sources/screening.jsonl`` yields ``eligible=False`` so CG2
     remains strictly fail-closed.
     """
@@ -237,11 +248,13 @@ def _load_prisma_pre_screening_context(
     except ValueError:
         ev_readable = False
 
-    output_texts, cited_author_years = _load_output_citation_context(ws, institution_aliases)
+    output_texts, cited_author_years, unreadable_docx = _load_output_citation_context(
+        ws, institution_aliases
+    )
 
     screening_path = ws.sources_dir / "screening.jsonl"
     if not ev_readable or not screening_path.is_file():
-        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years, unreadable_docx
 
     included_ids: set[str] = set()
     vote_decisions: dict[tuple[str, str], dict[str, str]] = {}
@@ -251,7 +264,7 @@ def _load_prisma_pre_screening_context(
     try:
         rows = read_jsonl(screening_path)
     except ValueError:
-        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years, unreadable_docx
 
     for row in rows:
         rec_type = row.get("record_type")
@@ -264,7 +277,15 @@ def _load_prisma_pre_screening_context(
             or not sid.strip()
             or decision not in _VALID_SCREENING_DECISIONS
         ):
-            return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+            return (
+                False,
+                evidenced_ids,
+                set(),
+                set(),
+                output_texts,
+                cited_author_years,
+                unreadable_docx,
+            )
         valid_record_count += 1
         if decision == "include":
             included_ids.add(sid)
@@ -277,7 +298,7 @@ def _load_prisma_pre_screening_context(
 
     # Reject 0-byte / empty screening.jsonl bypass (must contain >= 1 valid screening record)
     if valid_record_count < 1:
-        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years, unreadable_docx
 
     # Determine sources explicitly excluded by human resolution or agreed dual-screening votes
     resolved_excluded_ids: set[str] = set()
@@ -298,6 +319,7 @@ def _load_prisma_pre_screening_context(
         resolved_excluded_ids,
         output_texts,
         cited_author_years,
+        unreadable_docx,
     )
 
 
@@ -425,7 +447,21 @@ def _eval_cg2(
         resolved_excluded_ids,
         output_texts,
         cited_author_years,
+        unreadable_docx,
     ) = _load_prisma_pre_screening_context(ws, institution_aliases)
+
+    for docx_path, err_detail in unreadable_docx:
+        try:
+            rel_docx = docx_path.resolve().relative_to(ws.root.resolve()).as_posix()
+        except ValueError:
+            rel_docx = docx_path.name
+        errors.append(
+            _issue(
+                "DOCX_UNREADABLE",
+                f"Output DOCX '{rel_docx}' could not be read for citation verification: "
+                f"{err_detail}",
+            )
+        )
 
     active_sources: list[SourceRecord] = []
     for src in catalog.sources:

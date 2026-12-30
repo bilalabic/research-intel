@@ -26,12 +26,19 @@ from typing import Any, Literal, Protocol, cast, runtime_checkable
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_intel.core.io_utils import atomic_replace, read_json, sha256_bytes
+from research_intel.core.io_utils import (
+    _is_retryable_replace_error,
+    atomic_replace,
+    read_json,
+    sha256_bytes,
+    workspace_file_lock,
+)
 from research_intel.core.security import resolve_safe_path
 from research_intel.core.text import fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.index.sqlite_fts import (
     IndexKind,
+    _connect_sqlite,
     index_db_path,
     is_index_fresh_fast,
     query_fts,
@@ -52,7 +59,6 @@ _SEMANTIC_SCHEMA_VERSION = "2"
 
 HybridMode = Literal["fts5_only", "hybrid_rrf", "fts5_fallback"]
 SemanticBackendKind = Literal["sqlite_vec_vec0", "sqlite_vec_blob_compat"]
-EmbedderPreference = Literal["auto", "lsa", "hashing", "model2vec", "fastembed"]
 SemanticKind = Literal["source", "evidence", "claim", "passage"]
 SemanticIndexKind = Literal["all", "source", "evidence", "claim", "passage"]
 
@@ -67,13 +73,6 @@ _EXCLUDED_LIFECYCLE_STATUSES: tuple[str, ...] = (
     "blocked_retracted",
     "excluded_pre_screening",
 )
-SQLITE_BUSY_TIMEOUT_MS = 5000
-
-
-def _connect_sqlite(db_path: Any) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
-    return conn
 
 
 class OptionalSemanticDependencyError(ImportError):
@@ -495,26 +494,40 @@ class TruncatedSvdLsaEmbedder:
         return target
 
     @classmethod
-    def load(cls, path: Path) -> TruncatedSvdLsaEmbedder:
+    def load(
+        cls,
+        path: Path,
+        *,
+        max_attempts: int = 5,
+        base_delay_sec: float = 0.02,
+    ) -> TruncatedSvdLsaEmbedder:
         """Load a persisted LSA model strictly with ``allow_pickle=False``."""
-        with np.load(str(path), allow_pickle=False) as data:
-            meta = json.loads(bytes(data["meta_utf8"].tobytes()).decode("utf-8"))
-            vocab_list = json.loads(bytes(data["vocab_utf8"].tobytes()).decode("utf-8"))
-            idf = np.asarray(data["idf"], dtype=np.float32)
-            components = np.asarray(data["components"], dtype=np.float32)
-
-        ngram = meta.get("ngram_range", [3, 4])
-        inst = cls(
-            target_dimensions=int(meta.get("target_dimensions", components.shape[1])),
-            ngram_range=(int(ngram[0]), int(ngram[1])),
-            model_name=str(meta.get("model_name", "lsa-svd-s0-v1")),
-        )
-        inst._vocab = {str(term): idx for idx, term in enumerate(vocab_list)}
-        inst._idf = idf
-        inst._components = components
-        inst._dimensions = int(components.shape[1])
-        inst._corpus_sha256 = str(meta.get("corpus_sha256", ""))
-        return inst
+        attempts = max(1, int(max_attempts))
+        delay = max(0.0, float(base_delay_sec))
+        for attempt in range(attempts):
+            try:
+                with np.load(str(path), allow_pickle=False) as data:
+                    meta = json.loads(bytes(data["meta_utf8"].tobytes()).decode("utf-8"))
+                    vocab_list = json.loads(bytes(data["vocab_utf8"].tobytes()).decode("utf-8"))
+                    idf = np.asarray(data["idf"], dtype=np.float32)
+                    components = np.asarray(data["components"], dtype=np.float32)
+                ngram = meta.get("ngram_range", [3, 4])
+                inst = cls(
+                    target_dimensions=int(meta.get("target_dimensions", components.shape[1])),
+                    ngram_range=(int(ngram[0]), int(ngram[1])),
+                    model_name=str(meta.get("model_name", "lsa-svd-s0-v1")),
+                )
+                inst._vocab = {str(term): idx for idx, term in enumerate(vocab_list)}
+                inst._idf = idf
+                inst._components = components
+                inst._dimensions = int(components.shape[1])
+                inst._corpus_sha256 = str(meta.get("corpus_sha256", ""))
+                return inst
+            except OSError as exc:
+                if attempt + 1 >= attempts or not _is_retryable_replace_error(exc):
+                    raise
+                time.sleep(delay * (2**attempt))
+        raise RuntimeError(f"Failed to load persisted LSA model from {path}.")  # pragma: no cover
 
 
 LsaTfIdfEmbedder = TruncatedSvdLsaEmbedder
@@ -1709,7 +1722,7 @@ def resolve_default_embedder(
             )
         rebuild_index(ws)
 
-    with contextlib.closing(_connect_sqlite(db_path)) as conn:
+    with contextlib.closing(_connect_sqlite(db_path, enable_wal=False)) as conn:
         docs = _load_index_documents_for_embedding(conn)
 
     # Prefer fitting LSA basis strictly on non-excluded documents so retracted/unverified
@@ -1879,279 +1892,68 @@ def build_semantic_index(
     if not is_sqlite_vec_available():
         raise OptionalSemanticDependencyError("sqlite-vec")
 
-    t0 = time.perf_counter()
-    db_path = index_db_path(ws)
-    if rebuild_fts_first or not db_path.is_file():
-        rebuild_index(ws)
-
     dims = int(embedder.dimensions)
     if dims <= 0:
         raise ValueError("embedder.dimensions must be > 0.")
 
-    built_at = utc_now_iso()
-    with contextlib.closing(_connect_sqlite(db_path)) as conn:
-        sqlite_vec_mod = _load_sqlite_vec(conn)
-        docs = _load_index_documents_for_embedding(conn)
-
-        passage_docs: list[dict[str, Any]] = []
-        if passages is not None:
-            passage_docs = _passages_to_embedding_docs(ws, conn, passages)
-        elif include_passages:
-            discovered = _collect_workspace_passage_chunks(
-                ws,
-                chunk_chars=passage_chunk_chars,
-                overlap_chars=passage_overlap_chars,
-                max_chunks=passage_max_chunks,
-            )
-            passage_docs = _passages_to_embedding_docs(ws, conn, discovered)
-
-        all_docs = [*docs, *passage_docs]
-
-        # Validate all vector dimensions & encode blobs BEFORE mutating existing DB tables
-        # so an error never wipes an existing semantic index (AUD-041).
-        encoded_rows = _encode_doc_vectors(
-            all_docs,
-            embedder=embedder,
-            dims=dims,
-            sqlite_vec_mod=sqlite_vec_mod,
-            start_rowid=1,
-        )
-
-        _ensure_docs_vec_meta_table(conn)
-        backend, vec0_schema, has_vec0 = _create_docs_vec_table(conn, dims)
-
-        meta_params = [
-            (
-                row_id,
-                doc["kind"],
-                doc["record_id"],
-                doc["source_id"],
-                doc["evidence_tier"],
-                int(doc["is_excluded"]),
-                doc["display_title"],
-                doc["snippet"],
-                blob,
-                doc.get("chunk_index"),
-                doc.get("char_start"),
-                doc.get("char_end"),
-            )
-            for row_id, doc, blob in encoded_rows
-        ]
-
-        with conn:
-            conn.execute("DELETE FROM docs_vec_meta;")
-            conn.executemany(
-                """
-                INSERT INTO docs_vec_meta (
-                    vec_rowid, kind, record_id, source_id, evidence_tier,
-                    is_excluded, title, snippet, embedding_f32,
-                    chunk_index, char_start, char_end
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                meta_params,
-            )
-            if has_vec0:
-                if vec0_schema == "partitioned_v1":
-                    conn.executemany(
-                        "INSERT INTO docs_vec(rowid, kind, evidence_tier, is_excluded, embedding) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        [
-                            (
-                                row_id,
-                                doc["kind"],
-                                doc["evidence_tier"] or "",
-                                int(doc["is_excluded"]),
-                                blob,
-                            )
-                            for row_id, doc, blob in encoded_rows
-                        ],
-                    )
-                else:
-                    conn.executemany(
-                        "INSERT INTO docs_vec(rowid, embedding) VALUES (?, ?)",
-                        [(row_id, blob) for row_id, _, blob in encoded_rows],
-                    )
-
-            conn.executemany(
-                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
-                [
-                    ("semantic_backend", backend),
-                    ("semantic_vec0_schema", vec0_schema),
-                    ("semantic_schema_version", _SEMANTIC_SCHEMA_VERSION),
-                    ("semantic_model", embedder.model_name),
-                    ("semantic_dimensions", str(dims)),
-                    ("semantic_count", str(len(all_docs))),
-                    ("semantic_passage_count", str(len(passage_docs))),
-                    ("semantic_built_at", built_at),
-                ],
-            )
-        conn.commit()
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-    return SemanticIndexBuildStats(
-        db_path=str(db_path),
-        backend=backend,
-        embedder_model=embedder.model_name,
-        dimensions=dims,
-        indexed_vectors=len(all_docs),
-        indexed_passages=len(passage_docs),
-        built_at=built_at,
-        elapsed_ms=elapsed_ms,
-    )
-
-
-def index_passages_semantic(
-    ws: Workspace,
-    passages: Sequence[PassageChunk],
-    *,
-    embedder: Embedder,
-    replace_existing: bool = True,
-    rebuild_fts_first: bool = False,
-) -> SemanticIndexBuildStats:
-    """Index full-text ``PassageChunk`` slices into ``docs_vec_meta`` / ``docs_vec``.
-
-    Stores rows with ``kind='passage'``, preserves existing non-passage
-    (``source``/``evidence``/``claim``) vector rows when dimensionality matches
-    ``embedder.dimensions``, and strictly enforces fail-closed ``is_excluded`` /
-    ``RETRACTED_BLOCKED`` / ``UNVERIFIED_BLOCKED`` source isolation.
-    """
-    if not is_sqlite_vec_available():
-        raise OptionalSemanticDependencyError("sqlite-vec")
-
     t0 = time.perf_counter()
     db_path = index_db_path(ws)
-    if rebuild_fts_first or not db_path.is_file():
-        rebuild_index(ws)
-    elif ws.catalog_path.is_file() and not is_index_fresh_fast(ws)[0]:
-        sync_index(ws)
-
-    dims = int(embedder.dimensions)
-    if dims <= 0:
-        raise ValueError("embedder.dimensions must be > 0.")
-
     built_at = utc_now_iso()
-    with contextlib.closing(_connect_sqlite(db_path)) as conn:
-        sqlite_vec_mod = _load_sqlite_vec(conn)
-        passage_docs = _passages_to_embedding_docs(ws, conn, passages)
+    with workspace_file_lock(db_path, timeout_sec=10.0):
+        if rebuild_fts_first or not db_path.is_file():
+            rebuild_index(ws)
 
-        has_meta = _has_table(conn, "docs_vec_meta")
-        existing_non_passage_count = 0
-        existing_passage_count = 0
-        existing_kept_count = 0
-        if has_meta:
-            existing_non_passage_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM docs_vec_meta WHERE kind != 'passage'"
-                ).fetchone()[0]
-            )
-            existing_passage_count = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM docs_vec_meta WHERE kind = 'passage'"
-                ).fetchone()[0]
-            )
-            existing_kept_count = existing_non_passage_count + (
-                0 if replace_existing else existing_passage_count
-            )
-            meta_rows = conn.execute(
-                "SELECT key, value FROM index_meta "
-                "WHERE key IN ('semantic_dimensions', 'semantic_backend', 'semantic_vec0_schema')"
-            ).fetchall()
-            meta = {str(k): str(v) for k, v in meta_rows}
-            existing_dims_raw = meta.get("semantic_dimensions")
-            if (
-                existing_kept_count > 0
-                and existing_dims_raw is not None
-                and existing_dims_raw != str(dims)
-            ):
-                raise ValueError(
-                    f"Semantic index dimension mismatch: existing index has "
-                    f"{existing_dims_raw} dims, embedder has {dims}."
+        with contextlib.closing(_connect_sqlite(db_path, enable_wal=True)) as conn:
+            sqlite_vec_mod = _load_sqlite_vec(conn)
+            docs = _load_index_documents_for_embedding(conn)
+
+            passage_docs: list[dict[str, Any]] = []
+            if passages is not None:
+                passage_docs = _passages_to_embedding_docs(ws, conn, passages)
+            elif include_passages:
+                discovered = _collect_workspace_passage_chunks(
+                    ws,
+                    chunk_chars=passage_chunk_chars,
+                    overlap_chars=passage_overlap_chars,
+                    max_chunks=passage_max_chunks,
                 )
-        else:
-            meta = {}
+                passage_docs = _passages_to_embedding_docs(ws, conn, discovered)
 
-        # Encode & validate all passage vectors BEFORE mutating any DB table (AUD-041).
-        next_rowid = 1
-        if has_meta:
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(vec_rowid), 0) FROM docs_vec_meta"
-            ).fetchone()
-            next_rowid = int(max_row[0]) + 1 if max_row is not None else 1
+            all_docs = [*docs, *passage_docs]
 
-        encoded_rows = _encode_doc_vectors(
-            passage_docs,
-            embedder=embedder,
-            dims=dims,
-            sqlite_vec_mod=sqlite_vec_mod,
-            start_rowid=next_rowid,
-        )
+            # Validate all vector dimensions & encode blobs BEFORE mutating existing DB tables
+            # so an error never wipes an existing semantic index (AUD-041).
+            encoded_rows = _encode_doc_vectors(
+                all_docs,
+                embedder=embedder,
+                dims=dims,
+                sqlite_vec_mod=sqlite_vec_mod,
+                start_rowid=1,
+            )
 
-        _ensure_docs_vec_meta_table(conn)
-        has_vec0 = _has_table(conn, "docs_vec")
-        vec0_schema = meta.get("semantic_vec0_schema", "none")
-        backend_raw = meta.get("semantic_backend", "sqlite_vec_blob_compat")
-        backend: SemanticBackendKind = (
-            "sqlite_vec_vec0" if backend_raw == "sqlite_vec_vec0" else "sqlite_vec_blob_compat"
-        )
-        if existing_kept_count == 0 and (
-            not has_vec0 or meta.get("semantic_dimensions") != str(dims)
-        ):
+            _ensure_docs_vec_meta_table(conn)
             backend, vec0_schema, has_vec0 = _create_docs_vec_table(conn, dims)
 
-        meta_params = [
-            (
-                row_id,
-                doc["kind"],
-                doc["record_id"],
-                doc["source_id"],
-                doc["evidence_tier"],
-                int(doc["is_excluded"]),
-                doc["display_title"],
-                doc["snippet"],
-                blob,
-                doc.get("chunk_index"),
-                doc.get("char_start"),
-                doc.get("char_end"),
-            )
-            for row_id, doc, blob in encoded_rows
-        ]
-
-        with conn:
-            if replace_existing:
-                old_rowids = [
-                    int(r[0])
-                    for r in conn.execute(
-                        "SELECT vec_rowid FROM docs_vec_meta WHERE kind = 'passage'"
-                    ).fetchall()
-                ]
-                if has_vec0 and old_rowids:
-                    conn.executemany(
-                        "DELETE FROM docs_vec WHERE rowid = ?",
-                        [(rid,) for rid in old_rowids],
-                    )
-                conn.execute("DELETE FROM docs_vec_meta WHERE kind = 'passage';")
-            elif encoded_rows:
-                rec_ids = [doc["record_id"] for _, doc, _ in encoded_rows]
-                ph = ", ".join("?" for _ in rec_ids)
-                old_rowids = [
-                    int(r[0])
-                    for r in conn.execute(
-                        f"SELECT vec_rowid FROM docs_vec_meta "
-                        f"WHERE kind = 'passage' AND record_id IN ({ph})",
-                        rec_ids,
-                    ).fetchall()
-                ]
-                if has_vec0 and old_rowids:
-                    conn.executemany(
-                        "DELETE FROM docs_vec WHERE rowid = ?",
-                        [(rid,) for rid in old_rowids],
-                    )
-                conn.execute(
-                    f"DELETE FROM docs_vec_meta WHERE kind = 'passage' AND record_id IN ({ph})",
-                    rec_ids,
+            meta_params = [
+                (
+                    row_id,
+                    doc["kind"],
+                    doc["record_id"],
+                    doc["source_id"],
+                    doc["evidence_tier"],
+                    int(doc["is_excluded"]),
+                    doc["display_title"],
+                    doc["snippet"],
+                    blob,
+                    doc.get("chunk_index"),
+                    doc.get("char_start"),
+                    doc.get("char_end"),
                 )
+                for row_id, doc, blob in encoded_rows
+            ]
 
-            if meta_params:
+            with conn:
+                conn.execute("DELETE FROM docs_vec_meta;")
                 conn.executemany(
                     """
                     INSERT INTO docs_vec_meta (
@@ -2184,28 +1986,242 @@ def index_passages_semantic(
                             [(row_id, blob) for row_id, _, blob in encoded_rows],
                         )
 
-            total_rows = int(conn.execute("SELECT COUNT(*) FROM docs_vec_meta").fetchone()[0])
-            total_passages = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM docs_vec_meta WHERE kind = 'passage'"
-                ).fetchone()[0]
+                conn.executemany(
+                    "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                    [
+                        ("semantic_backend", backend),
+                        ("semantic_vec0_schema", vec0_schema),
+                        ("semantic_schema_version", _SEMANTIC_SCHEMA_VERSION),
+                        ("semantic_model", embedder.model_name),
+                        ("semantic_dimensions", str(dims)),
+                        ("semantic_count", str(len(all_docs))),
+                        ("semantic_passage_count", str(len(passage_docs))),
+                        ("semantic_built_at", built_at),
+                    ],
+                )
+            conn.commit()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return SemanticIndexBuildStats(
+        db_path=str(db_path),
+        backend=backend,
+        embedder_model=embedder.model_name,
+        dimensions=dims,
+        indexed_vectors=len(all_docs),
+        indexed_passages=len(passage_docs),
+        built_at=built_at,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def index_passages_semantic(
+    ws: Workspace,
+    passages: Sequence[PassageChunk],
+    *,
+    embedder: Embedder,
+    replace_existing: bool = True,
+    rebuild_fts_first: bool = False,
+) -> SemanticIndexBuildStats:
+    """Index full-text ``PassageChunk`` slices into ``docs_vec_meta`` / ``docs_vec``.
+
+    Stores rows with ``kind='passage'``, preserves existing non-passage
+    (``source``/``evidence``/``claim``) vector rows when dimensionality matches
+    ``embedder.dimensions``, and strictly enforces fail-closed ``is_excluded`` /
+    ``RETRACTED_BLOCKED`` / ``UNVERIFIED_BLOCKED`` source isolation.
+    """
+    if not is_sqlite_vec_available():
+        raise OptionalSemanticDependencyError("sqlite-vec")
+
+    dims = int(embedder.dimensions)
+    if dims <= 0:
+        raise ValueError("embedder.dimensions must be > 0.")
+
+    t0 = time.perf_counter()
+    db_path = index_db_path(ws)
+    built_at = utc_now_iso()
+    with workspace_file_lock(db_path, timeout_sec=10.0):
+        if rebuild_fts_first or not db_path.is_file():
+            rebuild_index(ws)
+        elif ws.catalog_path.is_file() and not is_index_fresh_fast(ws)[0]:
+            sync_index(ws)
+
+        with contextlib.closing(_connect_sqlite(db_path, enable_wal=True)) as conn:
+            sqlite_vec_mod = _load_sqlite_vec(conn)
+            passage_docs = _passages_to_embedding_docs(ws, conn, passages)
+
+            has_meta = _has_table(conn, "docs_vec_meta")
+            existing_non_passage_count = 0
+            existing_passage_count = 0
+            existing_kept_count = 0
+            if has_meta:
+                existing_non_passage_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM docs_vec_meta WHERE kind != 'passage'"
+                    ).fetchone()[0]
+                )
+                existing_passage_count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM docs_vec_meta WHERE kind = 'passage'"
+                    ).fetchone()[0]
+                )
+                existing_kept_count = existing_non_passage_count + (
+                    0 if replace_existing else existing_passage_count
+                )
+                meta_rows = conn.execute(
+                    "SELECT key, value FROM index_meta "
+                    "WHERE key IN "
+                    "('semantic_dimensions', 'semantic_backend', 'semantic_vec0_schema')"
+                ).fetchall()
+                meta = {str(k): str(v) for k, v in meta_rows}
+                existing_dims_raw = meta.get("semantic_dimensions")
+                if (
+                    existing_kept_count > 0
+                    and existing_dims_raw is not None
+                    and existing_dims_raw != str(dims)
+                ):
+                    raise ValueError(
+                        f"Semantic index dimension mismatch: existing index has "
+                        f"{existing_dims_raw} dims, embedder has {dims}."
+                    )
+            else:
+                meta = {}
+
+            # Encode & validate all passage vectors BEFORE mutating any DB table (AUD-041).
+            next_rowid = 1
+            if has_meta:
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(vec_rowid), 0) FROM docs_vec_meta"
+                ).fetchone()
+                next_rowid = int(max_row[0]) + 1 if max_row is not None else 1
+
+            encoded_rows = _encode_doc_vectors(
+                passage_docs,
+                embedder=embedder,
+                dims=dims,
+                sqlite_vec_mod=sqlite_vec_mod,
+                start_rowid=next_rowid,
             )
-            meta_updates = [
-                ("semantic_backend", backend),
-                ("semantic_vec0_schema", vec0_schema),
-                ("semantic_schema_version", _SEMANTIC_SCHEMA_VERSION),
-                ("semantic_dimensions", str(dims)),
-                ("semantic_count", str(total_rows)),
-                ("semantic_passage_count", str(total_passages)),
-                ("semantic_built_at", built_at),
+
+            _ensure_docs_vec_meta_table(conn)
+            has_vec0 = _has_table(conn, "docs_vec")
+            vec0_schema = meta.get("semantic_vec0_schema", "none")
+            backend_raw = meta.get("semantic_backend", "sqlite_vec_blob_compat")
+            backend: SemanticBackendKind = (
+                "sqlite_vec_vec0" if backend_raw == "sqlite_vec_vec0" else "sqlite_vec_blob_compat"
+            )
+            if existing_kept_count == 0 and (
+                not has_vec0 or meta.get("semantic_dimensions") != str(dims)
+            ):
+                backend, vec0_schema, has_vec0 = _create_docs_vec_table(conn, dims)
+
+            meta_params = [
+                (
+                    row_id,
+                    doc["kind"],
+                    doc["record_id"],
+                    doc["source_id"],
+                    doc["evidence_tier"],
+                    int(doc["is_excluded"]),
+                    doc["display_title"],
+                    doc["snippet"],
+                    blob,
+                    doc.get("chunk_index"),
+                    doc.get("char_start"),
+                    doc.get("char_end"),
+                )
+                for row_id, doc, blob in encoded_rows
             ]
-            if existing_kept_count == 0:
-                meta_updates.append(("semantic_model", embedder.model_name))
-            conn.executemany(
-                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
-                meta_updates,
-            )
-        conn.commit()
+
+            with conn:
+                if replace_existing:
+                    old_rowids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            "SELECT vec_rowid FROM docs_vec_meta WHERE kind = 'passage'"
+                        ).fetchall()
+                    ]
+                    if has_vec0 and old_rowids:
+                        conn.executemany(
+                            "DELETE FROM docs_vec WHERE rowid = ?",
+                            [(rid,) for rid in old_rowids],
+                        )
+                    conn.execute("DELETE FROM docs_vec_meta WHERE kind = 'passage';")
+                elif encoded_rows:
+                    rec_ids = [doc["record_id"] for _, doc, _ in encoded_rows]
+                    ph = ", ".join("?" for _ in rec_ids)
+                    old_rowids = [
+                        int(r[0])
+                        for r in conn.execute(
+                            f"SELECT vec_rowid FROM docs_vec_meta "
+                            f"WHERE kind = 'passage' AND record_id IN ({ph})",
+                            rec_ids,
+                        ).fetchall()
+                    ]
+                    if has_vec0 and old_rowids:
+                        conn.executemany(
+                            "DELETE FROM docs_vec WHERE rowid = ?",
+                            [(rid,) for rid in old_rowids],
+                        )
+                    conn.execute(
+                        f"DELETE FROM docs_vec_meta WHERE kind = 'passage' AND record_id IN ({ph})",
+                        rec_ids,
+                    )
+
+                if meta_params:
+                    conn.executemany(
+                        """
+                        INSERT INTO docs_vec_meta (
+                            vec_rowid, kind, record_id, source_id, evidence_tier,
+                            is_excluded, title, snippet, embedding_f32,
+                            chunk_index, char_start, char_end
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        meta_params,
+                    )
+                    if has_vec0:
+                        if vec0_schema == "partitioned_v1":
+                            conn.executemany(
+                                "INSERT INTO docs_vec(rowid, kind, evidence_tier, is_excluded, "
+                                "embedding) VALUES (?, ?, ?, ?, ?)",
+                                [
+                                    (
+                                        row_id,
+                                        doc["kind"],
+                                        doc["evidence_tier"] or "",
+                                        int(doc["is_excluded"]),
+                                        blob,
+                                    )
+                                    for row_id, doc, blob in encoded_rows
+                                ],
+                            )
+                        else:
+                            conn.executemany(
+                                "INSERT INTO docs_vec(rowid, embedding) VALUES (?, ?)",
+                                [(row_id, blob) for row_id, _, blob in encoded_rows],
+                            )
+
+                total_rows = int(conn.execute("SELECT COUNT(*) FROM docs_vec_meta").fetchone()[0])
+                total_passages = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM docs_vec_meta WHERE kind = 'passage'"
+                    ).fetchone()[0]
+                )
+                meta_updates = [
+                    ("semantic_backend", backend),
+                    ("semantic_vec0_schema", vec0_schema),
+                    ("semantic_schema_version", _SEMANTIC_SCHEMA_VERSION),
+                    ("semantic_dimensions", str(dims)),
+                    ("semantic_count", str(total_rows)),
+                    ("semantic_passage_count", str(total_passages)),
+                    ("semantic_built_at", built_at),
+                ]
+                if existing_kept_count == 0:
+                    meta_updates.append(("semantic_model", embedder.model_name))
+                conn.executemany(
+                    "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                    meta_updates,
+                )
+            conn.commit()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return SemanticIndexBuildStats(
@@ -2375,7 +2391,7 @@ def query_vector_index(
     if not np.all(np.isfinite(q_arr)):
         raise ValueError("Query embedding contains non-finite (NaN/Inf) components.")
 
-    with contextlib.closing(_connect_sqlite(db_path)) as conn:
+    with contextlib.closing(_connect_sqlite(db_path, enable_wal=False)) as conn:
         sqlite_vec_mod = _load_sqlite_vec(conn)
         if not _has_table(conn, "docs_vec_meta"):
             return []
@@ -2701,7 +2717,7 @@ def query_hybrid(
 
     needs_build = True
     if db_path.is_file():
-        with contextlib.closing(_connect_sqlite(db_path)) as conn:
+        with contextlib.closing(_connect_sqlite(db_path, enable_wal=False)) as conn:
             needs_build = not _has_compatible_semantic_table(conn, embedder)
 
     if needs_build:

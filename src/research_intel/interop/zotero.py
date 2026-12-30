@@ -29,6 +29,12 @@ import httpx
 from pydantic import SecretStr
 
 from research_intel import __version__
+from research_intel.core.http_transport import (
+    SsrfBlockedError,
+    build_pinned_httpx_client,
+    is_loopback_url,
+    uses_pinned_live_transport,
+)
 from research_intel.core.io_utils import (
     read_text_utf8,
     sha256_bytes,
@@ -184,6 +190,10 @@ class ZoteroSecurityError(ValueError):
     """Raised when a Zotero endpoint fails loopback/SSRF validation."""
 
 
+class _ZoteroResponseTooLargeError(ValueError):
+    """Raised when a Zotero HTTP response exceeds MAX_ZOTERO_RESPONSE_BYTES."""
+
+
 MAX_ZOTERO_RESPONSE_BYTES: int = 25 * 1024 * 1024  # 25 MiB response cap
 
 
@@ -311,8 +321,9 @@ def _read_bounded_response(
     params: dict[str, Any] | None = None,
     json_payload: Any = None,
     headers: dict[str, str] | None = None,
-    max_bytes: int = MAX_ZOTERO_RESPONSE_BYTES,
+    max_bytes: int | None = None,
 ) -> tuple[int, bytes, httpx.Headers]:
+    limit = MAX_ZOTERO_RESPONSE_BYTES if max_bytes is None else max_bytes
     kwargs: dict[str, Any] = {"follow_redirects": False}
     if params is not None:
         kwargs["params"] = params
@@ -325,9 +336,9 @@ def _read_bounded_response(
         total = 0
         for chunk in resp.iter_bytes():
             total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(
-                    f"Zotero response exceeded maximum allowed size ({max_bytes} bytes)."
+            if total > limit:
+                raise _ZoteroResponseTooLargeError(
+                    f"Zotero response exceeded maximum allowed size ({limit} bytes)."
                 )
             chunks.append(chunk)
         return resp.status_code, b"".join(chunks), resp.headers
@@ -941,13 +952,17 @@ def pull_from_zotero(
     origin_host = origin_parts.hostname or ""
 
     own_client = client is None
-    http_client = client or httpx.Client(
+    http_client = client or build_pinned_httpx_client(
+        allow_loopback=is_loopback_url(base_url),
         timeout=timeout,
         follow_redirects=False,
         headers={"User-Agent": _USER_AGENT, "Zotero-API-Version": "3"},
+        trust_env=False,
     )
     should_check_dns = (
-        check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client))
+        False
+        if uses_pinned_live_transport(http_client)
+        else (check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client)))
     )
 
     raw_items: list[dict[str, Any]] = []
@@ -987,7 +1002,9 @@ def pull_from_zotero(
                     current_url,
                     params=current_params,
                 )
-            except ValueError as exc:
+            except SsrfBlockedError as exc:
+                raise ZoteroSecurityError(redact_secrets(str(exc))) from exc
+            except _ZoteroResponseTooLargeError as exc:
                 return ZoteroPullResult(
                     ok=False,
                     exit_code=ExitCode.ERROR,
@@ -996,6 +1013,24 @@ def pull_from_zotero(
                         CliMessage(
                             code="ZOTERO_RESPONSE_TOO_LARGE",
                             message=redact_secrets(str(exc)),
+                        )
+                    ],
+                )
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc))
+                return ZoteroPullResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_UNREACHABLE",
+                            message=f"Could not connect to Zotero local API at {clean_endpoint}: "
+                            f"{safe_err}",
+                            remediation=(
+                                "Start Zotero Desktop and enable Settings -> Advanced -> 'Allow "
+                                "other applications on this computer to communicate with Zotero'."
+                            ),
                         )
                     ],
                 )
@@ -1422,13 +1457,17 @@ def push_to_zotero(
         extra_secrets = (token,)
 
     own_client = client is None
-    http_client = client or httpx.Client(
+    http_client = client or build_pinned_httpx_client(
+        allow_loopback=is_loopback_url(base_url),
         timeout=timeout,
         follow_redirects=False,
         headers={"User-Agent": _USER_AGENT},
+        trust_env=False,
     )
     should_check_dns = (
-        check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client))
+        False
+        if uses_pinned_live_transport(http_client)
+        else (check_dns if check_dns is not None else (not is_mocked_httpx_client(http_client)))
     )
 
     total_pushed = 0
@@ -1454,7 +1493,11 @@ def push_to_zotero(
                     json_payload=chunk,
                     headers=headers,
                 )
-            except ValueError as exc:
+            except SsrfBlockedError as exc:
+                raise ZoteroSecurityError(
+                    redact_secrets(str(exc), extra_secrets=extra_secrets)
+                ) from exc
+            except _ZoteroResponseTooLargeError as exc:
                 return ZoteroPushResult(
                     ok=False,
                     exit_code=ExitCode.ERROR,
@@ -1467,6 +1510,28 @@ def push_to_zotero(
                         CliMessage(
                             code="ZOTERO_RESPONSE_TOO_LARGE",
                             message=redact_secrets(str(exc), extra_secrets=extra_secrets),
+                        )
+                    ],
+                )
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc), extra_secrets=extra_secrets)
+                return ZoteroPushResult(
+                    ok=False,
+                    exit_code=ExitCode.TRANSIENT_ERROR,
+                    endpoint=clean_endpoint,
+                    pushed_count=total_pushed,
+                    skipped_blocked_count=skipped_blocked,
+                    failed_count=total_failed,
+                    warnings=warnings,
+                    errors=[
+                        CliMessage(
+                            code="ZOTERO_UNREACHABLE",
+                            message=f"Could not connect to Zotero local API at {clean_endpoint}: "
+                            f"{safe_err}",
+                            remediation=(
+                                "Ensure Zotero 10+ Desktop is running locally with Local API "
+                                "enabled."
+                            ),
                         )
                     ],
                 )

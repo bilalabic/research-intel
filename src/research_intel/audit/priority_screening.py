@@ -41,8 +41,8 @@ import numpy as np
 from scipy import optimize, sparse, special
 from scipy.stats import hypergeom
 
+from research_intel.core.stats_primitives import wilson_ci
 from research_intel.core.text import fold_tr, stem_tr_en
-from research_intel.export.stats import wilson_ci
 
 VALID_RANKERS: tuple[str, ...] = ("auto", "cnb", "logreg", "rubric")
 

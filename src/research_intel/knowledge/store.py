@@ -348,29 +348,50 @@ def _sync_workflow_counters(
 ) -> None:
     if not ws.state_path.is_file():
         return
-    with workspace_file_lock(ws.state_path):
-        try:
+    try:
+        with workspace_file_lock(ws.state_path):
             state = ws.load_state()
-        except Exception:  # noqa: BLE001
-            return
-        changed = False
-        if evidence_count is not None:
-            state.counters.evidence_units = evidence_count
-            changed = True
-        if claims is not None:
-            state.counters.claims_total = len(claims)
-            state.counters.claims_blocking_entailment = sum(
-                1 for c in claims if c.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
-            )
-            changed = True
-        elif claims_count is not None:
-            state.counters.claims_total = claims_count
-            if claims_blocking is not None:
-                state.counters.claims_blocking_entailment = claims_blocking
-            changed = True
-        if changed:
-            state.updated_at = utc_now_iso()
-            ws.save_state(state)
+            changed = False
+            if evidence_count is not None:
+                with workspace_file_lock(ws.evidence_path):
+                    if ws.evidence_path.is_file():
+                        _, live_evidence_count, _ = _scan_jsonl_ids(
+                            ws.evidence_path, id_key="evidence_id"
+                        )
+                    else:
+                        live_evidence_count = evidence_count
+                state.counters.evidence_units = live_evidence_count
+                changed = True
+            if claims is not None or claims_count is not None:
+                with workspace_file_lock(ws.claims_path):
+                    if ws.claims_path.is_file():
+                        _, live_claims_count, live_claims_blocking = _scan_jsonl_ids(
+                            ws.claims_path,
+                            id_key="claim_id",
+                            count_blocking_entailment=True,
+                        )
+                    elif claims is not None:
+                        live_claims_count = len(claims)
+                        live_claims_blocking = sum(
+                            1
+                            for c in claims
+                            if c.entailment.status in _BLOCKING_ENTAILMENT_STATUSES
+                        )
+                    else:
+                        live_claims_count = claims_count or 0
+                        live_claims_blocking = (
+                            claims_blocking
+                            if claims_blocking is not None
+                            else state.counters.claims_blocking_entailment
+                        )
+                state.counters.claims_total = live_claims_count
+                state.counters.claims_blocking_entailment = live_claims_blocking
+                changed = True
+            if changed:
+                state.updated_at = utc_now_iso()
+                ws.save_state(state)
+    except FileNotFoundError:
+        return
 
 
 def load_evidence(ws: Workspace) -> list[EvidenceUnit]:

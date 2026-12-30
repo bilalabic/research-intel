@@ -5,40 +5,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from pydantic import ValidationError
-
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.cli_helpers import (
-    make_missing_subcommand_handler,
-    open_workspace_and_config,
-)
-from research_intel.core.io_utils import load_structured_input
-from research_intel.schemas.common import CliMessage, ExitCode
-
-
-def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[CliMessage]:
-    out: list[CliMessage] = []
-    for item in items:
-        code = str(item.get("code") or default_code)
-        msg = str(item.get("message") or code)
-        source_id = item.get("source_id")
-        remediation = item.get("remediation")
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "source_id", "remediation"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=code,
-                message=msg,
-                source_id=str(source_id) if source_id is not None else None,
-                remediation=str(remediation) if remediation is not None else None,
-                details=details,
-            )
-        )
-    return out
 
 
 def _load_dict_input(
@@ -48,6 +15,10 @@ def _load_dict_input(
     workspace_id: str | None,
     locale: Any,
 ) -> tuple[dict[str, Any] | None, int | None]:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     try:
         payload = load_structured_input(
@@ -91,7 +62,12 @@ def _load_dict_input(
 
 
 def handle_screen_init_rubric(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.screening import ScreeningError, init_rubric
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri screen init-rubric"
     as_json = bool(getattr(args, "json", False))
@@ -150,6 +126,9 @@ def handle_screen_init_rubric(args: argparse.Namespace) -> int:
 
 def handle_screen_prepare(args: argparse.Namespace) -> int:
     from research_intel.audit.screening import ScreeningError, prepare_screening
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri screen prepare"
     as_json = bool(getattr(args, "json", False))
@@ -192,7 +171,15 @@ def handle_screen_prepare(args: argparse.Namespace) -> int:
 
 
 def handle_screen_record(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.screening import ScreeningError, record_screening
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        open_workspace_and_config,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri screen record"
     as_json = bool(getattr(args, "json", False))
@@ -244,14 +231,22 @@ def handle_screen_record(args: argparse.Namespace) -> int:
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
         provenance_event_id=res["provenance_event_id"],
-        warnings=_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
+        warnings=dicts_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
         quiet=quiet,
         data={k: v for k, v in res.items() if k not in {"ok", "exit_code", "warnings"}},
     )
 
 
 def handle_screen_resolve(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.screening import ScreeningError, resolve_screening
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        open_workspace_and_config,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri screen resolve"
     as_json = bool(getattr(args, "json", False))
@@ -303,7 +298,7 @@ def handle_screen_resolve(args: argparse.Namespace) -> int:
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
         provenance_event_id=res["provenance_event_id"],
-        warnings=_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
+        warnings=dicts_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
         quiet=quiet,
         data={k: v for k, v in res.items() if k not in {"ok", "exit_code", "warnings"}},
     )
@@ -311,6 +306,12 @@ def handle_screen_resolve(args: argparse.Namespace) -> int:
 
 def handle_screen_stats(args: argparse.Namespace) -> int:
     from research_intel.audit.screening import ScreeningError, screening_stats
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        open_workspace_and_config,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri screen stats"
     as_json = bool(getattr(args, "json", False))
@@ -343,7 +344,7 @@ def handle_screen_stats(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
-        warnings=_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
+        warnings=dicts_to_cli_messages(res["warnings"], default_code="SCREENING_WARNING"),
         quiet=quiet,
         data={k: v for k, v in res.items() if k != "warnings"},
     )
@@ -356,13 +357,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Run PRISMA 2020 isolated dual-screener workflows and agreement statistics.",
     )
-    p_screen.set_defaults(
-        handler=make_missing_subcommand_handler(
+
+    def _missing_screen_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
             p_screen,
             "ri screen",
             valid_subcommands=("init-rubric", "prepare", "record", "resolve", "stats"),
-        )
-    )
+        )(args)
+
+    p_screen.set_defaults(handler=_missing_screen_subcommand)
     sub = p_screen.add_subparsers(dest="screen_action", metavar="<subcommand>")
 
     p_init = sub.add_parser(

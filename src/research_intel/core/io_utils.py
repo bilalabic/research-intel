@@ -11,9 +11,9 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import yaml
 from pydantic import BaseModel
@@ -22,7 +22,12 @@ MAX_YAML_BYTES: int = 2 * 1024 * 1024  # 2 MiB safety bound for YAML inputs
 _MAX_YAML_NODES: int = 50_000
 _MAX_YAML_DEPTH: int = 32
 _RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
+_RETRYABLE_WIN_LOCK_ERRNOS: frozenset[int] = frozenset(
+    {errno.EACCES, errno.EAGAIN, getattr(errno, "EDEADLK", errno.EACCES)}
+)
+_RETRYABLE_WIN_LOCK_WINERRORS: frozenset[int] = frozenset({5, 32, 33, 36})
 _THREAD_LOCK_STATE = threading.local()
+_T = TypeVar("_T")
 
 
 class _BoundedSafeLoader(yaml.SafeLoader):
@@ -65,11 +70,48 @@ def safe_load_yaml(text: str, *, max_bytes: int = MAX_YAML_BYTES) -> Any:
     return yaml.load(text, Loader=_BoundedSafeLoader)
 
 
-def _is_retryable_replace_error(exc: OSError) -> bool:
+def _is_retryable_io_error(exc: OSError) -> bool:
+    """Return True only for transient Windows file-lock / sharing errors (WinError 5/32)."""
+    if isinstance(exc, FileNotFoundError):
+        return False
     winerror = getattr(exc, "winerror", None)
     if winerror is not None:
         return int(winerror) in _RETRYABLE_WINERRORS
     return isinstance(exc, PermissionError) and sys.platform == "win32"
+
+
+# Backward-compatible alias preserved for existing callers and tests.
+_is_retryable_replace_error = _is_retryable_io_error
+
+
+def _is_retryable_win_lock_error(exc: OSError) -> bool:
+    """Return True only for transient Win32 advisory-lock contention errors."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None and int(winerror) in _RETRYABLE_WIN_LOCK_WINERRORS:
+        return True
+    return exc.errno in _RETRYABLE_WIN_LOCK_ERRNOS
+
+
+def retry_win_io(
+    fn: Callable[[], _T],
+    *,
+    max_attempts: int = 5,
+    base_delay_sec: float = 0.02,
+) -> _T:
+    """Execute ``fn``, retrying transient Windows WinError 5/32 sharing/AV locks."""
+    attempts = max(1, int(max_attempts))
+    delay = max(0.0, float(base_delay_sec))
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except OSError as exc:
+            attempt += 1
+            if attempt >= attempts or not _is_retryable_io_error(exc):
+                raise
+            time.sleep(delay * (2 ** (attempt - 1)))
 
 
 def atomic_replace(
@@ -80,16 +122,11 @@ def atomic_replace(
     base_delay_sec: float = 0.02,
 ) -> None:
     """Atomically replace ``dst`` with ``src``, retrying transient Windows WinError 5/32 locks."""
-    attempts = max(1, int(max_attempts))
-    delay = max(0.0, float(base_delay_sec))
-    for attempt in range(attempts):
-        try:
-            os.replace(src, dst)
-            return
-        except OSError as exc:
-            if attempt + 1 >= attempts or not _is_retryable_replace_error(exc):
-                raise
-            time.sleep(delay * (2**attempt))
+    retry_win_io(
+        lambda: os.replace(src, dst),
+        max_attempts=max_attempts,
+        base_delay_sec=base_delay_sec,
+    )
 
 
 def _thread_lock_counts() -> dict[str, int]:
@@ -133,7 +170,7 @@ def workspace_file_lock(
 
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
 
-    fh = target.open("a+b")
+    fh = retry_win_io(lambda: target.open("a+b"))
     locked = False
     try:
         sleep_sec = 0.01
@@ -147,6 +184,8 @@ def workspace_file_lock(
                     locked = True
                     break
                 except OSError as exc:
+                    if not _is_retryable_win_lock_error(exc):
+                        raise
                     if time.monotonic() >= deadline:
                         raise TimeoutError(
                             f"Timed out after {timeout_sec:.1f}s waiting for file lock: {target}"
@@ -212,7 +251,8 @@ def _serialize_obj(obj: Any) -> Any:
 
 def read_text_utf8(path: Path | str) -> str:
     """Read UTF-8 text (consuming optional BOM) and normalize line endings to pure LF."""
-    raw = Path(path).read_text(encoding="utf-8-sig")
+    target = Path(path)
+    raw = retry_win_io(lambda: target.read_text(encoding="utf-8-sig"))
     return raw.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -223,7 +263,7 @@ def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> P
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
 
     if not atomic:
-        target.write_text(normalized, encoding="utf-8", newline="\n")
+        retry_win_io(lambda: target.write_text(normalized, encoding="utf-8", newline="\n"))
         return target
 
     fd, tmp_name = tempfile.mkstemp(prefix=".ri_tmp_", dir=str(target.parent))
@@ -235,7 +275,27 @@ def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> P
             os.fsync(fh.fileno())
         atomic_replace(tmp_path, target)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def write_bytes_atomic(path: Path | str, data: bytes) -> Path:
+    """Write raw bytes via sibling temp file, ``fsync``, and ``atomic_replace``."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ri_tmp_", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        atomic_replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
         raise
     return target
 
@@ -285,7 +345,7 @@ def append_jsonl(path: Path | str, record: dict[str, Any] | BaseModel) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = _serialize_obj(record)
     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with target.open("a", encoding="utf-8", newline="\n") as fh:
+    with retry_win_io(lambda: target.open("a", encoding="utf-8", newline="\n")) as fh:
         fh.write(line)
     return target
 
@@ -304,7 +364,7 @@ def append_jsonl_locked(
     line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     lock_target = Path(lock_path) if lock_path is not None else target
     with workspace_file_lock(lock_target, timeout_sec=timeout_sec):
-        with target.open("a", encoding="utf-8", newline="\n") as fh:
+        with retry_win_io(lambda: target.open("a", encoding="utf-8", newline="\n")) as fh:
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
@@ -411,8 +471,13 @@ def sha256_text(text: str) -> str:
 
 def sha256_file(path: Path | str, *, chunk_size: int = 65536) -> str:
     """Compute lowercase 64-char SHA-256 hex digest of a file."""
-    hasher = hashlib.sha256()
-    with Path(path).open("rb") as fh:
-        while chunk := fh.read(chunk_size):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+    target = Path(path)
+
+    def _hash_once() -> str:
+        hasher = hashlib.sha256()
+        with target.open("rb") as fh:
+            while chunk := fh.read(chunk_size):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+
+    return retry_win_io(_hash_once)

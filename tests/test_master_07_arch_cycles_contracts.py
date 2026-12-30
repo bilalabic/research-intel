@@ -96,9 +96,6 @@ CANONICAL_SCHEMA_MODELS: tuple[tuple[str, type[Any]], ...] = (
 BASELINE_2_CYCLES: frozenset[tuple[str, str]] = frozenset(
     {
         ("adapters", "cli"),
-        ("audit", "export"),
-        ("core", "packs"),
-        ("core", "schemas"),
     }
 )
 
@@ -439,7 +436,7 @@ def test_c12_ast_package_dependency_cycle_guard_and_zero_forbidden_imports() -> 
     # ZERO forbidden LLM SDK or AGPL PDF engine imports anywhere in src/research_intel/
     assert not forbidden_hits, f"Forbidden imports detected in src/: {forbidden_hits}"
 
-    # 2-cycles must be a subset of the exact 4 documented baseline cycles (ZERO new cycles!)
+    # 2-cycles must be a subset of the documented baseline cycle (ZERO new cycles!)
     cycles_2: set[tuple[str, str]] = {(min(a, b), max(a, b)) for a, b in edges if (b, a) in edges}
     unexpected_cycles = sorted(cycles_2 - BASELINE_2_CYCLES)
     assert not unexpected_cycles, (

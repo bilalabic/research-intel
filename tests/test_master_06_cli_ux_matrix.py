@@ -1465,10 +1465,10 @@ def test_c5_flag_hoisting_stdin_exit_codes_completion_and_cache(
 
     # 1. Global flag hoisting before vs after subcommands (identical JSON payloads)
     rc_before, rep_before = _run_cli_json(
-        capsys, ["--json", "--workspace", str(ws.root), "--no-color", "status"]
+        capsys, ["--json", "--workspace", str(ws.root), "--verbose", "status"]
     )
     rc_after, rep_after = _run_cli_json(
-        capsys, ["status", "--workspace", str(ws.root), "--no-color", "--json"]
+        capsys, ["status", "--workspace", str(ws.root), "--verbose", "--json"]
     )
     rc_eq, rep_eq = _run_cli_json(capsys, ["status", f"--workspace={ws.root}", "--json"])
     assert rc_before == rc_after == rc_eq == int(ExitCode.OK)

@@ -3,45 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
-
-from pydantic import ValidationError
-
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.cli_helpers import open_workspace_and_config
-from research_intel.core.io_utils import load_structured_input
-from research_intel.schemas.common import CliMessage, ExitCode
-
-
-def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[CliMessage]:
-    out: list[CliMessage] = []
-    for item in items:
-        code = str(item.get("code") or default_code)
-        msg = str(item.get("message") or code)
-        source_id = item.get("source_id")
-        remediation = item.get("remediation")
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "source_id", "remediation"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=code,
-                message=msg,
-                source_id=str(source_id) if source_id is not None else None,
-                remediation=str(remediation) if remediation is not None else None,
-                details=details,
-            )
-        )
-    return out
 
 
 def handle_audit_prepare_citation_context(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.citation_context import (
         CitationContextError,
         prepare_citation_context,
     )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri audit prepare-citation-context"
     as_json = bool(getattr(args, "json", False))
@@ -90,10 +63,19 @@ def handle_audit_prepare_citation_context(args: argparse.Namespace) -> int:
 
 
 def handle_audit_record_citation_context(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.citation_context import (
         CitationContextError,
         record_citation_context,
     )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        open_workspace_and_config,
+    )
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri audit record-citation-context"
     as_json = bool(getattr(args, "json", False))
@@ -188,8 +170,8 @@ def handle_audit_record_citation_context(args: argparse.Namespace) -> int:
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
         provenance_event_id=res["provenance_event_id"],
-        warnings=_to_cli_messages(res["warnings"], default_code="CITATION_CONTEXT_WARNING"),
-        errors=_to_cli_messages(res["errors"], default_code="CITATION_CONTEXT_ERROR"),
+        warnings=dicts_to_cli_messages(res["warnings"], default_code="CITATION_CONTEXT_WARNING"),
+        errors=dicts_to_cli_messages(res["errors"], default_code="CITATION_CONTEXT_ERROR"),
         quiet=quiet,
         data={
             k: v

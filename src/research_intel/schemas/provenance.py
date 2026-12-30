@@ -86,7 +86,7 @@ class ProvenanceEvent(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_privacy_cleanliness(self) -> ProvenanceEvent:
-        from research_intel.core.security import assert_clean_provenance
+        from research_intel.schemas._primitives import assert_clean_provenance
 
         assert_clean_provenance(
             {

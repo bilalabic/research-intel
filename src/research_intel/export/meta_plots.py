@@ -9,7 +9,6 @@ comma formatting when ``locale="tr"``, and unmistakable synthetic watermarking w
 from __future__ import annotations
 
 import math
-import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -25,11 +24,14 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.patches import Patch, Polygon
 
-from research_intel.core.security import PathEscapeError, is_windows_reserved_name
+from research_intel.core.security import (
+    _DRIVE_RELATIVE_RE,
+    PathEscapeError,
+    is_windows_reserved_name,
+)
 from research_intel.export import figstyle
 
 _BUNDLE_SUFFIXES: frozenset[str] = frozenset({".png", ".svg", ".csv", ".json"})
-_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
 _HAS_ARIAL: bool | None = None
 
 _MEASURE_LABELS_EN: dict[str, str] = {

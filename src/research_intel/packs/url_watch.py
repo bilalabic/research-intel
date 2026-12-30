@@ -17,7 +17,12 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from research_intel import __version__
-from research_intel.core.io_utils import sha256_bytes
+from research_intel.core.http_transport import (
+    SsrfBlockedError,
+    build_pinned_httpx_client,
+    uses_pinned_live_transport,
+)
+from research_intel.core.io_utils import sha256_bytes, write_bytes_atomic
 from research_intel.core.security import (
     is_forbidden_host_literal,
     is_mocked_httpx_client,
@@ -110,15 +115,22 @@ def fetch_allowlisted(
         )
 
     owns_client = client is None
-    active_client = client or httpx.Client(
-        follow_redirects=False,
+    active_client = client or build_pinned_httpx_client(
+        allow_loopback=False,
         timeout=timeout,
+        follow_redirects=False,
         headers={"User-Agent": user_agent},
+        trust_env=False,
+        dns_resolver=dns_resolver,
     )
     should_check_dns = (
-        check_dns
-        if check_dns is not None
-        else (dns_resolver is not None or not _is_mock_client(active_client))
+        False
+        if uses_pinned_live_transport(active_client)
+        else (
+            check_dns
+            if check_dns is not None
+            else (dns_resolver is not None or not _is_mock_client(active_client))
+        )
     )
 
     try:
@@ -129,51 +141,58 @@ def fetch_allowlisted(
                 check_dns=should_check_dns,
                 dns_resolver=dns_resolver,
             )
-            with active_client.stream(
-                "GET",
-                current_url,
-                headers={"User-Agent": user_agent},
-                follow_redirects=False,
-            ) as response:
-                if response.is_redirect:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise RedirectBlockedError(
-                            f"Redirect response ({response.status_code}) missing Location header"
-                        )
-                    next_url = urljoin(current_url, location)
-                    if (
-                        urlparse(current_url).scheme.lower() == "https"
-                        and urlparse(next_url).scheme.lower() == "http"
-                    ):
-                        raise RedirectBlockedError(
-                            f"HTTPS-to-HTTP downgrade redirect blocked: {sanitize_url(next_url)}"
-                        )
-                    if not is_domain_allowed(next_url, domains):
-                        raise RedirectBlockedError(
-                            f"Redirect to non-allowlisted domain blocked "
-                            f"({', '.join(domains)}): {sanitize_url(next_url)}"
-                        )
-                    current_url = next_url
-                    continue
+            try:
+                with active_client.stream(
+                    "GET",
+                    current_url,
+                    headers={"User-Agent": user_agent},
+                    follow_redirects=False,
+                ) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise RedirectBlockedError(
+                                f"Redirect response ({response.status_code}) missing "
+                                "Location header"
+                            )
+                        next_url = urljoin(current_url, location)
+                        if (
+                            urlparse(current_url).scheme.lower() == "https"
+                            and urlparse(next_url).scheme.lower() == "http"
+                        ):
+                            raise RedirectBlockedError(
+                                f"HTTPS-to-HTTP downgrade redirect blocked: "
+                                f"{sanitize_url(next_url)}"
+                            )
+                        if not is_domain_allowed(next_url, domains):
+                            raise RedirectBlockedError(
+                                f"Redirect to non-allowlisted domain blocked "
+                                f"({', '.join(domains)}): {sanitize_url(next_url)}"
+                            )
+                        current_url = next_url
+                        continue
 
-                response.raise_for_status()
-                final_url = str(response.url) if getattr(response, "url", None) else current_url
-                if not is_domain_allowed(final_url, domains):
-                    raise RedirectBlockedError(
-                        f"Final URL outside allowlisted domains: {sanitize_url(final_url)}"
+                    response.raise_for_status()
+                    final_url = (
+                        str(response.url) if getattr(response, "url", None) else current_url
                     )
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_bytes():
-                    total += len(chunk)
-                    if total > max_response_bytes:
-                        raise ValueError(
-                            f"Response body from {sanitize_url(final_url)} exceeds "
-                            f"max_response_bytes ({max_response_bytes})."
+                    if not is_domain_allowed(final_url, domains):
+                        raise RedirectBlockedError(
+                            f"Final URL outside allowlisted domains: {sanitize_url(final_url)}"
                         )
-                    chunks.append(chunk)
-                return b"".join(chunks), final_url
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in response.iter_bytes():
+                        total += len(chunk)
+                        if total > max_response_bytes:
+                            raise ValueError(
+                                f"Response body from {sanitize_url(final_url)} exceeds "
+                                f"max_response_bytes ({max_response_bytes})."
+                            )
+                        chunks.append(chunk)
+                    return b"".join(chunks), final_url
+            except SsrfBlockedError as exc:
+                raise RedirectBlockedError(redact_secrets(str(exc))) from exc
 
         raise RedirectBlockedError(
             f"Exceeded max_redirects ({max_redirects}) while fetching {sanitize_url(url)}"
@@ -276,7 +295,7 @@ def watch_sources(
             cache_dir.mkdir(parents=True, exist_ok=True)
             fname = _safe_cache_filename(url, src_id, seen_lower=seen_cache_names)
             cache_path = resolve_safe_path(cache_dir, fname)
-            cache_path.write_bytes(data)
+            write_bytes_atomic(cache_path, data)
             row["cached_path"] = str(cache_path)
 
         if recorded_full:

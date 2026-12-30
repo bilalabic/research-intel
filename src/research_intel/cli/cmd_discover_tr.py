@@ -19,45 +19,14 @@ import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import (
-    load_structured_input,
-    read_stdin_text,
-    read_text_utf8,
-    write_json,
-    write_text_utf8,
-)
-from research_intel.core.security import redact_secrets
-from research_intel.core.workspace import Workspace
-from research_intel.discovery.dergipark_oai import harvest_dergipark_oai
-from research_intel.discovery.orchestrator import _append_search_log_entry
-from research_intel.discovery.semantic_scholar import (
-    S2_DEFAULT_FIELDS,
-    fetch_papers_batch,
-)
-from research_intel.discovery.tr_dizin import (
-    import_trdizin_export,
-    search_trdizin,
-)
-from research_intel.discovery.yok_hitl import (
-    build_yok_search_plan,
-    harvest_institutional_oai,
-    import_yok_thesis,
-    render_yok_search_plan_markdown,
-)
-from research_intel.schemas.catalog import SourceRecord
-from research_intel.schemas.common import (
-    CliMessage,
-    EvidenceTier,
-    ExitCode,
-    Locale,
-    VerificationStatus,
-)
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.catalog import SourceRecord
+    from research_intel.schemas.common import CliMessage, Locale
 
 
 def _snapshot_catalog_ids(ws: Workspace | None, save: bool) -> set[str]:
@@ -77,6 +46,8 @@ def _mark_unverified_tr_candidates(
     pre_existing_ids: set[str],
 ) -> None:
     """Ensure newly discovered unverified TR Dizin/OAI records start as UNVERIFIED_BLOCKED."""
+    from research_intel.schemas.common import EvidenceTier, VerificationStatus
+
     for rec in records:
         if rec.verification.status != VerificationStatus.MANUAL_HITL_VERIFIED:
             rec.evidence_tier = EvidenceTier.UNVERIFIED_BLOCKED
@@ -105,6 +76,11 @@ def _open_optional_workspace(
     *,
     required: bool = False,
 ) -> tuple[Workspace | None, str | None, Locale | None, dict[str, str] | None, CliMessage | None]:
+    from pydantic import ValidationError
+
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage
+
     ws: Workspace | None = None
     try:
         if explicit_ws is not None:
@@ -173,6 +149,9 @@ def _split_csv_list(raw_values: list[str] | None) -> list[str]:
 
 
 def handle_tr_discover_root(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     return emit_result(
         "ri tr-discover",
         ok=False,
@@ -192,6 +171,12 @@ def handle_tr_discover_root(args: argparse.Namespace) -> int:
 
 
 def handle_trdizin(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.discovery.tr_dizin import search_trdizin
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     payload: dict[str, Any] = {}
     if getattr(args, "input", None) is not None or bool(getattr(args, "stdin", False)):
@@ -366,6 +351,13 @@ def _prepare_trdizin_stdin_csv(raw_text: str) -> str:
 
 
 def handle_trdizin_import(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import read_stdin_text, write_text_utf8
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.discovery.tr_dizin import import_trdizin_export
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     save = bool(args.save)
@@ -444,7 +436,8 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
             reported_input_path = "stdin"
             log_query = "stdin:trdizin-import"
         else:
-            assert raw_input is not None
+            if raw_input is None:
+                raise RuntimeError("Input file path is required when not reading from stdin.")
             res = import_trdizin_export(
                 str(raw_input),
                 ws=ws,
@@ -505,6 +498,12 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
 
 
 def handle_dergipark_oai(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.dergipark_oai import harvest_dergipark_oai
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     save = bool(args.save)
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
@@ -591,6 +590,14 @@ def handle_dergipark_oai(args: argparse.Namespace) -> int:
 
 
 def handle_yok_plan(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input, write_json, write_text_utf8
+    from research_intel.discovery.yok_hitl import (
+        build_yok_search_plan,
+        render_yok_search_plan_markdown,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     payload: dict[str, Any] = {}
     if getattr(args, "input", None) is not None or bool(getattr(args, "stdin", False)):
@@ -707,6 +714,13 @@ def handle_yok_plan(args: argparse.Namespace) -> int:
 
 
 def handle_yok_import(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.discovery.yok_hitl import import_yok_thesis
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     save = bool(args.save)
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
@@ -894,6 +908,12 @@ def handle_yok_import(args: argparse.Namespace) -> int:
 
 
 def handle_harman_oai(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.discovery.yok_hitl import harvest_institutional_oai
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     save = bool(args.save)
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
@@ -981,6 +1001,9 @@ def handle_harman_oai(args: argparse.Namespace) -> int:
 
 def _load_s2_ids_from_args(args: argparse.Namespace) -> tuple[list[str], str, bool]:
     """Parse paper IDs, optional fields override, and save flag from --ids/--input/--stdin."""
+    from research_intel.core.io_utils import read_text_utf8
+    from research_intel.discovery.semantic_scholar import S2_DEFAULT_FIELDS
+
     ids: list[str] = []
     fields: str = args.fields or S2_DEFAULT_FIELDS
     save_override = False
@@ -1050,6 +1073,12 @@ def _load_s2_ids_from_args(args: argparse.Namespace) -> tuple[list[str], str, bo
 
 
 def handle_s2_batch(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.orchestrator import _append_search_log_entry
+    from research_intel.discovery.semantic_scholar import fetch_papers_batch
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     try:
         ids, fields, save_override = _load_s2_ids_from_args(args)

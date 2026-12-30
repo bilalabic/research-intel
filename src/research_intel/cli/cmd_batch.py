@@ -4,47 +4,18 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from research_intel.batch.prefect_flow import is_prefect_available
-from research_intel.batch.runner import (
-    BatchRunnerError,
-    batch_runs_dir,
-    list_batch_runs,
-    load_batch_run,
-    run_batch,
-)
-from research_intel.batch.spec import (
-    BatchSpec,
-    compute_spec_sha256,
-    load_batch_spec,
-)
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.workspace import Workspace
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
 
-
-def _ws_meta(ws: Workspace | None) -> tuple[str | None, Locale | None, dict[str, str] | None]:
-    if ws is None:
-        return None, None, None
-    ws_id: str | None = None
-    locale: Locale | None = None
-    gates: dict[str, str] | None = None
-    try:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        gates = ws.load_state().capability_gates.as_status_dict()
-    except Exception:  # noqa: BLE001
-        pass
-    return ws_id, locale, gates
+if TYPE_CHECKING:
+    from research_intel.batch.spec import BatchSpec
+    from research_intel.core.workspace import Workspace
 
 
 def _try_open_optional_ws(explicit: str | None) -> tuple[Workspace | None, str | None]:
+    from research_intel.core.workspace import Workspace
+
     if explicit is not None:
         try:
             return Workspace.open(explicit), None
@@ -59,6 +30,8 @@ def _open_ws_for_batch_run(
     spec: BatchSpec,
     spec_path: Path,
 ) -> Workspace:
+    from research_intel.core.workspace import Workspace
+
     # Always honor explicit --workspace over spec.workspace_path
     if explicit_workspace is not None:
         return Workspace.open(explicit_workspace)
@@ -76,22 +49,13 @@ def _open_ws_for_batch_run(
     return Workspace.open(None)
 
 
-def _missing_subcommand(args: argparse.Namespace) -> int:
-    return emit_result(
-        "ri batch",
-        ok=False,
-        exit_code=ExitCode.USAGE_ERROR,
-        as_json=bool(getattr(args, "json", False)),
-        errors=[
-            CliMessage(
-                code="MISSING_SUBCOMMAND",
-                message="Specify a batch subcommand: 'validate', 'run', or 'status'.",
-            )
-        ],
-    )
-
-
 def handle_batch_validate(args: argparse.Namespace) -> int:
+    from research_intel.batch.prefect_flow import is_prefect_available
+    from research_intel.batch.spec import compute_spec_sha256, load_batch_spec
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import extract_workspace_meta
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri batch validate"
     as_json = bool(getattr(args, "json", False))
     ws, ws_err = _try_open_optional_ws(getattr(args, "workspace", None))
@@ -110,7 +74,7 @@ def handle_batch_validate(args: argparse.Namespace) -> int:
             ],
         )
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     spec_path = Path(args.spec)
     try:
         spec = load_batch_spec(spec_path)
@@ -163,6 +127,13 @@ def handle_batch_validate(args: argparse.Namespace) -> int:
 
 
 def handle_batch_run(args: argparse.Namespace) -> int:
+    from research_intel.batch.prefect_flow import is_prefect_available
+    from research_intel.batch.runner import BatchRunnerError, run_batch
+    from research_intel.batch.spec import load_batch_spec
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import extract_workspace_meta
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri batch run"
     as_json = bool(getattr(args, "json", False))
     spec_path = Path(args.spec)
@@ -211,7 +182,7 @@ def handle_batch_run(args: argparse.Namespace) -> int:
             ],
         )
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     fail_fast_override: bool | None = False if bool(args.no_fail_fast) else None
 
     try:
@@ -240,7 +211,7 @@ def handle_batch_run(args: argparse.Namespace) -> int:
             ],
         )
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     errors: list[CliMessage] = []
     warnings: list[CliMessage] = []
     for step in state.steps:
@@ -282,6 +253,18 @@ def handle_batch_run(args: argparse.Namespace) -> int:
 
 
 def handle_batch_status(args: argparse.Namespace) -> int:
+    from research_intel.batch.prefect_flow import is_prefect_available
+    from research_intel.batch.runner import (
+        BatchRunnerError,
+        batch_runs_dir,
+        list_batch_runs,
+        load_batch_run,
+    )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import extract_workspace_meta
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = "ri batch status"
     as_json = bool(getattr(args, "json", False))
     try:
@@ -301,7 +284,7 @@ def handle_batch_status(args: argparse.Namespace) -> int:
             ],
         )
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     runs_dir_str = str(batch_runs_dir(ws))
 
     if args.run_id:
@@ -365,7 +348,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         parents=[GLOBAL_PARENT_PARSER],
         help="Validate, run, resume, and inspect headless Layer 0 batch pipelines.",
     )
-    p_batch.set_defaults(handler=_missing_subcommand)
+
+    def _missing_batch_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
+            p_batch,
+            "ri batch",
+            valid_subcommands=("validate", "run", "status"),
+        )(args)
+
+    p_batch.set_defaults(handler=_missing_batch_subcommand)
     sub = p_batch.add_subparsers(
         dest="batch_action",
         metavar="<validate|run|status>",

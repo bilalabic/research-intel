@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -19,6 +19,9 @@ from research_intel.core.text import extract_citations, fold_tr
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceCatalog
 from research_intel.schemas.common import VERIFIED_EVIDENCE_TIERS, EvidenceTier
+
+if TYPE_CHECKING:
+    from docx.document import Document as DocxDocument
 
 _DOCX_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("TBD", re.compile(r"\bTBD\b")),
@@ -152,7 +155,7 @@ def _parse_reference_entry(
 
 
 def _audit_body_blocks(
-    doc: Document,
+    doc: DocxDocument,
     style_names: dict[str, str],
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str, int | None, list[str]]]]:
     """Walk direct body elements (paragraphs and tables) to check empty sections & metadata."""

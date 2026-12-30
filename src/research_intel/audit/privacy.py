@@ -16,7 +16,9 @@ from lxml import etree as lxml_etree
 from pydantic import ValidationError
 
 from research_intel.core.security import (
+    _ELEVEN_DIGITS_RE,
     ENV_SECRET_NAMES,
+    _is_valid_tckn,
     redact_secrets,
     validate_ooxml_zip,
 )
@@ -134,7 +136,6 @@ _TCKN_EXPLICIT_RE = re.compile(
     r"\b(?:tckn|tc\s++kimlik(?:\s++no)?)\s*+[:=#]?\s*+\d{11}\b",
     re.IGNORECASE,
 )
-_ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 
 _MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB per file safety bound
 _CHUNK_MAX_CHARS = 256 * 1024
@@ -155,15 +156,6 @@ def _snapshot_env_secrets() -> tuple[str, ...]:
                 seen.add(encoded)
                 values.append(encoded)
     return tuple(values)
-
-
-def _is_valid_tckn(digits: str) -> bool:
-    if len(digits) != 11 or digits[0] == "0" or not digits.isdigit():
-        return False
-    nums = [int(c) for c in digits]
-    d10 = ((sum(nums[0:9:2]) * 7) - sum(nums[1:8:2])) % 10
-    d11 = sum(nums[:10]) % 10
-    return nums[9] == d10 and nums[10] == d11
 
 
 def _has_multiline_prompt_dump(text: str) -> int | None:

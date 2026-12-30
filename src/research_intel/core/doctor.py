@@ -6,7 +6,6 @@ dependencies (e.g. ``pydantic``) are missing or broken in a user environment.
 
 from __future__ import annotations
 
-import importlib.metadata
 import importlib.util
 import json
 import os
@@ -82,18 +81,20 @@ class DoctorReport:
 
 
 def _check_dist_or_module(dist_name: str, mod_name: str) -> tuple[bool, str | None]:
+    from importlib import metadata as importlib_metadata
+
     present = importlib.util.find_spec(mod_name) is not None
     version: str | None = None
     if present:
         try:
-            version = importlib.metadata.version(dist_name)
-        except importlib.metadata.PackageNotFoundError:
+            version = importlib_metadata.version(dist_name)
+        except importlib_metadata.PackageNotFoundError:
             version = "installed"
     else:
         try:
-            version = importlib.metadata.version(dist_name)
+            version = importlib_metadata.version(dist_name)
             present = True
-        except importlib.metadata.PackageNotFoundError:
+        except importlib_metadata.PackageNotFoundError:
             pass
     return present, version
 
@@ -352,7 +353,7 @@ def run_doctor(
     packs_count = 0
     packs_ids: list[str] = []
     try:
-        from research_intel.packs.registry import list_packs
+        from research_intel.core.pack_registry import list_packs
 
         doctor_ws_root: Path | None = None
         if workspace is not None:
@@ -521,7 +522,7 @@ def run_doctor(
         # Safe --fix step B: verify & repair active_pack.rules_file (confined inside pack root)
         if config is not None:
             try:
-                from research_intel.packs.registry import get_pack, pack_root
+                from research_intel.core.pack_registry import get_pack, pack_root
 
                 manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
                 p_root = pack_root(manifest.pack_id, workspace_root=ws.root)
@@ -594,7 +595,7 @@ def run_doctor(
             state = ws.load_state()
             if fix and config is not None and state.pack_stage is None:
                 try:
-                    from research_intel.packs.registry import get_pack
+                    from research_intel.core.pack_registry import get_pack
 
                     manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
                     if manifest.workflow_stages and manifest.workflow_stages.stages:

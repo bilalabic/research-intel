@@ -1409,31 +1409,89 @@ def verify_catalog(
 
             updated_sources.append(src)
 
+        updated_by_id: dict[str, SourceRecord] = {
+            src.source_id: src for src in updated_sources
+        }
         with workspace_file_lock(ws.catalog_path):
-            catalog.sources = updated_sources
-            catalog.updated_at = utc_now_iso()
-            ws.save_catalog(catalog)
+            fresh_cat = ws.load_catalog()
+            for fresh_src in fresh_cat.sources:
+                verified = updated_by_id.get(fresh_src.source_id)
+                if verified is None:
+                    # Preserve concurrently added sources untouched in deterministic order.
+                    continue
+                fresh_allow_retracted = fresh_src.verification.allow_retracted_as_subject
+                merged_ver = verified.verification.model_copy(deep=True)
+                if fresh_allow_retracted and (
+                    merged_ver.status in _VERIFIED_STATUSES
+                    or merged_ver.status in _TRANSIENT_STATUSES
+                    or merged_ver.status == VerificationStatus.RETRACTED_BLOCKED
+                ):
+                    merged_ver.allow_retracted_as_subject = True
+                fresh_src.verification = merged_ver
+
+                # Merge non-destructive metadata enrichments without clobbering concurrent edits.
+                if not fresh_src.csl.abstract and verified.csl.abstract:
+                    fresh_src.csl.abstract = verified.csl.abstract
+                if not fresh_src.identifiers.openalex_id and verified.identifiers.openalex_id:
+                    fresh_src.identifiers.openalex_id = verified.identifiers.openalex_id
+                if not fresh_src.identifiers.arxiv_id and verified.identifiers.arxiv_id:
+                    fresh_src.identifiers.arxiv_id = verified.identifiers.arxiv_id
+                if not fresh_src.identifiers.pmid and verified.identifiers.pmid:
+                    fresh_src.identifiers.pmid = verified.identifiers.pmid
+                if not fresh_src.identifiers.pmcid and verified.identifiers.pmcid:
+                    fresh_src.identifiers.pmcid = verified.identifiers.pmcid
+                if not fresh_src.files.oa_pdf_url and verified.files.oa_pdf_url:
+                    fresh_src.files.oa_pdf_url = verified.files.oa_pdf_url
+
+                # Reclassify tier & lifecycle against fresh_src so concurrent PDF/JATS ingest
+                # or tag/file updates are never reverted by a stale verification snapshot.
+                merged_tier, _, _ = classify_evidence_tier(fresh_src)
+                fresh_src.evidence_tier = merged_tier
+                fresh_src.lifecycle_status = _lifecycle_for_tier(
+                    merged_tier,
+                    current=fresh_src.lifecycle_status,
+                    verification_status=fresh_src.verification.status,
+                )
+
+            fresh_cat.invalidate_indices()
+            fresh_cat.updated_at = utc_now_iso()
+            ws.save_catalog(fresh_cat)
+
+        fresh_tier_counts: dict[str, int] = {tier.value: 0 for tier in EvidenceTier}
+        fresh_ids: set[str] = set()
+        for s in fresh_cat.sources:
+            fresh_tier_counts[s.evidence_tier.value] = (
+                fresh_tier_counts.get(s.evidence_tier.value, 0) + 1
+            )
+            fresh_ids.add(s.source_id)
+
+        blocked_ids = [sid for sid in blocked_ids if sid in fresh_ids]
+        retracted_ids = [sid for sid in retracted_ids if sid in fresh_ids]
+        unverified_ids = [sid for sid in unverified_ids if sid in fresh_ids]
+        transient_ids = [sid for sid in transient_ids if sid in fresh_ids]
+        strict_violations = [sid for sid in strict_violations if sid in fresh_ids]
 
         ev = record_event(
             ws,
             activity_type="source_verify",
             tool_name="ri verify catalog",
-            used_entity_ids=[s.source_id for s in catalog.sources],
-            generated_entity_ids=[s.source_id for s in catalog.sources],
+            used_entity_ids=[s.source_id for s in fresh_cat.sources],
+            generated_entity_ids=[s.source_id for s in fresh_cat.sources],
             llm_involved=False,
             disclosure_category="none",
             human_verified=False,
             summary_note=(
-                f"Catalog Layer A verification (strict={strict}): total={len(catalog.sources)}, "
-                f"L1={tier_counts['L1_FULLTEXT_SPAN']}, L2={tier_counts['L2_ABSTRACT_ONLY']}, "
-                f"L3={tier_counts['L3_METADATA_CITED']}, blocked={len(blocked_ids)}, "
+                f"Catalog Layer A verification (strict={strict}): total={len(fresh_cat.sources)}, "
+                f"L1={fresh_tier_counts['L1_FULLTEXT_SPAN']}, "
+                f"L2={fresh_tier_counts['L2_ABSTRACT_ONLY']}, "
+                f"L3={fresh_tier_counts['L3_METADATA_CITED']}, blocked={len(blocked_ids)}, "
                 f"transient={len(transient_ids)}."
             )[:480],
         )
 
         gate_state = _sync_workspace_state_from_catalog(
             ws,
-            catalog,
+            fresh_cat,
             prov_id=ev.prov_id,
             strict_blocking=len(strict_violations),
         )
@@ -1449,8 +1507,8 @@ def verify_catalog(
             exit_code = ExitCode.OK
 
         return VerifyCatalogResult(
-            total_sources=len(catalog.sources),
-            tier_counts=tier_counts,
+            total_sources=len(fresh_cat.sources),
+            tier_counts=fresh_tier_counts,
             blocked_source_ids=blocked_ids,
             retracted_source_ids=retracted_ids,
             unverified_source_ids=unverified_ids,
