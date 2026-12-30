@@ -55,7 +55,7 @@ def build_prefect_flow(
     *,
     flow_name: str | None = None,
 ) -> Any:
-    """Build a Prefect 3.0 ``@flow`` wrapping deterministic Layer 1 ``run_batch``.
+    """Build a Prefect 3.0 ``@flow`` wrapping deterministic Layer 0 ``run_batch``.
 
     Raises ``OptionalBatchDependencyError`` with ``uv sync --extra batch`` remediation
     whenever ``prefect`` is not installed.

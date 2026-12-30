@@ -8,7 +8,8 @@ from typing import Any
 
 from lxml import etree
 
-from research_intel.core.io_utils import sha256_bytes
+from research_intel.core.io_utils import retry_win_io, sha256_bytes
+from research_intel.core.security import has_xml_dtd_or_entity
 from research_intel.ingest.models import (
     CanonicalDocument,
     DocumentPage,
@@ -16,7 +17,26 @@ from research_intel.ingest.models import (
     ExtractedTable,
 )
 
+MAX_JATS_BYTES: int = 50 * 1024 * 1024  # 50 MiB safety bound
 _WHITESPACE_RE = re.compile(r"\s+")
+_ENTITY_DECL_RE = re.compile(rb"<!\s*entity\b", re.IGNORECASE)
+_XML_BOMS: tuple[bytes, ...] = (
+    b"\xff\xfe\x00\x00",
+    b"\x00\x00\xfe\xff",
+    b"\xef\xbb\xbf",
+    b"\xff\xfe",
+    b"\xfe\xff",
+)
+
+
+def _has_xml_entity_decl(raw: bytes) -> bool:
+    """Return True if raw XML bytes contain a ``<!ENTITY`` declaration (UTF-8/16/32 safe)."""
+    stripped = raw
+    for bom in _XML_BOMS:
+        if stripped.startswith(bom):
+            stripped = stripped[len(bom) :]
+            break
+    return _ENTITY_DECL_RE.search(stripped.replace(b"\x00", b"")) is not None
 
 
 def _local_name(tag: Any) -> str:
@@ -374,10 +394,28 @@ def parse_jats_bytes(
     *,
     source_id: str | None = None,
     doc_id: str | None = None,
+    max_bytes: int = MAX_JATS_BYTES,
+    reject_dtd: bool = False,
 ) -> CanonicalDocument:
     """Parse raw Europe PMC / PMC JATS XML bytes into a ``CanonicalDocument``."""
     if not raw_bytes or not raw_bytes.strip():
         raise ValueError("JATS XML payload is empty.")
+    byte_limit = max(1, int(max_bytes))
+    if len(raw_bytes) > byte_limit:
+        raise ValueError(
+            f"JATS XML payload exceeds maximum allowed size "
+            f"({len(raw_bytes)} > {byte_limit} bytes)."
+        )
+    if _has_xml_entity_decl(raw_bytes):
+        raise ValueError(
+            "Disallowed XML ENTITY declaration in JATS XML payload "
+            "(XXE/billion-laughs protection)."
+        )
+    if reject_dtd and has_xml_dtd_or_entity(raw_bytes):
+        raise ValueError(
+            "Disallowed XML DTD or ENTITY declaration in JATS XML payload "
+            "(XXE/billion-laughs protection)."
+        )
 
     digest = sha256_bytes(raw_bytes)
     parser = etree.XMLParser(
@@ -533,16 +571,42 @@ def parse_jats(
     *,
     source_id: str | None = None,
     doc_id: str | None = None,
+    max_bytes: int = MAX_JATS_BYTES,
+    reject_dtd: bool = False,
 ) -> CanonicalDocument:
     """Parse JATS XML from a filesystem path, raw XML string, or raw XML bytes."""
     if isinstance(xml_or_path, bytes):
-        return parse_jats_bytes(xml_or_path, source_id=source_id, doc_id=doc_id)
+        return parse_jats_bytes(
+            xml_or_path,
+            source_id=source_id,
+            doc_id=doc_id,
+            max_bytes=max_bytes,
+            reject_dtd=reject_dtd,
+        )
     if isinstance(xml_or_path, Path):
-        return parse_jats_file(xml_or_path, source_id=source_id, doc_id=doc_id)
+        return parse_jats_file(
+            xml_or_path,
+            source_id=source_id,
+            doc_id=doc_id,
+            max_bytes=max_bytes,
+            reject_dtd=reject_dtd,
+        )
     stripped = xml_or_path.lstrip()
     if stripped.startswith("<"):
-        return parse_jats_bytes(xml_or_path.encode("utf-8"), source_id=source_id, doc_id=doc_id)
-    return parse_jats_file(Path(xml_or_path), source_id=source_id, doc_id=doc_id)
+        return parse_jats_bytes(
+            xml_or_path.encode("utf-8"),
+            source_id=source_id,
+            doc_id=doc_id,
+            max_bytes=max_bytes,
+            reject_dtd=reject_dtd,
+        )
+    return parse_jats_file(
+        Path(xml_or_path),
+        source_id=source_id,
+        doc_id=doc_id,
+        max_bytes=max_bytes,
+        reject_dtd=reject_dtd,
+    )
 
 
 def parse_jats_file(
@@ -550,14 +614,25 @@ def parse_jats_file(
     *,
     source_id: str | None = None,
     doc_id: str | None = None,
+    max_bytes: int = MAX_JATS_BYTES,
+    reject_dtd: bool = False,
 ) -> CanonicalDocument:
     """Read and parse a local JATS XML file into a ``CanonicalDocument``."""
     target = Path(path)
     if not target.is_file():
         raise FileNotFoundError(f"JATS XML file not found: {target}")
-    raw = target.read_bytes()
+    byte_limit = max(1, int(max_bytes))
+    file_size = target.stat().st_size
+    if file_size > byte_limit:
+        raise ValueError(
+            f"JATS XML file {target.name!r} exceeds maximum allowed size "
+            f"({file_size} > {byte_limit} bytes)."
+        )
+    raw = retry_win_io(target.read_bytes)
     return parse_jats_bytes(
         raw,
         source_id=source_id,
         doc_id=doc_id or f"doc-jats-{target.stem[:32]}",
+        max_bytes=byte_limit,
+        reject_dtd=reject_dtd,
     )

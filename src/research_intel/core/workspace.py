@@ -7,18 +7,20 @@ import re
 import shutil
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from research_intel.core.io_utils import read_text_utf8, workspace_file_lock, write_text_utf8
 from research_intel.core.security import resolve_safe_path
 from research_intel.core.text import fold_tr
-from research_intel.schemas.catalog import SourceCatalog
 from research_intel.schemas.common import (
     GateState,
     Locale,
     SkillDistributionMode,
     utc_now_iso,
 )
+
+if TYPE_CHECKING:
+    from research_intel.schemas.catalog import SourceCatalog
 from research_intel.schemas.state import (
     CapabilityGatesMap,
     GateCheckResult,
@@ -631,7 +633,7 @@ class Workspace:
         with_templates: bool = False,
     ) -> Workspace:
         """Initialize a clean Research Intelligence workspace (zero copied motor skills)."""
-        from research_intel.packs.registry import get_pack, list_packs
+        from research_intel.core.pack_registry import get_pack, list_packs
 
         root = Path(path).resolve()
         ws = cls(root)
@@ -712,6 +714,8 @@ class Workspace:
             updated_at=now,
         )
 
+        from research_intel.schemas.catalog import SourceCatalog
+
         catalog = SourceCatalog(updated_at=now, sources=[])
 
         for directory in (
@@ -790,7 +794,7 @@ class Workspace:
         Prefers localized ``<stem>.<locale>.md`` variants when ``locale != 'en'`` and
         a matching localized template file exists in the pack directory (R23-030).
         """
-        from research_intel.packs.registry import get_pack, pack_root
+        from research_intel.core.pack_registry import get_pack, pack_root
 
         config = self.load_config()
         manifest = get_pack(config.active_pack.pack_id, workspace_root=self.root)
@@ -857,12 +861,16 @@ class Workspace:
 
     def load_catalog(self) -> SourceCatalog:
         """Load and validate ``sources/catalog.json`` (returns empty catalog if missing)."""
+        from research_intel.schemas.catalog import SourceCatalog
+
         if not self.catalog_path.exists():
             return SourceCatalog()
         return SourceCatalog.model_validate_json(read_text_utf8(self.catalog_path))
 
     def save_catalog(self, catalog: SourceCatalog) -> Path:
         """Validate once and atomically write ``sources/catalog.json`` under advisory lock."""
+        from research_intel.schemas.catalog import SourceCatalog
+
         raw_json = catalog.model_dump_json(by_alias=True, indent=2) + "\n"
         SourceCatalog.model_validate_json(raw_json)
         with workspace_file_lock(self.catalog_path):

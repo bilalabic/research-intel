@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.migrate.legacy import migrate_legacy
-from research_intel.schemas.common import CliMessage, ExitCode
 
 
 def handle_migrate_legacy(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.migrate.legacy import migrate_legacy
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     legacy_dir = getattr(args, "legacy_dir", None)
     out_dir = getattr(args, "out", None)

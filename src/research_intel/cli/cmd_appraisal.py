@@ -6,27 +6,21 @@ import argparse
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any, cast
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result, render_table
-from research_intel.core.cli_helpers import (
-    emit_permission_error,
-    make_missing_subcommand_handler,
-    open_workspace_and_config,
-)
-from research_intel.core.io_utils import load_structured_input, write_json, write_text_utf8
-from research_intel.core.security import PathEscapeError, is_windows_reserved_name
-from research_intel.schemas.appraisal import AppraisalTool
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
+
+if TYPE_CHECKING:
+    from research_intel.schemas.appraisal import AppraisalTool
+    from research_intel.schemas.common import Locale
 
 _TOOL_CHOICES: tuple[str, ...] = ("rob2", "robins_i_v2", "quadas2")
 
 
 def _validate_output_file_path(raw_path: str) -> Path:
     """Validate an explicit output file path against parent traversal, POSIX backslash, and NUL."""
+    from research_intel.core.security import PathEscapeError, is_windows_reserved_name
+
     cleaned = str(raw_path).strip()
     if not cleaned or "\x00" in cleaned:
         raise PathEscapeError("Output path must not be empty or contain NUL bytes.")
@@ -50,6 +44,10 @@ def _load_structured_payload(
     workspace_id: str | None,
     locale: Locale | None,
 ) -> tuple[Any | None, int | None]:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     try:
         payload = load_structured_input(
@@ -86,11 +84,16 @@ def _resolve_locale(
 
 
 def handle_appraisal_record(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.appraisal import (
         AppraisalBlockedError,
         AppraisalError,
         record_appraisal,
     )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri appraisal record"
     as_json = bool(getattr(args, "json", False))
@@ -257,7 +260,12 @@ def handle_appraisal_record(args: argparse.Namespace) -> int:
 
 
 def handle_appraisal_list(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.appraisal import load_appraisals, summarize_appraisals
+    from research_intel.core.cli_envelope import emit_result, render_table
+    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri appraisal list"
     as_json = bool(getattr(args, "json", False))
@@ -267,7 +275,7 @@ def handle_appraisal_list(args: argparse.Namespace) -> int:
         return err or int(ExitCode.USAGE_ERROR)
 
     raw_tool = getattr(args, "tool", None)
-    tool = cast(AppraisalTool | None, raw_tool)
+    tool = cast("AppraisalTool | None", raw_tool)
     latest_only = not bool(getattr(args, "all_history", False))
 
     try:
@@ -331,13 +339,20 @@ def handle_appraisal_list(args: argparse.Namespace) -> int:
 
 
 def handle_appraisal_grade(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.appraisal import (
         AppraisalError,
         evaluate_grade_certainty,
         load_appraisals,
         render_sof_markdown,
     )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
+    from research_intel.core.io_utils import write_json, write_text_utf8
     from research_intel.core.provenance import record_event
+    from research_intel.core.security import PathEscapeError
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri appraisal grade"
     as_json = bool(getattr(args, "json", False))
@@ -585,12 +600,18 @@ def handle_appraisal_grade(args: argparse.Namespace) -> int:
 
 
 def handle_appraisal_plot(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
     from research_intel.audit.appraisal import build_study_appraisal, load_appraisals
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
     from research_intel.core.provenance import record_event
+    from research_intel.core.security import PathEscapeError
     from research_intel.export.appraisal_plots import (
         render_rob_summary_bar,
         render_rob_traffic_light,
     )
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri appraisal plot"
     as_json = bool(getattr(args, "json", False))
@@ -632,7 +653,7 @@ def handle_appraisal_plot(args: argparse.Namespace) -> int:
         )
 
     raw_tool = getattr(args, "tool", None)
-    tool = cast(AppraisalTool | None, raw_tool)
+    tool = cast("AppraisalTool | None", raw_tool)
 
     if has_input:
         payload, in_err = _load_structured_payload(
@@ -679,7 +700,8 @@ def handle_appraisal_plot(args: argparse.Namespace) -> int:
                 errors=[CliMessage(code="INVALID_INPUT", message=str(exc))],
             )
     else:
-        assert ws is not None
+        if ws is None:
+            raise RuntimeError("Workspace must be open when plotting appraisals without --input.")
         records = load_appraisals(ws, tool=tool, latest_only=True)
 
     title_arg = getattr(args, "title", None)
@@ -787,13 +809,16 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
             "SoF tables, and Okabe-Ito plots."
         ),
     )
-    p_app.set_defaults(
-        handler=make_missing_subcommand_handler(
+    def _missing_appraisal_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
             p_app,
             "ri appraisal",
             valid_subcommands=("record", "list", "grade", "plot"),
-        )
-    )
+        )(args)
+
+    p_app.set_defaults(handler=_missing_appraisal_subcommand)
     sub = p_app.add_subparsers(
         dest="appraisal_action",
         metavar="<record|list|grade|plot>",

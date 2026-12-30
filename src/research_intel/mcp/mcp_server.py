@@ -38,10 +38,27 @@ _MAX_POOLED_HTTP_CLIENTS = 8
 _MAX_CACHED_RW_INDICES = 8
 
 
-def _close_owned_http_clients(clients: dict[Path, AcademicHttpClient]) -> None:
+def _close_raw_httpx_client(raw_client: Any) -> None:
+    """Close an underlying ``httpx.Client`` safely once its evicted wrapper is unreferenced."""
+    try:
+        raw_client.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _close_owned_http_clients(
+    clients: dict[Path, AcademicHttpClient],
+    evicted_refs: list[weakref.ref[AcademicHttpClient]] | None = None,
+) -> None:
     """Safely close and clear all server-owned ``AcademicHttpClient`` instances."""
     pending = list(clients.values())
     clients.clear()
+    if evicted_refs is not None:
+        for ref in evicted_refs:
+            evicted = ref()
+            if evicted is not None:
+                pending.append(evicted)
+        evicted_refs.clear()
     for client in pending:
         try:
             client.close()
@@ -75,11 +92,13 @@ class ResearchIntelMcpServer:
         self._rw_index = rw_index
         self._pool_lock = threading.Lock()
         self._owned_http_clients: dict[Path, AcademicHttpClient] = {}
+        self._evicted_http_clients: list[weakref.ref[AcademicHttpClient]] = []
         self._rw_cache: dict[Path, tuple[int, int, RetractionWatchIndex]] = {}
         self._finalizer = weakref.finalize(
             self,
             _close_owned_http_clients,
             self._owned_http_clients,
+            self._evicted_http_clients,
         )
         self.dispatcher = McpProtocolDispatcher(
             self.allowed_workspace_root,
@@ -106,6 +125,9 @@ class ResearchIntelMcpServer:
         with self._pool_lock:
             existing = self._owned_http_clients.get(cache_dir)
             if existing is not None:
+                # Refresh LRU recency so hot workspaces are not evicted prematurely.
+                del self._owned_http_clients[cache_dir]
+                self._owned_http_clients[cache_dir] = existing
                 return existing
 
             from research_intel.discovery.http_client import AcademicHttpClient
@@ -113,10 +135,17 @@ class ResearchIntelMcpServer:
             if len(self._owned_http_clients) >= _MAX_POOLED_HTTP_CLIENTS:
                 oldest_key = next(iter(self._owned_http_clients))
                 oldest_client = self._owned_http_clients.pop(oldest_key)
-                try:
-                    oldest_client.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                if self._http is oldest_client:
+                    self._http = None
+                # Defer closing the evicted client until all in-flight callers drop their
+                # reference (or explicit server.close()), preventing close-while-in-use races.
+                self._evicted_http_clients[:] = [
+                    ref for ref in self._evicted_http_clients if ref() is not None
+                ]
+                raw_client = getattr(oldest_client, "_client", None)
+                if getattr(oldest_client, "_owns_client", False) and raw_client is not None:
+                    weakref.finalize(oldest_client, _close_raw_httpx_client, raw_client)
+                self._evicted_http_clients.append(weakref.ref(oldest_client))
 
             client = AcademicHttpClient(cache_dir=cache_dir)
             self._owned_http_clients[cache_dir] = client
@@ -168,11 +197,23 @@ class ResearchIntelMcpServer:
 
     def close(self) -> None:
         """Close all server-owned pooled HTTP clients and clear cached retraction indices."""
+        pending: list[AcademicHttpClient] = []
         with self._pool_lock:
-            _close_owned_http_clients(self._owned_http_clients)
+            pending.extend(self._owned_http_clients.values())
+            self._owned_http_clients.clear()
+            for ref in self._evicted_http_clients:
+                evicted = ref()
+                if evicted is not None:
+                    pending.append(evicted)
+            self._evicted_http_clients.clear()
             self._rw_cache.clear()
             self._http = self._explicit_http
             self._rw_index = self._explicit_rw_index
+        for client in pending:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def __enter__(self) -> ResearchIntelMcpServer:
         return self

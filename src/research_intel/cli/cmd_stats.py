@@ -7,47 +7,23 @@ import json
 import math
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.cli_helpers import emit_permission_error
-from research_intel.core.io_utils import (
-    load_structured_input,
-    sha256_bytes,
-    sha256_file,
-    write_json,
-)
-from research_intel.core.provenance import record_event
-from research_intel.core.security import PathEscapeError
-from research_intel.core.workspace import Workspace
-from research_intel.export.meta_analysis import (
-    MetaCiMethod,
-    MetaMeasure,
-    Tau2Estimator,
-    TrimFillSide,
-    run_meta_analysis,
-)
-from research_intel.export.stats import cohen_kappa, holm, mcnemar_test, wilson_ci
-from research_intel.export.stats_agreement import (
-    KAPPA_PREVALENCE_PARADOX_WARNING,
-    gwet_ac1,
-    pabak,
-)
-from research_intel.export.stats_extended import (
-    AlternativeTwoSample,
-    MannWhitneyMethod,
-    PowerAlternative,
-    anova_oneway,
-    cronbach_alpha,
-    kruskal_wallis,
-    mann_whitney_u,
-    power_two_sample_t,
-    t_test_two_sample,
-)
-from research_intel.schemas.common import CliMessage, ExitCode
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.export.meta_analysis import (
+        MetaCiMethod,
+        MetaMeasure,
+        Tau2Estimator,
+        TrimFillSide,
+    )
+    from research_intel.export.stats_extended import (
+        AlternativeTwoSample,
+        MannWhitneyMethod,
+        PowerAlternative,
+    )
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -188,6 +164,8 @@ def _parse_trimfill_side(raw: Any) -> TrimFillSide:
 
 
 def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | None]:
+    from research_intel.core.workspace import Workspace
+
     if explicit is not None:
         try:
             return Workspace.open(explicit), None
@@ -195,24 +173,6 @@ def _try_open_workspace(explicit: str | None) -> tuple[Workspace | None, str | N
             return None, str(exc)
     root = Workspace.find_root()
     return (Workspace(root), None) if root is not None else (None, None)
-
-
-def _missing_subcommand(args: argparse.Namespace) -> int:
-    return emit_result(
-        "ri stats",
-        ok=False,
-        exit_code=ExitCode.USAGE_ERROR,
-        as_json=bool(getattr(args, "json", False)),
-        errors=[
-            CliMessage(
-                code="MISSING_SUBCOMMAND",
-                message=(
-                    "Specify a stats subcommand: 'wilson', 'ttest', 'mannwhitney', 'anova', "
-                    "'kruskal', 'kappa', 'alpha', 'power', 'holm', 'mcnemar', or 'meta'."
-                ),
-            )
-        ],
-    )
 
 
 def _require_dict(payload: Any, test_name: str) -> dict[str, Any]:
@@ -254,6 +214,20 @@ def _run_stat_command(
     compute_fn: Any,
     pass_context: bool = False,
 ) -> int:
+    from pydantic import ValidationError
+
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import emit_permission_error
+    from research_intel.core.io_utils import (
+        load_structured_input,
+        sha256_bytes,
+        sha256_file,
+        write_json,
+    )
+    from research_intel.core.provenance import record_event
+    from research_intel.core.security import PathEscapeError
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     command = f"ri stats {test_name}"
     as_json = bool(getattr(args, "json", False))
 
@@ -452,6 +426,8 @@ def _run_stat_command(
 
 
 def _compute_wilson(payload: Any) -> dict[str, Any]:
+    from research_intel.core.stats_primitives import wilson_ci
+
     obj = _require_dict(payload, "wilson")
     successes = _require_int(_pick_first(obj, "successes", "k"), "successes")
     n = _require_int(_pick_first(obj, "n"), "n")
@@ -460,6 +436,8 @@ def _compute_wilson(payload: Any) -> dict[str, Any]:
 
 
 def _compute_ttest(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import t_test_two_sample
+
     obj = _require_dict(payload, "ttest")
     a = _require_numeric_list(_pick_first(obj, "a", "group_a", "x"), "a")
     b = _require_numeric_list(_pick_first(obj, "b", "group_b", "y"), "b")
@@ -476,6 +454,8 @@ def _compute_ttest(payload: Any) -> dict[str, Any]:
 
 
 def _compute_mannwhitney(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import mann_whitney_u
+
     obj = _require_dict(payload, "mannwhitney")
     a = _require_numeric_list(_pick_first(obj, "a", "group_a", "x"), "a")
     b = _require_numeric_list(_pick_first(obj, "b", "group_b", "y"), "b")
@@ -490,6 +470,8 @@ def _compute_mannwhitney(payload: Any) -> dict[str, Any]:
 
 
 def _compute_anova(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import anova_oneway
+
     groups, names = _extract_groups(payload, "anova")
     res = anova_oneway(*groups)
     if names is not None:
@@ -498,6 +480,8 @@ def _compute_anova(payload: Any) -> dict[str, Any]:
 
 
 def _compute_kruskal(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import kruskal_wallis
+
     groups, names = _extract_groups(payload, "kruskal")
     res = kruskal_wallis(*groups)
     if names is not None:
@@ -506,6 +490,13 @@ def _compute_kruskal(payload: Any) -> dict[str, Any]:
 
 
 def _compute_kappa(payload: Any) -> dict[str, Any]:
+    from research_intel.core.stats_primitives import (
+        KAPPA_PREVALENCE_PARADOX_WARNING,
+        gwet_ac1,
+        pabak,
+    )
+    from research_intel.export.stats import cohen_kappa
+
     obj = _require_dict(payload, "kappa")
     labels_a = _pick_first(obj, "labels_a", "rater_a", "a")
     labels_b = _pick_first(obj, "labels_b", "rater_b", "b")
@@ -585,6 +576,8 @@ def _compute_kappa(payload: Any) -> dict[str, Any]:
 
 
 def _compute_holm(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats import holm
+
     if isinstance(payload, list):
         pvalues = _require_numeric_list(payload, "pvalues")
         alpha = 0.05
@@ -610,6 +603,8 @@ def _require_nonneg_int(obj: dict[str, Any], key: str) -> int:
 
 
 def _compute_mcnemar(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats import mcnemar_test
+
     obj = _require_dict(payload, "mcnemar")
     both_yes = _require_nonneg_int(obj, "both_yes")
     only_a = _require_nonneg_int(obj, "only_a")
@@ -627,6 +622,8 @@ def _compute_mcnemar(payload: Any) -> dict[str, Any]:
 
 
 def _compute_alpha(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import cronbach_alpha
+
     if isinstance(payload, list):
         return cronbach_alpha(_require_numeric_matrix(payload, "matrix"))
     obj = _require_dict(payload, "alpha")
@@ -636,6 +633,8 @@ def _compute_alpha(payload: Any) -> dict[str, Any]:
 
 
 def _compute_power(payload: Any) -> dict[str, Any]:
+    from research_intel.export.stats_extended import power_two_sample_t
+
     obj = _require_dict(payload, "power")
     effect_size_d = _require_float(_pick_first(obj, "effect_size_d", "d"), "effect_size_d")
     alpha = _require_float(obj.get("alpha", 0.05), "alpha")
@@ -662,6 +661,8 @@ def _compute_meta(
     args: argparse.Namespace,
     ws_locale: str | None,
 ) -> dict[str, Any]:
+    from research_intel.export.meta_analysis import run_meta_analysis
+
     if isinstance(payload, list):
         studies: Any = payload
         obj: dict[str, Any] = {}
@@ -761,7 +762,29 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
             "and FE/RE meta-analysis with Forest/Funnel plots via --input FILE or --stdin."
         ),
     )
-    p_stats.set_defaults(handler=_missing_subcommand)
+
+    def _missing_stats_subcommand(args: argparse.Namespace) -> int:
+        from research_intel.core.cli_helpers import make_missing_subcommand_handler
+
+        return make_missing_subcommand_handler(
+            p_stats,
+            "ri stats",
+            valid_subcommands=(
+                "wilson",
+                "ttest",
+                "mannwhitney",
+                "anova",
+                "kruskal",
+                "kappa",
+                "alpha",
+                "power",
+                "holm",
+                "mcnemar",
+                "meta",
+            ),
+        )(args)
+
+    p_stats.set_defaults(handler=_missing_stats_subcommand)
     sub = p_stats.add_subparsers(
         dest="stats_action",
         metavar="<wilson|ttest|mannwhitney|anova|kruskal|kappa|alpha|power|holm|mcnemar|meta>",

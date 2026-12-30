@@ -138,13 +138,17 @@ def _sync_workflow_claim_counters(ws: Workspace, claims: Sequence[ClaimRecord], 
         EntailmentStatus.OVERREACH,
         EntailmentStatus.UNSUPPORTED_NEI,
     }
-    blocking_count = sum(1 for c in claims if c.entailment.status in blocking_statuses)
     try:
         with workspace_file_lock(ws.state_path):
             state = ws.load_state()
+            with workspace_file_lock(ws.claims_path):
+                live_claims = _load_claims(ws) if ws.claims_path.is_file() else list(claims)
+            blocking_count = sum(
+                1 for c in live_claims if c.entailment.status in blocking_statuses
+            )
             updated_counters = state.counters.model_copy(
                 update={
-                    "claims_total": len(claims),
+                    "claims_total": len(live_claims),
                     "claims_blocking_entailment": blocking_count,
                 }
             )
@@ -153,8 +157,8 @@ def _sync_workflow_claim_counters(ws: Workspace, claims: Sequence[ClaimRecord], 
                     update={"counters": updated_counters, "updated_at": now}
                 )
             )
-    except Exception:  # noqa: BLE001 - best-effort counter sync if state file is absent/corrupt
-        pass
+    except FileNotFoundError:
+        return
 
 
 def prepare_entailment(

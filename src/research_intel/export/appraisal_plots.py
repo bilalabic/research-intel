@@ -9,7 +9,6 @@ POSIX/Windows path traversal protection, and Turkish localization when ``locale=
 
 from __future__ import annotations
 
-import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -22,7 +21,11 @@ import matplotlib.font_manager as fm
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, Patch
 
-from research_intel.core.security import PathEscapeError, is_windows_reserved_name
+from research_intel.core.security import (
+    _DRIVE_RELATIVE_RE,
+    PathEscapeError,
+    is_windows_reserved_name,
+)
 from research_intel.export import figstyle
 from research_intel.schemas.appraisal import (
     QUADAS2_APPLICABILITY_DOMAINS,
@@ -33,7 +36,6 @@ from research_intel.schemas.appraisal import (
 )
 
 _BUNDLE_SUFFIXES: frozenset[str] = frozenset({".png", ".svg", ".csv", ".json"})
-_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
 _HAS_ARIAL: bool | None = None
 
 # Pure Okabe-Ito palette mapping (color + high-contrast symbol + ink color)

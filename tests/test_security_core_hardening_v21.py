@@ -983,7 +983,7 @@ def test_v21_017_validate_ooxml_zip_blocks_bombs_and_xxe(tmp_path: Path) -> None
     d.save(good_docx)
     validate_ooxml_zip(good_docx)
 
-    # 5. JATS XML with external entity declaration does not expand entity
+    # 5. JATS XML with <!ENTITY declaration fails closed; benign PMC <!DOCTYPE parses safely
     jats_xxe = (
         b'<?xml version="1.0"?>'
         b'<!DOCTYPE article [<!ENTITY ext SYSTEM "file:///etc/passwd">]>'
@@ -992,8 +992,21 @@ def test_v21_017_validate_ooxml_zip_blocks_bombs_and_xxe(tmp_path: Path) -> None
         b"</title-group></article-meta></front><body><sec><title>Intro</title>"
         b"<p>Clean body text for JATS security test.</p></sec></body></article>"
     )
-    jats_doc = parse_jats_bytes(jats_xxe, source_id="src-jats-sec")
-    assert "root:" not in (jats_doc.title or "")
+    with pytest.raises(ValueError, match="ENTITY"):
+        parse_jats_bytes(jats_xxe, source_id="src-jats-sec")
+
+    jats_benign_doctype = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE article PUBLIC "-//NLM//DTD JATS (Z39.96) Journal Archiving and '
+        b'Interchange DTD v1.3 20210610//EN" "JATS-archivearticle1-3.dtd">'
+        b"<article><front><article-meta><title-group>"
+        b"<article-title>Benign PMC Article Title</article-title>"
+        b"</title-group></article-meta></front><body><sec><title>Intro</title>"
+        b"<p>Clean body text for standard NISO JATS XML without entity declarations.</p>"
+        b"</sec></body></article>"
+    )
+    jats_doc = parse_jats_bytes(jats_benign_doctype, source_id="src-jats-sec")
+    assert jats_doc.title == "Benign PMC Article Title"
 
 
 # ---------------------------------------------------------------------------

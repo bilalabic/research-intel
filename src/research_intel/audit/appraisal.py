@@ -931,10 +931,14 @@ def summarize_appraisals(
     total = len(filtered)
     source_ids = list(dict.fromkeys(r.source_id for r in filtered))
 
-    tool_counts = dict(sorted(Counter(r.tool for r in filtered).items()))
+    tool_counts: dict[str, int] = {
+        str(k): v for k, v in sorted(Counter(r.tool for r in filtered).items())
+    }
     overall_counter = Counter(r.overall_judgment for r in filtered)
-    overall_counts = dict(sorted(overall_counter.items()))
-    overall_percentages = (
+    overall_counts: dict[str, int] = {
+        str(k): v for k, v in sorted(overall_counter.items())
+    }
+    overall_percentages: dict[str, float] = (
         {k: round(100.0 * v / total, 2) for k, v in overall_counts.items()} if total > 0 else {}
     )
 

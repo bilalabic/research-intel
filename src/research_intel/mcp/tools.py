@@ -15,13 +15,18 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from research_intel.core.cli_helpers import dicts_to_cli_messages
 from research_intel.core.io_utils import sha256_file, write_json, write_text_utf8
 from research_intel.core.provenance import (
     export_ai_disclosure,
     export_prov_jsonld,
     record_event,
 )
-from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.security import (
+    WINDOWS_RESERVED_DEVICE_NAMES,
+    redact_secrets,
+    resolve_safe_path,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.knowledge.search_mem import InMemorySearchIndex, SearchKind
 from research_intel.schemas.common import CliEnvelope, CliMessage, ExitCode, Locale
@@ -46,16 +51,6 @@ TOOL_NAMES: tuple[str, ...] = (
 
 _WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _WINDOWS_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
-_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 _PROTECTED_TOP_LEVEL_NAMES: frozenset[str] = frozenset(
     {
         "workspace.json",
@@ -115,7 +110,7 @@ def _assert_safe_relative_segments(segments: Sequence[str], *, context: str) -> 
                 f"Trailing dot or whitespace in {context} segment rejected."
             )
         stem = seg.split(".", 1)[0].upper()
-        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        if stem in WINDOWS_RESERVED_DEVICE_NAMES:
             raise WorkspaceBoundaryError(
                 f"Reserved Windows device name in {context} segment rejected: {seg!r}"
             )
@@ -342,25 +337,7 @@ def _workspace_missing_envelope(command: str, exc: FileNotFoundError) -> CliEnve
 
 
 def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[CliMessage]:
-    out: list[CliMessage] = []
-    for item in items:
-        code = str(item.get("code") or item.get("id") or default_code)
-        msg = str(item.get("message") or code)
-        source_id = item.get("source_id")
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "source_id"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=code,
-                message=redact_secrets(msg),
-                source_id=str(source_id) if source_id is not None else None,
-                details=details,
-            )
-        )
-    return out
+    return dicts_to_cli_messages(items, default_code=default_code, redact=True)
 
 
 # ---------------------------------------------------------------------------

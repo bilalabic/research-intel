@@ -315,7 +315,7 @@ class SourceCatalog(BaseModel):
         self._ensure_core_indices()
         if self._doi_index_ready:
             return
-        from research_intel.core.text import normalize_doi
+        from research_intel.schemas._primitives import normalize_doi
 
         by_doi: dict[str, SourceRecord] = {}
         for src in self.sources:
@@ -352,7 +352,7 @@ class SourceCatalog(BaseModel):
         return None
 
     def get_by_doi(self, doi: str) -> SourceRecord | None:
-        from research_intel.core.text import normalize_doi
+        from research_intel.schemas._primitives import normalize_doi
 
         needle = normalize_doi(doi)
         if not needle:
@@ -401,7 +401,7 @@ class SourceCatalog(BaseModel):
                     self._doi_index_ready = False
                     self._by_doi.clear()
                 else:
-                    from research_intel.core.text import normalize_doi
+                    from research_intel.schemas._primitives import normalize_doi
 
                     old_doi = normalize_doi(old.identifiers.doi or old.csl.DOI)
                     new_doi = normalize_doi(record.identifiers.doi or record.csl.DOI)
@@ -423,7 +423,7 @@ class SourceCatalog(BaseModel):
         self._by_id[record.source_id] = record
         self._by_citekey.setdefault(record.citekey, record)
         if self._doi_index_ready:
-            from research_intel.core.text import normalize_doi
+            from research_intel.schemas._primitives import normalize_doi
 
             norm_doi = normalize_doi(record.identifiers.doi or record.csl.DOI)
             if norm_doi:

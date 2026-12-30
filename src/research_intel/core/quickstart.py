@@ -362,8 +362,8 @@ def run_quickstart(
     locale: str | None = None,
 ) -> QuickstartReport:
     """Compute guided workflow steps tailored to an active workspace and/or Domain Pack."""
+    from research_intel.core.pack_registry import get_pack, list_packs
     from research_intel.core.workspace import Workspace
-    from research_intel.packs.registry import get_pack, list_packs
 
     ws: Workspace | None = None
     ws_id: str | None = None

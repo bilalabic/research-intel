@@ -1103,6 +1103,8 @@ class KnowledgeContext:
     author_year: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     citekeys: dict[str, str] = field(default_factory=dict)
     claim_tokens: dict[str, set[str]] = field(default_factory=dict)
+    claim_token_counts: dict[str, int] = field(default_factory=dict)
+    token_to_claims: dict[str, frozenset[str]] = field(default_factory=dict)
     claim_entities: dict[str, set[str]] = field(default_factory=dict)
     primary_numbers: dict[str, list[NumberToken]] = field(default_factory=dict)
     secondary_numbers: dict[str, list[NumberToken]] = field(default_factory=dict)
@@ -1143,6 +1145,7 @@ class KnowledgeContext:
                 if isinstance(fam, str) and fam.strip():
                     key = _fold_tr_lower(fam.strip()).split()[0]
                     ctx.author_year.setdefault((key, year), set()).add(sid)
+        token_postings: dict[str, set[str]] = {}
         for cid, claim in ctx.claims.items():
             srcs: set[str] = set()
             ev_nums: list[NumberToken] = []
@@ -1165,7 +1168,11 @@ class KnowledgeContext:
             for sid in srcs:
                 ctx.source_claims.setdefault(sid, []).append(cid)
             statement = str(claim.get("statement") or "")
-            ctx.claim_tokens[cid] = content_tokens(statement)
+            toks = content_tokens(statement)
+            ctx.claim_tokens[cid] = toks
+            ctx.claim_token_counts[cid] = len(toks)
+            for tok in toks:
+                token_postings.setdefault(tok, set()).add(cid)
             ctx.claim_entities[cid] = {_fold(m.group(0)) for m in _ENTITY_RE.finditer(statement)}
             stmt_nums = [t for t in extract_numbers(statement, locale=ctx.locale) if t.empirical]
             if stmt_nums:
@@ -1179,6 +1186,7 @@ class KnowledgeContext:
                 secondary = []
             ctx.primary_numbers[cid] = primary
             ctx.secondary_numbers[cid] = secondary
+        ctx.token_to_claims = {tok: frozenset(cids) for tok, cids in token_postings.items()}
         return ctx
 
 
@@ -1301,21 +1309,62 @@ def match_sentence(
             return [], cited, anaphora
 
     # Tier 3: token / entity overlap fallback (no citation, no anchor).
-    entities = {_fold(m.group(0)) for m in _ENTITY_RE.finditer(sent.text[1:])}
+    # Zero shared content tokens mathematically guarantees jaccard == 0.0 < 0.5.
+    if not tokens:
+        return [], cited, anaphora
+
     best3: Match | None = None
     best_jac = 0.0
-    for cid in sorted(ctx.claims):
-        jac = jaccard(tokens, ctx.claim_tokens.get(cid, set()))
-        if jac < 0.5:
-            continue
-        if not (entities & ctx.claim_entities.get(cid, set())) and not _number_shared(
-            nums, cid, ctx
-        ):
-            continue
-        if jac > best_jac:
-            best_jac = jac
-            conf3 = round(min(0.7, 0.5 + 0.4 * (jac - 0.5)), 3)
-            best3 = Match(claim_id=cid, tier=3, confidence=conf3)
+    entities: set[str] | None = None
+    t_len = len(tokens)
+
+    if ctx.token_to_claims:
+        overlap_counts: dict[str, int] = {}
+        token_to_claims = ctx.token_to_claims
+        for tok in tokens:
+            postings = token_to_claims.get(tok)
+            if postings:
+                for cid in postings:
+                    overlap_counts[cid] = overlap_counts.get(cid, 0) + 1
+        if not overlap_counts:
+            return [], cited, anaphora
+        claim_token_counts = ctx.claim_token_counts
+        for cid in sorted(overlap_counts):
+            inter = overlap_counts[cid]
+            c_len = claim_token_counts.get(cid)
+            if c_len is None:
+                c_len = len(ctx.claim_tokens.get(cid, set()))
+            union = t_len + c_len - inter
+            if union <= 0:
+                continue
+            jac = inter / union
+            if jac < 0.5:
+                continue
+            if entities is None:
+                entities = {_fold(m.group(0)) for m in _ENTITY_RE.finditer(sent.text[1:])}
+            if not (entities & ctx.claim_entities.get(cid, set())) and not _number_shared(
+                nums, cid, ctx
+            ):
+                continue
+            if jac > best_jac:
+                best_jac = jac
+                conf3 = round(min(0.7, 0.5 + 0.4 * (jac - 0.5)), 3)
+                best3 = Match(claim_id=cid, tier=3, confidence=conf3)
+    else:
+        for cid in sorted(ctx.claims):
+            jac = jaccard(tokens, ctx.claim_tokens.get(cid, set()))
+            if jac < 0.5:
+                continue
+            if entities is None:
+                entities = {_fold(m.group(0)) for m in _ENTITY_RE.finditer(sent.text[1:])}
+            if not (entities & ctx.claim_entities.get(cid, set())) and not _number_shared(
+                nums, cid, ctx
+            ):
+                continue
+            if jac > best_jac:
+                best_jac = jac
+                conf3 = round(min(0.7, 0.5 + 0.4 * (jac - 0.5)), 3)
+                best3 = Match(claim_id=cid, tier=3, confidence=conf3)
     return ([best3] if best3 else []), cited, anaphora
 
 

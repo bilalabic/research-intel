@@ -41,7 +41,6 @@ from research_intel.schemas.catalog import SourceCatalog, SourceRecord
 from research_intel.schemas.common import SCHEMA_VERSION, CliMessage, utc_now_iso
 
 PANDOC_TIMEOUT = 120
-CslStyleName = Literal["apa", "ieee", "vancouver", "tubitak"]
 OutputFormat = Literal["docx", "pdf", "html"]
 
 SUPPORTED_CSL_STYLES: tuple[str, ...] = ("apa", "ieee", "vancouver", "tubitak")

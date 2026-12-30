@@ -11,6 +11,11 @@ from typing import Any
 import httpx
 from lxml import etree
 
+from research_intel.core.http_transport import (
+    build_pinned_httpx_client,
+    is_loopback_url,
+    uses_pinned_live_transport,
+)
 from research_intel.core.io_utils import sha256_bytes, sha256_file
 from research_intel.core.security import (
     has_xml_dtd_or_entity,
@@ -786,20 +791,11 @@ def parse_pdf_grobid(
     dns_resolver: Callable[..., Any] | None = None,
 ) -> CanonicalDocument:
     """POST a local PDF to GROBID ``/api/processFulltextDocument`` and parse its TEI-XML."""
-    should_check_dns = (
-        check_dns
-        if check_dns is not None
-        else (
-            dns_resolver is not None
-            or client is None
-            or not is_mocked_httpx_client(client)
-        )
-    )
+    # Synchronously validate scheme, credentials, query/fragment, loopback policy, and IP literals.
     base = validate_grobid_url(
         grobid_url,
         allow_non_loopback=allow_non_loopback,
-        check_dns=should_check_dns,
-        dns_resolver=dns_resolver,
+        check_dns=False,
     )
 
     target = Path(pdf_path)
@@ -823,7 +819,24 @@ def parse_pdf_grobid(
     }
     headers = {"Accept": "application/xml"}
 
+    def _maybe_precheck_dns(active_client: httpx.Client) -> None:
+        if uses_pinned_live_transport(active_client):
+            return
+        should_check_dns = (
+            check_dns
+            if check_dns is not None
+            else (dns_resolver is not None or not is_mocked_httpx_client(active_client))
+        )
+        if should_check_dns:
+            validate_grobid_url(
+                grobid_url,
+                allow_non_loopback=allow_non_loopback,
+                check_dns=True,
+                dns_resolver=dns_resolver,
+            )
+
     def _post_bounded(http_client: httpx.Client) -> tuple[int, bytes]:
+        _maybe_precheck_dns(http_client)
         with http_client.stream(
             "POST",
             endpoint,
@@ -849,7 +862,13 @@ def parse_pdf_grobid(
         if client is not None:
             status_code, response_bytes = _post_bounded(client)
         else:
-            with httpx.Client(timeout=timeout, follow_redirects=False) as http_client:
+            with build_pinned_httpx_client(
+                allow_loopback=is_loopback_url(endpoint),
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+                dns_resolver=dns_resolver,
+            ) as http_client:
                 status_code, response_bytes = _post_bounded(http_client)
     except httpx.HTTPError as exc:
         raise GrobidServiceError(

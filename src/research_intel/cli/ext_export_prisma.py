@@ -5,12 +5,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
-from research_intel.core.io_utils import sha256_file, write_text_utf8
-from research_intel.core.provenance import record_event
-from research_intel.schemas.common import CliMessage, ExitCode
-
 
 def _write_outputs(
     out_arg: str | None,
@@ -18,6 +12,8 @@ def _write_outputs(
     fmt: str,
     res: dict[str, object],
 ) -> dict[str, str]:
+    from research_intel.core.io_utils import write_text_utf8
+
     written: dict[str, str] = {}
     if out_arg:
         target = Path(out_arg).resolve()
@@ -29,7 +25,8 @@ def _write_outputs(
                 if fmt == "svg"
                 else res["json"]
             )
-            assert isinstance(content, str)
+            if not isinstance(content, str):
+                raise RuntimeError(f"Expected string payload for PRISMA flow format {fmt!r}.")
             write_text_utf8(target, content)
             written[fmt] = str(target)
             return written
@@ -57,7 +54,12 @@ def _write_outputs(
 
 
 def handle_export_prisma_flow(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import emit_permission_error, open_workspace_and_config
+    from research_intel.core.io_utils import sha256_file
+    from research_intel.core.provenance import record_event
     from research_intel.export.prisma_flow import PrismaFlowError, export_prisma_flow
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     cmd = "ri export prisma-flow"
     as_json = bool(getattr(args, "json", False))

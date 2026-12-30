@@ -61,10 +61,6 @@ from research_intel.schemas.common import (
     VerificationStatus,
 )
 
-OAI_NS = "http://www.openarchives.org/OAI/2.0/"
-OAI_DC_NS = "http://www.openarchives.org/OAI/2.0/oai_dc/"
-DC_NS = "http://purl.org/dc/elements/1.1/"
-
 OAI_MIN_PACE_SEC = 1.0
 OAI_MAX_PACE_SEC = 3.0
 OAI_DEFAULT_PACE_SEC = 1.5

@@ -5,30 +5,17 @@ from __future__ import annotations
 import argparse
 import tempfile
 from pathlib import Path
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import read_stdin_text, write_text_utf8
-from research_intel.core.security import redact_secrets
-from research_intel.core.workspace import Workspace
-from research_intel.interop.obsidian import export_obsidian_vault
-from research_intel.interop.pandoc import (
-    SUPPORTED_CSL_STYLES,
-    SUPPORTED_OUTPUT_FORMATS,
-    export_pandoc_bundle,
-    run_pandoc_if_available,
-)
-from research_intel.interop.zotero import (
-    DEFAULT_ZOTERO_BASE_URL,
-    ZoteroSecurityError,
-    import_better_bibtex_csl,
-    pull_from_zotero,
-    push_to_zotero,
-)
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import Locale
+
+_DEFAULT_ZOTERO_BASE_URL = "http://localhost:23119/api/users/0/items"
+_SUPPORTED_CSL_STYLES: tuple[str, ...] = ("apa", "ieee", "vancouver", "tubitak")
+_SUPPORTED_OUTPUT_FORMATS: tuple[str, ...] = ("docx", "pdf", "html")
 
 
 def _open_workspace_or_emit(
@@ -41,6 +28,12 @@ def _open_workspace_or_emit(
     dict[str, str] | None,
     int | None,
 ]:
+    from pydantic import ValidationError
+
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     try:
         ws = Workspace.open(getattr(args, "workspace", None))
@@ -92,6 +85,9 @@ def _open_workspace_or_emit(
 
 
 def handle_interop_root(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     return emit_result(
         "ri interop",
         ok=False,
@@ -111,6 +107,15 @@ def handle_interop_root(args: argparse.Namespace) -> int:
 
 
 def handle_zotero_pull(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.zotero import (
+        DEFAULT_ZOTERO_BASE_URL,
+        ZoteroSecurityError,
+        pull_from_zotero,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     cmd = "ri interop zotero-pull"
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
@@ -182,6 +187,15 @@ def handle_zotero_pull(args: argparse.Namespace) -> int:
 
 
 def handle_zotero_push(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.zotero import (
+        DEFAULT_ZOTERO_BASE_URL,
+        ZoteroSecurityError,
+        push_to_zotero,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     cmd = "ri interop zotero-push"
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
@@ -239,6 +253,12 @@ def handle_zotero_push(args: argparse.Namespace) -> int:
 
 
 def handle_bbt_import(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import read_stdin_text, write_text_utf8
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.zotero import import_better_bibtex_csl
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     cmd = "ri interop bbt-import"
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -330,7 +350,8 @@ def handle_bbt_import(args: argparse.Namespace) -> int:
             )
         reported_input_path = "stdin"
     else:
-        assert raw_input is not None
+        if raw_input is None:
+            raise RuntimeError("Input file path is required when not reading from stdin.")
         res = import_better_bibtex_csl(
             ws,
             str(raw_input),
@@ -364,6 +385,11 @@ def handle_bbt_import(args: argparse.Namespace) -> int:
 
 
 def handle_obsidian_export(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.obsidian import export_obsidian_vault
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     cmd = "ri interop obsidian-export"
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
@@ -444,6 +470,11 @@ def handle_obsidian_export(args: argparse.Namespace) -> int:
 
 
 def handle_pandoc_bundle(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.interop.pandoc import export_pandoc_bundle, run_pandoc_if_available
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     cmd = "ri interop pandoc-bundle"
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, err_code = _open_workspace_or_emit(args, cmd)
@@ -572,9 +603,9 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_pull.add_argument(
         "--base-url",
-        default=DEFAULT_ZOTERO_BASE_URL,
+        default=_DEFAULT_ZOTERO_BASE_URL,
         metavar="URL",
-        help=f"Loopback Zotero local API URL (default: {DEFAULT_ZOTERO_BASE_URL}).",
+        help=f"Loopback Zotero local API URL (default: {_DEFAULT_ZOTERO_BASE_URL}).",
     )
     p_pull.add_argument(
         "--collection",
@@ -601,9 +632,9 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_push.add_argument(
         "--base-url",
-        default=DEFAULT_ZOTERO_BASE_URL,
+        default=_DEFAULT_ZOTERO_BASE_URL,
         metavar="URL",
-        help=f"Loopback Zotero local API URL (default: {DEFAULT_ZOTERO_BASE_URL}).",
+        help=f"Loopback Zotero local API URL (default: {_DEFAULT_ZOTERO_BASE_URL}).",
     )
     p_push.add_argument(
         "--confirm-write",
@@ -672,13 +703,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_pandoc.add_argument(
         "--style",
-        choices=list(SUPPORTED_CSL_STYLES),
+        choices=list(_SUPPORTED_CSL_STYLES),
         default="apa",
         help="CSL citation style identifier (default: apa).",
     )
     p_pandoc.add_argument(
         "--format",
-        choices=list(SUPPORTED_OUTPUT_FORMATS),
+        choices=list(_SUPPORTED_OUTPUT_FORMATS),
         default="docx",
         help="Target Pandoc output format (default: docx).",
     )

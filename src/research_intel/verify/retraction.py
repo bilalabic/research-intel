@@ -300,7 +300,8 @@ def _resolve_rw_records(records: Sequence[RetractionRecord]) -> RetractionRecord
             if _status_rank(best_undated.status) > _status_rank(active.status):
                 active = best_undated
 
-    assert active is not None
+    if active is None:
+        raise RuntimeError("_resolve_rw_records requires at least one RetractionRecord.")
     return active
 
 

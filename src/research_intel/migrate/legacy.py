@@ -33,6 +33,8 @@ from research_intel.core.io_utils import (
 )
 from research_intel.core.provenance import record_events_batch
 from research_intel.core.security import (
+    _ELEVEN_DIGITS_RE,
+    _is_valid_tckn,
     detect_provenance_violations,
     redact_secrets,
     resolve_safe_path,
@@ -69,7 +71,7 @@ from research_intel.schemas.common import (
     VerificationStatus,
     utc_now_iso,
 )
-from research_intel.schemas.evidence import EvidenceUnit, SourceSpan
+from research_intel.schemas.evidence import EvidenceKind, EvidenceUnit, SourceSpan
 from research_intel.schemas.provenance import (
     ActivityType,
     DisclosureCategory,
@@ -106,7 +108,6 @@ _TCKN_EXPLICIT_SCRUB_RE = re.compile(
     r"\b(?:tckn|tc\s*kimlik(?:\s*no)?)\s*[:=#]?\s*\d{11}\b",
     re.IGNORECASE,
 )
-_ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 _PROMPT_TAG_RE = re.compile(
     r"(?:(?:system|user|assistant)\s+prompt\s*:|</?(?:system|user_request|system_prompt)>|"
     r"\b(?:BEGIN|RAW)\s+PROMPT\b|```prompt\b)",
@@ -190,16 +191,6 @@ _MATRIX_COL_MAP: dict[str, str] = {
     "Okunan kaynak": "source_read",
     "Satırı hazırlayan / tarih": "prepared_by_date",
 }
-
-
-def _is_valid_tckn(digits: str) -> bool:
-    if len(digits) != 11 or digits[0] == "0" or not digits.isdigit():
-        return False
-    nums = [int(c) for c in digits]
-    d10 = ((sum(nums[0:9:2]) * 7) - sum(nums[1:8:2])) % 10
-    d11 = sum(nums[:10]) % 10
-    return nums[9] == d10 and nums[10] == d11
-
 
 _PENDING_VERIFY_EXACT: frozenset[str] = frozenset(
     {
@@ -1093,7 +1084,9 @@ def _convert_literature_matrix(
                 structured[en_key] = str(val)
 
         folded_findings = fold_tr(findings, ascii_fold=True)
-        kind = "metadata_attestation" if "tam metin okunmadi" in folded_findings else "finding"
+        kind: EvidenceKind = (
+            "metadata_attestation" if "tam metin okunmadi" in folded_findings else "finding"
+        )
 
         unit = EvidenceUnit(
             evidence_id=_make_evidence_id(legacy_id, idx, used_ev_ids),

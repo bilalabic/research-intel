@@ -9,50 +9,12 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from research_intel.core.cli_envelope import emit_result, render_table
-from research_intel.core.workspace import Workspace
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
-
 COMMAND = "ri check living-watch"
 
 
-def _to_messages(items: list[dict[str, Any]]) -> list[CliMessage]:
-    out: list[CliMessage] = []
-    for item in items:
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "source_id", "remediation"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=str(item.get("code") or "LIVING_WATCH"),
-                message=str(item.get("message") or item.get("code") or "living-watch finding"),
-                source_id=item.get("source_id"),
-                remediation=item.get("remediation"),
-                details=details,
-            )
-        )
-    return out
-
-
-def _ws_meta(ws: Workspace) -> tuple[str | None, Locale | None, dict[str, str] | None]:
-    ws_id: str | None = None
-    locale: Locale | None = None
-    gates: dict[str, str] | None = None
-    try:
-        cfg = ws.load_config()
-        ws_id, locale = cfg.workspace_id, cfg.locale
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        gates = ws.load_state().capability_gates.as_status_dict()
-    except Exception:  # noqa: BLE001
-        pass
-    return ws_id, locale, gates
-
-
 def _human_text(rep: dict[str, Any]) -> str:
+    from research_intel.core.cli_envelope import render_table
+
     status = "OK" if rep["ok"] else f"ERROR ({rep['exit_code']})"
     counters = rep["counters"]
     lines = [
@@ -117,6 +79,13 @@ def _human_text(rep: dict[str, Any]) -> str:
 
 def handle_check_living_watch(args: argparse.Namespace) -> int:
     from research_intel.audit.living_watch import LivingWatchError, run_living_watch
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        extract_workspace_meta,
+    )
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, ExitCode
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -137,7 +106,7 @@ def handle_check_living_watch(args: argparse.Namespace) -> int:
             ],
         )
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     try:
         rep = run_living_watch(
             ws,
@@ -194,8 +163,8 @@ def handle_check_living_watch(args: argparse.Namespace) -> int:
         locale=locale,
         capability_gates=gates,
         provenance_event_id=rep.get("provenance_event_id"),
-        warnings=_to_messages(rep["warnings"]),
-        errors=_to_messages(rep["errors"]),
+        warnings=dicts_to_cli_messages(rep["warnings"], default_code="LIVING_WATCH"),
+        errors=dicts_to_cli_messages(rep["errors"], default_code="LIVING_WATCH"),
         human_text=None if as_json else _human_text(rep),
         quiet=quiet,
         data=data,

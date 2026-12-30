@@ -4,21 +4,13 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Any
-
-from pydantic import ValidationError
+from typing import TYPE_CHECKING, Any
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
-from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import load_structured_input
-from research_intel.core.security import redact_secrets
-from research_intel.core.workspace import Workspace
-from research_intel.discovery.orchestrator import (
-    import_metadata,
-    search_literature,
-    snowball,
-)
-from research_intel.schemas.common import CliMessage, ExitCode, Locale
+
+if TYPE_CHECKING:
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage, Locale
 
 
 def _open_optional_workspace(
@@ -26,6 +18,11 @@ def _open_optional_workspace(
     *,
     required: bool = False,
 ) -> tuple[Workspace | None, str | None, Locale | None, dict[str, str] | None, CliMessage | None]:
+    from pydantic import ValidationError
+
+    from research_intel.core.workspace import Workspace
+    from research_intel.schemas.common import CliMessage
+
     ws: Workspace | None = None
     try:
         if explicit_ws is not None:
@@ -94,6 +91,9 @@ def _parse_provider_list(raw_values: list[str] | None) -> list[str] | None:
 
 
 def handle_discover_root(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     return emit_result(
         "ri discover",
         ok=False,
@@ -110,6 +110,11 @@ def handle_discover_root(args: argparse.Namespace) -> int:
 
 
 def handle_discover_search(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.io_utils import load_structured_input
+    from research_intel.discovery.orchestrator import search_literature
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     payload: dict[str, Any] = {}
     if getattr(args, "input", None) is not None or bool(getattr(args, "stdin", False)):
@@ -233,6 +238,10 @@ def handle_discover_search(args: argparse.Namespace) -> int:
 
 
 def handle_discover_snowball(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.discovery.orchestrator import snowball
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
         getattr(args, "workspace", None),
@@ -294,6 +303,11 @@ def handle_discover_snowball(args: argparse.Namespace) -> int:
 
 
 def handle_discover_import(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.security import redact_secrets
+    from research_intel.discovery.orchestrator import import_metadata
+    from research_intel.schemas.common import CliMessage, ExitCode
+
     as_json = bool(getattr(args, "json", False))
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
         getattr(args, "workspace", None),

@@ -15,24 +15,43 @@ import json
 import os
 import random
 import re
-import ssl
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-import httpcore
 import httpx
 from pydantic import SecretStr
 
 from research_intel import __version__
+from research_intel.core.http_transport import (
+    DEFAULT_PINNED_HTTP_LIMITS as _DEFAULT_HTTP_LIMITS,
+)
+from research_intel.core.http_transport import (
+    PinnedPublicBackend as PinnedPublicBackend,
+)
+from research_intel.core.http_transport import (
+    PinnedPublicTransport as PinnedPublicTransport,
+)
+from research_intel.core.http_transport import (
+    SsrfBlockedError as SsrfBlockedError,
+)
+from research_intel.core.http_transport import (
+    build_pinned_httpx_client as build_pinned_httpx_client,
+)
+from research_intel.core.http_transport import (
+    is_loopback_url as is_loopback_url,
+)
+from research_intel.core.http_transport import (
+    uses_pinned_live_transport,
+)
 from research_intel.core.io_utils import atomic_replace, read_json, write_text_utf8
 from research_intel.core.security import (
     is_mocked_httpx_client,
@@ -277,133 +296,6 @@ def _clean_cache_validator_header(
     return safe or None
 
 
-class PinnedPublicBackend(httpcore.SyncBackend):
-    """``httpcore.SyncBackend`` enforcing single-lookup DNS validation and IP-pinned TCP connect.
-
-    Eliminates DNS-rebinding TOCTOU (DNS #1 validation vs DNS #2 socket connect):
-    - Resolves ``host`` once via ``resolve_and_validate_public_ips()`` inside ``connect_tcp()``.
-    - Connects directly to the verified canonical IP literal(s) (no second hostname lookup).
-    - ``httpcore.HTTPConnection._connect()`` still executes ``start_tls(..., server_hostname=...)``
-      and sends ``Host: <origin.host>`` using the original hostname, preserving HTTPS SNI and
-      certificate hostname verification.
-    """
-
-    def __init__(
-        self,
-        *,
-        allow_loopback: bool = False,
-        dns_resolver: Callable[..., Any] | None = None,
-        inner_backend: httpcore.SyncBackend | None = None,
-    ) -> None:
-        super().__init__()
-        self._allow_loopback = allow_loopback
-        self._dns_resolver = dns_resolver
-        self._inner_backend = inner_backend
-
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: Iterable[Any] | None = None,
-    ) -> httpcore.NetworkStream:
-        verified_ips = resolve_and_validate_public_ips(
-            host,
-            port,
-            allow_loopback=self._allow_loopback,
-            dns_resolver=self._dns_resolver,
-        )
-        last_exc: Exception | None = None
-        for ip_literal in verified_ips:
-            try:
-                if self._inner_backend is not None:
-                    return self._inner_backend.connect_tcp(
-                        host=ip_literal,
-                        port=port,
-                        timeout=timeout,
-                        local_address=local_address,
-                        socket_options=socket_options,
-                    )
-                return super().connect_tcp(
-                    host=ip_literal,
-                    port=port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
-                )
-            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
-                last_exc = exc
-                continue
-        assert last_exc is not None
-        raise last_exc
-
-
-_DEFAULT_HTTP_LIMITS = httpx.Limits(
-    max_connections=20,
-    max_keepalive_connections=10,
-    keepalive_expiry=30.0,
-)
-
-
-class PinnedPublicTransport(httpx.HTTPTransport):
-    """``httpx.HTTPTransport`` backed by ``httpcore.ConnectionPool`` with ``PinnedPublicBackend``.
-
-    Keeps a real ``httpcore.ConnectionPool`` on ``self._pool`` so ``respx.mock`` interception,
-    ``is_mocked_httpx_client()``, and pool limits work identically while live TCP sockets always
-    connect to DNS-validated pinned IP literals with TLS SNI and ``Host`` headers preserved.
-    """
-
-    def __init__(
-        self,
-        *,
-        verify: ssl.SSLContext | str | bool = True,
-        cert: Any = None,
-        trust_env: bool = True,
-        http1: bool = True,
-        http2: bool = False,
-        limits: httpx.Limits | None = None,
-        local_address: str | None = None,
-        retries: int = 0,
-        socket_options: Iterable[Any] | None = None,
-        allow_loopback: bool = False,
-        dns_resolver: Callable[..., Any] | None = None,
-        network_backend: httpcore.SyncBackend | None = None,
-    ) -> None:
-        effective_limits = limits if limits is not None else _DEFAULT_HTTP_LIMITS
-        self._pinned_backend = network_backend or PinnedPublicBackend(
-            allow_loopback=allow_loopback,
-            dns_resolver=dns_resolver,
-        )
-        super().__init__(
-            verify=verify,
-            cert=cert,
-            trust_env=trust_env,
-            http1=http1,
-            http2=http2,
-            limits=effective_limits,
-            proxy=None,
-            uds=None,
-            local_address=local_address,
-            retries=retries,
-            socket_options=socket_options,
-        )
-        existing_pool: Any = getattr(self, "_pool", None)
-        ssl_context = getattr(existing_pool, "_ssl_context", None)
-        self._pool = httpcore.ConnectionPool(
-            ssl_context=ssl_context,
-            max_connections=effective_limits.max_connections,
-            max_keepalive_connections=effective_limits.max_keepalive_connections,
-            keepalive_expiry=effective_limits.keepalive_expiry,
-            http1=http1,
-            http2=http2,
-            retries=retries,
-            local_address=local_address,
-            network_backend=self._pinned_backend,
-            socket_options=socket_options,
-        )
-
-
 class AcademicHttpClient:
     """Synchronous ``httpx.Client`` wrapper with keyless disk cache, backoff, and secret hygiene."""
 
@@ -457,21 +349,14 @@ class AcademicHttpClient:
         if client is not None:
             self._client = client
         else:
-            default_limits = httpx.Limits(
-                max_connections=20,
-                max_keepalive_connections=10,
-                keepalive_expiry=30.0,
-            )
-            pinned_transport = PinnedPublicTransport(
-                limits=default_limits,
+            self._client = build_pinned_httpx_client(
                 allow_loopback=self._allow_loopback,
-                dns_resolver=dns_resolver,
-            )
-            self._client = httpx.Client(
                 timeout=timeout,
                 follow_redirects=False,
-                transport=pinned_transport,
+                limits=_DEFAULT_HTTP_LIMITS,
                 headers={"User-Agent": user_agent},
+                trust_env=True,
+                dns_resolver=dns_resolver,
             )
         self._check_dns_override = check_dns
         self.openalex_telemetry = OpenAlexTelemetry(
@@ -480,12 +365,11 @@ class AcademicHttpClient:
         self.provider_requests: dict[str, int] = {}
         self._state_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._cache_writes = 0
+        self._cache_bytes_since_evict = 0
 
     def _uses_pinned_live_transport(self) -> bool:
-        transport = getattr(self._client, "_transport", None)
-        return isinstance(transport, PinnedPublicTransport) and not is_mocked_httpx_client(
-            self._client
-        )
+        return uses_pinned_live_transport(self._client)
 
     def _should_check_dns(self) -> bool:
         if self._uses_pinned_live_transport():
@@ -786,7 +670,20 @@ class AcademicHttpClient:
             record["negative_status"] = int(negative_status)
         compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         write_text_utf8(path, compact)
-        self.evict_cache(protect_name=path.name)
+        written_bytes = len(compact.encode("utf-8"))
+        with self._state_lock:
+            self._cache_writes += 1
+            self._cache_bytes_since_evict += written_bytes
+            should_evict = (
+                self._cache_writes % 16 == 0
+                or self._cache_bytes_since_evict >= self.max_cache_bytes
+                or self.max_cache_entries <= 32
+                or self.max_cache_bytes <= 1024 * 1024
+            )
+            if should_evict:
+                self._cache_bytes_since_evict = 0
+        if should_evict:
+            self.evict_cache(protect_name=path.name)
 
     def _compose_url(self, url: str, params: dict[str, Any] | None) -> str:
         if not params:

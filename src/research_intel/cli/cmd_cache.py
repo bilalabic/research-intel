@@ -25,6 +25,7 @@ from research_intel.core.cli_helpers import (
     make_missing_subcommand_handler,
     try_open_workspace,
 )
+from research_intel.core.io_utils import _is_retryable_io_error, retry_win_io
 from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import CliMessage, ExitCode
@@ -126,10 +127,49 @@ def _scan_cache_directory(
         mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
         is_hex_cache_name = bool(_HEX_SHA256_JSON_RE.match(confined.name))
 
+        def _read_entry(target_path: Path = confined) -> str:
+            return target_path.read_text(encoding="utf-8")
+
         try:
-            raw_text = confined.read_text(encoding="utf-8")
+            raw_text = retry_win_io(_read_entry)
+        except FileNotFoundError:
+            # Concurrently evicted/pruned between iterdir() and read_text().
+            continue
+        except UnicodeDecodeError:
+            if is_hex_cache_name:
+                entries.append(
+                    CacheEntryInfo(
+                        path=confined,
+                        name=confined.name,
+                        size_bytes=int(st.st_size),
+                        timestamp=mtime_dt,
+                        corrupt=True,
+                    )
+                )
+            else:
+                non_cache_files += 1
+            continue
+        except OSError as exc:
+            if _is_retryable_io_error(exc) or isinstance(exc, PermissionError):
+                # Live file transiently locked by another writer/AV; never mark as corrupt.
+                continue
+            if is_hex_cache_name:
+                entries.append(
+                    CacheEntryInfo(
+                        path=confined,
+                        name=confined.name,
+                        size_bytes=int(st.st_size),
+                        timestamp=mtime_dt,
+                        corrupt=True,
+                    )
+                )
+            else:
+                non_cache_files += 1
+            continue
+
+        try:
             parsed = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             if is_hex_cache_name:
                 entries.append(
                     CacheEntryInfo(
@@ -317,6 +357,7 @@ def prune_cache(
 
     reasons: dict[str, int] = {"older_than_days": 0, "max_mb": 0, "corrupt": 0}
     pruned_files: list[str] = []
+    locked_skipped_files: list[str] = []
     reclaimed_bytes = 0
 
     raw_research_dir = ws.root / ".research"
@@ -334,10 +375,21 @@ def prune_cache(
         if raw_entry.is_symlink() or confined.is_symlink() or not confined.is_file():
             continue
         if not dry_run:
+            def _unlink_entry(target_path: Path = raw_entry) -> None:
+                target_path.unlink()
+
             try:
-                raw_entry.unlink()
+                retry_win_io(_unlink_entry)
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                locked_skipped_files.append(entry.name)
+                continue
+            except OSError as exc:
+                if _is_retryable_io_error(exc):
+                    locked_skipped_files.append(entry.name)
+                    continue
+                raise
         pruned_files.append(entry.name)
         reclaimed_bytes += entry.size_bytes
         reasons[reason] = reasons.get(reason, 0) + 1
@@ -360,6 +412,7 @@ def prune_cache(
         "remaining_mb": round(final_remaining_bytes / (1024.0 * 1024.0), 4),
         "non_cache_files_preserved": non_cache_files,
         "symlinks_skipped": symlinks_skipped,
+        "locked_skipped": len(locked_skipped_files),
         "pruned_files": pruned_files,
         "reasons": reasons,
     }
@@ -495,6 +548,18 @@ def handle_cache_prune(args: argparse.Namespace) -> int:
             ]
         )
 
+    warnings: list[CliMessage] = []
+    if report.get("locked_skipped", 0) > 0:
+        warnings.append(
+            CliMessage(
+                code="CACHE_LOCKED_FILES_SKIPPED",
+                message=(
+                    f"Skipped {report['locked_skipped']} locked cache file(s) currently in use; "
+                    "re-run 'ri cache prune' once concurrent operations finish."
+                ),
+            )
+        )
+
     return emit_result(
         command,
         ok=True,
@@ -505,6 +570,7 @@ def handle_cache_prune(args: argparse.Namespace) -> int:
         capability_gates=gates,
         quiet=quiet,
         human_text=human_text,
+        warnings=warnings,
         data=report,
     )
 

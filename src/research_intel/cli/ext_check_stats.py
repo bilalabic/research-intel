@@ -31,49 +31,6 @@ _VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 _VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
 
 
-def _to_cli_messages(items: list[dict[str, Any]]) -> list[Any]:
-    from research_intel.schemas.common import CliMessage
-
-    out: list[CliMessage] = []
-    for item in items:
-        code = str(item.get("code") or "STATS_INTEGRITY_ISSUE")
-        message = str(item.get("message") or code)
-        remediation = item.get("remediation")
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "remediation"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=code,
-                message=message,
-                remediation=str(remediation) if remediation is not None else None,
-                details=details,
-            )
-        )
-    return out
-
-
-def _ws_meta(ws: Any) -> tuple[str | None, Any, dict[str, str] | None]:
-    if ws is None:
-        return None, None, None
-    ws_id: str | None = None
-    locale: Any = None
-    gates: dict[str, str] | None = None
-    try:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        gates = ws.load_state().capability_gates.as_status_dict()
-    except Exception:  # noqa: BLE001
-        pass
-    return ws_id, locale, gates
-
-
 def _render_human(rep: dict[str, Any], *, label: str) -> str:
     from research_intel.core.cli_envelope import render_kv, render_table
 
@@ -139,7 +96,11 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
         run_stats_integrity,
     )
     from research_intel.core.cli_envelope import emit_result
-    from research_intel.core.cli_helpers import open_workspace_and_config
+    from research_intel.core.cli_helpers import (
+        dicts_to_cli_messages,
+        extract_workspace_meta,
+        open_workspace_and_config,
+    )
     from research_intel.core.io_utils import load_structured_input
     from research_intel.schemas.common import CliMessage, ExitCode
 
@@ -150,7 +111,7 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
     if err_code is not None:
         return err_code
 
-    ws_id, locale, gates = _ws_meta(ws)
+    ws_id, locale, gates = extract_workspace_meta(ws)
     try:
         raw_input = getattr(args, "input", None)
         use_stdin = bool(getattr(args, "stdin", False))
@@ -221,8 +182,8 @@ def handle_check_stats_integrity(args: argparse.Namespace) -> int:
         locale=locale,
         capability_gates=gates,
         provenance_event_id=rep.get("provenance_event_id"),
-        warnings=_to_cli_messages(warn_items),
-        errors=_to_cli_messages(err_items),
+        warnings=dicts_to_cli_messages(warn_items, default_code="STATS_INTEGRITY_ISSUE"),
+        errors=dicts_to_cli_messages(err_items, default_code="STATS_INTEGRITY_ISSUE"),
         human_text=human_text,
         quiet=quiet,
         data=rep,

@@ -321,6 +321,10 @@ _STANDALONE_PAGE_NO_RE = re.compile(
     re.IGNORECASE,
 )
 _DIGITS_ONLY_RE = re.compile(r"^\d{1,4}$")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_DIGITS_RUN_RE = re.compile(r"\d+")
+_NON_ALNUM_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_NON_TR_ALPHA_RE = re.compile(r"[^A-Za-zÇĞİÖŞÜçğıöşü]")
 
 # Bilingual Table/Figure caption & geometric footnote patterns (R23-062).
 _CAPTION_LINE_RE = re.compile(
@@ -517,7 +521,7 @@ class _TextBox:
 def _clean_cell(value: object) -> str:
     if value is None:
         return ""
-    return re.sub(r"\s+", " ", str(value)).strip()
+    return _WS_COLLAPSE_RE.sub(" ", str(value)).strip()
 
 
 def _extract_compound_lexicon(text: str) -> frozenset[str]:
@@ -1030,10 +1034,77 @@ def _extract_pdfium_char_runs(
     bg_paths = filled_paths or []
     tp_raw = getattr(textpage, "raw", None)
 
-    # Cache per-TextObject (render_mode, fill_rgba, stroke_rgba) to keep C lookups O(objects).
+    # Cache per-TextObject (font_size, render_mode, fill_rgba, stroke_rgba) and resolved
+    # page-invariant hidden status (dict[int, str | None]) so PDFium FFI lookups stay O(objects).
     obj_style_cache: dict[
-        int, tuple[int, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]
+        int,
+        tuple[float, int, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None],
     ] = {}
+    obj_hidden_cache: dict[int, str | None] = {}
+    rm_invisible: tuple[int, ...]
+    rm_stroke: tuple[int, ...]
+    rm_fill_stroke: tuple[int, ...]
+    rm_needs_stroke: tuple[int, ...]
+    if tp_raw is not None:
+        rm_invisible = (
+            int(pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE),
+            int(pdfium_c.FPDF_TEXTRENDERMODE_CLIP),
+        )
+        rm_stroke = (
+            int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE),
+            int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP),
+        )
+        rm_fill_stroke = (
+            int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE),
+            int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP),
+        )
+        rm_needs_stroke = (*rm_stroke, *rm_fill_stroke)
+        rm_unknown = int(pdfium_c.FPDF_TEXTRENDERMODE_UNKNOWN)
+    else:
+        rm_invisible = ()
+        rm_stroke = ()
+        rm_fill_stroke = ()
+        rm_needs_stroke = ()
+        rm_unknown = -1
+
+    bg_palette: tuple[tuple[int, int, int], ...] = (
+        tuple(
+            {
+                (255, 255, 255),
+                *(
+                    (r, g, b)
+                    if a >= 250
+                    else (
+                        int(round(r * (a / 255.0) + 255.0 * (1.0 - a / 255.0))),
+                        int(round(g * (a / 255.0) + 255.0 * (1.0 - a / 255.0))),
+                        int(round(b * (a / 255.0) + 255.0 * (1.0 - a / 255.0))),
+                    )
+                    for _, _, _, _, r, g, b, a in bg_paths
+                ),
+            }
+        )
+        if bg_paths
+        else ((255, 255, 255),)
+    )
+
+    def _eval_color_hidden(
+        rm: int,
+        fill_rgba: tuple[int, int, int, int] | None,
+        stroke_rgba: tuple[int, int, int, int] | None,
+        bg_rgb: tuple[int, int, int],
+    ) -> str | None:
+        if rm in rm_stroke:
+            return _color_hidden_reason(*stroke_rgba, bg_rgb) if stroke_rgba is not None else None
+        if rm in rm_fill_stroke:
+            if fill_rgba is not None and stroke_rgba is not None:
+                f_hid = _color_hidden_reason(*fill_rgba, bg_rgb)
+                s_hid = _color_hidden_reason(*stroke_rgba, bg_rgb)
+                if f_hid is not None and s_hid is not None:
+                    return f_hid
+            return None
+        if fill_rgba is not None:
+            return _color_hidden_reason(*fill_rgba, bg_rgb)
+        return None
 
     def _char_hidden_reason(
         ci: int, left: float, bottom: float, right: float, top: float
@@ -1044,20 +1115,27 @@ def _extract_pdfium_char_runs(
         if tp_raw is None:
             return None
         try:
-            # 2. Micro-font / zero-size hidden text (font_size < 1.0 pt)
-            fs = float(pdfium_c.FPDFText_GetFontSize(tp_raw, ci))
-            if fs < 1.0:
-                return "tiny_font"
-
             tobj = pdfium_c.FPDFText_GetTextObject(tp_raw, ci)
             oid = int(ctypes.cast(tobj, ctypes.c_void_p).value or 0) if tobj else 0
+            if oid and oid in obj_hidden_cache:
+                return obj_hidden_cache[oid]
+
             style = obj_style_cache.get(oid) if oid else None
             if style is None:
-                rm = (
-                    int(pdfium_c.FPDFTextObj_GetTextRenderMode(tobj))
-                    if tobj
-                    else int(pdfium_c.FPDF_TEXTRENDERMODE_UNKNOWN)
-                )
+                # 2. Micro-font / zero-size hidden text (font_size < 1.0 pt)
+                fs = float(pdfium_c.FPDFText_GetFontSize(tp_raw, ci))
+                if fs < 1.0:
+                    if oid:
+                        obj_hidden_cache[oid] = "tiny_font"
+                    return "tiny_font"
+
+                rm = int(pdfium_c.FPDFTextObj_GetTextRenderMode(tobj)) if tobj else rm_unknown
+                # 3. PDF Tr=3 (INVISIBLE) or Tr=7 (CLIP-only) render modes
+                if rm in rm_invisible:
+                    if oid:
+                        obj_hidden_cache[oid] = "invisible_render_mode"
+                    return "invisible_render_mode"
+
                 fr, fg, fb, fa = (
                     ctypes.c_uint(),
                     ctypes.c_uint(),
@@ -1076,12 +1154,7 @@ def _extract_pdfium_char_runs(
                 )
                 fill_rgba = (fr.value, fg.value, fb.value, fa.value) if ok_fill else None
                 stroke_rgba: tuple[int, int, int, int] | None = None
-                if rm in (
-                    int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE),
-                    int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE),
-                    int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP),
-                    int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP),
-                ):
+                if rm in rm_needs_stroke:
                     sr, sg, sb, sa = (
                         ctypes.c_uint(),
                         ctypes.c_uint(),
@@ -1097,44 +1170,30 @@ def _extract_pdfium_char_runs(
                         ctypes.byref(sa),
                     ):
                         stroke_rgba = (sr.value, sg.value, sb.value, sa.value)
-                style = (rm, fill_rgba, stroke_rgba)
+                style = (fs, rm, fill_rgba, stroke_rgba)
                 if oid:
                     obj_style_cache[oid] = style
+                    first_res = _eval_color_hidden(rm, fill_rgba, stroke_rgba, bg_palette[0])
+                    if len(bg_palette) == 1 or all(
+                        _eval_color_hidden(rm, fill_rgba, stroke_rgba, bg) == first_res
+                        for bg in bg_palette[1:]
+                    ):
+                        obj_hidden_cache[oid] = first_res
+                        return first_res
 
-            rm, fill_rgba, stroke_rgba = style
-            # 3. PDF Tr=3 (INVISIBLE) or Tr=7 (CLIP-only) render modes
-            if rm in (
-                int(pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE),
-                int(pdfium_c.FPDF_TEXTRENDERMODE_CLIP),
-            ):
+            fs, rm, fill_rgba, stroke_rgba = style
+            if fs < 1.0:
+                return "tiny_font"
+            if rm in rm_invisible:
                 return "invisible_render_mode"
 
             # 4. White-on-white / background-matched color check (respecting dark banners)
             char_cx_pdf = (left + right) / 2.0
             char_cy_pdf = (bottom + top) / 2.0
             bg_rgb = _bg_rgb_at(char_cx_pdf, char_cy_pdf, bg_paths) if bg_paths else (255, 255, 255)
-            if rm in (
-                int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE),
-                int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP),
-            ):
-                if stroke_rgba is not None:
-                    return _color_hidden_reason(*stroke_rgba, bg_rgb)
-                return None
-            if rm in (
-                int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE),
-                int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP),
-            ):
-                if fill_rgba is not None and stroke_rgba is not None:
-                    f_hid = _color_hidden_reason(*fill_rgba, bg_rgb)
-                    s_hid = _color_hidden_reason(*stroke_rgba, bg_rgb)
-                    if f_hid is not None and s_hid is not None:
-                        return f_hid
-                return None
-            if fill_rgba is not None:
-                return _color_hidden_reason(*fill_rgba, bg_rgb)
+            return _eval_color_hidden(rm, fill_rgba, stroke_rgba, bg_rgb)
         except Exception:  # noqa: BLE001
             return None
-        return None
 
     col_gap_thresh = max(10.0, 0.02 * width_pt)
     runs: list[_TextBox] = []
@@ -1153,7 +1212,7 @@ def _extract_pdfium_char_runs(
                 hidden_audit.append(
                     {
                         "reason": cur_hidden_reason,
-                        "char_count": len(re.sub(r"\s+", "", raw_excerpt)),
+                        "char_count": len(_WS_COLLAPSE_RE.sub("", raw_excerpt)),
                         "excerpt": raw_excerpt[:160],
                     }
                 )
@@ -1863,8 +1922,8 @@ def _xycut_order_with_status(
 
 def _normalize_boilerplate_template(text: str) -> str:
     """Normalize a header/footer candidate so varying page numbers match across pages."""
-    cleaned = re.sub(r"\d+", "#", text.strip())
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = _DIGITS_RUN_RE.sub("#", text.strip())
+    cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned)
     return fold_tr(cleaned, ascii_fold=False)
 
 
@@ -2137,15 +2196,15 @@ def _detect_page_sections(
                 if ref_state[0]:
                     am = _APPENDIX_HEADING_RE.match(stripped.rstrip(":").strip())
                     if am:
-                        slug = re.sub(
-                            r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                        slug = _NON_ALNUM_SLUG_RE.sub(
+                            "-", fold_tr(stripped, ascii_fold=True)
                         ).strip("-")
                         matched_id = f"sec-{slug[:32] or 'appendix'}"
                         matched_level = 1
                         ref_state[0] = False
                     elif len(words) <= 4 and folded_no_colon in _APPENDIX_HEADINGS:
-                        slug = re.sub(
-                            r"[^a-z0-9]+", "-", fold_tr(folded_no_colon, ascii_fold=True)
+                        slug = _NON_ALNUM_SLUG_RE.sub(
+                            "-", fold_tr(folded_no_colon, ascii_fold=True)
                         ).strip("-")
                         matched_id = f"sec-{slug or 'appendix'}"
                         matched_level = 1
@@ -2162,7 +2221,7 @@ def _detect_page_sections(
                         valid_num = 1 <= first_num <= 25 and len(body_words) <= 12
                         if valid_num and is_dotless_single:
                             first_body_word = fold_tr(
-                                re.sub(r"[^A-Za-zÇĞİÖŞÜçğıöşü]", "", body_words[0]),
+                                _NON_TR_ALPHA_RE.sub("", body_words[0]),
                                 ascii_fold=False,
                             )
                             if len(body_words) > 8 or first_body_word in _DOTLESS_COUNT_NOUNS:
@@ -2182,8 +2241,8 @@ def _detect_page_sections(
                     if matched_level is None:
                         am = _APPENDIX_HEADING_RE.match(stripped.rstrip(":").strip())
                         if am and len(words) <= 10:
-                            slug = re.sub(
-                                r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                            slug = _NON_ALNUM_SLUG_RE.sub(
+                                "-", fold_tr(stripped, ascii_fold=True)
                             ).strip("-")
                             matched_id = f"sec-{slug[:32] or 'appendix'}"
                             matched_level = 1
@@ -2191,8 +2250,8 @@ def _detect_page_sections(
                     # 4. Unnumbered TR/EN IMRaD heading
                     if matched_level is None and len(words) <= 6:
                         if folded_no_colon in _IMRAD_UNNUMBERED_HEADINGS:
-                            slug = re.sub(
-                                r"[^a-z0-9]+", "-", fold_tr(folded_no_colon, ascii_fold=True)
+                            slug = _NON_ALNUM_SLUG_RE.sub(
+                                "-", fold_tr(folded_no_colon, ascii_fold=True)
                             ).strip("-")
                             matched_id = f"sec-{slug or 'imrad'}"
                             matched_level = 1
@@ -2208,8 +2267,8 @@ def _detect_page_sections(
                     ):
                         line_h = height_by_offset.get(pos)
                         if line_h is not None and line_h >= max(median_line_height * 1.22, 10.5):
-                            slug = re.sub(
-                                r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                            slug = _NON_ALNUM_SLUG_RE.sub(
+                                "-", fold_tr(stripped, ascii_fold=True)
                             ).strip("-")
                             matched_id = f"sec-typo-{slug[:24] or page_no}"
                             matched_level = 1
@@ -2424,7 +2483,7 @@ def _extract_page_footnotes(
 
     kept_boxes = [b for i, b in enumerate(boxes) if i not in footnote_indices]
     raw_fn_boxes = [b for i, b in enumerate(boxes) if i in footnote_indices]
-    footnote_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in raw_fn_boxes)
+    footnote_non_ws = sum(len(_WS_COLLAPSE_RE.sub("", b.text)) for b in raw_fn_boxes)
 
     # Merge inline fragments within footnote lines (e.g. superscript number + footnote text).
     merged_fn = _merge_inline_boxes(raw_fn_boxes, max_gap=12.0)
@@ -2511,7 +2570,8 @@ def _extract_page_captions(
                 sep = m.group("sep")
                 title_parts = [m.group("title").strip()]
             else:
-                assert header_only is not None
+                if header_only is None:
+                    raise RuntimeError("Unexpected empty caption header match.")
                 # Standalone "Table 1" header requires an immediately following caption title line.
                 if i + 1 >= n:
                     i += 1
@@ -2606,7 +2666,7 @@ def _extract_page_captions(
         prefix = m.group("prefix")
         number = m.group("label")
         sep = m.group("sep")
-        title = re.sub(r"\s+", " ", m.group("title")).strip()
+        title = _WS_COLLAPSE_RE.sub(" ", m.group("title")).strip()
         label = f"{prefix} {number}"
         captions.append(
             {
@@ -3183,7 +3243,7 @@ def parse_pdf(
     for entry in cross_page_stripped:
         pno = int(entry.get("page_no", 0))
         cross_stripped_by_page[pno] = cross_stripped_by_page.get(pno, 0) + len(
-            re.sub(r"\s+", "", str(entry.get("text", "")))
+            _WS_COLLAPSE_RE.sub("", str(entry.get("text", "")))
         )
 
     # Precompute document-wide median body line height for geometric footnote discrimination.
@@ -3236,10 +3296,10 @@ def parse_pdf(
                 ordered = []
                 layout_modes[str(idx)] = "fast_1col"
             # Page-level pypdfium2 fallback if extraction dropped >25% of visible text
-            raw_non_ws = len(re.sub(r"\s+", "", norm_raw))
-            box_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in ordered)
+            raw_non_ws = len(_WS_COLLAPSE_RE.sub("", norm_raw))
+            box_non_ws = sum(len(_WS_COLLAPSE_RE.sub("", b.text)) for b in ordered)
             margin_non_ws = sum(
-                len(re.sub(r"\s+", "", str(m["text"]))) for m in margin_stripped
+                len(_WS_COLLAPSE_RE.sub("", str(m["text"]))) for m in margin_stripped
             )
             cross_non_ws = cross_stripped_by_page.get(idx, 0)
             if (
@@ -3399,7 +3459,7 @@ def parse_pdf(
             )
         full_chunks.append(page_text)
         cursor += len(page_text)
-        non_ws_total += len(re.sub(r"\s+", "", page_text))
+        non_ws_total += len(_WS_COLLAPSE_RE.sub("", page_text))
         page_tables = plumber_tables_by_page.get(idx, [])
         page_captions = captions_by_page.get(idx)
         if page_captions is None:

@@ -10,6 +10,8 @@ import numpy as np
 import pypdfium2 as pdfium
 from pypdf import PdfReader
 
+from research_intel.ingest.pdf_light import MAX_PDF_BYTES, MAX_PDF_PAGES
+
 A4_PT: tuple[float, float] = (595.3, 841.9)
 DEFAULT_DPI = 110
 
@@ -43,23 +45,44 @@ def check_pdf(
     render_pages: bool = True,
     outdir: Path | str | None = None,
     require_a4: bool = True,
+    max_bytes: int = MAX_PDF_BYTES,
+    max_pages: int = MAX_PDF_PAGES,
 ) -> dict[str, Any]:
     """Run layout, font-embedding, blank-page, margin-overflow, and orphan-heading checks."""
     pdf = Path(pdf_path).resolve()
     if not pdf.is_file():
         raise FileNotFoundError(f"PDF file not found: {pdf}")
 
-    reader = PdfReader(str(pdf))
-    png_dir = Path(outdir).resolve() if outdir is not None else pdf.with_name(f"{pdf.stem}_pages")
-    if render_pages:
-        png_dir.mkdir(parents=True, exist_ok=True)
+    byte_limit = max(1, int(max_bytes))
+    page_limit = max(1, int(max_pages))
+    file_size = pdf.stat().st_size
+    if file_size == 0:
+        raise ValueError(f"PDF file is empty: {pdf.name}")
+    if file_size > byte_limit:
+        raise ValueError(
+            f"PDF file {pdf.name!r} exceeds maximum allowed size "
+            f"({file_size} bytes > {byte_limit} bytes)."
+        )
 
+    png_dir = Path(outdir).resolve() if outdir is not None else pdf.with_name(f"{pdf.stem}_pages")
     pages_report: list[dict[str, Any]] = []
     problems: list[str] = []
 
     doc = pdfium.PdfDocument(str(pdf))
     try:
         total_pages = len(doc)
+        if total_pages > page_limit:
+            raise ValueError(
+                f"PDF {pdf.name!r} has {total_pages} pages, exceeding guardrail of {page_limit}."
+            )
+        reader = PdfReader(str(pdf))
+        if len(reader.pages) > page_limit:
+            raise ValueError(
+                f"PDF {pdf.name!r} has {len(reader.pages)} pages, "
+                f"exceeding guardrail of {page_limit}."
+            )
+        if render_pages:
+            png_dir.mkdir(parents=True, exist_ok=True)
         for idx in range(total_pages):
             page_no = idx + 1
             page = doc[idx]

@@ -39,7 +39,11 @@ from research_intel.core.provenance import (
     generate_prov_id,
     record_event,
 )
-from research_intel.core.security import redact_secrets, resolve_safe_path
+from research_intel.core.security import (
+    WINDOWS_RESERVED_DEVICE_NAMES,
+    redact_secrets,
+    resolve_safe_path,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.evals.mast_scanner import (
     DEFAULT_MAX_CONCURRENT_WORKERS,
@@ -56,16 +60,6 @@ from research_intel.verify.service import verify_catalog
 _RUN_ID_RE = re.compile(RUN_ID_PATTERN)
 _EMAIL_SCRUB_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
-_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 _PROTECTED_TOP_LEVEL_NAMES: frozenset[str] = frozenset(
     {
         "workspace.json",
@@ -159,7 +153,7 @@ def validate_run_id(run_id: str) -> str:
     if cleaned.endswith((".", " ")):
         raise InvalidRunIdError(f"Batch run_id must not end with a dot or space: {run_id!r}")
     stem = cleaned.split(".", 1)[0].upper()
-    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+    if stem in WINDOWS_RESERVED_DEVICE_NAMES:
         raise InvalidRunIdError(f"Batch run_id uses reserved Windows device name: {run_id!r}")
     return cleaned
 
@@ -200,7 +194,7 @@ def _resolve_batch_output_path(
             raise ValueError(f"NTFS alternate data stream path rejected: {raw!r}")
         if seg.endswith((".", " ")) or seg != seg.rstrip(" ."):
             raise ValueError(f"Trailing dot or whitespace in export path rejected: {raw!r}")
-        if seg.split(".", 1)[0].upper() in _WINDOWS_RESERVED_DEVICE_NAMES:
+        if seg.split(".", 1)[0].upper() in WINDOWS_RESERVED_DEVICE_NAMES:
             raise ValueError(f"Reserved Windows device name in export path rejected: {raw!r}")
 
     if rel_parts[0].lower() in _PROTECTED_TOP_LEVEL_NAMES:

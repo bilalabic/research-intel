@@ -1413,6 +1413,7 @@ class TestLiveBatchSubprocessLifecycle:
             "--run-id",
             run_id,
             "--json",
+            timeout=45.0,
         )
         assert fail_proc.returncode == int(ExitCode.GATE_BLOCKED)
         assert fail_res["ok"] is False
@@ -1458,6 +1459,7 @@ class TestLiveBatchSubprocessLifecycle:
             run_id,
             "--resume",
             "--json",
+            timeout=45.0,
         )
         assert res_proc.returncode == int(ExitCode.OK), res_proc.stderr
         assert res_payload["ok"] is True
@@ -1495,6 +1497,7 @@ class TestLiveBatchSubprocessLifecycle:
             run_id,
             "--resume",
             "--json",
+            timeout=45.0,
         )
         assert drift_proc.returncode == int(ExitCode.USAGE_ERROR)
         assert drift_res["ok"] is False

@@ -7,7 +7,7 @@ Registration contract for every ``src/research_intel/cli/cmd_*.py`` module::
         parser.set_defaults(handler=handle_mycmd)
 
     def handle_mycmd(args: argparse.Namespace) -> int:
-        # args.json (bool), args.workspace (str | None), args.quiet, args.verbose, args.no_color
+        # args.json (bool), args.workspace (str | None), args.quiet, args.verbose
         # are always populated.
         return int(ExitCode.OK)
 
@@ -230,7 +230,7 @@ _COMMAND_SCOPED_VALUE_OPTIONS: dict[str, frozenset[tuple[str, ...]]] = {
 }
 
 _GLOBAL_BOOL_FLAGS: frozenset[str] = frozenset(
-    {"--json", "-q", "--quiet", "-v", "--verbose", "--no-color"}
+    {"--json", "-q", "--quiet", "-v", "--verbose"}
 )
 
 # Thread/async-safe ContextVar toggled inside main() when --json is active so argparse errors
@@ -389,12 +389,6 @@ def _make_global_parent() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Show verbose diagnostics and tracebacks on unexpected errors.",
-    )
-    parent.add_argument(
-        "--no-color",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Disable ANSI color output in human mode.",
     )
     return parent
 
@@ -778,12 +772,6 @@ def _create_root_parser() -> tuple[
         action="store_true",
         default=False,
         help="Show verbose diagnostics and tracebacks on unexpected errors.",
-    )
-    parser.add_argument(
-        "--no-color",
-        action="store_true",
-        default=False,
-        help="Disable ANSI color output in human mode.",
     )
     subparsers = cast(
         "argparse._SubParsersAction[argparse.ArgumentParser]",
