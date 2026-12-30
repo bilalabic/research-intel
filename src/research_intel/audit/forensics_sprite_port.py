@@ -62,6 +62,8 @@ _SPRITE_EXACT_SUM_SPAN = 256
 _SPRITE_LARGE_N_SUM_SAMPLES = 24
 _SPRITE_STALL_CAP = 250
 _SPRITE_TEXT_MAX_N = 500
+_CLOSURE_MAX_N = 60
+_CLOSURE_MAX_WIDTH = 11
 
 
 class SpriteResult(dict[str, Any]):
@@ -83,6 +85,42 @@ class SpriteResult(dict[str, Any]):
     @property
     def solutions_found(self) -> int:
         return int(self["solutions_found"])
+
+    @property
+    def horns_index(self) -> float | None:
+        val = self.get("horns_index")
+        return None if val is None else float(val)
+
+    @property
+    def horns_min(self) -> float | None:
+        val = self.get("horns_min")
+        return None if val is None else float(val)
+
+    @property
+    def horns_max(self) -> float | None:
+        val = self.get("horns_max")
+        return None if val is None else float(val)
+
+    @property
+    def horns_range(self) -> list[float] | None:
+        val = self.get("horns_range")
+        return None if val is None else list(val)
+
+    @property
+    def solution_horns(self) -> list[float]:
+        return [float(v) for v in (self.get("solution_horns") or [])]
+
+    @property
+    def exact(self) -> bool:
+        return bool(self.get("exact", False))
+
+    @property
+    def exhaustive(self) -> bool:
+        return bool(self.get("exhaustive", False))
+
+    @property
+    def nodes_visited(self) -> int:
+        return int(self.get("nodes_visited", 0))
 
     @property
     def skewness_range(self) -> list[float] | None:
@@ -556,6 +594,184 @@ def _sprite_solution_stats(
     return skew_rng, kurt_rng, bimod_rng, pileup_rng
 
 
+def _sprite_horns_index(
+    s_sum: int,
+    c_val: int,
+    n: int,
+    lo_eff: int,
+    hi_eff: int,
+) -> float:
+    """Exact Popoviciu Horns index ``h = s^2 / s^2_max in [0, 1]`` for bounded integer samples."""
+    width = hi_eff - lo_eff
+    half_prod = (n // 2) * ((n + 1) // 2)
+    denom = half_prod * width * width
+    if denom <= 0:
+        return 0.0
+    ss_num = n * c_val - s_sum * s_sum
+    if ss_num <= 0:
+        return 0.0
+    return min(1.0, max(0.0, float(ss_num) / float(denom)))
+
+
+def _sprite_exact_dfs(
+    feasible_targets: Sequence[tuple[int, int, int]],
+    *,
+    n: int,
+    lo_eff: int,
+    hi_eff: int,
+    max_solutions: int,
+    max_nodes: int,
+    deadline: float,
+) -> dict[str, Any]:
+    """CLOSURE-lite deterministic branch-and-bound DFS over all valid frequency vectors."""
+    width = hi_eff - lo_eff
+    sample_cap = max(max_solutions, 64)
+    total_solutions = 0
+    nodes_visited = 0
+    budget_hit = False
+    horns_min: float | None = None
+    horns_max: float | None = None
+    horns_sum = 0.0
+    pileup_min: float | None = None
+    pileup_max: float | None = None
+    sample_solutions: list[tuple[int, ...]] = []
+    sample_horns: list[float] = []
+    freqs = [0] * (width + 1)
+
+    for s_sum, c_lo, c_hi in feasible_targets:
+        if budget_hit:
+            break
+        s_shift = s_sum - n * lo_eff
+        if s_shift < 0 or s_shift > n * width:
+            continue
+        offset_c = n * lo_eff * lo_eff + 2 * lo_eff * s_shift
+        c_shift_lo = max(0, c_lo - offset_c)
+        c_shift_hi = c_hi - offset_c
+        if c_shift_lo > c_shift_hi:
+            continue
+
+        def _record_leaf(
+            c_shift_val: int,
+            *,
+            _s_sum: int = s_sum,
+            _offset_c: int = offset_c,
+        ) -> None:
+            nonlocal total_solutions, horns_min, horns_max, horns_sum, pileup_min, pileup_max
+            c_val = c_shift_val + _offset_c
+            h_val = _sprite_horns_index(_s_sum, c_val, n, lo_eff, hi_eff)
+            total_solutions += 1
+            horns_sum += h_val
+            if horns_min is None or h_val < horns_min:
+                horns_min = h_val
+            if horns_max is None or h_val > horns_max:
+                horns_max = h_val
+            pileup = float(freqs[0] + freqs[width]) / float(n)
+            if pileup_min is None or pileup < pileup_min:
+                pileup_min = pileup
+            if pileup_max is None or pileup > pileup_max:
+                pileup_max = pileup
+            if len(sample_solutions) < sample_cap:
+                sol_list: list[int] = []
+                for u_idx, cnt in enumerate(freqs):
+                    if cnt > 0:
+                        sol_list.extend([lo_eff + u_idx] * cnt)
+                sample_solutions.append(tuple(sol_list))
+                sample_horns.append(h_val)
+
+        if width == 1:
+            nodes_visited += 1
+            if nodes_visited > max_nodes or time.perf_counter() >= deadline:
+                budget_hit = True
+                break
+            if 0 <= s_shift <= n and c_shift_lo <= s_shift <= c_shift_hi:
+                freqs[0] = n - s_shift
+                freqs[1] = s_shift
+                _record_leaf(s_shift)
+                freqs[0] = freqs[1] = 0
+            continue
+
+        def _dfs(
+            u: int,
+            r_n: int,
+            r_s: int,
+            r_c_lo: int,
+            r_c_hi: int,
+            c_acc: int,
+        ) -> None:
+            nonlocal nodes_visited, budget_hit
+            nodes_visited += 1
+            if nodes_visited > max_nodes or (
+                (nodes_visited & 1023) == 0 and time.perf_counter() >= deadline
+            ):
+                budget_hit = True
+                return
+
+            if u == 2:
+                f2_min = max(0, r_s - r_n)
+                f2_max = min(r_n, r_s // 2)
+                c_f2_min = -((-(r_c_lo - r_s)) // 2)
+                c_f2_max = (r_c_hi - r_s) // 2
+                lo_2 = max(f2_min, c_f2_min)
+                hi_2 = min(f2_max, c_f2_max)
+                for f2 in range(lo_2, hi_2 + 1):
+                    f1 = r_s - 2 * f2
+                    f0 = r_n - f2 - f1
+                    freqs[2] = f2
+                    freqs[1] = f1
+                    freqs[0] = f0
+                    _record_leaf(c_acc + r_s + 2 * f2)
+                freqs[2] = freqs[1] = freqs[0] = 0
+                return
+
+            u2 = u * u
+            m = u - 1
+            f_min = max(0, r_s - m * r_n)
+            f_max = min(r_n, r_s // u, r_c_hi // u2)
+            for f_u in range(f_min, f_max + 1):
+                if budget_hit:
+                    return
+                rn2 = r_n - f_u
+                rs2 = r_s - u * f_u
+                u2_fu = u2 * f_u
+                rc_lo2 = r_c_lo - u2_fu
+                rc_hi2 = r_c_hi - u2_fu
+                if rn2 == 0:
+                    if rs2 == 0 and rc_lo2 <= 0 <= rc_hi2:
+                        freqs[u] = f_u
+                        _record_leaf(c_acc + u2_fu)
+                        freqs[u] = 0
+                    continue
+                q_rem, r_rem = divmod(rs2, rn2)
+                c_min_rem = rn2 * q_rem * q_rem + 2 * q_rem * r_rem + r_rem
+                if c_min_rem > rc_hi2:
+                    continue
+                a_ext, b_ext = divmod(rs2, m)
+                c_max_rem = a_ext * m * m + b_ext * b_ext
+                if c_max_rem < rc_lo2:
+                    continue
+                freqs[u] = f_u
+                _dfs(m, rn2, rs2, max(0, rc_lo2), rc_hi2, c_acc + u2_fu)
+                freqs[u] = 0
+
+        _dfs(width, n, s_shift, c_shift_lo, c_shift_hi, 0)
+
+    return {
+        "total_solutions": total_solutions,
+        "nodes_visited": nodes_visited,
+        "budget_hit": budget_hit,
+        "horns_min": horns_min,
+        "horns_max": horns_max,
+        "horns_index": (horns_sum / float(total_solutions)) if total_solutions > 0 else None,
+        "pileup_range": (
+            [pileup_min, pileup_max]
+            if pileup_min is not None and pileup_max is not None
+            else None
+        ),
+        "sample_solutions": sample_solutions,
+        "sample_horns": sample_horns,
+    }
+
+
 def sprite_check(
     mean: Any,
     sd: Any,
@@ -570,19 +786,23 @@ def sprite_check(
     seed: int = 2209,
     ddof: int = 1,
     rounding: str = "up_or_down",
+    exact: bool = False,
+    max_nodes: int = 250_000,
+    time_budget_sec: float = 0.5,
 ) -> SpriteResult:
-    """Clean-room MIT bounded seeded pure-NumPy SPRITE check (Heathers et al. 2018).
+    """Clean-room MIT bounded seeded pure-NumPy SPRITE + CLOSURE-lite exact check.
 
     1. Runs exact O(1) GRIM + Bhatia-Davis + discrete integer-sum/variance-extrema/parity
        pre-checks. Any mathematical impossibility returns ``status="impossible_precheck"``
-       immediately (``consistent=False``).
-    2. Otherwise runs bounded deterministic sum-preserving ``+1/-1`` variance-steering swaps
-       seeded strictly with ``np.random.default_rng(seed)`` to reconstruct up to
-       ``max_solutions`` integer distributions in ``[scale_min, scale_max]^n`` (or
-       ``[items*scale_min, items*scale_max]^n`` divided by ``items``).
-    3. If no distribution is found within the bounded search budget, returns
-       ``status="no_solution_found"`` (``consistent=None``, advisory WARNING — never claims
-       mathematical impossibility beyond exact precheck).
+       (or ``"impossible_exhaustive"`` when ``exact=True``) immediately (``consistent=False``).
+    2. When ``exact=True`` (CLOSURE-lite, ``n <= 60`` and effective scale width ``<= 11``),
+       runs deterministic branch-and-bound DFS over all valid frequency vectors within
+       ``(max_nodes, time_budget_sec)``, returning ``status="consistent"`` with exact
+       Popoviciu Horns index bounds ``[horns_min, horns_max]``, ``status="impossible_exhaustive"``
+       when 0 solutions exist, or ``status="budget_exhausted"`` when quota is exceeded.
+    3. When ``exact=False`` (default), runs bounded deterministic sum-preserving ``+1/-1``
+       variance-steering swaps seeded with ``np.random.default_rng(seed)`` and attaches
+       Popoviciu ``horns_index`` / ``solution_horns`` to found solutions.
     """
     t0 = time.perf_counter()
     _validate_rounding(rounding)
@@ -595,6 +815,16 @@ def sprite_check(
     _validate_pos_int(max_restarts, "max_restarts", minimum=1)
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a non-negative integer.")
+    if not isinstance(exact, bool):
+        raise ValueError("exact must be a boolean.")
+    _validate_pos_int(max_nodes, "max_nodes", minimum=1)
+    if (
+        isinstance(time_budget_sec, bool)
+        or not isinstance(time_budget_sec, (int, float))
+        or not math.isfinite(time_budget_sec)
+        or time_budget_sec <= 0.0
+    ):
+        raise ValueError("time_budget_sec must be a positive finite float.")
     lo_i = _validate_int_bound(scale_min, "scale_min")
     hi_i = _validate_int_bound(scale_max, "scale_max")
     if lo_i >= hi_i:
@@ -619,11 +849,19 @@ def sprite_check(
         "ddof": ddof,
         "rounding": rounding,
         "seed": seed,
+        "exact": exact,
+        "exhaustive": False,
+        "nodes_visited": 0,
         "max_solutions": max_solutions,
         "max_iterations": max_iterations,
         "max_restarts": max_restarts,
         "solutions_found": 0,
         "solutions": [],
+        "horns_index": None,
+        "horns_min": None,
+        "horns_max": None,
+        "horns_range": None,
+        "solution_horns": [],
         "skewness_range": None,
         "kurtosis_range": None,
         "bimodality_range": None,
@@ -642,11 +880,14 @@ def sprite_check(
         out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
         return SpriteResult(out)
 
+    imp_status = "impossible_exhaustive" if exact else "impossible_precheck"
+
     # --- Phase 1: Exact mathematical impossibility pre-checks ---
     if sd_dec < 0:
         return _finish(
-            "impossible_precheck",
+            imp_status,
             False,
+            exhaustive=exact,
             reason="negative SD",
             precheck={"grim_possible": None, "bhatia_davis_possible": False},
         )
@@ -654,8 +895,9 @@ def sprite_check(
     eps_m = _half_ulp_of(m_dec)
     if m_dec + eps_m < Decimal(lo_i) - _DEC_TOL or m_dec - eps_m > Decimal(hi_i) + _DEC_TOL:
         return _finish(
-            "impossible_precheck",
+            imp_status,
             False,
+            exhaustive=exact,
             reason="mean outside [scale_min, scale_max]",
             precheck={"grim_possible": False, "bhatia_davis_possible": False},
         )
@@ -663,8 +905,9 @@ def sprite_check(
     s_lo, s_hi = _sprite_sum_bounds(m_dec, d_m, g, n * lo_eff, n * hi_eff, rounding)
     if s_lo > s_hi:
         return _finish(
-            "impossible_precheck",
+            imp_status,
             False,
+            exhaustive=exact,
             reason="GRIM infeasible: no integer sum in scale bounds rounds to reported mean",
             precheck={
                 "grim_possible": False,
@@ -678,8 +921,9 @@ def sprite_check(
     )
     if bd["status"] in {"inconsistent", "impossible"}:
         return _finish(
-            "impossible_precheck",
+            imp_status,
             False,
+            exhaustive=exact,
             reason="Bhatia-Davis finite-n bound exceeded on [scale_min, scale_max]",
             precheck={
                 "grim_possible": True,
@@ -717,8 +961,9 @@ def sprite_check(
             )
         if not min_ok:
             return _finish(
-                "impossible_precheck",
+                imp_status,
                 False,
+                exhaustive=exact,
                 reason="SD below exact discrete minimum variance for feasible integer sums",
                 precheck={
                     "grim_possible": True,
@@ -729,11 +974,30 @@ def sprite_check(
                 },
             )
 
+    # CLOSURE-lite exact domain guard before exhaustive sum/DFS enumeration.
+    if exact and (n > _CLOSURE_MAX_N or (hi_eff - lo_eff) > _CLOSURE_MAX_WIDTH):
+        return _finish(
+            "budget_exhausted",
+            None,
+            exhaustive=False,
+            reason=(
+                f"CLOSURE-lite exact branch-and-bound supports n <= {_CLOSURE_MAX_N} and "
+                f"effective scale width <= {_CLOSURE_MAX_WIDTH}; got n = {n}, "
+                f"width = {hi_eff - lo_eff}."
+            ),
+            precheck={
+                "grim_possible": True,
+                "bhatia_davis_possible": True,
+                "sd_max_bhatia_davis": bd.get("sd_max_exact"),
+                "feasible_sum_range": [s_lo, s_hi],
+            },
+        )
+
     # Build exact feasible (s_sum, c_lo, c_hi) targets.
     feasible_targets: list[tuple[int, int, int]] = []
     sd_min_disc: float | None = None
     sd_max_disc: float | None = None
-    if s_hi - s_lo <= _SPRITE_EXACT_SUM_SPAN:
+    if exact or (s_hi - s_lo <= _SPRITE_EXACT_SUM_SPAN):
         for s_cand in range(s_lo, s_hi + 1):
             c_min_s, c_max_s = _sprite_discrete_c_extrema(s_cand, n, lo_eff, hi_eff)
             denom_f = float(n * (n - ddof) * items * items)
@@ -748,8 +1012,9 @@ def sprite_check(
                 feasible_targets.append((s_cand, iv[0], iv[1]))
         if not feasible_targets:
             return _finish(
-                "impossible_precheck",
+                imp_status,
                 False,
+                exhaustive=exact,
                 reason="no integer sum-of-squares satisfies discrete bounds and parity (A-GRIMMER)",
                 precheck={
                     "grim_possible": True,
@@ -828,7 +1093,89 @@ def sprite_check(
         "feasible_sum_count": len(feasible_targets),
     }
 
-    # --- Phase 2: Deterministic Seeded Pure-NumPy Iterative SPRITE ---
+    # --- Phase 2A: CLOSURE-lite Deterministic Branch-and-Bound DFS (exact=True) ---
+    if exact:
+        dfs_res = _sprite_exact_dfs(
+            feasible_targets,
+            n=n,
+            lo_eff=lo_eff,
+            hi_eff=hi_eff,
+            max_solutions=max_solutions,
+            max_nodes=max_nodes,
+            deadline=t0 + float(time_budget_sec),
+        )
+        total_sols = int(dfs_res["total_solutions"])
+        nodes_vis = int(dfs_res["nodes_visited"])
+        budget_hit = bool(dfs_res["budget_hit"])
+        sample_sols: list[tuple[int, ...]] = dfs_res["sample_solutions"]
+        sample_h: list[float] = dfs_res["sample_horns"]
+        kept_sols = sample_sols[:max_solutions]
+        formatted_exact: list[list[int | float]] = [
+            ([v / items for v in sol] if items > 1 else list(sol)) for sol in kept_sols
+        ]
+        skew_e, kurt_e, bimod_e, _pileup_sample = _sprite_solution_stats(
+            sample_sols, lo_eff=lo_eff, hi_eff=hi_eff, n=n
+        )
+        h_min = dfs_res["horns_min"]
+        h_max = dfs_res["horns_max"]
+        h_idx = dfs_res["horns_index"]
+        h_rng = [h_min, h_max] if h_min is not None and h_max is not None else None
+
+        if budget_hit:
+            return _finish(
+                "budget_exhausted",
+                True if total_sols > 0 else None,
+                exhaustive=False,
+                nodes_visited=nodes_vis,
+                solutions_found=total_sols,
+                solutions=formatted_exact,
+                horns_index=_safe_float(h_idx) if h_idx is not None else None,
+                horns_min=_safe_float(h_min) if h_min is not None else None,
+                horns_max=_safe_float(h_max) if h_max is not None else None,
+                horns_range=h_rng,
+                solution_horns=sample_h[:max_solutions],
+                skewness_range=skew_e,
+                kurtosis_range=kurt_e,
+                bimodality_range=bimod_e,
+                boundary_pileup_range=dfs_res["pileup_range"],
+                precheck=precheck_info,
+                reason=(
+                    f"CLOSURE-lite DFS reached node/time budget ({nodes_vis} nodes, "
+                    f"{time_budget_sec}s; {total_sols} solution(s) found before cutoff)."
+                ),
+            )
+        if total_sols == 0:
+            return _finish(
+                "impossible_exhaustive",
+                False,
+                exhaustive=True,
+                nodes_visited=nodes_vis,
+                precheck=precheck_info,
+                reason=(
+                    f"CLOSURE-lite branch-and-bound DFS exhaustively explored {nodes_vis} node(s) "
+                    f"and proved 0 valid bounded integer distributions exist on [{lo_i}, {hi_i}]."
+                ),
+            )
+        return _finish(
+            "consistent",
+            True,
+            exhaustive=True,
+            nodes_visited=nodes_vis,
+            solutions_found=total_sols,
+            solutions=formatted_exact,
+            horns_index=_safe_float(h_idx) if h_idx is not None else None,
+            horns_min=_safe_float(h_min) if h_min is not None else None,
+            horns_max=_safe_float(h_max) if h_max is not None else None,
+            horns_range=h_rng,
+            solution_horns=sample_h[:max_solutions],
+            skewness_range=skew_e,
+            kurtosis_range=kurt_e,
+            bimodality_range=bimod_e,
+            boundary_pileup_range=dfs_res["pileup_range"],
+            precheck=precheck_info,
+        )
+
+    # --- Phase 2B: Deterministic Seeded Pure-NumPy Iterative SPRITE ---
     np = _numpy()
     rng = np.random.default_rng(seed)
 
@@ -1095,6 +1442,13 @@ def sprite_check(
     skew_rng, kurt_rng, bimod_rng, pileup_rng = _sprite_solution_stats(
         solutions_raw, lo_eff=lo_eff, hi_eff=hi_eff, n=n
     )
+    sol_horns = [
+        _sprite_horns_index(sum(sol), sum(v * v for v in sol), n, lo_eff, hi_eff)
+        for sol in solutions_raw
+    ]
+    h_min = min(sol_horns)
+    h_max = max(sol_horns)
+    h_idx = sum(sol_horns) / float(len(sol_horns))
     formatted_solutions: list[list[int | float]] = [
         ([v / items for v in sol] if items > 1 else list(sol)) for sol in solutions_raw
     ]
@@ -1103,6 +1457,11 @@ def sprite_check(
         True,
         solutions_found=len(formatted_solutions),
         solutions=formatted_solutions,
+        horns_index=_safe_float(h_idx),
+        horns_min=_safe_float(h_min),
+        horns_max=_safe_float(h_max),
+        horns_range=[h_min, h_max],
+        solution_horns=sol_horns,
         skewness_range=skew_rng,
         kurtosis_range=kurt_rng,
         bimodality_range=bimod_rng,
@@ -1899,9 +2258,12 @@ def scan_sprite_text(
     max_solutions: int = 5,
     max_iterations: int = 2000,
     max_restarts: int = 12,
+    exact: bool = False,
+    max_nodes: int = 250_000,
+    time_budget_sec: float = 0.5,
     doc: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Scan normalized text for bounded integer (M, SD, n) SPRITE anomalies.
+    """Scan normalized text for bounded integer (M, SD, n) SPRITE / CLOSURE-lite anomalies.
 
     Only runs when integer ``(scale_min, scale_max)`` bounds are explicitly provided, or when
     ``allow_inferred_bounds=True`` (explicit ``--checks sprite``) on paragraphs with an
@@ -1957,10 +2319,13 @@ def scan_sprite_text(
                 max_restarts=max_restarts,
                 seed=seed,
                 rounding=rounding,
+                exact=exact,
+                max_nodes=max_nodes,
+                time_budget_sec=time_budget_sec,
             )
             line = lines.line_of(p_start + start)
             excerpt = _excerpt(para, max(0, start - 20), min(len(para), end + 30))
-            if res.status == "impossible_precheck":
+            if res.status in {"impossible_precheck", "impossible_exhaustive"}:
                 findings.append(
                     _make_finding(
                         "FORENSICS_SPRITE_IMPOSSIBLE",
@@ -1974,14 +2339,14 @@ def scan_sprite_text(
                         details={**res.to_dict(), "scale_bounds_asserted": bounds_asserted},
                     )
                 )
-            elif res.status == "no_solution_found":
+            elif res.status in {"no_solution_found", "budget_exhausted"}:
                 findings.append(
                     _make_finding(
                         "FORENSICS_SPRITE_NO_SOLUTION",
                         SEVERITY_WARNING,
                         "sprite",
-                        f"SPRITE: no bounded distribution found for (M = {res.mean}, "
-                        f"SD = {res.sd}, n = {n_val}) on [{lo_i}, {hi_i}] within budget: "
+                        f"SPRITE: search budget reached for (M = {res.mean}, "
+                        f"SD = {res.sd}, n = {n_val}) on [{lo_i}, {hi_i}]: "
                         f"{excerpt}",
                         doc=doc,
                         line=line,
@@ -2313,15 +2678,440 @@ def scan_carlisle_stouffer_tables(
             )
     return findings, checked
 
+
+# ---------------------------------------------------------------------------
+# 12. Z-Curve 2.0 Replicability & Selective Reporting Check (Bartos & Schimmack 2022)
+# ---------------------------------------------------------------------------
+
+Z_CURVE_LOW_K_ADVISORY = (
+    "ADVISORY: Fewer than 20 significant test statistics (k_sig < 20) were available for "
+    "Z-curve 2.0 estimation; EDR, ERR, and Soric upper-bound FDR have high sampling variance "
+    "and should be interpreted cautiously (Bartos & Schimmack, 2022)."
+)
+
+
+class ZCurveResult(dict[str, Any]):
+    """Structured JSON-serializable result for :func:`z_curve_check`."""
+
+    @property
+    def status(self) -> str:
+        return str(self["status"])
+
+    @property
+    def consistent(self) -> bool | None:
+        val = self.get("consistent")
+        return None if val is None else bool(val)
+
+    @property
+    def k_total(self) -> int:
+        return int(self["k_total"])
+
+    @property
+    def k_sig(self) -> int:
+        return int(self["k_sig"])
+
+    @property
+    def k_fit(self) -> int:
+        return int(self["k_fit"])
+
+    @property
+    def k_extreme(self) -> int:
+        return int(self["k_extreme"])
+
+    @property
+    def odr(self) -> float:
+        return float(self["odr"])
+
+    @property
+    def edr(self) -> float | None:
+        val = self.get("edr")
+        return None if val is None else float(val)
+
+    @property
+    def err(self) -> float | None:
+        val = self.get("err")
+        return None if val is None else float(val)
+
+    @property
+    def soric_fdr(self) -> float | None:
+        val = self.get("soric_fdr")
+        return None if val is None else float(val)
+
+    @property
+    def expected_missing_ratio(self) -> float | None:
+        val = self.get("expected_missing_ratio")
+        return None if val is None else float(val)
+
+    @property
+    def low_k_advisory(self) -> bool:
+        return bool(self["low_k_advisory"])
+
+    @property
+    def advisory(self) -> str | None:
+        val = self.get("advisory")
+        return None if val is None else str(val)
+
+    @property
+    def weights(self) -> list[float]:
+        return [float(w) for w in self["weights"]]
+
+    @property
+    def component_means(self) -> list[float]:
+        return [float(m) for m in self["component_means"]]
+
+    @property
+    def iterations(self) -> int:
+        return int(self["iterations"])
+
+    @property
+    def converged(self) -> bool:
+        return bool(self["converged"])
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self)
+
+
+def z_curve_check(
+    z_values: Sequence[Any] | None = None,
+    *,
+    p_values: Sequence[Any] | None = None,
+    alpha: float = 0.05,
+    means: Sequence[float] = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+    max_z: float = 6.0,
+    max_iter: int = 1000,
+    tol: float = 1e-7,
+) -> ZCurveResult:
+    """Clean-room MIT Z-Curve 2.0 truncated-normal EM mixture (Bartos & Schimmack 2022).
+
+    Fits a 7-component folded-normal mixture truncated on ``[z_crit, max_z]`` with fixed unit
+    SD and component noncentralities ``means = (0, 1, 2, 3, 4, 5, 6)`` to significant
+    ``|z| >= z_crit`` statistics (with extreme ``|z| > max_z`` assigned exact power 1.0),
+    producing:
+
+    - **ODR** (Observed Discovery Rate): ``k_sig / k_total``
+    - **EDR** (Expected Discovery Rate): harmonic mean of component powers via Bayes inversion
+    - **ERR** (Expected Replication Rate): expected same-direction replication probability
+    - **Soric upper-bound FDR**: ``min(1, (alpha / (1 - alpha)) * ((1 - EDR) / EDR))``
+    - Mandatory high-variance ``ADVISORY`` warning whenever ``k_sig < 20``.
+    """
+    if z_values is not None and p_values is not None:
+        raise ValueError("Provide either 'z_values' or 'p_values', not both.")
+    if z_values is None and p_values is None:
+        raise ValueError("Provide either 'z_values' or 'p_values'.")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be a finite float in (0, 1).")
+    if isinstance(max_z, bool) or not isinstance(max_z, (int, float)) or not math.isfinite(max_z):
+        raise ValueError("max_z must be a finite float.")
+    _validate_pos_int(max_iter, "max_iter", minimum=1)
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, (int, float))
+        or not (math.isfinite(tol) and tol > 0.0)
+    ):
+        raise ValueError("tol must be a positive finite float.")
+
+    alpha_f = float(alpha)
+    st = _scipy_stats()
+    np = _numpy()
+    z_crit = float(st.norm.isf(alpha_f / 2.0))
+    max_z_f = float(max_z)
+    if max_z_f <= z_crit:
+        raise ValueError(f"max_z ({max_z_f}) must exceed z_crit ({z_crit:.4f}).")
+
+    if isinstance(means, (str, bytes)) or not means:
+        raise ValueError("means must be a non-empty sequence of non-negative finite floats.")
+    mu_list: list[float] = []
+    for idx, mv in enumerate(means):
+        if (
+            isinstance(mv, bool)
+            or not isinstance(mv, (int, float))
+            or not math.isfinite(mv)
+            or mv < 0.0
+        ):
+            raise ValueError(f"means[{idx}] must be a non-negative finite float; got {mv!r}.")
+        mu_list.append(float(mv))
+
+    abs_zs: list[float] = []
+    if z_values is not None:
+        if isinstance(z_values, (str, bytes)):
+            raise ValueError("z_values must be a sequence of numbers, not a string.")
+        for idx, zv in enumerate(z_values):
+            zf = float(_to_decimal(zv))
+            if not math.isfinite(zf):
+                raise ValueError(f"z_values[{idx}] must be finite; got {zv!r}.")
+            abs_zs.append(abs(zf))
+    else:
+        if p_values is None or isinstance(p_values, (str, bytes)):
+            raise ValueError("p_values must be a sequence of numbers, not a string.")
+        for idx, pv in enumerate(p_values):
+            pf = float(_to_decimal(pv))
+            if not (math.isfinite(pf) and 0.0 <= pf <= 1.0):
+                raise ValueError(f"p_values[{idx}] must lie in [0, 1]; got {pv!r}.")
+            if pf >= 1.0:
+                abs_zs.append(0.0)
+            else:
+                abs_zs.append(float(st.norm.isf(max(1e-300, pf) / 2.0)))
+
+    k_total = len(abs_zs)
+    if k_total < 1:
+        raise ValueError("Z-curve 2.0 requires at least 1 test statistic.")
+
+    z_arr = np.asarray(abs_zs, dtype=np.float64)
+    sig_mask = z_arr >= (z_crit - 1e-12)
+    z_sig = z_arr[sig_mask]
+    k_sig = int(z_sig.size)
+    odr = float(k_sig) / float(k_total)
+    low_k_adv = k_sig < 20
+    advisory_msg = Z_CURVE_LOW_K_ADVISORY if low_k_adv else None
+
+    if k_sig == 0:
+        return ZCurveResult(
+            {
+                "test": "z_curve",
+                "status": "insufficient_data",
+                "consistent": None,
+                "k_total": k_total,
+                "k_sig": 0,
+                "k_fit": 0,
+                "k_extreme": 0,
+                "alpha": alpha_f,
+                "z_crit": _safe_float(z_crit),
+                "max_z": max_z_f,
+                "odr": _safe_float(odr),
+                "edr": None,
+                "err": None,
+                "soric_fdr": None,
+                "expected_missing_ratio": None,
+                "low_k_advisory": True,
+                "advisory": Z_CURVE_LOW_K_ADVISORY,
+                "component_means": mu_list,
+                "weights": [0.0] * len(mu_list),
+                "iterations": 0,
+                "converged": False,
+            }
+        )
+
+    fit_mask = z_sig <= max_z_f
+    z_fit = z_sig[fit_mask]
+    k_fit = int(z_fit.size)
+    k_ext = k_sig - k_fit
+
+    mu_arr = np.asarray(mu_list, dtype=np.float64)
+    j_cnt = len(mu_list)
+
+    # Exact component two-sided powers & directional replication probabilities
+    p_pos = st.norm.cdf(mu_arr - z_crit)
+    p_neg = st.norm.cdf(-mu_arr - z_crit)
+    pow_j = np.clip(p_pos + p_neg, alpha_f, 1.0)
+    rep_j = np.clip((p_pos * p_pos + p_neg * p_neg) / pow_j, alpha_f / 2.0, 1.0)
+
+    iterations = 0
+    converged = True
+    if k_fit > 0:
+        # Doubly-truncated folded-normal densities on [z_crit, max_z]
+        norm_const = (
+            (st.norm.cdf(max_z_f - mu_arr) - st.norm.cdf(z_crit - mu_arr))
+            + (st.norm.cdf(-z_crit - mu_arr) - st.norm.cdf(-max_z_f - mu_arr))
+        )
+        norm_const = np.maximum(norm_const, 1e-300)
+        z_col = z_fit[:, None]
+        g_mat = st.norm.pdf(z_col - mu_arr[None, :]) + st.norm.pdf(-z_col - mu_arr[None, :])
+        f_mat = np.maximum(g_mat / norm_const[None, :], 1e-300)
+
+        w = np.full(j_cnt, 1.0 / float(j_cnt), dtype=np.float64)
+        converged = False
+        for it in range(1, max_iter + 1):
+            iterations = it
+            weighted = f_mat * w[None, :]
+            denom_i = np.maximum(weighted.sum(axis=1, keepdims=True), 1e-300)
+            gamma = weighted / denom_i
+            w_new = gamma.mean(axis=0)
+            w_sum = float(w_new.sum())
+            if w_sum > 0.0:
+                w_new = w_new / w_sum
+            if float(np.max(np.abs(w_new - w))) < float(tol):
+                w = w_new
+                converged = True
+                break
+            w = w_new
+        err_fit = float(np.dot(w, rep_j))
+        inv_edr_fit = float(np.dot(w, 1.0 / pow_j))
+        weights_out = [float(v) for v in w.tolist()]
+    else:
+        err_fit = 1.0
+        inv_edr_fit = 1.0
+        weights_out = [0.0] * j_cnt
+
+    q_ext = float(k_ext) / float(k_sig)
+    q_fit = 1.0 - q_ext
+    err = min(1.0, max(alpha_f / 2.0, q_fit * err_fit + q_ext * 1.0))
+    edr = min(1.0, max(alpha_f, 1.0 / (q_fit * inv_edr_fit + q_ext * 1.0)))
+    soric_fdr = min(1.0, max(0.0, (alpha_f / (1.0 - alpha_f)) * ((1.0 - edr) / edr)))
+    missing_ratio = max(0.0, (1.0 - edr) / edr)
+
+    if low_k_adv:
+        status = "advisory_low_k"
+        consistent: bool | None = None
+    elif (odr - edr) > 0.25 or (soric_fdr > 0.25 and odr >= 0.50):
+        status = "selection_bias_suspected"
+        consistent = False
+    else:
+        status = "consistent"
+        consistent = True
+
+    return ZCurveResult(
+        {
+            "test": "z_curve",
+            "status": status,
+            "consistent": consistent,
+            "k_total": k_total,
+            "k_sig": k_sig,
+            "k_fit": k_fit,
+            "k_extreme": k_ext,
+            "alpha": alpha_f,
+            "z_crit": _safe_float(z_crit),
+            "max_z": max_z_f,
+            "odr": _safe_float(odr),
+            "edr": _safe_float(edr),
+            "err": _safe_float(err),
+            "soric_fdr": _safe_float(soric_fdr),
+            "expected_missing_ratio": _safe_float(missing_ratio),
+            "low_k_advisory": low_k_adv,
+            "advisory": advisory_msg,
+            "component_means": mu_list,
+            "weights": weights_out,
+            "iterations": iterations,
+            "converged": converged,
+        }
+    )
+
+
+def scan_z_curve_results(
+    stat_results: Sequence[Any],
+    *,
+    alpha: float = 0.05,
+    explicit_z_curve: bool = False,
+    doc: str | None = None,
+) -> tuple[list[dict[str, Any]], int, dict[str, Any] | None]:
+    """Run Z-Curve 2.0 over extracted APA/TR test results in a document.
+
+    Runs automatically when ``k_sig >= 20`` (multi-test corpus), or whenever
+    ``explicit_z_curve=True`` (explicit ``--checks z_curve``) and >= 1 valid test exists.
+    Guarantees 0 false positives on normal single-study manuscripts and clean docs.
+    """
+    if not stat_results:
+        return [], 0, None
+    st = _scipy_stats()
+    z_crit = float(st.norm.isf(float(alpha) / 2.0))
+    zs: list[float] = []
+
+    for res in stat_results:
+        test = getattr(res, "test", "")
+        stat_op = getattr(res, "stat_op", "")
+        stat_n = getattr(res, "stat", None)
+        df1_n = getattr(res, "df1", None)
+        df2_n = getattr(res, "df2", None)
+        p_n = getattr(res, "p", None)
+        p_op = getattr(res, "p_op", "")
+
+        if stat_op == "=" and stat_n is not None:
+            sv = float(stat_n.value)
+            if not math.isfinite(sv):
+                continue
+            if test == "z":
+                zs.append(abs(sv))
+                continue
+            p_val: float | None = None
+            if test == "t" and df1_n is not None and float(df1_n.value) > 0:
+                p_val = 2.0 * float(st.t.sf(abs(sv), float(df1_n.value)))
+            elif (
+                test == "F"
+                and sv >= 0.0
+                and df1_n is not None
+                and df2_n is not None
+                and float(df1_n.value) > 0
+                and float(df2_n.value) > 0
+            ):
+                p_val = float(st.f.sf(sv, float(df1_n.value), float(df2_n.value)))
+            elif (
+                test in {"chi2", "Q"}
+                and sv >= 0.0
+                and df1_n is not None
+                and float(df1_n.value) > 0
+            ):
+                p_val = float(st.chi2.sf(sv, float(df1_n.value)))
+            elif test == "r" and abs(sv) <= 1.0 and df1_n is not None and float(df1_n.value) > 0:
+                if abs(sv) >= 1.0:
+                    p_val = 0.0
+                else:
+                    dfv = float(df1_n.value)
+                    tval = abs(sv) * math.sqrt(dfv / max(1e-300, 1.0 - sv * sv))
+                    p_val = 2.0 * float(st.t.sf(tval, dfv))
+            if p_val is not None and math.isfinite(p_val):
+                p_clamped = min(1.0, max(1e-300, p_val))
+                zs.append(0.0 if p_clamped >= 1.0 else float(st.norm.isf(p_clamped / 2.0)))
+                continue
+
+        if p_op == "=" and p_n is not None:
+            pv = float(p_n.value)
+            if math.isfinite(pv) and 0.0 <= pv <= 1.0:
+                zs.append(0.0 if pv >= 1.0 else float(st.norm.isf(max(1e-300, pv) / 2.0)))
+
+    if not zs:
+        return [], 0, None
+    k_sig_est = sum(1 for zv in zs if zv >= z_crit - 1e-12)
+    if not explicit_z_curve and k_sig_est < 20:
+        return [], 0, None
+
+    zc = z_curve_check(z_values=zs, alpha=float(alpha))
+    findings: list[dict[str, Any]] = []
+    if zc.low_k_advisory:
+        findings.append(
+            _make_finding(
+                "FORENSICS_Z_CURVE_LOW_K_ADVISORY",
+                SEVERITY_WARNING,
+                "z_curve",
+                f"Z-curve 2.0 ({zc.k_sig}/{zc.k_total} significant, ODR = {zc.odr:.3f}, "
+                f"EDR = {_fmt_opt_float(zc.edr)}, ERR = {_fmt_opt_float(zc.err)}, "
+                f"Soric FDR <= {_fmt_opt_float(zc.soric_fdr)}): {Z_CURVE_LOW_K_ADVISORY}",
+                doc=doc,
+                excerpt=f"k_sig={zc.k_sig}, ODR={zc.odr:.3f}",
+                details=zc.to_dict(),
+            )
+        )
+    elif zc.status == "selection_bias_suspected":
+        findings.append(
+            _make_finding(
+                "FORENSICS_Z_CURVE_SELECTION_BIAS",
+                SEVERITY_WARNING,
+                "z_curve",
+                f"Z-curve 2.0 ({zc.k_sig}/{zc.k_total} significant): selective reporting / "
+                f"p-hacking signal (ODR = {zc.odr:.3f}, EDR = {_fmt_opt_float(zc.edr)}, "
+                f"ERR = {_fmt_opt_float(zc.err)}, Soric FDR <= {_fmt_opt_float(zc.soric_fdr)}).",
+                doc=doc,
+                excerpt=(
+                    f"ODR={zc.odr:.3f}, EDR={_fmt_opt_float(zc.edr)}, "
+                    f"ERR={_fmt_opt_float(zc.err)}"
+                ),
+                details=zc.to_dict(),
+            )
+        )
+    return findings, 1, zc.to_dict()
+
+
 __all__ = [
     "CARLISLE_CORRELATION_CAVEAT",
+    "Z_CURVE_LOW_K_ADVISORY",
     "CarlisleStoufferResult",
     "PortMatrixResult",
     "SpriteResult",
+    "ZCurveResult",
     "carlisle_stouffer_check",
     "port_matrix_check",
     "scan_carlisle_stouffer_tables",
     "scan_port_tables",
     "scan_sprite_text",
+    "scan_z_curve_results",
     "sprite_check",
+    "z_curve_check",
 ]

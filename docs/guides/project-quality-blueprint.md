@@ -139,7 +139,7 @@ Her sürüm etiketi (`vX.Y.Z`), tez teslimi, makale gönderimi veya TÜBİTAK/hi
 | **4** | **Metadata, Kilit & Dağıtım Eşliği** | `uv build --wheel --sdist` & `git diff uv.lock` | `pyproject.toml == __init__.__version__ == CITATION.cff == CHANGELOG.md`; `uv.lock` istemsiz fark = `0` B; `sdist`/`wheel` temiz |
 | **5** | **Diátaxis & Ajan Hijyen Denetimi** | `ri sync-adapters --check --json` + bağlantı/boyut kontrolü | `README.md` yalın (`<= 12 KB`), `AGENTS.md <= 200L/16KB`, 0 symlink, 0 kırık bağlantı, 0 kişisel yol/UUID |
 | **6** | **Kapsama & Mutasyon Güvencesi** *(yazılım sürümleri)* | Çevrimdışı kapsama + güvenlik/matematik mutasyon testi | Kritik çekirdek modüllerde yüksek satır kapsamı ve güvenlik/bütünlük mutantlarında `0` sağ kalan mutant |
-| **7** | **Gizlilik & Yapay Zekâ Beyanı (ICMJE / GAIDeT)** | `ri check privacy --strict --workspace <ws> --json` & `ri export ai-disclosure --workspace <ws> --json` | 0 PII/sır sızıntısı; güncel ICMJE 2026 / GAIDeT / TÜBİTAK ÜYZ beyanı dışa aktarılmış ve insan tarafından onaylanmış |
+| **7** | **Gizlilik & Yapay Zekâ Beyanı (ICMJE / GAIDeT)** | `ri check privacy --workspace <ws> --json` & `ri export ai-disclosure --workspace <ws> --json` | 0 PII/sır sızıntısı; güncel ICMJE 2026 / GAIDeT / TÜBİTAK ÜYZ beyanı dışa aktarılmış ve insan tarafından onaylanmış |
 
 ---
 

@@ -1278,14 +1278,18 @@ def test_cli_mcp_discover_and_call_input_and_stdin(
     assert code == 0
     assert env["ok"] is True
     assert env["data"]["protocolVersion"] == "2026-07-28"
+    assert env["data"]["cacheScope"] == "private"
     assert len(env["data"]["tools"]) == 5
 
-    # `ri mcp discover` (raw server/discover JSON output)
+    # `ri mcp discover` (readable human summary table, not raw json.dumps)
     raw_code = cli_main(["mcp", "discover", "--workspace", str(ws.root)])
-    raw_out = json.loads(capsys.readouterr().out)
+    human_out = capsys.readouterr().out
     assert raw_code == 0
-    assert raw_out["protocolVersion"] == "2026-07-28"
-    assert raw_out["cacheScope"] == "private"
+    assert not human_out.lstrip().startswith("{")
+    assert "2026-07-28" in human_out
+    assert "private" in human_out
+    assert "Tools (5):" in human_out
+    assert "discover_sources" in human_out
 
     # `ri mcp call query_evidence --input <file>`
     args_file = tmp_path / "query_args.json"

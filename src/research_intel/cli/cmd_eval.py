@@ -14,6 +14,17 @@ if TYPE_CHECKING:
 
 _DEFAULT_MAX_FAILURE_RATE: float = 0.05
 _DEFAULT_MAX_SCORE_SPREAD: float = 10.0
+_BENCHMARK_SUITES: tuple[str, ...] = (
+    "all",
+    "metafor",
+    "dedup",
+    "forensics",
+    "screening",
+    "pdf",
+    "retrieval",
+    "drift",
+)
+_BENCHMARK_FORMATS: tuple[str, ...] = ("json", "markdown")
 
 
 def _try_open_workspace(
@@ -617,6 +628,173 @@ def handle_eval_score_offline(args: argparse.Namespace) -> int:
     )
 
 
+def _format_benchmark_human(
+    report: dict[str, Any],
+    *,
+    command: str,
+    ok: bool,
+    exit_code: int,
+) -> str:
+    from research_intel.core.cli_envelope import render_table
+
+    status_label = "OK" if ok else f"ERROR ({exit_code})"
+    lines = [
+        f"[{status_label}] {command}",
+        f"  engine_version : {report['engine_version']}",
+        f"  schema_version : {report['schema_version']}",
+        f"  python_version : {report['python_version']}",
+        f"  suite_filter   : {report['suite_filter']}",
+        f"  dataset_sha256 : {report['dataset_sha256']}",
+        f"  duration_ms    : {float(report['duration_ms']):.2f}",
+        f"  all_passed     : {'yes' if report['all_passed'] else 'no'} "
+        f"({report['passed_count']}/{report['total_count']})",
+    ]
+    if report.get("output_path"):
+        lines.append(f"  output_path    : {report['output_path']}")
+    rows = [
+        [
+            item["suite"],
+            "PASS" if item["passed"] else "FAIL",
+            f"{float(item['duration_ms']):.2f}",
+            item["summary"],
+        ]
+        for item in report.get("suites", [])
+    ]
+    lines.append("  suites:")
+    lines.append(render_table(["Suite", "Status", "Time(ms)", "Summary"], rows, indent="    "))
+    return "\n".join(lines)
+
+
+def handle_eval_benchmark(args: argparse.Namespace) -> int:
+    from research_intel.core.cli_envelope import emit_result, sanitize_json_value
+    from research_intel.core.cli_helpers import emit_permission_error
+    from research_intel.core.io_utils import write_json, write_text_utf8
+    from research_intel.evals.benchmarks import (
+        render_benchmarks_markdown,
+        run_benchmarks,
+    )
+    from research_intel.schemas.common import CliMessage, ExitCode
+
+    command = "ri eval benchmark"
+    as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
+    suite = str(getattr(args, "suite", "all"))
+    fmt = str(getattr(args, "format", "json"))
+    strict = bool(getattr(args, "strict", False))
+    out_arg: str | None = getattr(args, "out", None)
+
+    _, ws_err, ws_id, locale = _try_open_workspace(getattr(args, "workspace", None))
+    if ws_err is not None:
+        return emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            errors=[CliMessage(code="WORKSPACE_NOT_FOUND", message=ws_err)],
+        )
+
+    try:
+        result = run_benchmarks(suite=suite)
+    except ValueError as exc:
+        return emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            errors=[CliMessage(code="INVALID_BENCHMARK_SUITE", message=str(exc))],
+        )
+
+    file_payload: dict[str, Any] = sanitize_json_value(result.to_dict())
+    markdown_text: str | None = (
+        render_benchmarks_markdown(result) if fmt == "markdown" else None
+    )
+    data: dict[str, Any] = dict(file_payload)
+    data["format"] = fmt
+    if markdown_text is not None:
+        data["markdown"] = markdown_text
+
+    if out_arg:
+        out_path = Path(out_arg).resolve()
+        try:
+            if fmt == "markdown" and markdown_text is not None:
+                write_text_utf8(out_path, markdown_text)
+            else:
+                write_json(out_path, file_payload)
+        except PermissionError as exc:
+            return emit_permission_error(
+                command,
+                exc,
+                path=out_path,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+            )
+        except OSError as exc:
+            return emit_result(
+                command,
+                ok=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                as_json=as_json,
+                workspace_id=ws_id,
+                locale=locale,
+                errors=[
+                    CliMessage(
+                        code="BENCHMARK_WRITE_ERROR",
+                        message=f"Could not write benchmark output to {out_path}: {exc}",
+                    )
+                ],
+            )
+        data["output_path"] = str(out_path)
+
+    failed_messages = [
+        CliMessage(
+            code="BENCHMARK_THRESHOLD_FAILED",
+            message=(
+                f"Benchmark suite {item.suite!r} failed threshold(s): "
+                f"{'; '.join(item.failures)}"
+            ),
+            details={"suite": item.suite, "failures": item.failures, "metrics": item.metrics},
+            remediation=f"Inspect '{command} --suite {item.suite} --json' for failing metrics.",
+        )
+        for item in result.suites
+        if not item.passed
+    ]
+
+    strict_blocked = strict and not result.all_passed
+    ok = not strict_blocked
+    exit_code = ExitCode.GATE_BLOCKED if strict_blocked else ExitCode.OK
+    errors = failed_messages if strict_blocked else []
+    warnings = [] if strict_blocked else failed_messages
+
+    human_text: str | None = None
+    if not as_json:
+        if fmt == "markdown" and markdown_text is not None:
+            human_text = markdown_text.rstrip("\n")
+        else:
+            human_text = _format_benchmark_human(
+                data,
+                command=command,
+                ok=ok,
+                exit_code=int(exit_code),
+            )
+
+    return emit_result(
+        command,
+        ok=ok,
+        exit_code=exit_code,
+        as_json=as_json,
+        workspace_id=ws_id,
+        locale=locale,
+        warnings=warnings,
+        errors=errors,
+        human_text=human_text,
+        quiet=quiet,
+        data=data,
+    )
+
+
 def _add_io_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input", default=None, help="UTF-8 JSON/YAML input file path (or '-').")
     parser.add_argument("--stdin", action="store_true", help="Read UTF-8 JSON/YAML from stdin.")
@@ -624,13 +802,13 @@ def _add_io_args(parser: argparse.ArgumentParser) -> None:
 
 
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register ``ri eval (list-tasks|metrics|mast|parity|score-offline)``."""
+    """Register ``ri eval (list-tasks|metrics|mast|parity|score-offline|benchmark)``."""
     p_eval = subparsers.add_parser(
         "eval",
         parents=[GLOBAL_PARENT_PARSER],
         help=(
             "ADR-013 evaluation metrics, MAST trace scanner, 3-host parity, "
-            "and L3 offline scorer."
+            "L3 offline scorer, and golden scientific benchmarks."
         ),
     )
 
@@ -640,13 +818,20 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         return make_missing_subcommand_handler(
             p_eval,
             "ri eval",
-            valid_subcommands=("list-tasks", "metrics", "mast", "parity", "score-offline"),
+            valid_subcommands=(
+                "list-tasks",
+                "metrics",
+                "mast",
+                "parity",
+                "score-offline",
+                "benchmark",
+            ),
         )(args)
 
     p_eval.set_defaults(handler=_missing_eval_subcommand)
     sub = p_eval.add_subparsers(
         dest="eval_action",
-        metavar="<list-tasks|metrics|mast|parity|score-offline>",
+        metavar="<list-tasks|metrics|mast|parity|score-offline|benchmark>",
     )
 
     p_list = sub.add_parser(
@@ -717,3 +902,36 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_score.add_argument("--dataset", default=None, help="Optional custom golden_tasks.json path.")
     _add_io_args(p_score)
     p_score.set_defaults(handler=handle_eval_score_offline)
+
+    p_bench = sub.add_parser(
+        "benchmark",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Run deterministic offline golden scientific accuracy benchmarks "
+            "(metafor, dedup, forensics, screening, pdf, retrieval, drift)."
+        ),
+    )
+    p_bench.add_argument(
+        "--suite",
+        choices=list(_BENCHMARK_SUITES),
+        default="all",
+        help="Benchmark suite to run (default: all).",
+    )
+    p_bench.add_argument(
+        "--format",
+        choices=list(_BENCHMARK_FORMATS),
+        default="json",
+        help="Output payload format for report/file export ('json' or 'markdown', default: json).",
+    )
+    p_bench.add_argument(
+        "--out",
+        default=None,
+        help="Optional output path for JSON or Markdown benchmark report.",
+    )
+    p_bench.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit with code 4 (GATE_BLOCKED) if any benchmark suite fails its threshold.",
+    )
+    p_bench.set_defaults(handler=handle_eval_benchmark)
+

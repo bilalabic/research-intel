@@ -317,6 +317,84 @@ def _verify_bearer_token(
     return True, "", ""
 
 
+def _normalize_public_base_url(raw_url: str) -> str:
+    """Validate and normalize an RFC 9728 ``public_base_url`` (http/https, no query/fragment)."""
+    raw_str = str(raw_url)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        raise ValueError(f"Invalid public_base_url: {raw_url!r}")
+    val = raw_str.strip()
+    if not val or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in val):
+        raise ValueError(f"Invalid public_base_url: {raw_url!r}")
+    try:
+        parsed = urllib.parse.urlsplit(val)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid public_base_url: {raw_url!r}") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(
+            f"public_base_url must use 'http' or 'https' scheme, got {raw_url!r}."
+        )
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"public_base_url must specify a clean host without credentials: {raw_url!r}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"public_base_url must not contain query or fragment: {raw_url!r}")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port in public_base_url: {raw_url!r}")
+    host_lower = parsed.hostname.lower()
+    host_fmt = f"[{host_lower}]" if ":" in host_lower else host_lower
+    authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+    clean_path = parsed.path.rstrip("/")
+    return f"{scheme}://{authority}{clean_path}"
+
+
+def _normalize_authorization_servers(raw_servers: Iterable[str]) -> tuple[str, ...]:
+    """Validate and deduplicate RFC 9728 OAuth 2.1 ``authorization_servers`` issuer URLs."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for entry in raw_servers:
+        raw_entry = str(entry)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_entry):
+            raise ValueError(f"Invalid authorization_servers entry: {entry!r}")
+        val = raw_entry.strip()
+        if not val or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in val):
+            raise ValueError(f"Invalid authorization_servers entry: {entry!r}")
+        try:
+            parsed = urllib.parse.urlsplit(val)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Invalid authorization_servers entry: {entry!r}") from exc
+        scheme = parsed.scheme.lower()
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError(f"Invalid authorization_servers host: {entry!r}")
+        if parsed.query or parsed.fragment:
+            raise ValueError(
+                f"authorization_servers issuer must not include query or fragment: {entry!r}"
+            )
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"Invalid port in authorization_servers entry: {entry!r}")
+        if scheme == "https":
+            pass
+        elif scheme == "http" and is_loopback_host(parsed.hostname):
+            pass
+        else:
+            raise ValueError(
+                "authorization_servers entries must use https:// (or http:// on loopback): "
+                f"{entry!r}"
+            )
+        host_lower = parsed.hostname.lower()
+        host_fmt = f"[{host_lower}]" if ":" in host_lower else host_lower
+        authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+        clean_path = parsed.path.rstrip("/")
+        canon = f"{scheme}://{authority}{clean_path}"
+        if canon not in seen:
+            seen.add(canon)
+            normalized.append(canon)
+    return tuple(normalized)
+
+
 class StreamableHttpMcpServer(ThreadingHTTPServer):
     """Stdlib ``ThreadingHTTPServer`` carrying hardened MCP Streamable HTTP configuration."""
 
@@ -337,6 +415,8 @@ class StreamableHttpMcpServer(ThreadingHTTPServer):
         request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
         allowed_hosts: Iterable[str] | None = None,
         allowed_origins: Iterable[str] | None = None,
+        public_base_url: str | None = None,
+        authorization_servers: Iterable[str] | None = None,
     ) -> None:
         bind_host = str(server_address[0]).strip()
         if max_body_bytes < 1:
@@ -353,6 +433,14 @@ class StreamableHttpMcpServer(ThreadingHTTPServer):
         self.max_body_bytes = int(max_body_bytes)
         self.max_connections = int(max_connections)
         self.request_timeout = float(request_timeout)
+        self.public_base_url: str | None = (
+            _normalize_public_base_url(public_base_url) if public_base_url is not None else None
+        )
+        self.authorization_servers: tuple[str, ...] = (
+            _normalize_authorization_servers(authorization_servers)
+            if authorization_servers is not None
+            else ()
+        )
 
         # Fail closed: non-loopback binds MUST require OAuth 2.1 Bearer auth with a token
         if not is_loopback_host(bind_host):
@@ -904,7 +992,7 @@ def _make_streamable_http_handler(
                     expected_name = body_params.get("name")
                 elif body_method == "resources/read":
                     expected_name = body_params.get("uri")
-                elif body_method == "tasks/get":
+                elif body_method in {"tasks/get", "tasks/cancel"}:
                     expected_name = body_params.get("taskId")
                 if not isinstance(expected_name, str) or hdr_name != expected_name:
                     self._send_json(
@@ -929,30 +1017,38 @@ def _make_streamable_http_handler(
             return True
 
         def _build_oauth_protected_resource_metadata(self) -> dict[str, Any]:
-            """Build RFC 9728 OAuth 2.1 Protected Resource Metadata from validated Host."""
-            host_header = (self.headers.get("Host") or "").strip()
-            parsed_host = _parse_host_header(host_header)
-            if parsed_host is not None:
-                hostname, port = parsed_host
-                host_fmt = f"[{hostname}]" if ":" in hostname else hostname
-                authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+            """Build RFC 9728 OAuth 2.1 Protected Resource Metadata from config or Host."""
+            if self._app.public_base_url:
+                base = self._app.public_base_url
+                resource_url = base if base.endswith("/mcp") else f"{base}/mcp"
             else:
-                raw_host, bound_port = self._app.server_address[:2]
-                bound_str = (
-                    raw_host.decode("utf-8", errors="replace")
-                    if isinstance(raw_host, (bytes, bytearray))
-                    else str(raw_host)
-                )
-                host_fmt = f"[{bound_str}]" if ":" in bound_str else bound_str
-                authority = f"{host_fmt}:{bound_port}"
+                host_header = (self.headers.get("Host") or "").strip()
+                parsed_host = _parse_host_header(host_header)
+                if parsed_host is not None:
+                    hostname, port = parsed_host
+                    host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+                    authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+                else:
+                    raw_host, bound_port = self._app.server_address[:2]
+                    bound_str = (
+                        raw_host.decode("utf-8", errors="replace")
+                        if isinstance(raw_host, (bytes, bytearray))
+                        else str(raw_host)
+                    )
+                    host_fmt = f"[{bound_str}]" if ":" in bound_str else bound_str
+                    authority = f"{host_fmt}:{bound_port}"
+                resource_url = f"http://{authority}/mcp"
 
-            return {
-                "resource": f"http://{authority}/mcp",
+            metadata: dict[str, Any] = {
+                "resource": resource_url,
                 "bearer_methods_supported": list(OAUTH_BEARER_METHODS_SUPPORTED),
                 "scopes_supported": list(OAUTH_SCOPES_SUPPORTED),
                 "resource_name": "Research Intelligence Kit MCP Server",
                 "mcp_protocol_version": MCP_PROTOCOL_VERSION,
             }
+            if self._app.authorization_servers:
+                metadata["authorization_servers"] = list(self._app.authorization_servers)
+            return metadata
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host_and_origin():
@@ -1217,6 +1313,8 @@ def create_streamable_http_app(
     request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
     allowed_hosts: Iterable[str] | None = None,
     allowed_origins: Iterable[str] | None = None,
+    public_base_url: str | None = None,
+    authorization_servers: Iterable[str] | None = None,
 ) -> StreamableHttpMcpServer:
     """Create a configured stdlib Streamable HTTP ``POST /mcp`` server instance."""
     handler_cls = _make_streamable_http_handler(request_timeout=request_timeout)
@@ -1232,6 +1330,8 @@ def create_streamable_http_app(
         request_timeout=request_timeout,
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
+        public_base_url=public_base_url,
+        authorization_servers=authorization_servers,
     )
 
 
@@ -1248,6 +1348,8 @@ def serve_streamable_http(
     request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
     allowed_hosts: Iterable[str] | None = None,
     allowed_origins: Iterable[str] | None = None,
+    public_base_url: str | None = None,
+    authorization_servers: Iterable[str] | None = None,
     stderr: TextIO | None = None,
 ) -> int:
     """Run the Streamable HTTP ``POST /mcp`` server until interrupted."""
@@ -1264,6 +1366,8 @@ def serve_streamable_http(
         request_timeout=request_timeout,
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
+        public_base_url=public_base_url,
+        authorization_servers=authorization_servers,
     )
     raw_host, bound_port = httpd.server_address[:2]
     bound_host = (

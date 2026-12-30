@@ -1,0 +1,283 @@
+{
+  "$defs": {
+    "DomainJudgment": {
+      "additionalProperties": false,
+      "description": "Single domain-level risk-of-bias, applicability, or trustworthiness judgment.",
+      "properties": {
+        "category": {
+          "default": "risk_of_bias",
+          "enum": [
+            "risk_of_bias",
+            "applicability",
+            "trustworthiness"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "domain_id": {
+          "maxLength": 32,
+          "minLength": 2,
+          "title": "Domain Id",
+          "type": "string"
+        },
+        "domain_name": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Domain Name",
+          "type": "string"
+        },
+        "judgment": {
+          "enum": [
+            "low",
+            "some_concerns",
+            "moderate",
+            "unclear",
+            "high",
+            "serious",
+            "critical",
+            "no_information",
+            "low_concerns",
+            "serious_concerns",
+            "not_applicable"
+          ],
+          "title": "Judgment",
+          "type": "string"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rationale"
+        },
+        "signaling_questions": {
+          "additionalProperties": {
+            "enum": [
+              "yes",
+              "probably_yes",
+              "probably_no",
+              "no",
+              "no_information",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "title": "Signaling Questions",
+          "type": "object"
+        }
+      },
+      "required": [
+        "domain_id",
+        "domain_name",
+        "judgment"
+      ],
+      "title": "DomainJudgment",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/appraisal.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical study-level critical appraisal record persisted in ``sources/appraisal.jsonl``.",
+  "properties": {
+    "applicability_domains": {
+      "items": {
+        "$ref": "#/$defs/DomainJudgment"
+      },
+      "maxItems": 3,
+      "title": "Applicability Domains",
+      "type": "array"
+    },
+    "appraisal_id": {
+      "pattern": "^apr-[a-z0-9_-]{8,80}$",
+      "title": "Appraisal Id",
+      "type": "string"
+    },
+    "appraised_at": {
+      "title": "Appraised At",
+      "type": "string"
+    },
+    "assessor_id": {
+      "default": "lead-researcher",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$",
+      "title": "Assessor Id",
+      "type": "string"
+    },
+    "assessor_kind": {
+      "default": "human",
+      "enum": [
+        "human",
+        "llm_assisted",
+        "consensus"
+      ],
+      "title": "Assessor Kind",
+      "type": "string"
+    },
+    "computed_overall_judgment": {
+      "enum": [
+        "low",
+        "some_concerns",
+        "moderate",
+        "unclear",
+        "high",
+        "serious",
+        "critical",
+        "no_information",
+        "low_concerns",
+        "serious_concerns",
+        "not_applicable"
+      ],
+      "title": "Computed Overall Judgment",
+      "type": "string"
+    },
+    "domains": {
+      "items": {
+        "$ref": "#/$defs/DomainJudgment"
+      },
+      "maxItems": 7,
+      "minItems": 4,
+      "title": "Domains",
+      "type": "array"
+    },
+    "notes": {
+      "anyOf": [
+        {
+          "maxLength": 2000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Notes"
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "maxLength": 240,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Outcome"
+    },
+    "overall_applicability": {
+      "anyOf": [
+        {
+          "enum": [
+            "low",
+            "unclear",
+            "high"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Overall Applicability"
+    },
+    "overall_judgment": {
+      "enum": [
+        "low",
+        "some_concerns",
+        "moderate",
+        "unclear",
+        "high",
+        "serious",
+        "critical",
+        "no_information",
+        "low_concerns",
+        "serious_concerns",
+        "not_applicable"
+      ],
+      "title": "Overall Judgment",
+      "type": "string"
+    },
+    "override_rationale": {
+      "anyOf": [
+        {
+          "maxLength": 1000,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Override Rationale"
+    },
+    "provenance_event_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Provenance Event Id"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source_id": {
+      "pattern": "^src-[a-z0-9_-]{4,64}$",
+      "title": "Source Id",
+      "type": "string"
+    },
+    "study_label": {
+      "anyOf": [
+        {
+          "maxLength": 160,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Study Label"
+    },
+    "substantially_lower_confidence": {
+      "default": false,
+      "title": "Substantially Lower Confidence",
+      "type": "boolean"
+    },
+    "tool": {
+      "enum": [
+        "rob2",
+        "robins_i_v2",
+        "quadas2",
+        "inspect_sr"
+      ],
+      "title": "Tool",
+      "type": "string"
+    }
+  },
+  "required": [
+    "appraisal_id",
+    "source_id",
+    "tool",
+    "domains",
+    "computed_overall_judgment",
+    "overall_judgment"
+  ],
+  "title": "StudyAppraisalRecord",
+  "type": "object"
+}

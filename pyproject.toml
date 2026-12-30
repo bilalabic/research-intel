@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -28,7 +28,6 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -37,6 +36,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
     "Topic :: Text Processing",
+    "Typing :: Typed",
 ]
 dependencies = [
     "pydantic>=2.9",
@@ -67,6 +67,7 @@ batch = ["prefect>=3.0"]
 
 [project.scripts]
 ri = "research_intel.cli.app:main"
+research-intel = "research_intel.cli.app:main"
 
 [dependency-groups]
 dev = [
@@ -77,7 +78,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["docs/research"]
+exclude = ["docs/research", "uv.lock", ".github", ".claude", ".codex", ".research"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/research_intel"]

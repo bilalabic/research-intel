@@ -11,7 +11,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -23,8 +23,9 @@ from research_intel.core.io_utils import (
     workspace_file_lock,
 )
 from research_intel.core.security import redact_secrets
+from research_intel.core.stats_primitives import wilson_ci
 from research_intel.core.workspace import Workspace
-from research_intel.schemas.common import ExitCode
+from research_intel.schemas.common import SCHEMA_VERSION, ExitCode
 from research_intel.schemas.pack import DisclosureFormat
 from research_intel.schemas.provenance import (
     ActivityType,
@@ -33,6 +34,8 @@ from research_intel.schemas.provenance import (
     HostPlatform,
     ProvenanceEvent,
 )
+
+AiDisclosureFormat = DisclosureFormat | Literal["raise-2025"]
 
 GENESIS_CHAIN_SHA256: str = "0" * 64
 _SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -595,12 +598,479 @@ def _summarize_llm_events(events: list[ProvenanceEvent]) -> dict[str, Any]:
     }
 
 
+_RAISE_STAGES: tuple[tuple[str, str, str, frozenset[str]], ...] = (
+    (
+        "discovery",
+        "Discovery & Search",
+        "Literatür Keşfi ve Tarama",
+        frozenset({"api_discovery"}),
+    ),
+    (
+        "verification",
+        "Source Verification & Retraction Surveillance",
+        "Kaynak Doğrulama ve Geri Çekme İzlemi",
+        frozenset({"source_verify", "retraction_check", "living_watch"}),
+    ),
+    (
+        "screening",
+        "PRISMA Dual Screening & Resolution",
+        "PRISMA Çift-Tarama ve İnsan Hakemliği",
+        frozenset({"screening_review"}),
+    ),
+    (
+        "extraction",
+        "Full-Text Ingestion & Evidence Extraction",
+        "Tam Metin Ayrıştırma ve Kanıt Çıkarımı",
+        frozenset({"pdf_ingest", "jats_ingest", "evidence_extract"}),
+    ),
+    (
+        "appraisal",
+        "Critical Appraisal & Trustworthiness (RoB / INSPECT-SR / GRADE)",
+        "Eleştirel Değerlendirme ve Güvenilirlik (RoB / INSPECT-SR / GRADE)",
+        frozenset({"appraisal_audit"}),
+    ),
+    (
+        "synthesis_audit",
+        "Synthesis, Claims, Entailment & Forensics Audit",
+        "Sentez, İddia, Çıkarım ve Adli İstatistik Denetimi",
+        frozenset(
+            {
+                "claim_register",
+                "entailment_audit",
+                "citation_context_audit",
+                "claim_drift_audit",
+                "stats_check",
+                "synthesis_graph",
+                "gate_check",
+                "pack_validate",
+            }
+        ),
+    ),
+    (
+        "writing_export",
+        "Manuscript Drafting, Review & Deliverable Export",
+        "Metin Yazımı, Hakemlik ve Çıktı Dışa Aktarımı",
+        frozenset({"manuscript_draft", "human_review", "export_artifact", "other"}),
+    ),
+)
+
+
+def _summarize_raise_screening_metrics(workspace: Workspace) -> dict[str, Any]:
+    """Read ``sources/screening.jsonl`` directly (zero core->audit imports) for RAISE 2 metrics."""
+    from research_intel.schemas.screening import ScreeningRecord
+
+    ledger = workspace.sources_dir / "screening.jsonl"
+    if not ledger.is_file():
+        return {"ledger_present": False, "stages": {}}
+    try:
+        rows = read_jsonl(ledger)
+        records = [ScreeningRecord.model_validate(row) for row in rows]
+    except (OSError, ValueError, ValidationError):
+        return {"ledger_present": True, "parse_error": True, "stages": {}}
+
+    by_stage_sid: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in records:
+        key = (rec.stage, rec.source_id)
+        entry = by_stage_sid.setdefault(key, {"votes": {}, "resolution": None})
+        if rec.record_type == "vote" and rec.slot is not None:
+            entry["votes"][rec.slot] = rec
+        elif rec.record_type == "resolution":
+            entry["resolution"] = rec
+
+    def _bin(dec: str) -> str:
+        return "exclude" if dec == "exclude" else "include"
+
+    def _fmt_rate(num: int, den: int) -> dict[str, Any] | None:
+        if den <= 0:
+            return None
+        prop = wilson_ci(num, den, confidence=0.95)
+        return {
+            "estimate": round(prop.estimate, 4),
+            "ci95": [round(prop.low, 4), round(prop.high, 4)],
+        }
+
+    stages_out: dict[str, Any] = {}
+    for stage in ("title_abstract", "full_text"):
+        tp = fp = tn = fn = 0
+        human_resolutions = 0
+        paired_records = 0
+        llm_votes_total = 0
+        models: set[str] = set()
+
+        for (stg, _sid), entry in by_stage_sid.items():
+            if stg != stage:
+                continue
+            votes: dict[str, ScreeningRecord] = entry["votes"]
+            res: ScreeningRecord | None = entry["resolution"]
+            if len(votes) == 2:
+                paired_records += 1
+            if res is not None:
+                human_resolutions += 1
+
+            llm_slots = [s for s in ("a", "b") if s in votes and votes[s].actor_kind == "llm_model"]
+            llm_votes_total += len(llm_slots)
+            for s in llm_slots:
+                mid_val = votes[s].model_id
+                if mid_val:
+                    models.add(mid_val)
+            if not llm_slots:
+                continue
+
+            truth: str | None = None
+            if res is not None and res.decision in ("include", "exclude"):
+                truth = res.decision
+            elif len(llm_slots) == 1:
+                other = "b" if llm_slots[0] == "a" else "a"
+                other_v = votes.get(other)
+                if (
+                    other_v is not None
+                    and other_v.actor_kind == "human"
+                    and other_v.decision in ("include", "exclude")
+                ):
+                    truth = other_v.decision
+            if truth is None:
+                continue
+
+            if len(llm_slots) == 2:
+                pred = (
+                    "exclude"
+                    if _bin(votes["a"].decision) == "exclude"
+                    and _bin(votes["b"].decision) == "exclude"
+                    else "include"
+                )
+            else:
+                pred = _bin(votes[llm_slots[0]].decision)
+
+            if pred == "include" and truth == "include":
+                tp += 1
+            elif pred == "include" and truth == "exclude":
+                fp += 1
+            elif pred == "exclude" and truth == "exclude":
+                tn += 1
+            else:
+                fn += 1
+
+        n_val = tp + fp + tn + fn
+        if paired_records or human_resolutions or llm_votes_total or n_val:
+            stages_out[stage] = {
+                "paired_records": paired_records,
+                "human_resolutions": human_resolutions,
+                "llm_votes_total": llm_votes_total,
+                "n_validated": n_val,
+                "confusion_matrix": {"tp": tp, "fp": fp, "tn": tn, "fn": fn},
+                "sensitivity": _fmt_rate(tp, tp + fn),
+                "specificity": _fmt_rate(tn, tn + fp),
+                "npv": _fmt_rate(tn, tn + fn),
+                "false_exclusion_rate": _fmt_rate(fn, tp + fn),
+                "models": sorted(models),
+            }
+
+    return {"ledger_present": True, "stages": stages_out}
+
+
+def _summarize_raise_appraisals(workspace: Workspace) -> dict[str, Any]:
+    """Read ``sources/appraisal.jsonl`` directly (zero core->audit imports) for RAISE 2 summary."""
+    from research_intel.schemas.appraisal import StudyAppraisalRecord
+
+    ledger = workspace.sources_dir / "appraisal.jsonl"
+    if not ledger.is_file():
+        return {"ledger_present": False, "total": 0, "by_tool": {}, "by_assessor_kind": {}}
+    try:
+        rows = read_jsonl(ledger)
+        records = [StudyAppraisalRecord.model_validate(row) for row in rows]
+    except (OSError, ValueError, ValidationError):
+        return {"ledger_present": True, "parse_error": True, "total": 0}
+
+    by_tool: dict[str, int] = defaultdict(int)
+    by_assessor: dict[str, int] = defaultdict(int)
+    for rec in records:
+        by_tool[rec.tool] += 1
+        by_assessor[rec.assessor_kind] += 1
+    return {
+        "ledger_present": True,
+        "total": len(records),
+        "by_tool": dict(sorted(by_tool.items())),
+        "by_assessor_kind": dict(sorted(by_assessor.items())),
+    }
+
+
+def _render_raise_2025_disclosure(
+    workspace: Workspace,
+    *,
+    events: list[ProvenanceEvent],
+    summary: dict[str, Any],
+) -> str:
+    """Render a RAISE 2025/2026 (RAISE 1–3) AI Transparency & Governance Report."""
+    config = workspace.load_config()
+    is_tr = config.locale == "tr"
+    chain = verify_provenance_chain(workspace)
+    screening_metrics = _summarize_raise_screening_metrics(workspace)
+    appraisal_summary = _summarize_raise_appraisals(workspace)
+
+    models_txt = (
+        ", ".join(summary["models"])
+        if summary["models"]
+        else (
+            "Yok (yalnız deterministik çekirdek)"
+            if is_tr
+            else "None (deterministic kernel only)"
+        )
+    )
+    platforms_txt = ", ".join(summary["platforms"]) if summary["platforms"] else "cli_local"
+    head_sha = chain.get("head_sha256") or ("yok / boş zincir" if is_tr else "none (empty chain)")
+    chain_status = (
+        ("GEÇERLİ (VALID)" if chain["ok"] else "BOZULMUŞ (COMPROMISED)")
+        if is_tr
+        else ("VALID" if chain["ok"] else "COMPROMISED")
+    )
+
+    lines: list[str] = []
+    if is_tr:
+        lines.extend(
+            [
+                "# RAISE 2025/2026 Yapay Zekâ Şeffaflık ve Yönetişim Raporu",
+                "",
+                f"- **Proje / Çalışma Alanı:** {config.title} (`{config.workspace_id}`)",
+                (
+                    f"- **Motor / Şema Sürümü:** `research-intel` v{__version__} "
+                    f"(`schema_version={SCHEMA_VERSION}`)"
+                ),
+                f"- **Toplam Köken Olayı:** {summary['total_events']} "
+                f"(ÜYZ/LLM içeren: {summary['llm_count']}, "
+                f"insan onayı bekleyen: {summary['unverified_count']})",
+                f"- **Gözlemlenen Modeller:** {models_txt}",
+                f"- **Çalışma Platformları:** {platforms_txt}",
+                f"- **Provenance SHA-256 Zincir Durumu (`logs/provenance.jsonl`):** {chain_status} "
+                f"(zincirli: {chain['chained_events']}, eski zincirsiz: "
+                f"{chain['legacy_unchained_events']})",
+                f"- **SHA-256 Zincir Başı (`head_sha256`):** `{head_sha}`",
+                "",
+                "## RAISE 1 — Aşama Bazlı Yapay Zekâ ve İnsan Rol Dağılımı",
+                "",
+                "| Aşama | Yapay Zekâ Rolü / Modu | İnsan Gözetim Rolü | Toplam Olay | "
+                "LLM Olayı | İnsan Onaylı | Modeller |",
+                "| :--- | :--- | :--- | :---: | :---: | :---: | :--- |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "# RAISE 2025/2026 AI Transparency & Governance Report",
+                "",
+                f"- **Project / Workspace:** {config.title} (`{config.workspace_id}`)",
+                (
+                    f"- **Engine / Schema Version:** `research-intel` v{__version__} "
+                    f"(`schema_version={SCHEMA_VERSION}`)"
+                ),
+                f"- **Total Provenance Events:** {summary['total_events']} "
+                f"(LLM-involved: {summary['llm_count']}, "
+                f"pending human verification: {summary['unverified_count']})",
+                f"- **Models Observed:** {models_txt}",
+                f"- **Host Platforms:** {platforms_txt}",
+                f"- **Provenance SHA-256 Chain Status (`logs/provenance.jsonl`):** {chain_status} "
+                f"(chained: {chain['chained_events']}, legacy unchained: "
+                f"{chain['legacy_unchained_events']})",
+                f"- **SHA-256 Chain Head (`head_sha256`):** `{head_sha}`",
+                "",
+                "## RAISE 1 — Stage-by-Stage AI & Human Role Allocation",
+                "",
+                "| Stage | AI Role / Mode | Human Oversight Role | Total Events | "
+                "LLM Events | Human-Verified | Models |",
+                "| :--- | :--- | :--- | :---: | :---: | :---: | :--- |",
+            ]
+        )
+
+    for _stage_id, label_en, label_tr, act_types in _RAISE_STAGES:
+        stage_evs = [ev for ev in events if ev.activity_type in act_types]
+        stage_llm = [ev for ev in stage_evs if ev.llm_involved]
+        stage_human_ver = sum(1 for ev in stage_evs if ev.human_verified)
+        stage_llm_ver = sum(1 for ev in stage_llm if ev.human_verified)
+        stage_models = sorted({ev.model_id for ev in stage_llm if ev.model_id})
+        lbl = label_tr if is_tr else label_en
+
+        if not stage_evs:
+            ai_role = "Kayıt yok" if is_tr else "No events recorded"
+            human_role = "—"
+        elif not stage_llm:
+            ai_role = (
+                "Yalnız deterministik çekirdek (LLM yok)"
+                if is_tr
+                else "Deterministic kernel only (no LLM)"
+            )
+            human_role = (
+                "Tam insan kontrolü" if stage_human_ver > 0 else "Otomatik deterministik denetim"
+            ) if is_tr else (
+                "Direct human execution/sign-off"
+                if stage_human_ver > 0
+                else "Automated deterministic verification"
+            )
+        elif stage_llm_ver == len(stage_llm):
+            ai_role = "AI-destekli (doğrulandı)" if is_tr else "AI-assisted (human-verified)"
+            human_role = (
+                "İnsan doğrulaması ve nihai onay tamamlandı"
+                if is_tr
+                else "Human oversight & verification completed"
+            )
+        else:
+            ai_role = (
+                "AI-destekli (kısmi/bekleyen onay)"
+                if is_tr
+                else "AI-assisted (verification pending)"
+            )
+            human_role = (
+                f"{len(stage_llm) - stage_llm_ver} LLM olayı insan onayı bekliyor"
+                if is_tr
+                else f"{len(stage_llm) - stage_llm_ver} LLM event(s) pending human sign-off"
+            )
+        models_cell = ", ".join(stage_models) if stage_models else "—"
+        lines.append(
+            f"| {lbl} | {ai_role} | {human_role} | {len(stage_evs)} | "
+            f"{len(stage_llm)} | {stage_human_ver} | {models_cell} |"
+        )
+
+    lines.append("")
+    if is_tr:
+        lines.append("## RAISE 2 — Ampirik Doğrulama ve Gözetim Metrikleri Özeti")
+    else:
+        lines.append("## RAISE 2 — Empirical Validation & Oversight Metrics Summary")
+    lines.append("")
+
+    def _fmt_metric_cell(blk: dict[str, Any] | None) -> str:
+        if not blk:
+            return "—"
+        lo, hi = blk["ci95"]
+        return f"{blk['estimate']:.3f} (95% CI [{lo:.3f}, {hi:.3f}])"
+
+    scr_stages = screening_metrics.get("stages") or {}
+    validated_stages = {k: v for k, v in scr_stages.items() if v.get("n_validated", 0) > 0}
+    if validated_stages:
+        if is_tr:
+            lines.append(
+                "| Tarama Aşaması | Doğrulanan n | TP/FP/TN/FN | Duyarlılık (Sensitivity) | "
+                "Özgüllük (Specificity) | NPV | Yanlış Dışlama Oranı (FNR) |"
+            )
+        else:
+            lines.append(
+                "| Screening Stage | Validated n | TP/FP/TN/FN | Sensitivity | "
+                "Specificity | NPV | False Exclusion Rate (FNR) |"
+            )
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for stg, stg_data in validated_stages.items():
+            cm = stg_data["confusion_matrix"]
+            cm_txt = f"{cm['tp']}/{cm['fp']}/{cm['tn']}/{cm['fn']}"
+            lines.append(
+                f"| `{stg}` | {stg_data['n_validated']} | {cm_txt} | "
+                f"{_fmt_metric_cell(stg_data['sensitivity'])} | "
+                f"{_fmt_metric_cell(stg_data['specificity'])} | "
+                f"{_fmt_metric_cell(stg_data['npv'])} | "
+                f"{_fmt_metric_cell(stg_data['false_exclusion_rate'])} |"
+            )
+    else:
+        if is_tr:
+            lines.append(
+                "- **AI-vs-İnsan Tarama Doğrulaması:** `sources/screening.jsonl` içinde insan "
+                "referans kararıyla eşleşmiş LLM tarama oyu bulunmamaktadır (tam insan taraması "
+                "veya henüz tarama kaydı yok)."
+            )
+        else:
+            lines.append(
+                "- **AI-vs-Human Screening Validation:** No LLM screening votes paired with "
+                "human reference decisions recorded in `sources/screening.jsonl` "
+                "(human-only screening or screening not yet recorded)."
+            )
+
+    if appraisal_summary.get("total", 0) > 0:
+        tools_txt = ", ".join(
+            f"`{k}`={v}" for k, v in (appraisal_summary.get("by_tool") or {}).items()
+        )
+        assessor_txt = ", ".join(
+            f"`{k}`={v}" for k, v in (appraisal_summary.get("by_assessor_kind") or {}).items()
+        )
+        if is_tr:
+            lines.append(
+                f"- **Eleştirel Değerlendirme & Güvenilirlik (`sources/appraisal.jsonl`):** "
+                f"{appraisal_summary['total']} kayıt ({tools_txt}; değerlendirici: {assessor_txt})."
+            )
+        else:
+            lines.append(
+                f"- **Critical Appraisal & Trustworthiness (`sources/appraisal.jsonl`):** "
+                f"{appraisal_summary['total']} record(s) ({tools_txt}; assessor: {assessor_txt})."
+            )
+
+    lines.append("")
+    if is_tr:
+        lines.extend(
+            [
+                "## RAISE 3 — Hesap Verebilirlik, Yönetişim ve Kriptografik Bütünlük Güvenceleri",
+                "",
+                "- **Katman-0 Deterministik Çekirdek:** Python çekirdeği (`src/research_intel/`) "
+                "sıfır LLM API çağrısı yapar; tüm kaynak doğrulama, istatistiksel adli denetim ve "
+                "çift-tarama paket izolasyonu deterministik olarak yürütülür.",
+                "- **İnsan Hakemliği Kilidi:** Çift-tarama uyuşmazlık çözümleri şema ve çekirdek "
+                "düzeyinde yalnızca insan (`resolver_kind=\"human\"`) ile sınırlıdır; aktif "
+                "öğrenme durdurma telemetrisi asla otomatik dışlama yapmaz "
+                "(`never_auto_excludes=true`).",
+                f"- **Kriptografik Köken Kanıtı:** `logs/provenance.jsonl` SHA-256 zincir başı "
+                f"`{head_sha}` ({chain_status}).",
+                "- **Araştırmacı Sorumluluğu:** Tüm bilimsel yargılar, dâhil etme/dışlama "
+                "kararları ve nihai yorumların sorumluluğu tamamen insan yazarlara aittir.",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "## RAISE 3 — Accountability, Governance & Cryptographic Integrity Safeguards",
+                "",
+                "- **Layer 0 Deterministic Kernel:** The Python kernel (`src/research_intel/`) "
+                "makes zero LLM API calls; source verification, forensic statistics, and isolated "
+                "dual-screening packet sealing execute deterministically.",
+                "- **Mandatory Human Oversight Lock:** Screening conflict tie-breaks are "
+                "structurally restricted to humans (`resolver_kind=\"human\"`); active-learning "
+                "stopping telemetry is strictly advisory (`never_auto_excludes=true`).",
+                f"- **Cryptographic Provenance Anchor:** `logs/provenance.jsonl` SHA-256 chain "
+                f"head `{head_sha}` ({chain_status}).",
+                "- **Author Accountability:** Human authors retain full scientific responsibility "
+                "for eligibility judgments, evidence synthesis, and published conclusions.",
+            ]
+        )
+
+    if not chain["ok"]:
+        lines.extend(
+            [
+                "",
+                (
+                    f"> **KRİTİK UYARI:** `logs/provenance.jsonl` hash zincirinde "
+                    f"{len(chain['errors'])} bütünlük hatası tespit edildi; teslim öncesi "
+                    "denetlenmelidir."
+                    if is_tr
+                    else f"> **CRITICAL WARNING:** {len(chain['errors'])} integrity error(s) "
+                    "detected in `logs/provenance.jsonl` hash chain; audit before submission."
+                ),
+            ]
+        )
+    if summary["unverified_count"] > 0:
+        lines.extend(
+            [
+                "",
+                (
+                    f"> **UYARI:** {summary['unverified_count']} adet AI destekli köken olayı "
+                    "henüz `human_verified=true` olarak onaylanmamıştır."
+                    if is_tr
+                    else f"> **WARNING:** {summary['unverified_count']} AI-assisted provenance "
+                    "event(s) remain pending explicit human verification (`human_verified=false`)."
+                ),
+            ]
+        )
+
+    return "\n".join(lines) + "\n"
+
+
 def export_ai_disclosure(
     workspace: Workspace,
-    fmt: DisclosureFormat = "generic",
+    fmt: AiDisclosureFormat = "generic",
 ) -> str:
     """Render an AI/ÜYZ usage disclosure statement from ``logs/provenance.jsonl``."""
-    valid_formats: set[str] = {"tubitak-uyz", "ieee", "elsevier", "generic"}
+    valid_formats: set[str] = {"tubitak-uyz", "ieee", "elsevier", "generic", "raise-2025"}
     if fmt not in valid_formats:
         raise ValueError(
             f"Unsupported AI disclosure format {fmt!r}; expected one of {sorted(valid_formats)}"
@@ -609,6 +1079,9 @@ def export_ai_disclosure(
     config = workspace.load_config()
     events = load_events(workspace)
     summary = _summarize_llm_events(events)
+
+    if fmt == "raise-2025":
+        return _render_raise_2025_disclosure(workspace, events=events, summary=summary)
 
     models_str = ", ".join(summary["models"]) if summary["models"] else "Belirtilmedi / None"
     models_en = ", ".join(summary["models"]) if summary["models"] else "None"
@@ -758,6 +1231,7 @@ def export_ai_disclosure(
 
 __all__ = [
     "GENESIS_CHAIN_SHA256",
+    "AiDisclosureFormat",
     "compute_event_chain_sha256",
     "export_ai_disclosure",
     "export_prov_jsonld",

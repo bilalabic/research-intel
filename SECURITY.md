@@ -45,7 +45,7 @@ Include in your report:
 
 - Optional credentials (`OPENALEX_API_KEY`, `S2_API_KEY`, `ZOTERO_API_KEY`, `RI_MCP_AUTH_TOKEN`) are read strictly from environment variables and transmitted only via approved HTTP headers (`Authorization: Bearer`, `x-api-key`) to allowlisted HTTPS origins.
 - Secrets are **never** placed in query URLs, cached under `.research/cache/`, printed to `stderr`, emitted in MCP task responses (`redact_recursive`), or written to `logs/provenance.jsonl`.
-- `ri check privacy --strict` scans drafts, DOCX comments/footnotes/endnotes, and provenance logs for PII (including delimited TCKN, emails, phone numbers, and secret token patterns).
+- `ri check privacy` scans drafts, DOCX comments/footnotes/endnotes, and provenance logs for PII (including delimited TCKN, emails, phone numbers, and secret token patterns).
 
 ### 3.2 Network, SSRF & DNS-Rebinding Defense
 

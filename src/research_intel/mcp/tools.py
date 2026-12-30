@@ -38,7 +38,18 @@ if TYPE_CHECKING:
 
 QueryMode = Literal["auto", "mem", "fts", "hybrid"]
 QueryKind = Literal["all", "source", "evidence", "claim"]
-ExportFormat = Literal["ai-disclosure", "prov-jsonld", "bib", "csl", "xlsx", "obsidian"]
+AuditCheckName = Literal["gates", "privacy", "stats-integrity", "claim-drift", "living-watch"]
+ExportFormat = Literal[
+    "ai-disclosure",
+    "prov-jsonld",
+    "bib",
+    "csl",
+    "ris",
+    "xlsx",
+    "obsidian",
+    "report-html",
+    "prisma-flow",
+]
 EVIDENCE_EXPLORER_URI = "ui://research-intel/evidence-explorer"
 
 TOOL_NAMES: tuple[str, ...] = (
@@ -70,8 +81,26 @@ _PROTECTED_TOP_LEVEL_NAMES: frozenset[str] = frozenset(
 MAX_QUERY_LENGTH = 2000
 _VALID_QUERY_MODES: frozenset[str] = frozenset({"auto", "mem", "fts", "hybrid"})
 _VALID_QUERY_KINDS: frozenset[str] = frozenset({"all", "source", "evidence", "claim"})
+_VALID_AUDIT_CHECKS: tuple[str, ...] = (
+    "gates",
+    "privacy",
+    "stats-integrity",
+    "claim-drift",
+    "living-watch",
+)
+_VALID_AUDIT_CHECKS_SET: frozenset[str] = frozenset(_VALID_AUDIT_CHECKS)
 _VALID_EXPORT_FORMATS: frozenset[str] = frozenset(
-    {"ai-disclosure", "prov-jsonld", "bib", "csl", "xlsx", "obsidian"}
+    {
+        "ai-disclosure",
+        "prov-jsonld",
+        "bib",
+        "csl",
+        "ris",
+        "xlsx",
+        "obsidian",
+        "report-html",
+        "prisma-flow",
+    }
 )
 _VALID_DISCLOSURE_FORMATS: frozenset[str] = frozenset(
     {"tubitak-uyz", "ieee", "elsevier", "generic"}
@@ -845,10 +874,11 @@ def audit_workspace(
     workspace_root: str | Path | None,
     strict: bool = False,
     stage: str | None = None,
+    checks: Sequence[str] | None = None,
     *,
     allowed_workspace_root: Path | str | None = None,
 ) -> CliEnvelope:
-    """Evaluate capability gates (CG1..CG5) and scan workspace privacy."""
+    """Evaluate capability gates (CG1..CG5), workspace privacy, and optional integrity checks."""
     command = "ri check gates"
     try:
         ws = _open_confined_workspace(
@@ -860,60 +890,262 @@ def audit_workspace(
     except FileNotFoundError as exc:
         return _workspace_missing_envelope(command, exc)
 
-    from research_intel.audit.capability_gates import evaluate_gates
-    from research_intel.audit.consistency import check_consistency
-    from research_intel.audit.privacy import scan_workspace_privacy
-
     strict_flag = bool(strict)
-    privacy_rep = scan_workspace_privacy(ws)
-    consistency_rep = check_consistency(ws)
-    gates_rep = evaluate_gates(
-        ws,
-        stage=stage,
-        strict=strict_flag,
-        persist=True,
-        consistency_report=consistency_rep,
-        privacy_report=privacy_rep,
-    )
 
-    warnings_list: list[CliMessage] = []
-    errors_list: list[CliMessage] = []
+    # Default path (checks=None): preserve exact single-pass gates + privacy behavior
+    if checks is None:
+        from research_intel.audit.capability_gates import evaluate_gates
+        from research_intel.audit.consistency import check_consistency
+        from research_intel.audit.privacy import scan_workspace_privacy
 
-    warnings_list.extend(_to_cli_messages(gates_rep["warnings"], default_code="GATE_WARNING"))
-    errors_list.extend(_to_cli_messages(gates_rep["errors"], default_code="GATE_FAILED"))
+        privacy_rep = scan_workspace_privacy(ws)
+        consistency_rep = check_consistency(ws)
+        gates_rep = evaluate_gates(
+            ws,
+            stage=stage,
+            strict=strict_flag,
+            persist=True,
+            consistency_report=consistency_rep,
+            privacy_report=privacy_rep,
+        )
 
-    seen_errors = {e.message for e in errors_list}
-    for item in _to_cli_messages(privacy_rep["errors"], default_code="PRIVACY_VIOLATION"):
-        if item.message not in seen_errors:
-            errors_list.append(item)
-            seen_errors.add(item.message)
+        warnings_list: list[CliMessage] = []
+        errors_list: list[CliMessage] = []
 
-    seen_warnings = {w.message for w in warnings_list}
-    for item in _to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING"):
-        if item.message not in seen_warnings:
-            warnings_list.append(item)
-            seen_warnings.add(item.message)
+        warnings_list.extend(_to_cli_messages(gates_rep["warnings"], default_code="GATE_WARNING"))
+        errors_list.extend(_to_cli_messages(gates_rep["errors"], default_code="GATE_FAILED"))
 
-    all_ok = bool(gates_rep["ok"]) and bool(privacy_rep["ok"])
+        seen_errors = {e.message for e in errors_list}
+        for item in _to_cli_messages(privacy_rep["errors"], default_code="PRIVACY_VIOLATION"):
+            if item.message not in seen_errors:
+                errors_list.append(item)
+                seen_errors.add(item.message)
+
+        seen_warnings = {w.message for w in warnings_list}
+        for item in _to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING"):
+            if item.message not in seen_warnings:
+                warnings_list.append(item)
+                seen_warnings.add(item.message)
+
+        all_ok = bool(gates_rep["ok"]) and bool(privacy_rep["ok"])
+        return CliEnvelope(
+            command=command,
+            ok=all_ok,
+            exit_code=int(ExitCode.OK if all_ok else ExitCode.GATE_BLOCKED),
+            workspace_id=gates_rep["workspace_id"],
+            locale=gates_rep["locale"],
+            capability_gates=gates_rep["capability_gates"],
+            warnings=warnings_list,
+            errors=errors_list,
+            data={
+                "evaluated_gates": gates_rep["evaluated_gates"],
+                "gates": gates_rep["gates"],
+                "counters": gates_rep["counters"],
+                "privacy": {
+                    "ok": privacy_rep["ok"],
+                    "scanned_files": privacy_rep["scanned_files"],
+                    "scopes": privacy_rep["scopes"],
+                },
+            },
+        )
+
+    ws_id, locale, gates = _workspace_meta(ws)
+    if isinstance(checks, str):
+        raw_checks = [c.strip() for c in checks.split(",") if c.strip()]
+    else:
+        raw_checks = [str(c).strip() for c in checks if str(c).strip()]
+
+    selected: list[str] = list(dict.fromkeys(raw_checks))
+    invalid = [c for c in selected if c not in _VALID_AUDIT_CHECKS_SET]
+    if not selected or invalid:
+        return CliEnvelope(
+            command="ri check all",
+            ok=False,
+            exit_code=int(ExitCode.USAGE_ERROR),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            errors=[
+                CliMessage(
+                    code="INVALID_AUDIT_CHECKS",
+                    message=(
+                        f"Invalid audit checks {invalid or list(checks)!r}; "
+                        f"expected non-empty subset of {list(_VALID_AUDIT_CHECKS)}."
+                    ),
+                )
+            ],
+        )
+
+    selected_set = set(selected)
+    has_extra = bool(selected_set - {"gates", "privacy"})
+    eff_command = "ri check all" if has_extra else "ri check gates"
+
+    warnings_list = []
+    errors_list = []
+    seen_check_errors: set[str] = set()
+    seen_check_warnings: set[tuple[str, str]] = set()
+
+    def _add_errors(items: Sequence[CliMessage]) -> None:
+        for item in items:
+            if item.message not in seen_check_errors:
+                errors_list.append(item)
+                seen_check_errors.add(item.message)
+
+    def _add_warnings(items: Sequence[CliMessage]) -> None:
+        for item in items:
+            key = (item.code, item.message)
+            if key not in seen_check_warnings:
+                warnings_list.append(item)
+                seen_check_warnings.add(key)
+
+    data: dict[str, Any] = {"checks_run": selected}
+    all_ok = True
+
+    privacy_rep_opt: dict[str, Any] | None = None
+    if "privacy" in selected_set:
+        from research_intel.audit.privacy import scan_workspace_privacy
+
+        privacy_rep_opt = scan_workspace_privacy(ws)
+        all_ok = all_ok and bool(privacy_rep_opt["ok"])
+        _add_errors(_to_cli_messages(privacy_rep_opt["errors"], default_code="PRIVACY_VIOLATION"))
+        _add_warnings(
+            _to_cli_messages(privacy_rep_opt["warnings"], default_code="PRIVACY_WARNING")
+        )
+        data["privacy"] = {
+            "ok": privacy_rep_opt["ok"],
+            "scanned_files": privacy_rep_opt["scanned_files"],
+            "scopes": privacy_rep_opt["scopes"],
+        }
+
+    if "gates" in selected_set:
+        from research_intel.audit.capability_gates import evaluate_gates
+        from research_intel.audit.consistency import check_consistency
+
+        consistency_rep_opt = check_consistency(ws)
+        gates_rep_opt = evaluate_gates(
+            ws,
+            stage=stage,
+            strict=strict_flag,
+            persist=True,
+            consistency_report=consistency_rep_opt,
+            privacy_report=privacy_rep_opt,
+        )
+        all_ok = all_ok and bool(gates_rep_opt["ok"])
+        ws_id = gates_rep_opt["workspace_id"]
+        locale = gates_rep_opt["locale"]
+        gates = gates_rep_opt["capability_gates"]
+        _add_warnings(_to_cli_messages(gates_rep_opt["warnings"], default_code="GATE_WARNING"))
+        _add_errors(_to_cli_messages(gates_rep_opt["errors"], default_code="GATE_FAILED"))
+        data["evaluated_gates"] = gates_rep_opt["evaluated_gates"]
+        data["gates"] = gates_rep_opt["gates"]
+        data["counters"] = gates_rep_opt["counters"]
+
+    if "stats-integrity" in selected_set:
+        from pydantic import ValidationError
+
+        from research_intel.audit.stats_integrity import (
+            SEVERITY_ERROR,
+            SEVERITY_WARNING,
+            run_stats_integrity,
+        )
+
+        try:
+            stats_rep = run_stats_integrity(ws, strict=strict_flag)
+            all_ok = all_ok and bool(stats_rep["ok"])
+            s_findings = stats_rep.get("findings") or []
+            s_errs = [
+                f
+                for f in s_findings
+                if f.get("severity") == SEVERITY_ERROR
+                or (strict_flag and f.get("severity") == SEVERITY_WARNING)
+            ]
+            s_warns = [
+                f
+                for f in s_findings
+                if not strict_flag and f.get("severity") == SEVERITY_WARNING
+            ]
+            _add_errors(_to_cli_messages(s_errs, default_code="STATS_INTEGRITY_ERROR"))
+            _add_warnings(_to_cli_messages(s_warns, default_code="STATS_INTEGRITY_WARNING"))
+            data["stats_integrity"] = stats_rep
+        except (ValidationError, ValueError, OSError) as exc:
+            all_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="STATS_INTEGRITY_ERROR",
+                        message=redact_secrets(f"Stats integrity audit failed: {exc}"),
+                    )
+                ]
+            )
+            data["stats_integrity"] = {"ok": False, "error": redact_secrets(str(exc))}
+
+    if "claim-drift" in selected_set:
+        from pydantic import ValidationError
+
+        from research_intel.audit.claim_drift import ClaimDriftError, run_claim_drift
+
+        try:
+            drift_rep = run_claim_drift(
+                ws,
+                strict=strict_flag,
+                prepare_drift_packet=False,
+                record_provenance=False,
+            )
+            all_ok = all_ok and bool(drift_rep["ok"])
+            _add_errors(_to_cli_messages(drift_rep["errors"], default_code="CLAIM_DRIFT"))
+            _add_warnings(_to_cli_messages(drift_rep["warnings"], default_code="CLAIM_DRIFT"))
+            data["claim_drift"] = drift_rep
+        except (ClaimDriftError, ValidationError, ValueError, OSError) as exc:
+            all_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="CLAIM_DRIFT_ERROR",
+                        message=redact_secrets(f"Claim drift audit failed: {exc}"),
+                    )
+                ]
+            )
+            data["claim_drift"] = {"ok": False, "error": redact_secrets(str(exc))}
+
+    if "living-watch" in selected_set:
+        from pydantic import ValidationError
+
+        from research_intel.audit.living_watch import LivingWatchError, run_living_watch
+
+        try:
+            living_rep = run_living_watch(
+                ws,
+                strict=strict_flag,
+                online=False,
+                sync_retractions=False,
+                record_provenance=False,
+            )
+            all_ok = all_ok and bool(living_rep["ok"])
+            _add_errors(_to_cli_messages(living_rep["errors"], default_code="LIVING_WATCH"))
+            _add_warnings(_to_cli_messages(living_rep["warnings"], default_code="LIVING_WATCH"))
+            data["living_watch"] = living_rep
+        except (LivingWatchError, ValidationError, ValueError, OSError) as exc:
+            all_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="LIVING_WATCH_ERROR",
+                        message=redact_secrets(f"Living watch audit failed: {exc}"),
+                    )
+                ]
+            )
+            data["living_watch"] = {"ok": False, "error": redact_secrets(str(exc))}
+
     return CliEnvelope(
-        command=command,
+        command=eff_command,
         ok=all_ok,
         exit_code=int(ExitCode.OK if all_ok else ExitCode.GATE_BLOCKED),
-        workspace_id=gates_rep["workspace_id"],
-        locale=gates_rep["locale"],
-        capability_gates=gates_rep["capability_gates"],
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=gates,
         warnings=warnings_list,
         errors=errors_list,
-        data={
-            "evaluated_gates": gates_rep["evaluated_gates"],
-            "gates": gates_rep["gates"],
-            "counters": gates_rep["counters"],
-            "privacy": {
-                "ok": privacy_rep["ok"],
-                "scanned_files": privacy_rep["scanned_files"],
-                "scopes": privacy_rep["scopes"],
-            },
-        },
+        data=data,
     )
 
 
@@ -1100,6 +1332,203 @@ def export_artifact(
             },
         )
 
+    if format == "ris":
+        from research_intel.export.bib_csl import export_ris
+
+        catalog = ws.load_catalog()
+        content = export_ris(catalog, include_blocked=False)
+        target = (
+            confined_out
+            if confined_out is not None
+            else (ws.outputs_dir / "references.ris").resolve()
+        )
+        write_text_utf8(target, content)
+        digest = sha256_file(target)
+        entry_count = sum(1 for line in content.splitlines() if line.startswith("TY  -"))
+        prov = record_event(
+            ws,
+            activity_type="export_artifact",
+            tool_name="ri export ris",
+            output_sha256=digest,
+            summary_note=f"Exported {entry_count} RIS entries to {target.name}.",
+        )
+        return CliEnvelope(
+            command="ri export ris",
+            ok=True,
+            exit_code=int(ExitCode.OK),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            provenance_event_id=prov.prov_id,
+            data={
+                "output_path": str(target),
+                "entries_count": entry_count,
+                "sha256": digest,
+            },
+        )
+
+    if format == "prisma-flow":
+        from research_intel.export.prisma_flow import PrismaFlowError, export_prisma_flow
+
+        prisma_fmt = "both"
+        if confined_out is not None:
+            suf = confined_out.suffix.lower()
+            if suf == ".svg":
+                prisma_fmt = "svg"
+            elif suf in {".mmd", ".md"}:
+                prisma_fmt = "mermaid"
+            elif suf == ".json":
+                prisma_fmt = "json"
+
+        try:
+            prisma_res = export_prisma_flow(ws, fmt=prisma_fmt, locale="auto", strict=False)
+        except (PrismaFlowError, ValueError) as exc:
+            return CliEnvelope(
+                command="ri export prisma-flow",
+                ok=False,
+                exit_code=int(ExitCode.USAGE_ERROR),
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                errors=[CliMessage(code="PRISMA_FLOW_ERROR", message=redact_secrets(str(exc)))],
+            )
+
+        prisma_warnings = [
+            CliMessage(code="PRISMA_FLOW_WARNING", message=redact_secrets(str(w)))
+            for w in prisma_res.get("warnings", [])
+        ]
+        if not prisma_res["ok"]:
+            prisma_errors = [
+                CliMessage(
+                    code="PRISMA_FLOW_INVALID",
+                    message=redact_secrets(str(e)),
+                    remediation=(
+                        "Resolve screening conflicts or fix PRISMA counts before exporting."
+                    ),
+                )
+                for e in prisma_res.get("errors", [])
+            ]
+            return CliEnvelope(
+                command="ri export prisma-flow",
+                ok=False,
+                exit_code=int(ExitCode.GATE_BLOCKED),
+                workspace_id=ws_id,
+                locale=locale,
+                capability_gates=gates,
+                warnings=prisma_warnings,
+                errors=prisma_errors,
+                data={"counts": prisma_res["counts"], "format": prisma_fmt},
+            )
+
+        written_paths: dict[str, str] = {}
+        if confined_out is not None and prisma_fmt != "both":
+            payload_text = prisma_res.get(prisma_fmt)
+            if isinstance(payload_text, str):
+                write_text_utf8(confined_out, payload_text)
+                written_paths[prisma_fmt] = str(confined_out)
+        else:
+            prisma_dir = (
+                confined_out if confined_out is not None else (ws.outputs_dir / "prisma").resolve()
+            )
+            prisma_dir.mkdir(parents=True, exist_ok=True)
+            if isinstance(prisma_res.get("mermaid"), str):
+                mmd_path = prisma_dir / "prisma-flow.mmd"
+                write_text_utf8(mmd_path, prisma_res["mermaid"])
+                written_paths["mermaid"] = str(mmd_path)
+            if isinstance(prisma_res.get("svg"), str):
+                svg_path = prisma_dir / "prisma-flow.svg"
+                write_text_utf8(svg_path, prisma_res["svg"])
+                written_paths["svg"] = str(svg_path)
+
+        primary_path = next(iter(written_paths.values()), None)
+        digest = sha256_file(primary_path) if primary_path else str(prisma_res["counts_sha256"])
+        prov = record_event(
+            ws,
+            activity_type="export_artifact",
+            tool_name="ri export prisma-flow",
+            output_sha256=digest,
+            summary_note=(
+                f"Exported PRISMA 2020 flow diagram ({prisma_fmt}) with "
+                f"counts_sha256={prisma_res['counts_sha256']}."
+            ),
+        )
+        return CliEnvelope(
+            command="ri export prisma-flow",
+            ok=True,
+            exit_code=int(ExitCode.OK),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            warnings=prisma_warnings,
+            provenance_event_id=prov.prov_id,
+            data={
+                "format": prisma_fmt,
+                "locale": prisma_res["locale"],
+                "counts": prisma_res["counts"],
+                "counts_sha256": prisma_res["counts_sha256"],
+                "output_paths": written_paths,
+                "sha256": digest,
+                "mermaid": prisma_res["mermaid"],
+                "svg": prisma_res["svg"],
+            },
+        )
+
+    if format == "report-html":
+        import importlib
+
+        try:
+            dossier_mod = importlib.import_module("research_intel.export.html_dossier")
+        except ModuleNotFoundError as exc:
+            if exc.name == "research_intel.export.html_dossier":
+                return CliEnvelope(
+                    command="ri export report-html",
+                    ok=False,
+                    exit_code=int(ExitCode.ERROR),
+                    workspace_id=ws_id,
+                    locale=locale,
+                    capability_gates=gates,
+                    errors=[
+                        CliMessage(
+                            code="HTML_DOSSIER_UNAVAILABLE",
+                            message="Module 'research_intel.export.html_dossier' is not available.",
+                        )
+                    ],
+                )
+            raise
+
+        export_html_fn: Callable[..., dict[str, Any]] = dossier_mod.export_html_dossier
+        info = export_html_fn(
+            ws,
+            out_path=confined_out,
+            meta_input=None,
+            locale="auto",
+        )
+        out_file = Path(str(info["output_path"]))
+        digest = str(info.get("sha256") or sha256_file(out_file))
+        info["sha256"] = digest
+        prov = record_event(
+            ws,
+            activity_type="export_artifact",
+            tool_name="ri export report-html",
+            output_sha256=digest,
+            summary_note=f"Exported offline HTML evidence dossier to {out_file.name}.",
+        )
+        html_warnings = [
+            CliMessage(code="HTML_DOSSIER_WARNING", message=redact_secrets(str(w)))
+            for w in (info.get("warnings") or [])
+        ]
+        return CliEnvelope(
+            command="ri export report-html",
+            ok=True,
+            exit_code=int(ExitCode.OK),
+            workspace_id=ws_id,
+            locale=locale,
+            capability_gates=gates,
+            warnings=html_warnings,
+            provenance_event_id=prov.prov_id,
+            data=info,
+        )
+
     if format == "xlsx":
         from research_intel.export.xlsx_matrix import export_workspace_matrix_xlsx
 
@@ -1162,6 +1591,18 @@ def export_artifact(
 # Tool Registry & MCP 2026-07-28 JSON Schemas
 # ---------------------------------------------------------------------------
 
+_CACHED_CLI_ENVELOPE_SCHEMA: dict[str, Any] | None = None
+
+
+def _cli_envelope_output_schema() -> dict[str, Any]:
+    """Return an isolated Draft 2020-12 JSON schema copy for ``CliEnvelope`` structured output."""
+    global _CACHED_CLI_ENVELOPE_SCHEMA
+    import copy
+
+    if _CACHED_CLI_ENVELOPE_SCHEMA is None:
+        _CACHED_CLI_ENVELOPE_SCHEMA = CliEnvelope.model_json_schema()
+    return copy.deepcopy(_CACHED_CLI_ENVELOPE_SCHEMA)
+
 
 def get_tool_definitions() -> list[dict[str, Any]]:
     """Return the 5 coarse-grained MCP 2026-07-28 tool schemas."""
@@ -1169,6 +1610,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "discover_sources",
+            "title": "Discover Academic Sources",
             "description": (
                 "Search academic literature across Zero-Key Day-1 providers "
                 "(Crossref, Europe PMC, arXiv) and optional OpenAlex, deduplicating into "
@@ -1214,14 +1656,17 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["query"],
                 "additionalProperties": False,
             },
+            "outputSchema": _cli_envelope_output_schema(),
             "annotations": {
                 "readOnlyHint": False,
+                "destructiveHint": False,
                 "idempotentHint": True,
                 "openWorldHint": True,
             },
         },
         {
             "name": "verify_catalog",
+            "title": "Verify Source or Catalog",
             "description": (
                 "Run fail-closed Layer A source or catalog verification (retraction checks, "
                 "Preprint-to-VoR checks, and L1/L2/L3 Tiered Evidence classification)."
@@ -1275,8 +1720,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "outputSchema": _cli_envelope_output_schema(),
             "annotations": {
                 "readOnlyHint": False,
+                "destructiveHint": False,
                 "idempotentHint": True,
                 "openWorldHint": True,
             },
@@ -1284,6 +1731,7 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "query_evidence",
+            "title": "Query Workspace Evidence",
             "description": (
                 "Search workspace sources, evidence units, and claims using Turkish-folded "
                 "in-memory BM25 ('mem'), SQLite FTS5 ('fts'), hybrid RRF ('hybrid'), or 'auto'."
@@ -1331,8 +1779,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 "required": ["query"],
                 "additionalProperties": False,
             },
+            "outputSchema": _cli_envelope_output_schema(),
             "annotations": {
                 "readOnlyHint": True,
+                "destructiveHint": False,
                 "idempotentHint": True,
                 "openWorldHint": False,
             },
@@ -1340,9 +1790,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "audit_workspace",
+            "title": "Audit Workspace Integrity",
             "description": (
-                "Evaluate all five non-linear Core Capability Gates (CG1..CG5) and scan "
-                "workspace provenance, outputs, and cache for privacy or secret leaks."
+                "Evaluate all five non-linear Core Capability Gates (CG1..CG5), scan "
+                "workspace privacy, and optionally run stats-integrity, claim-drift, "
+                "and offline living-watch checks."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1363,11 +1815,26 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                         "type": ["string", "null"],
                         "description": "Optional Domain Pack workflow stage for CG5.",
                     },
+                    "checks": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "string",
+                            "enum": list(_VALID_AUDIT_CHECKS),
+                        },
+                        "minItems": 1,
+                        "description": (
+                            "Optional explicit subset of checks to run (gates, privacy, "
+                            "stats-integrity, claim-drift, living-watch); omit for default "
+                            "single-pass gates + privacy."
+                        ),
+                    },
                 },
                 "additionalProperties": False,
             },
+            "outputSchema": _cli_envelope_output_schema(),
             "annotations": {
                 "readOnlyHint": False,
+                "destructiveHint": False,
                 "idempotentHint": True,
                 "openWorldHint": False,
             },
@@ -1375,9 +1842,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "export_artifact",
+            "title": "Export Research Artifact",
             "description": (
-                "Export AI usage disclosure, W3C PROV-O JSON-LD, BibTeX, CSL-JSON, Excel "
-                "literature matrix, or Obsidian vault strictly inside workspace_root."
+                "Export AI usage disclosure, W3C PROV-O JSON-LD, BibTeX, CSL-JSON, RIS, "
+                "Excel matrix, PRISMA 2020 flow diagram, offline HTML evidence dossier, "
+                "or Obsidian vault strictly inside workspace_root."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1396,8 +1865,11 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                             "prov-jsonld",
                             "bib",
                             "csl",
+                            "ris",
                             "xlsx",
                             "obsidian",
+                            "report-html",
+                            "prisma-flow",
                         ],
                         "default": "ai-disclosure",
                         "description": "Target export artifact format.",
@@ -1418,8 +1890,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
                 },
                 "additionalProperties": False,
             },
+            "outputSchema": _cli_envelope_output_schema(),
             "annotations": {
                 "readOnlyHint": False,
+                "destructiveHint": False,
                 "idempotentHint": True,
                 "openWorldHint": False,
             },
@@ -1486,6 +1960,7 @@ def execute_tool(
             workspace_root=ws_root,
             strict=bool(args.get("strict", False)),
             stage=args.get("stage"),
+            checks=args.get("checks"),
             allowed_workspace_root=allowed_workspace_root,
         )
 
@@ -1502,6 +1977,7 @@ def execute_tool(
 
 
 __all__ = [
+    "AuditCheckName",
     "EVIDENCE_EXPLORER_URI",
     "ExportFormat",
     "MAX_QUERY_LENGTH",

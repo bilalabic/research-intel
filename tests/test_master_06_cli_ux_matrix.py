@@ -1,6 +1,6 @@
 """Master Test Suite 06 — Bilingual TR/EN End-to-End Lifecycles, Declarative User Packs,
 Live CLI Parser Introspection & Flag-Hoisting Parity, G2 CG5 Privacy Parity, and Direct
-Error/Edge/Happy-Path Coverage Across All 18 ``cli.cmd_*`` Modules.
+Error/Edge/Happy-Path Coverage Across All 20 ``cli.cmd_*`` Modules.
 
 Covers Master Test Plan Categories C4 & C5 (100% deterministic offline).
 """
@@ -30,9 +30,11 @@ from research_intel.cli import (
     cmd_appraisal,
     cmd_audit,
     cmd_batch,
+    cmd_demo,
     cmd_discover,
     cmd_discover_tr,
     cmd_eval,
+    cmd_explain,
     cmd_export,
     cmd_index,
     cmd_ingest,
@@ -99,13 +101,15 @@ from research_intel.schemas.evidence import EvidenceUnit, SourceSpan
 REPO_ROOT: Path = find_engine_root()
 SAMPLE_SHA: str = "b" * 64
 
-ALL_18_CMD_MODULES: tuple[tuple[str, Any], ...] = (
+ALL_20_CMD_MODULES: tuple[tuple[str, Any], ...] = (
     ("cli.cmd_adapters", cmd_adapters),
     ("cli.cmd_audit", cmd_audit),
     ("cli.cmd_batch", cmd_batch),
+    ("cli.cmd_demo", cmd_demo),
     ("cli.cmd_discover", cmd_discover),
     ("cli.cmd_discover_tr", cmd_discover_tr),
     ("cli.cmd_eval", cmd_eval),
+    ("cli.cmd_explain", cmd_explain),
     ("cli.cmd_export", cmd_export),
     ("cli.cmd_index", cmd_index),
     ("cli.cmd_interop", cmd_interop),
@@ -1682,13 +1686,13 @@ def test_c5_g2_cg5_nonstrict_privacy_parity_across_gates_check_all_and_mcp(
 
 
 # ---------------------------------------------------------------------------
-# 3. C5 — Direct Import & Error/Edge/Happy-Path Coverage Across All 18 cmd_* Modules
+# 3. C5 — Direct Import & Error/Edge/Happy-Path Coverage Across All 20 cmd_* Modules
 # ---------------------------------------------------------------------------
 
 
-def test_c5_all_18_cmd_modules_register_cleanly() -> None:
-    assert len(ALL_18_CMD_MODULES) == 18
-    for mod_label, mod in ALL_18_CMD_MODULES:
+def test_c5_all_20_cmd_modules_register_cleanly() -> None:
+    assert len(ALL_20_CMD_MODULES) == 20
+    for mod_label, mod in ALL_20_CMD_MODULES:
         register_fn = getattr(mod, "register", None)
         assert callable(register_fn), f"{mod_label} missing callable register(subparsers)"
         parser = argparse.ArgumentParser(prog="ri-test")

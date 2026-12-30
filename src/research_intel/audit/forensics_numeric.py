@@ -18,7 +18,7 @@ import bisect
 import math
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import (
     ROUND_HALF_DOWN,
@@ -47,6 +47,10 @@ FORENSICS_CHECKS: tuple[str, ...] = (
     "sprite",
     "carlisle_stouffer",
     "port",
+    "group_f",
+    "regression_table",
+    "contingency_2x2",
+    "z_curve",
 )
 
 _DEC_TOL = Decimal("1e-12")
@@ -73,8 +77,8 @@ FORENSICS_REMEDIATION: dict[str, str] = {
         "Verify group sample sizes, means, SDs, and test statistic."
     ),
     "FORENSICS_SD_VS_SE_CONFUSION": (
-        "Reported group spread labeled as SD is inconsistent with the reported t-statistic, "
-        "but substituting SD = SE * sqrt(n) (or SE = SD / sqrt(n)) reproduces t. "
+        "Reported group spread labeled as SD is inconsistent with the reported test statistic, "
+        "but substituting SD = SE * sqrt(n) (or SE = SD / sqrt(n)) reproduces it. "
         "Verify whether standard errors (SE) were mislabeled as standard deviations (SD)."
     ),
     "FORENSICS_ANCHOR_MISMATCH": (
@@ -96,13 +100,13 @@ FORENSICS_REMEDIATION: dict[str, str] = {
     ),
     "FORENSICS_SPRITE_IMPOSSIBLE": (
         "No bounded integer sample in [scale_min, scale_max]^n can produce this (M, SD) pair "
-        "(failed exact GRIM, Bhatia-Davis, or discrete sum-of-squares bounds in SPRITE precheck). "
+        "(failed exact GRIM, Bhatia-Davis, discrete bounds, or exhaustive CLOSURE-lite search). "
         "Verify n, item count, scale bounds, mean, and SD."
     ),
     "FORENSICS_SPRITE_NO_SOLUTION": (
-        "Bounded seeded SPRITE search did not find a matching integer distribution within the "
-        "iteration/restart budget (not a mathematical impossibility proof). Re-check data or "
-        "increase max_iterations/max_restarts to investigate."
+        "Bounded SPRITE / CLOSURE-lite search did not finish finding a matching integer "
+        "distribution within the iteration/node/time budget (not an impossibility proof). "
+        "Re-check data or increase search budget to investigate."
     ),
     "FORENSICS_CARLISLE_TOO_SIMILAR": (
         "Baseline RCT arms appear unusually similar across variables under Carlisle-Stouffer "
@@ -124,6 +128,32 @@ FORENSICS_REMEDIATION: dict[str, str] = {
     "FORENSICS_PORT_ASYMMETRIC": (
         "Both upper and lower triangles of the correlation matrix were reported with conflicting "
         "off-diagonal entries (r_ij != r_ji beyond rounding tolerance). Re-check matrix typos."
+    ),
+    "FORENSICS_GROUP_F_MISMATCH": (
+        "Recomputed one-way ANOVA F-statistic (Fisher/Student and Welch) and p-value from "
+        "3+ group (n, M, SD) summaries disagree with the reported F/p beyond half-ULP rounding "
+        "tolerance. Verify group sample sizes, means, SDs, degrees of freedom, and ANOVA output."
+    ),
+    "FORENSICS_REGRESSION_TABLE_MISMATCH": (
+        "Regression table row exhibits cross-column inconsistency (beta/SE vs t/z, p-value "
+        "mismatch, estimate outside CI, or asymmetric linear / non-log-symmetric OR/HR/RR CI "
+        "beyond half-ULP rounding tolerance). Verify regression output and CI formula."
+    ),
+    "FORENSICS_CONTINGENCY_2X2_MISMATCH": (
+        "Reported 2x2 contingency table statistic (chi2, Fisher exact p, OR, or RR) disagrees "
+        "with deterministic recalculation from cell counts (a, b, c, d) beyond half-ULP "
+        "rounding tolerance. Verify cell counts, orientation, and test method."
+    ),
+    "FORENSICS_Z_CURVE_LOW_K_ADVISORY": (
+        "ADVISORY: Fewer than 20 significant test statistics (k_sig < 20) were available for "
+        "Z-curve 2.0 estimation; EDR, ERR, and Soric upper-bound FDR have high sampling "
+        "variance and should be interpreted cautiously (Bartos & Schimmack, 2022)."
+    ),
+    "FORENSICS_Z_CURVE_SELECTION_BIAS": (
+        "Z-curve 2.0 truncated-normal EM mixture indicates substantial excess of observed "
+        "discoveries over expected discovery rate (ODR >> EDR) or elevated Soric upper-bound "
+        "FDR, consistent with selective reporting or p-hacking. Inspect protocol completeness, "
+        "unreported null outcomes, and sample power."
     ),
 }
 
@@ -1085,9 +1115,9 @@ def _min_between_ss(
 
 
 def _parse_subgroup_entry(
-    entry: dict[str, Any] | tuple[int, Any, Any],
+    entry: Mapping[str, Any] | Sequence[Any],
 ) -> tuple[int, Decimal, Decimal]:
-    if isinstance(entry, dict):
+    if isinstance(entry, Mapping):
         n_raw = entry.get("n")
         if n_raw is None:
             n_raw = entry.get("N")
@@ -1097,7 +1127,7 @@ def _parse_subgroup_entry(
         sd_raw = entry.get("sd")
         if sd_raw is None:
             sd_raw = entry.get("SD")
-    elif isinstance(entry, tuple) and len(entry) == 3:
+    elif isinstance(entry, (tuple, list)) and len(entry) == 3:
         n_raw, m_raw, sd_raw = entry
     else:
         raise ValueError("Each subgroup must be a dict {n, mean, sd} or 3-tuple (n, mean, sd).")
@@ -2179,6 +2209,1697 @@ def scan_anchor_tables(
     return findings, checked
 
 
+# ---------------------------------------------------------------------------
+# 8. Wave 2B High-Signal Table/Text Forensics:
+#    group_f (3+ group One-Way ANOVA), regression_table, contingency_2x2
+# ---------------------------------------------------------------------------
+
+_V24_PATTERNS: dict[str, re.Pattern[str]] = {
+    "p_expr": re.compile(
+        rf"^(?:p[ ]{{0,2}})?(?P<op><=|>=|≤|≥|=|<|>)?[ ]{{0,4}}(?P<val>{_NUM})[*†‡#a-d]*$",
+        re.IGNORECASE,
+    ),
+    "ci_pair": re.compile(
+        rf"^[(\[]?[ ]*(?P<lo>-?{_NUM})[ ]*"
+        rf"(?:to|ile|;|,(?=[ ]+)|[–—]|(?<=[0-9])[ ]*-[ ]*(?=-?[0-9.,]))"
+        rf"[ ]*(?P<hi>-?{_NUM})[ ]*[)\]]?$",
+        re.IGNORECASE,
+    ),
+    "ci_pair_en_nospace": re.compile(
+        r"^[(\[]?[ ]*(?P<lo>-?[0-9]*\.[0-9]+)[ ]*,[ ]*(?P<hi>-?[0-9]*\.[0-9]+)[ ]*[)\]]?$"
+    ),
+    "est_with_ci": re.compile(
+        rf"^(?P<est>-?{_NUM})[*†‡#]?[ ]*(?P<ci>[\(\[][^\)\]]+[\)\]])$"
+    ),
+    "group_f_exclude": re.compile(
+        r"repeated[- ]?measures?|rm[- ]?anova|within[- ]?subjects?|mixed[- ]?(?:anova|model|"
+        r"effects?|linear)|ancova|manova|two[- ]?way|three[- ]?way|factorial|"
+        r"\b[234]\s*[x×]\s*[234]\b|interaction|etkileşim|greenhouse[- ]?geisser|"
+        r"huynh[- ]?feldt|sphericity|küresellik|covariat|adjusted\s+mean|"
+        r"düzeltilmiş\s+ortalama|tekrarlı\s+ölçüm|iki\s+yönlü|karma\s+anova|"
+        r"\blmm\b|\bglmm\b|kruskal|friedman",
+        re.IGNORECASE,
+    ),
+    "table_f_stat": re.compile(
+        rf"{_LB}F[ ]{{0,2}}\([ ]{{0,2}}(?P<df1>[0-9][0-9.,]{{0,12}})[ ]{{0,2}}[,;][ ]{{0,2}}"
+        rf"(?P<df2>[0-9][0-9.,]{{0,12}})[ ]{{0,2}}\)[ ]{{0,4}}=[ ]{{0,6}}(?P<f>{_NUM})"
+        rf"(?:[ ]{{0,3}}[,;][ ]{{0,3}}p[ ]{{0,4}}(?P<pop><=|>=|≤|≥|=|<|>)[ ]{{0,4}}(?P<p>{_NUM}))?"
+    ),
+    "reg_unstd_hdr": re.compile(
+        r"^(?:b|unstd\.?\s*b|coef\.?|coeff\.?|coefficient|estimate|est\.?|slope|β_?unstd|"
+        r"log[- ]?odds|log[- ]?hr|log[- ]?rr)$|"
+        r"\b(?:unstandardized\s+b|regression\s+coef|katsayı|tahmin)\b",
+        re.IGNORECASE,
+    ),
+    "reg_beta_hdr": re.compile(
+        r"^(?:β|beta|std\.?\s*β|std\.?\s*beta|standardized\s+beta|b\s*\(se\)|β\s*\(se\))$",
+        re.IGNORECASE,
+    ),
+    "reg_ratio_hdr": re.compile(
+        r"^(?:a?or|a?hr|a?rr|irr|exp\s*\(\s*[bβ]\s*\)|e\^?[bβ]|odds\s*ratio|hazard\s*ratio|"
+        r"risk\s*ratio|relative\s*risk|incidence\s*rate\s*ratio)"
+        r"(?:[ ]*\([^)]*\))?$",
+        re.IGNORECASE,
+    ),
+    "reg_se_hdr": re.compile(
+        r"^(?:se|s\.e\.|std\.?\s*err(?:or)?\.?|standard\s*error|sh|s\.h\.|standart\s*hata)"
+        r"(?:[ ]*\([^)]*\))?$",
+        re.IGNORECASE,
+    ),
+    "reg_t_hdr": re.compile(
+        r"^(?:\|?t\|?|t[- ]?(?:val(?:ue)?|stat(?:istic)?|score|değer))$",
+        re.IGNORECASE,
+    ),
+    "reg_z_hdr": re.compile(
+        r"^(?:\|?z\|?|z[- ]?(?:val(?:ue)?|stat(?:istic)?|score|değer)|wald\s*z)$",
+        re.IGNORECASE,
+    ),
+    "reg_p_hdr": re.compile(
+        r"^(?:p|p[- ]?(?:val(?:ue)?|değer)|sig\.?|pr\s*>\s*\|[tz]\|)$",
+        re.IGNORECASE,
+    ),
+    "reg_ci_hdr": re.compile(
+        r"(?:9[059]\s*%|%\s*9[059])\s*(?:ci|ga|conf\.?\s*int)|^(?:ci|ga|95%ci|%95ga)$|"
+        r"\b(?:confidence\s+interval|güven\s+aralığı)\b",
+        re.IGNORECASE,
+    ),
+    "reg_ci_lo_hdr": re.compile(
+        r"^(?:llci|ci[- _]?(?:lo|low|lower|min)|lower(?:[ ]+95%?)?(?:[ ]+ci)?|"
+        r"95%?[ ]*ci[ ]*lower|alt[ ]*sınır|ga[ ]*alt)$",
+        re.IGNORECASE,
+    ),
+    "reg_ci_hi_hdr": re.compile(
+        r"^(?:ulci|ci[- _]?(?:hi|high|upper|max)|upper(?:[ ]+95%?)?(?:[ ]+ci)?|"
+        r"95%?[ ]*ci[ ]*upper|üst[ ]*sınır|ga[ ]*üst)$",
+        re.IGNORECASE,
+    ),
+    "reg_asym_ctx": re.compile(
+        r"\b(?:bootstrap(?:ped)?|bca\b|profile\s+likelihood|credible\s+interval|\bcri\b|\bhdi\b|"
+        r"bayesian|quantile|percentile\s+ci|exact\s+ci|clopper[- ]?pearson|wilson|"
+        r"bias[- ]?corrected)\b",
+        re.IGNORECASE,
+    ),
+    "reg_skip_row": re.compile(
+        r"^(?:r\s*2|r²|adj\.?\s*r|adjusted\s+r|pseudo[- ]?r|aic|bic|log[- ]?lik|deviance|"
+        r"observations?|obs\.?|sample\s+size|n\b|model\s+fit|f\s*\(|chi2|χ2|total|toplam|"
+        r"residual|df\b|nagelkerke|cox[- ]?snell)",
+        re.IGNORECASE,
+    ),
+    "reg_ref_cell": re.compile(
+        r"^(?:ref\.?|reference|referans|1(?:\.0+)?[ ]*\(ref\.?\)|—|-|–)$",
+        re.IGNORECASE,
+    ),
+    "reg_df_ctx": re.compile(
+        r"(?<![A-Za-z])df[ ]{0,2}=[ ]{0,2}(?P<df>[1-9][0-9]{0,5})\b",
+        re.IGNORECASE,
+    ),
+    "cont_exclude_ctx": re.compile(
+        r"\b(?:mcnemar|paired|matched|eşleştirilmiş|bağımlı|mantel[- ]?haenszel|stratified|"
+        r"tabakalı|adjusted|düzeltilmiş|\baor\b|\barr\b|\bahr\b|multivariable|multivariate|"
+        r"logistic\s+regression|lojistik\s+regresyon|cox\s+regression|poisson|confusion\s+matrix|"
+        r"karmaşıklık\s+matrisi)\b",
+        re.IGNORECASE,
+    ),
+    "cont_chi2": re.compile(
+        rf"{_LB}(?:χ ?2|χ\^2|[Cc]hi[- ]?(?:2|\^2|squared?|kare)|X2|[Kk]i[- ]?kare)"
+        rf"(?:[ ]{{0,2}}\([^)\n]{{1,24}}\))?[ ]{{0,4}}=[ ]{{0,6}}(?P<chi2>{_NUM})"
+        rf"(?:[ ]{{0,3}}[,;][ ]{{0,3}}p[ ]{{0,4}}(?P<pop><=|>=|≤|≥|=|<|>)[ ]{{0,4}}(?P<p>{_NUM}))?"
+    ),
+    "cont_fisher": re.compile(
+        rf"\bfisher(?:'s|’s)?[ ]+(?:exact|kesin)(?:[ ]+(?:test|testi))?"
+        rf"[ ]{{0,4}}(?:[,;(][ ]{{0,4}})?p[ ]{{0,4}}(?P<pop><=|>=|≤|≥|=|<|>)"
+        rf"[ ]{{0,4}}(?P<p>{_NUM})",
+        re.IGNORECASE,
+    ),
+    "cont_or": re.compile(
+        rf"(?<![A-Za-z])(?:OR|Odds[ ]+Ratio)[ ]{{0,2}}=[ ]{{0,6}}(?P<or>{_NUM})"
+    ),
+    "cont_rr": re.compile(
+        rf"(?<![A-Za-z])(?:RR|Risk[ ]+Ratio|Relative[ ]+Risk)[ ]{{0,2}}=[ ]{{0,6}}(?P<rr>{_NUM})"
+    ),
+    "strip_stars": re.compile(r"[*†‡#]+$"),
+    "caption_start": re.compile(r"^(?:table|tablo)\s+[0-9]+", re.IGNORECASE),
+}
+
+
+def _norm_p_op(op: str | None) -> str:
+    if not op:
+        return "="
+    if op == "≤":
+        return "<="
+    if op == "≥":
+        return ">="
+    return op
+
+
+def _parse_p_expr(raw: Any, *, lang: str = "en") -> tuple[str, _ParsedDec] | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, _ParsedDec):
+        return "=", raw
+    if isinstance(raw, (int, float, Decimal)):
+        d = _to_decimal(raw)
+        return "=", _ParsedDec(value=d, decimals=_decimals_of(d), raw=_dec_str(d) or "")
+    if isinstance(raw, str):
+        cleaned = _clean_cell(raw).strip()
+        if not cleaned or cleaned.casefold() in {"-", "--", "—", "–", "ns", "n.s.", "na", "n/a"}:
+            return None
+        m = _V24_PATTERNS["p_expr"].match(cleaned)
+        if not m:
+            return None
+        parsed = _parse_dec(m.group("val"), lang=lang)
+        if parsed is None:
+            return None
+        return _norm_p_op(m.group("op")), parsed
+    return None
+
+
+def _p_matches_interval(
+    p_dec: _ParsedDec,
+    p_op: str,
+    p_lo: float,
+    p_hi: float,
+    *,
+    extra_tol: float = 1e-12,
+) -> bool:
+    pv = float(p_dec.value)
+    ep = float(p_dec.half_ulp)
+    op = _norm_p_op(p_op)
+    if op == "=":
+        return (p_lo <= pv + ep + extra_tol) and (pv - ep - extra_tol <= p_hi)
+    if op in {"<", "<="}:
+        return p_lo <= pv + extra_tol
+    if op in {">", ">="}:
+        return p_hi >= pv - extra_tol
+    return False
+
+
+def _parse_ci_bounds(raw: Any, *, lang: str = "en") -> tuple[_ParsedDec, _ParsedDec] | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            d_lo = _to_decimal(raw[0])
+            d_hi = _to_decimal(raw[1])
+        except ValueError:
+            return None
+        return (
+            _ParsedDec(value=d_lo, decimals=_decimals_of(d_lo), raw=_dec_str(d_lo) or ""),
+            _ParsedDec(value=d_hi, decimals=_decimals_of(d_hi), raw=_dec_str(d_hi) or ""),
+        )
+    if isinstance(raw, str):
+        cleaned = _clean_cell(raw).strip().replace("\u2212", "-")
+        if not cleaned or _V24_PATTERNS["reg_ref_cell"].match(cleaned):
+            return None
+        m = _V24_PATTERNS["ci_pair"].match(cleaned)
+        if m is None and lang == "en":
+            m = _V24_PATTERNS["ci_pair_en_nospace"].match(cleaned)
+        if m is None:
+            return None
+        lo = _parse_dec(m.group("lo"), lang=lang)
+        hi = _parse_dec(m.group("hi"), lang=lang)
+        if lo is None or hi is None:
+            return None
+        return lo, hi
+    return None
+
+
+def _table_own_context_local(tbl: Any) -> str:
+    """Extract only caption/note lines belonging to ``tbl`` (no bleed across adjacent tables)."""
+    before_raw = getattr(tbl, "context_before", None)
+    after_raw = getattr(tbl, "context_after", None)
+    if before_raw is not None or after_raw is not None:
+        b_lines = [ln.strip() for ln in (before_raw or "").split("\n") if ln.strip()]
+        last_pipe = -1
+        for idx, ln in enumerate(b_lines):
+            if "|" in ln and (ln.startswith("|") or ln.count("|") >= 2):
+                last_pipe = idx
+        kept = b_lines[last_pipe + 1 :]
+        a_lines = [ln.strip() for ln in (after_raw or "").split("\n") if ln.strip()]
+        for ln in a_lines:
+            if (
+                ("|" in ln and (ln.startswith("|") or ln.count("|") >= 2))
+                or _V24_PATTERNS["caption_start"].match(ln)
+                or ln.startswith("#")
+            ):
+                break
+            kept.append(ln)
+        return "\n".join(kept)
+    return str(getattr(tbl, "context", "") or "")
+
+
+def _welch_oneway_f(
+    ns: Sequence[int], ms: Sequence[float], sds: Sequence[float]
+) -> tuple[float, float, float] | None:
+    """Exact Welch (1951) one-way ANOVA returning ``(F, df1, df2)`` or ``None`` if degenerate."""
+    k = len(ns)
+    if k < 2 or any(n_i < 2 for n_i in ns) or any(s_i <= 0.0 for s_i in sds):
+        return None
+    ws = [float(n_i) / (s_i * s_i) for n_i, s_i in zip(ns, sds, strict=True)]
+    w_sum = sum(ws)
+    if w_sum <= 0.0:
+        return None
+    m_bar = sum(w * m_i for w, m_i in zip(ws, ms, strict=True)) / w_sum
+    a_num = sum(w * ((m_i - m_bar) ** 2) for w, m_i in zip(ws, ms, strict=True))
+    c_w = sum(
+        ((1.0 - w / w_sum) ** 2) / float(n_i - 1)
+        for w, n_i in zip(ws, ns, strict=True)
+    )
+    df1 = float(k - 1)
+    if c_w <= 0.0:
+        return 0.0, df1, float(sum(ns) - k)
+    df2 = float(k * k - 1) / (3.0 * c_w)
+    denom = 1.0 + (2.0 * float(k - 2) / float(k * k - 1)) * c_w
+    f_val = (a_num / df1) / denom
+    return f_val, df1, df2
+
+
+def _eval_oneway_f(
+    ns: Sequence[int],
+    ms_d: Sequence[Decimal],
+    sds_d: Sequence[Decimal],
+    e_ms_d: Sequence[Decimal],
+    e_sds_d: Sequence[Decimal],
+    f_rep: float,
+    e_f: float,
+    p_parsed: tuple[str, _ParsedDec] | None,
+) -> dict[str, Any]:
+    k = len(ns)
+    n_tot = sum(ns)
+    df1 = k - 1
+    df2 = n_tot - k
+    st = _scipy_stats()
+
+    with localcontext() as ctx:
+        ctx.prec = 50
+        m_grand = (
+            sum((Decimal(n_i) * m_i for n_i, m_i in zip(ns, ms_d, strict=True)), Decimal(0))
+            / Decimal(n_tot)
+        )
+        ss_b_pt = sum(
+            (Decimal(n_i) * (m_i - m_grand) ** 2 for n_i, m_i in zip(ns, ms_d, strict=True)),
+            Decimal(0),
+        )
+        ss_b_lo = _min_between_ss(
+            ns,
+            [m_i - e_i for m_i, e_i in zip(ms_d, e_ms_d, strict=True)],
+            [m_i + e_i for m_i, e_i in zip(ms_d, e_ms_d, strict=True)],
+        )
+        eps_norm = sum(
+            (Decimal(n_i) * e_i * e_i for n_i, e_i in zip(ns, e_ms_d, strict=True)),
+            Decimal(0),
+        ).sqrt()
+        ss_b_hi = (ss_b_pt.sqrt() + eps_norm) ** 2
+
+        ss_w_pt = sum(
+            (
+                Decimal(n_i - 1) * sd_i * sd_i
+                for n_i, sd_i in zip(ns, sds_d, strict=True)
+                if n_i > 1
+            ),
+            Decimal(0),
+        )
+        ss_w_lo = sum(
+            (
+                Decimal(n_i - 1) * max(Decimal(0), sd_i - e_i) ** 2
+                for n_i, sd_i, e_i in zip(ns, sds_d, e_sds_d, strict=True)
+                if n_i > 1
+            ),
+            Decimal(0),
+        )
+        ss_w_hi = sum(
+            (
+                Decimal(n_i - 1) * (sd_i + e_i) ** 2
+                for n_i, sd_i, e_i in zip(ns, sds_d, e_sds_d, strict=True)
+                if n_i > 1
+            ),
+            Decimal(0),
+        )
+
+    ms_b_pt = float(ss_b_pt) / float(df1)
+    ms_w_pt = float(ss_w_pt) / float(df2)
+    if ms_w_pt > 0.0:
+        f_stud_pt = ms_b_pt / ms_w_pt
+    elif ms_b_pt == 0.0:
+        f_stud_pt = 0.0
+    else:
+        f_stud_pt = math.inf
+
+    ms_b_lo = float(ss_b_lo) / float(df1)
+    ms_b_hi = float(ss_b_hi) / float(df1)
+    ms_w_lo = float(ss_w_lo) / float(df2)
+    ms_w_hi = float(ss_w_hi) / float(df2)
+    f_stud_lo = (ms_b_lo / ms_w_hi) if ms_w_hi > 0.0 else (0.0 if ms_b_lo == 0.0 else math.inf)
+    f_stud_hi = (ms_b_hi / ms_w_lo) if ms_w_lo > 0.0 else (0.0 if ms_b_hi == 0.0 else math.inf)
+
+    f_rep_lo = max(0.0, f_rep - e_f)
+    f_rep_hi = f_rep + e_f
+    stud_f_ok = (f_stud_lo <= f_rep_hi + _FLOAT_TOL) and (f_rep_lo <= f_stud_hi + _FLOAT_TOL)
+
+    p_stud_pt = float(st.f.sf(max(0.0, f_stud_pt), df1, df2)) if math.isfinite(f_stud_pt) else 0.0
+    p_stud_lo = float(st.f.sf(max(0.0, f_stud_hi), df1, df2)) if math.isfinite(f_stud_hi) else 0.0
+    p_stud_hi = float(st.f.sf(max(0.0, f_stud_lo), df1, df2)) if math.isfinite(f_stud_lo) else 0.0
+    p_stud_pt = min(1.0, max(0.0, p_stud_pt))
+    p_stud_lo = min(1.0, max(0.0, p_stud_lo))
+    p_stud_hi = min(1.0, max(0.0, p_stud_hi))
+    stud_p_ok = (
+        True
+        if p_parsed is None
+        else _p_matches_interval(p_parsed[1], p_parsed[0], p_stud_lo, p_stud_hi)
+    )
+
+    # Welch one-way ANOVA (Welch 1951) with conservative half-ULP sensitivity interval.
+    ms_f = [float(m_i) for m_i in ms_d]
+    sds_f = [float(s_i) for s_i in sds_d]
+    e_ms_f = [float(e_i) for e_i in e_ms_d]
+    e_sds_f = [float(e_i) for e_i in e_sds_d]
+    welch_pt = _welch_oneway_f(ns, ms_f, sds_f)
+    f_welch_pt: float | None = None
+    f_welch_lo: float | None = None
+    f_welch_hi: float | None = None
+    df2_welch: float | None = None
+    p_welch_pt: float | None = None
+    welch_f_ok = False
+    welch_p_ok = p_parsed is None
+    if welch_pt is not None:
+        fw_val, w_df1, w_df2 = welch_pt
+        f_welch_pt = fw_val
+        df2_welch = w_df2
+        # Linear sensitivity + endpoint spread bounds
+        sens = 0.0
+        for idx in range(k):
+            if e_ms_f[idx] > 0.0:
+                h_m = max(1e-6, 1e-6 * abs(ms_f[idx]))
+                m_plus = list(ms_f)
+                m_minus = list(ms_f)
+                m_plus[idx] += h_m
+                m_minus[idx] -= h_m
+                fp = _welch_oneway_f(ns, m_plus, sds_f)
+                fm = _welch_oneway_f(ns, m_minus, sds_f)
+                if fp is not None and fm is not None:
+                    sens += abs((fp[0] - fm[0]) / (2.0 * h_m)) * e_ms_f[idx]
+            if e_sds_f[idx] > 0.0:
+                h_s = min(0.25 * sds_f[idx], max(1e-6, 1e-6 * sds_f[idx]))
+                if h_s > 0.0:
+                    s_plus = list(sds_f)
+                    s_minus = list(sds_f)
+                    s_plus[idx] += h_s
+                    s_minus[idx] -= h_s
+                    fp = _welch_oneway_f(ns, ms_f, s_plus)
+                    fm = _welch_oneway_f(ns, ms_f, s_minus)
+                    if fp is not None and fm is not None:
+                        sens += abs((fp[0] - fm[0]) / (2.0 * h_s)) * e_sds_f[idx]
+        fw_cands = [max(0.0, fw_val - 1.25 * sens), fw_val + 1.25 * sens]
+        sds_hi = [s + e for s, e in zip(sds_f, e_sds_f, strict=True)]
+        sds_lo = [max(1e-9, s - e) for s, e in zip(sds_f, e_sds_f, strict=True)]
+        w_sh = _welch_oneway_f(ns, ms_f, sds_hi)
+        w_sl = _welch_oneway_f(ns, ms_f, sds_lo)
+        if w_sh is not None:
+            fw_cands.append(w_sh[0])
+        if w_sl is not None:
+            fw_cands.append(w_sl[0])
+        f_welch_lo = max(0.0, min(fw_cands))
+        f_welch_hi = max(fw_cands)
+        welch_f_ok = (f_welch_lo <= f_rep_hi + _FLOAT_TOL) and (
+            f_rep_lo <= f_welch_hi + _FLOAT_TOL
+        )
+        p_welch_pt = min(1.0, max(0.0, float(st.f.sf(max(0.0, fw_val), w_df1, w_df2))))
+        df2_lo_w = min(w_df2, w_sh[2] if w_sh else w_df2, w_sl[2] if w_sl else w_df2)
+        df2_hi_w = max(w_df2, w_sh[2] if w_sh else w_df2, w_sl[2] if w_sl else w_df2)
+        p_w_lo = min(1.0, max(0.0, float(st.f.sf(max(0.0, f_welch_hi), w_df1, df2_hi_w))))
+        p_w_hi = min(1.0, max(0.0, float(st.f.sf(max(0.0, f_welch_lo), w_df1, df2_lo_w))))
+        welch_p_ok = (
+            True
+            if p_parsed is None
+            else _p_matches_interval(p_parsed[1], p_parsed[0], p_w_lo, p_w_hi)
+        )
+
+    return {
+        "f_student": _safe_float(f_stud_pt),
+        "f_student_range": [_safe_float(f_stud_lo), _safe_float(f_stud_hi)],
+        "df1_student": df1,
+        "df2_student": df2,
+        "p_student": _safe_float(p_stud_pt),
+        "p_student_range": [_safe_float(p_stud_lo), _safe_float(p_stud_hi)],
+        "student_f_consistent": stud_f_ok,
+        "student_p_consistent": stud_p_ok,
+        "student_consistent": stud_f_ok and stud_p_ok,
+        "f_welch": _safe_float(f_welch_pt) if f_welch_pt is not None else None,
+        "f_welch_range": (
+            [_safe_float(f_welch_lo), _safe_float(f_welch_hi)]
+            if f_welch_lo is not None and f_welch_hi is not None
+            else None
+        ),
+        "df1_welch": df1 if f_welch_pt is not None else None,
+        "df2_welch": _safe_float(df2_welch) if df2_welch is not None else None,
+        "p_welch": _safe_float(p_welch_pt) if p_welch_pt is not None else None,
+        "welch_f_consistent": welch_f_ok,
+        "welch_p_consistent": welch_p_ok,
+        "welch_consistent": welch_f_ok and welch_p_ok,
+        "degenerate": ms_w_pt == 0.0 and ms_b_pt == 0.0,
+    }
+
+
+def group_f_recalc_check(
+    groups: Sequence[dict[str, Any] | tuple[int, Any, Any]],
+    f_reported: Any,
+    *,
+    p_reported: Any | None = None,
+    p_op: str = "=",
+    df1_reported: Any | None = None,
+    df2_reported: Any | None = None,
+    probe_sd_se: bool = True,
+) -> dict[str, Any]:
+    """Recalculate one-way ANOVA F (Student & Welch) from 3+ group ``(n, M, SD)`` summaries.
+
+    Uses exact ``Decimal`` half-ULP rounding bounds on group means, SDs, and reported ``F``/``p``,
+    plus an automatic SD-vs-SE confusion probe when ``F`` mismatches.
+    """
+    if isinstance(groups, (str, bytes)) or len(groups) < 3:
+        raise ValueError("group_f_recalc_check requires at least 3 groups.")
+    parsed = [_parse_subgroup_entry(g) for g in groups]
+    ns = [n_i for n_i, _, _ in parsed]
+    ms_d = [m_i for _, m_i, _ in parsed]
+    sds_d = [sd_i for _, _, sd_i in parsed]
+    k = len(ns)
+    n_tot = sum(ns)
+    if n_tot <= k:
+        raise ValueError(f"Total sample size ({n_tot}) must exceed number of groups ({k}).")
+
+    f_d = _to_decimal(f_reported)
+    df1_d = _to_decimal(df1_reported) if df1_reported is not None else None
+    df2_d = _to_decimal(df2_reported) if df2_reported is not None else None
+
+    p_parsed: tuple[str, _ParsedDec] | None = None
+    if p_reported is not None:
+        p_parsed = _parse_p_expr(p_reported)
+        if p_parsed is None:
+            raise ValueError(f"Cannot parse p_reported value {p_reported!r}.")
+        if p_op != "=" and p_parsed[0] == "=":
+            p_parsed = (_norm_p_op(p_op), p_parsed[1])
+
+    out: dict[str, Any] = {
+        "test": "group_f",
+        "k": k,
+        "n_total": n_tot,
+        "f_reported": _dec_str(f_d),
+        "p_reported": _dec_str(p_parsed[1].value) if p_parsed is not None else None,
+        "p_op": p_parsed[0] if p_parsed is not None else None,
+        "df1_reported": _dec_str(df1_d),
+        "df2_reported": _dec_str(df2_d),
+        "matched_method": None,
+        "df_consistent": True,
+        "sd_vs_se_probe": {"detected": False},
+    }
+
+    if f_d < 0:
+        out.update(status="impossible", consistent=False, reason="negative F-statistic")
+        return out
+    if any(sd_i < 0 for sd_i in sds_d):
+        out.update(status="impossible", consistent=False, reason="negative SD")
+        return out
+    if df1_d is not None and df1_d <= 0:
+        out.update(status="impossible", consistent=False, reason="df1 <= 0")
+        return out
+    if df2_d is not None and df2_d <= 0:
+        out.update(status="impossible", consistent=False, reason="df2 <= 0")
+        return out
+    if p_parsed is not None and (p_parsed[1].value < 0 or p_parsed[1].value > 1):
+        out.update(status="impossible", consistent=False, reason="p-value outside [0, 1]")
+        return out
+
+    e_ms_d = [_half_ulp_of(m_i) for m_i in ms_d]
+    e_sds_d = [_half_ulp_of(sd_i) for sd_i in sds_d]
+    e_f = float(_half_ulp_of(f_d))
+
+    base = _eval_oneway_f(ns, ms_d, sds_d, e_ms_d, e_sds_d, float(f_d), e_f, p_parsed)
+    out.update({key: val for key, val in base.items() if key != "degenerate"})
+
+    if base["degenerate"] and f_d == 0:
+        out.update(status="not_applicable", consistent=None)
+        return out
+
+    df1_ok = df1_d is None or abs(float(df1_d) - float(k - 1)) <= 0.5
+    stud_df_ok = df1_ok and (df2_d is None or abs(float(df2_d) - float(n_tot - k)) <= 0.5)
+    w_df2 = base.get("df2_welch")
+    welch_df_ok = df1_ok and (
+        df2_d is None
+        or (w_df2 is not None and abs(float(df2_d) - float(w_df2)) <= max(1.0, 0.08 * float(w_df2)))
+    )
+    out["df_consistent"] = stud_df_ok or welch_df_ok
+
+    stud_ok = bool(base["student_consistent"]) and stud_df_ok
+    welch_ok = bool(base["welch_consistent"]) and welch_df_ok
+    if stud_ok or welch_ok:
+        matched = "both" if (stud_ok and welch_ok) else ("student" if stud_ok else "welch")
+        out.update(status="consistent", consistent=True, matched_method=matched)
+        return out
+
+    if probe_sd_se and not (base["student_f_consistent"] or base["welch_f_consistent"]) and any(
+        sd_i > 0 for sd_i in sds_d
+    ):
+        with localcontext() as ctx:
+            ctx.prec = 30
+            sq_ns = [Decimal(n_i).sqrt() for n_i in ns]
+            sds_se_as_sd = [sd_i * sq for sd_i, sq in zip(sds_d, sq_ns, strict=True)]
+            e_se_as_sd = [e_i * sq for e_i, sq in zip(e_sds_d, sq_ns, strict=True)]
+            probe_a = _eval_oneway_f(
+                ns, ms_d, sds_se_as_sd, e_ms_d, e_se_as_sd, float(f_d), e_f, p_parsed
+            )
+            if probe_a["student_f_consistent"] or probe_a["welch_f_consistent"]:
+                pm = (
+                    "both"
+                    if (probe_a["student_f_consistent"] and probe_a["welch_f_consistent"])
+                    else ("student" if probe_a["student_f_consistent"] else "welch")
+                )
+                out.update(
+                    status="sd_vs_se_confusion",
+                    consistent=False,
+                    sd_vs_se_probe={
+                        "detected": True,
+                        "direction": "se_reported_as_sd",
+                        "matched_method": pm,
+                        "f_student_recalc": probe_a["f_student"],
+                        "f_welch_recalc": probe_a["f_welch"],
+                    },
+                )
+                return out
+
+            sds_sd_as_se = [sd_i / sq for sd_i, sq in zip(sds_d, sq_ns, strict=True)]
+            e_sd_as_se = [e_i / sq for e_i, sq in zip(e_sds_d, sq_ns, strict=True)]
+            probe_b = _eval_oneway_f(
+                ns, ms_d, sds_sd_as_se, e_ms_d, e_sd_as_se, float(f_d), e_f, p_parsed
+            )
+            if probe_b["student_f_consistent"] or probe_b["welch_f_consistent"]:
+                pm = (
+                    "both"
+                    if (probe_b["student_f_consistent"] and probe_b["welch_f_consistent"])
+                    else ("student" if probe_b["student_f_consistent"] else "welch")
+                )
+                out.update(
+                    status="sd_vs_se_confusion",
+                    consistent=False,
+                    sd_vs_se_probe={
+                        "detected": True,
+                        "direction": "sd_used_as_se_in_f",
+                        "matched_method": pm,
+                        "f_student_recalc": probe_b["f_student"],
+                        "f_welch_recalc": probe_b["f_welch"],
+                    },
+                )
+                return out
+
+    out.update(status="inconsistent", consistent=False)
+    return out
+
+
+def scan_group_f_text(
+    nt: str,
+    stat_results: Sequence[Any],
+    *,
+    lang: str,
+    doc: str | None = None,
+    tables: Sequence[Any] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Scan paragraphs and Markdown tables for 3+ group one-way ANOVA ``F`` mismatches."""
+    findings: list[dict[str, Any]] = []
+    checked = 0
+    lines = _LineIndex(nt)
+
+    for p_start, p_end in _paragraph_spans(nt):
+        para = nt[p_start:p_end]
+        if _V24_PATTERNS["group_f_exclude"].search(para):
+            continue
+        f_res_list = [
+            r
+            for r in stat_results
+            if p_start <= r.start < p_end
+            and r.test == "F"
+            and r.stat_op == "="
+            and r.df1 is not None
+            and r.df2 is not None
+            and r.df1.decimals == 0
+            and int(r.df1.value) >= 2
+        ]
+        if not f_res_list:
+            continue
+        groups = _extract_group_tuples_for_t(para, lang=lang)
+        if len(groups) < 3:
+            continue
+
+        for res in f_res_list:
+            k_exp = int(res.df1.value) + 1
+            if len(groups) < k_exp:
+                continue
+            rel_pos = res.start - p_start
+            before = [g for g in groups if g[0] < rel_pos]
+            chosen = before[-k_exp:] if len(before) >= k_exp else groups[:k_exp]
+            if len(chosen) != k_exp:
+                continue
+            n_tot = sum(g[1] for g in chosen)
+            min_n = min(g[1] for g in chosen)
+            df2_val = float(res.df2.value)
+            if not (float(min_n - 1) - 0.5 <= df2_val <= float(n_tot - k_exp) + 0.5):
+                continue
+
+            checked += 1
+            chk = group_f_recalc_check(
+                [(g[1], g[2].value, g[3].value) for g in chosen],
+                res.stat.value,
+                p_reported=res.p.value,
+                p_op=res.p_op,
+                df1_reported=res.df1.value,
+                df2_reported=res.df2.value,
+            )
+            line = lines.line_of(res.start)
+            excerpt = _excerpt(res.raw, 0, len(res.raw))
+            f_stud_s = _fmt_opt_float(chk.get("f_student"))
+            f_welch_s = _fmt_opt_float(chk.get("f_welch"))
+            if chk["status"] == "sd_vs_se_confusion":
+                direction = chk["sd_vs_se_probe"].get("direction", "se_reported_as_sd")
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_SD_VS_SE_CONFUSION",
+                        SEVERITY_WARNING,
+                        "group_f",
+                        f"One-way ANOVA F mismatch resolved by SD-vs-SE substitution "
+                        f"({direction}): reported F = {chk['f_reported']}, naive Student F = "
+                        f"{f_stud_s}, Welch F = {f_welch_s}: {excerpt}",
+                        doc=doc,
+                        line=line,
+                        excerpt=excerpt,
+                        details=chk,
+                    )
+                )
+            elif chk["status"] in {"inconsistent", "impossible"}:
+                sev: Severity = (
+                    SEVERITY_ERROR if chk["status"] == "impossible" else SEVERITY_WARNING
+                )
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_GROUP_F_MISMATCH",
+                        sev,
+                        "group_f",
+                        f"Reported F = {chk['f_reported']} disagrees with {k_exp}-group summaries "
+                        f"(Student F = {f_stud_s}, Welch F = {f_welch_s}): {excerpt}",
+                        doc=doc,
+                        line=line,
+                        excerpt=excerpt,
+                        details=chk,
+                    )
+                )
+
+    if tables:
+        for tbl in tables:
+            own_ctx = _table_own_context_local(tbl)
+            if not own_ctx or _V24_PATTERNS["group_f_exclude"].search(own_ctx):
+                continue
+            m_f = _V24_PATTERNS["table_f_stat"].search(own_ctx)
+            if m_f is None:
+                continue
+            df1_p = _parse_dec(m_f.group("df1"), lang=lang, integer_context=True)
+            df2_p = _parse_dec(m_f.group("df2"), lang=lang, integer_context=True)
+            f_p = _parse_dec(m_f.group("f"), lang=lang)
+            if df1_p is None or df2_p is None or f_p is None or df1_p.decimals != 0:
+                continue
+            k_exp = int(df1_p.value) + 1
+            if k_exp < 3:
+                continue
+            headers = [_clean_cell(h) for h in tbl.headers]
+            n_col: int | None = None
+            m_col: int | None = None
+            sd_col: int | None = None
+            comb_col: int | None = None
+            for j, h in enumerate(headers):
+                if j == 0:
+                    continue
+                if (
+                    n_col is None
+                    and _TBL_N_HDR_RE.search(h)
+                    and not _METRIC_COL_RE.search(h.casefold())
+                ):
+                    n_col = j
+                    continue
+                if (
+                    m_col is None
+                    and j + 1 < len(headers)
+                    and _is_mean_header(h)
+                    and _is_sd_header(headers[j + 1], lang=lang, paired_mean_header=h)
+                ):
+                    m_col, sd_col = j, j + 1
+            if n_col is None:
+                continue
+            if m_col is None:
+                for j, h in enumerate(headers):
+                    if j in {0, n_col}:
+                        continue
+                    if not _METRIC_COL_RE.search(h.casefold()) and not _COUNT_OR_PCT_HDR_RE.search(
+                        h.casefold()
+                    ):
+                        comb_col = j
+                        break
+            if m_col is None and comb_col is None:
+                continue
+            grp_rows: list[tuple[int, Decimal, Decimal]] = []
+            for row in tbl.rows:
+                lbl = _clean_cell(row[0]).casefold() if row else ""
+                if not lbl or _TOTAL_LABEL_RE.match(lbl) or _SUBTOTAL_RE.search(lbl):
+                    continue
+                n_v = (
+                    _parse_pos_int_tok(_clean_cell(row[n_col]), lang)
+                    if n_col < len(row)
+                    else None
+                )
+                if n_v is None or n_v < 2:
+                    continue
+                if m_col is not None and sd_col is not None and sd_col < len(row):
+                    mv = _parse_dec(_clean_cell(row[m_col]), lang=lang)
+                    sv = _parse_dec(_clean_cell(row[sd_col]), lang=lang)
+                elif comb_col is not None and comb_col < len(row):
+                    pair = _extract_cell_msd(row[comb_col], headers[comb_col], lang=lang)
+                    mv, sv = pair if pair is not None else (None, None)
+                else:
+                    mv, sv = None, None
+                if mv is not None and sv is not None and sv.value >= 0:
+                    grp_rows.append((n_v, mv.value, sv.value))
+            if len(grp_rows) != k_exp:
+                continue
+            n_tot = sum(g[0] for g in grp_rows)
+            min_n = min(g[0] for g in grp_rows)
+            if not (float(min_n - 1) - 0.5 <= float(df2_p.value) <= float(n_tot - k_exp) + 0.5):
+                continue
+            p_p = _parse_dec(m_f.group("p"), lang=lang) if m_f.group("p") else None
+            p_op = _norm_p_op(m_f.group("pop")) if m_f.group("pop") else "="
+            checked += 1
+            chk = group_f_recalc_check(
+                grp_rows,
+                f_p.value,
+                p_reported=p_p.value if p_p is not None else None,
+                p_op=p_op,
+                df1_reported=df1_p.value,
+                df2_reported=df2_p.value,
+            )
+            line = int(tbl.start_line)
+            excerpt = _excerpt(m_f.group(0), 0, len(m_f.group(0)))
+            if chk["status"] == "sd_vs_se_confusion":
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_SD_VS_SE_CONFUSION",
+                        SEVERITY_WARNING,
+                        "group_f",
+                        f"Table one-way ANOVA F mismatch resolved by SD-vs-SE substitution: "
+                        f"reported F = {chk['f_reported']}, naive Student F = "
+                        f"{_fmt_opt_float(chk.get('f_student'))} (table line {line}).",
+                        doc=doc,
+                        line=line,
+                        excerpt=excerpt,
+                        details=chk,
+                    )
+                )
+            elif chk["status"] in {"inconsistent", "impossible"}:
+                sev = SEVERITY_ERROR if chk["status"] == "impossible" else SEVERITY_WARNING
+                f_st_s = _fmt_opt_float(chk.get("f_student"))
+                f_wl_s = _fmt_opt_float(chk.get("f_welch"))
+                findings.append(
+                    _make_finding(
+                        "FORENSICS_GROUP_F_MISMATCH",
+                        sev,
+                        "group_f",
+                        f"Table one-way ANOVA F = {chk['f_reported']} disagrees with "
+                        f"{k_exp}-group summaries (Student F = {f_st_s}, "
+                        f"Welch F = {f_wl_s}; table line {line}).",
+                        doc=doc,
+                        line=line,
+                        excerpt=excerpt,
+                        details=chk,
+                    )
+                )
+
+    return findings, checked
+
+
+def _ratio_interval(
+    num: float, e_num: float, den: float, e_den: float
+) -> tuple[float, float]:
+    n_lo, n_hi = num - e_num, num + e_num
+    d_lo = max(1e-12, den - e_den)
+    d_hi = den + e_den
+    if n_lo <= 0.0 <= n_hi:
+        return n_lo / d_lo, n_hi / d_lo
+    if n_lo > 0.0:
+        return n_lo / d_hi, n_hi / d_lo
+    return n_lo / d_lo, n_hi / d_hi
+
+
+def regression_table_check(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    scale: Literal["auto", "linear", "ratio"] = "auto",
+    ci_level: float = 0.95,
+    df: int | float | None = None,
+    alpha: float = 0.05,
+    allow_asymmetric_ci: bool = False,
+) -> dict[str, Any]:
+    """Audit regression table rows for cross-column numeric and CI symmetry consistency.
+
+    Linear rows check ``beta / SE`` vs ``t``/``z``, two-sided ``p`` consistency, estimate
+    containment inside CI, linear CI midpoint symmetry, and CI half-width vs ``SE``.
+    Ratio rows (OR/HR/RR/IRR) check positivity, containment inside CI, log-symmetry
+    (``est == sqrt(L * U)`` within half-ULP bounds), and Wald CI vs ``p`` consistency.
+    """
+    if scale not in ("auto", "linear", "ratio"):
+        raise ValueError(f"scale must be 'auto', 'linear', or 'ratio'; got {scale!r}.")
+    if (
+        isinstance(ci_level, bool)
+        or not isinstance(ci_level, (int, float))
+        or not (0.0 < ci_level < 1.0)
+    ):
+        raise ValueError("ci_level must be a finite float in (0, 1).")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < alpha < 1.0):
+        raise ValueError("alpha must be a finite float in (0, 1).")
+    if df is not None:
+        if (
+            isinstance(df, bool)
+            or not isinstance(df, (int, float))
+            or not math.isfinite(df)
+            or df <= 0
+        ):
+            raise ValueError("df must be a positive finite number.")
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence) or not rows:
+        raise ValueError("rows must be a non-empty sequence of regression row mappings.")
+
+    st = _scipy_stats()
+    z_crit = float(st.norm.isf((1.0 - float(ci_level)) / 2.0))
+    ratio_keys = (
+        "or",
+        "odds_ratio",
+        "aor",
+        "hr",
+        "hazard_ratio",
+        "ahr",
+        "rr",
+        "risk_ratio",
+        "arr",
+        "irr",
+        "ratio",
+    )
+    linear_keys = ("beta", "b", "estimate", "coef", "coefficient")
+
+    row_results: list[dict[str, Any]] = []
+    any_impossible = False
+    inconsistent_rows = 0
+
+    for idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"rows[{idx}] must be a mapping.")
+        label = str(
+            row.get("label") or row.get("predictor") or row.get("variable") or f"row_{idx + 1}"
+        )
+        row_scale: Literal["linear", "ratio"]
+        ratio_raw: Any = None
+        for rk in ratio_keys:
+            if row.get(rk) is not None:
+                ratio_raw = row[rk]
+                break
+        linear_raw: Any = None
+        for lk in linear_keys:
+            if row.get(lk) is not None:
+                linear_raw = row[lk]
+                break
+        if scale == "ratio" or (scale == "auto" and ratio_raw is not None and linear_raw is None):
+            row_scale = "ratio"
+            est_raw = ratio_raw if ratio_raw is not None else linear_raw
+        else:
+            row_scale = "linear"
+            est_raw = linear_raw if linear_raw is not None else ratio_raw
+
+        est_d = _to_decimal(est_raw) if est_raw is not None else None
+        se_d = _to_decimal(row["se"]) if row.get("se") is not None else None
+
+        stat_d: Decimal | None = None
+        stat_type = str(row.get("stat_type") or "").lower()
+        if row.get("z") is not None:
+            stat_d = _to_decimal(row["z"])
+            stat_type = "z"
+        elif row.get("t") is not None:
+            stat_d = _to_decimal(row["t"])
+            stat_type = "t"
+        elif row.get("stat") is not None:
+            stat_d = _to_decimal(row["stat"])
+            if stat_type not in ("t", "z"):
+                stat_type = "z" if row_scale == "ratio" else "t"
+        elif stat_type not in ("t", "z"):
+            stat_type = "z" if row_scale == "ratio" else "t"
+
+        p_raw = row.get("p") if row.get("p") is not None else row.get("p_value")
+        p_parsed = _parse_p_expr(p_raw) if p_raw is not None else None
+        if p_raw is not None and p_parsed is None:
+            raise ValueError(f"{label}: cannot parse p-value {p_raw!r}.")
+        if p_parsed is not None and row.get("p_op") and p_parsed[0] == "=":
+            p_parsed = (_norm_p_op(str(row["p_op"])), p_parsed[1])
+
+        ci_lo_d: Decimal | None = None
+        ci_hi_d: Decimal | None = None
+        if row.get("ci_low") is not None or row.get("ci_lower") is not None:
+            lo_r = row["ci_low"] if row.get("ci_low") is not None else row["ci_lower"]
+            hi_r = row["ci_high"] if row.get("ci_high") is not None else row.get("ci_upper")
+            if hi_r is not None:
+                ci_lo_d = _to_decimal(lo_r)
+                ci_hi_d = _to_decimal(hi_r)
+        elif row.get("ci") is not None:
+            ci_p = _parse_ci_bounds(row["ci"])
+            if ci_p is not None:
+                ci_lo_d, ci_hi_d = ci_p[0].value, ci_p[1].value
+
+        row_df_raw = row.get("df", df)
+        row_df: float | None = None
+        if row_df_raw is not None:
+            if (
+                isinstance(row_df_raw, bool)
+                or not isinstance(row_df_raw, (int, float))
+                or not math.isfinite(row_df_raw)
+                or row_df_raw <= 0
+            ):
+                raise ValueError(f"{label}: df must be a positive finite number.")
+            row_df = float(row_df_raw)
+        row_asym = bool(row.get("allow_asymmetric_ci", allow_asymmetric_ci))
+        unsigned_stat = bool(row.get("unsigned_stat", False))
+
+        issues: list[str] = []
+        impossible = False
+        ci_str_pair = (
+            [_dec_str(ci_lo_d), _dec_str(ci_hi_d)]
+            if ci_lo_d is not None and ci_hi_d is not None
+            else None
+        )
+        details_row: dict[str, Any] = {
+            "label": label,
+            "scale": row_scale,
+            "estimate": _dec_str(est_d),
+            "se": _dec_str(se_d),
+            "stat": _dec_str(stat_d),
+            "stat_type": stat_type if stat_d is not None else None,
+            "p_reported": _dec_str(p_parsed[1].value) if p_parsed is not None else None,
+            "p_op": p_parsed[0] if p_parsed is not None else None,
+            "ci": ci_str_pair,
+        }
+
+        if se_d is not None and se_d <= 0:
+            impossible = True
+            issues.append("se_nonpositive")
+        if p_parsed is not None and (p_parsed[1].value < 0 or p_parsed[1].value > 1):
+            impossible = True
+            issues.append("p_out_of_bounds")
+        if ci_lo_d is not None and ci_hi_d is not None and ci_lo_d > ci_hi_d + _DEC_TOL:
+            impossible = True
+            issues.append("ci_inverted")
+
+        if row_scale == "linear":
+            if est_d is not None and ci_lo_d is not None and ci_hi_d is not None:
+                e_est = float(_half_ulp_of(est_d))
+                e_lo = float(_half_ulp_of(ci_lo_d))
+                e_hi = float(_half_ulp_of(ci_hi_d))
+                est_f, lo_f, hi_f = float(est_d), float(ci_lo_d), float(ci_hi_d)
+                out_lo = est_f < lo_f - (e_est + e_lo) - _FLOAT_TOL
+                out_hi = est_f > hi_f + (e_est + e_hi) + _FLOAT_TOL
+                if out_lo or out_hi:
+                    impossible = True
+                    issues.append("estimate_outside_ci")
+                elif not row_asym:
+                    mid = 0.5 * (lo_f + hi_f)
+                    details_row["ci_midpoint"] = _safe_float(mid)
+                    if abs(est_f - mid) > e_est + 0.5 * (e_lo + e_hi) + _FLOAT_TOL:
+                        issues.append("ci_asymmetric")
+                if se_d is not None and se_d > 0 and not row_asym:
+                    hw = 0.5 * (hi_f - lo_f)
+                    e_hw = 0.5 * (e_lo + e_hi)
+                    e_se = float(_half_ulp_of(se_d))
+                    se_lo = max(1e-12, float(se_d) - e_se)
+                    se_hi = float(se_d) + e_se
+                    if stat_type == "z":
+                        c_lo = c_hi = z_crit
+                    elif row_df is not None:
+                        c_lo = c_hi = float(st.t.isf((1.0 - float(ci_level)) / 2.0, row_df))
+                    else:
+                        c_lo = z_crit
+                        c_hi = float(st.t.isf((1.0 - float(ci_level)) / 2.0, 2.0))
+                    if (
+                        hw + e_hw < c_lo * se_lo - _FLOAT_TOL
+                        or hw - e_hw > c_hi * se_hi + _FLOAT_TOL
+                    ):
+                        issues.append("ci_width_se_mismatch")
+
+            # beta / SE vs t/z
+            ratio_rng: tuple[float, float] | None = None
+            if est_d is not None and se_d is not None and se_d > 0:
+                ratio_rng = _ratio_interval(
+                    float(est_d), float(_half_ulp_of(est_d)), float(se_d), float(_half_ulp_of(se_d))
+                )
+                details_row["stat_expected_range"] = [
+                    _safe_float(ratio_rng[0]),
+                    _safe_float(ratio_rng[1]),
+                ]
+                if stat_d is not None:
+                    e_st = float(_half_ulp_of(stat_d))
+                    st_f = float(stat_d)
+                    if unsigned_stat:
+                        a_lo = (
+                            0.0
+                            if ratio_rng[0] <= 0.0 <= ratio_rng[1]
+                            else min(abs(ratio_rng[0]), abs(ratio_rng[1]))
+                        )
+                        a_hi = max(abs(ratio_rng[0]), abs(ratio_rng[1]))
+                        ok_rat = (a_lo <= abs(st_f) + e_st + _FLOAT_TOL) and (
+                            abs(st_f) - e_st <= a_hi + _FLOAT_TOL
+                        )
+                    else:
+                        ok_rat = (ratio_rng[0] <= st_f + e_st + _FLOAT_TOL) and (
+                            st_f - e_st <= ratio_rng[1] + _FLOAT_TOL
+                        )
+                    if not ok_rat:
+                        issues.append("beta_se_stat_mismatch")
+
+            # p consistency from stat (or beta/SE if stat missing)
+            if p_parsed is not None and not impossible:
+                s_abs_lo: float | None = None
+                s_abs_hi: float | None = None
+                if stat_d is not None:
+                    e_st = float(_half_ulp_of(stat_d))
+                    s_abs_lo = max(0.0, abs(float(stat_d)) - e_st)
+                    s_abs_hi = abs(float(stat_d)) + e_st
+                elif ratio_rng is not None:
+                    s_abs_lo = (
+                        0.0
+                        if ratio_rng[0] <= 0.0 <= ratio_rng[1]
+                        else min(abs(ratio_rng[0]), abs(ratio_rng[1]))
+                    )
+                    s_abs_hi = max(abs(ratio_rng[0]), abs(ratio_rng[1]))
+                if s_abs_lo is not None and s_abs_hi is not None:
+                    if stat_type == "z":
+                        p_lo = min(1.0, max(0.0, math.erfc(s_abs_hi * math.sqrt(0.5))))
+                        p_hi = min(1.0, max(0.0, math.erfc(s_abs_lo * math.sqrt(0.5))))
+                    elif row_df is not None:
+                        p_lo = min(1.0, max(0.0, 2.0 * float(st.t.sf(s_abs_hi, row_df))))
+                        p_hi = min(1.0, max(0.0, 2.0 * float(st.t.sf(s_abs_lo, row_df))))
+                    else:
+                        p_lo = min(1.0, max(0.0, math.erfc(s_abs_hi * math.sqrt(0.5))))
+                        p_hi = min(1.0, max(0.0, 2.0 * float(st.t.sf(s_abs_lo, 2.0))))
+                    details_row["p_expected_range"] = [_safe_float(p_lo), _safe_float(p_hi)]
+                    if not _p_matches_interval(p_parsed[1], p_parsed[0], p_lo, p_hi):
+                        issues.append("p_value_mismatch")
+        else:
+            # Ratio scale: OR / HR / RR / IRR
+            if est_d is not None and est_d <= 0:
+                impossible = True
+                issues.append("ratio_nonpositive")
+            if ci_lo_d is not None and ci_lo_d < 0:
+                impossible = True
+                issues.append("ratio_ci_negative")
+            if ci_hi_d is not None and ci_hi_d <= 0:
+                impossible = True
+                issues.append("ratio_ci_nonpositive")
+
+            if est_d is not None and ci_lo_d is not None and ci_hi_d is not None and not impossible:
+                est_f, lo_f, hi_f = float(est_d), float(ci_lo_d), float(ci_hi_d)
+                e_est = float(_half_ulp_of(est_d))
+                e_lo = float(_half_ulp_of(ci_lo_d))
+                e_hi = float(_half_ulp_of(ci_hi_d))
+                out_lo_r = est_f < lo_f - (e_est + e_lo) - _FLOAT_TOL
+                out_hi_r = est_f > hi_f + (e_est + e_hi) + _FLOAT_TOL
+                if out_lo_r or out_hi_r:
+                    impossible = True
+                    issues.append("estimate_outside_ci")
+                elif not row_asym and lo_f > 0.0:
+                    l_lo = max(1e-12, lo_f - e_lo)
+                    l_hi = lo_f + e_lo
+                    u_lo = max(1e-12, hi_f - e_hi)
+                    u_hi = hi_f + e_hi
+                    gm_lo = math.sqrt(l_lo * u_lo)
+                    gm_hi = math.sqrt(l_hi * u_hi)
+                    details_row["ci_geom_mean_range"] = [_safe_float(gm_lo), _safe_float(gm_hi)]
+                    details_row["log_asymmetry"] = _safe_float(
+                        abs(math.log(est_f) - 0.5 * (math.log(lo_f) + math.log(hi_f)))
+                    )
+                    if est_f + e_est < gm_lo - _FLOAT_TOL or est_f - e_est > gm_hi + _FLOAT_TOL:
+                        issues.append("ci_log_asymmetry")
+
+                    # Optional Wald CI vs p consistency (when stat not explicitly given)
+                    if p_parsed is not None and stat_d is None and u_lo > l_hi * (1.0 + 1e-6):
+                        se_ln_lo = (math.log(u_lo) - math.log(l_hi)) / (2.0 * z_crit)
+                        se_ln_hi = (math.log(u_hi) - math.log(l_lo)) / (2.0 * z_crit)
+                        est_lo = max(1e-12, est_f - e_est)
+                        est_hi = est_f + e_est
+                        if est_lo <= 1.0 <= est_hi:
+                            abs_ln_lo = 0.0
+                        else:
+                            abs_ln_lo = min(abs(math.log(est_lo)), abs(math.log(est_hi)))
+                        abs_ln_hi = max(abs(math.log(est_lo)), abs(math.log(est_hi)))
+                        z_lo = abs_ln_lo / se_ln_hi
+                        z_hi = abs_ln_hi / max(1e-12, se_ln_lo)
+                        p_lo = min(1.0, max(0.0, math.erfc(z_hi * math.sqrt(0.5))))
+                        p_hi = min(1.0, max(0.0, math.erfc(z_lo * math.sqrt(0.5))))
+                        details_row["p_expected_range"] = [_safe_float(p_lo), _safe_float(p_hi)]
+                        if not _p_matches_interval(p_parsed[1], p_parsed[0], p_lo, p_hi):
+                            issues.append("ci_p_mismatch")
+
+            if stat_d is not None and p_parsed is not None and not impossible:
+                e_st = float(_half_ulp_of(stat_d))
+                s_lo = max(0.0, abs(float(stat_d)) - e_st)
+                s_hi = abs(float(stat_d)) + e_st
+                p_lo = min(1.0, max(0.0, math.erfc(s_hi * math.sqrt(0.5))))
+                p_hi = min(1.0, max(0.0, math.erfc(s_lo * math.sqrt(0.5))))
+                details_row["p_expected_range"] = [_safe_float(p_lo), _safe_float(p_hi)]
+                if not _p_matches_interval(p_parsed[1], p_parsed[0], p_lo, p_hi):
+                    issues.append("p_value_mismatch")
+
+        row_status = "impossible" if impossible else ("inconsistent" if issues else "consistent")
+        if impossible:
+            any_impossible = True
+        if issues:
+            inconsistent_rows += 1
+        details_row["status"] = row_status
+        details_row["consistent"] = not issues
+        details_row["issues"] = issues
+        row_results.append(details_row)
+
+    overall_status = (
+        "impossible"
+        if any_impossible
+        else ("inconsistent" if inconsistent_rows > 0 else "consistent")
+    )
+    return {
+        "test": "regression_table",
+        "status": overall_status,
+        "consistent": inconsistent_rows == 0,
+        "rows_checked": len(row_results),
+        "inconsistent_rows": inconsistent_rows,
+        "ci_level": float(ci_level),
+        "row_results": row_results,
+    }
+
+
+def scan_regression_tables(
+    tables: Sequence[Any],
+    *,
+    lang: str,
+    alpha: float = 0.05,
+    doc: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Conservative zero-FP Markdown regression-table cross-consistency scanner."""
+    findings: list[dict[str, Any]] = []
+    checked = 0
+
+    for tbl in tables:
+        headers = [_clean_cell(h) for h in tbl.headers]
+        if len(headers) < 3:
+            continue
+        if any(_METRIC_COL_RE.search(h.casefold()) for h in headers[1:]):
+            continue
+
+        unstd_col: int | None = None
+        beta_col: int | None = None
+        ratio_col: int | None = None
+        se_col: int | None = None
+        t_col: int | None = None
+        z_col: int | None = None
+        p_col: int | None = None
+        ci_col: int | None = None
+        ci_lo_col: int | None = None
+        ci_hi_col: int | None = None
+
+        for j, h in enumerate(headers):
+            if j == 0:
+                continue
+            hs = h.strip()
+            if ratio_col is None and _V24_PATTERNS["reg_ratio_hdr"].match(hs):
+                ratio_col = j
+            elif unstd_col is None and _V24_PATTERNS["reg_unstd_hdr"].match(hs):
+                unstd_col = j
+            elif beta_col is None and _V24_PATTERNS["reg_beta_hdr"].match(hs):
+                beta_col = j
+            elif se_col is None and _V24_PATTERNS["reg_se_hdr"].match(hs):
+                se_col = j
+            elif t_col is None and _V24_PATTERNS["reg_t_hdr"].match(hs):
+                t_col = j
+            elif z_col is None and _V24_PATTERNS["reg_z_hdr"].match(hs):
+                z_col = j
+            elif p_col is None and _V24_PATTERNS["reg_p_hdr"].match(hs):
+                p_col = j
+            elif ci_lo_col is None and _V24_PATTERNS["reg_ci_lo_hdr"].match(hs):
+                ci_lo_col = j
+            elif ci_hi_col is None and _V24_PATTERNS["reg_ci_hi_hdr"].match(hs):
+                ci_hi_col = j
+            elif ci_col is None and _V24_PATTERNS["reg_ci_hdr"].search(hs):
+                ci_col = j
+
+        has_ci = (ci_col is not None) or (ci_lo_col is not None and ci_hi_col is not None)
+        coef_col = unstd_col if unstd_col is not None else beta_col
+        stat_col = z_col if z_col is not None else t_col
+        stat_kind = "z" if z_col is not None else "t"
+        unsigned_stat = bool(
+            stat_col is not None and headers[stat_col].strip().startswith("|")
+        )
+
+        # Require unambiguous regression structure (coef/ratio + cross-checkable partner)
+        is_ratio_tbl = ratio_col is not None and (
+            has_ci or p_col is not None or stat_col is not None or "(" in headers[ratio_col]
+        )
+        is_linear_tbl = coef_col is not None and (
+            (se_col is not None and stat_col is not None)
+            or (se_col is not None and p_col is not None)
+            or (stat_col is not None and p_col is not None)
+            or has_ci
+        )
+        if not (is_ratio_tbl or is_linear_tbl):
+            continue
+
+        own_ctx = _table_own_context_local(tbl) + "\n" + " ".join(headers)
+        allow_asym = bool(_V24_PATTERNS["reg_asym_ctx"].search(own_ctx))
+        m_df = _V24_PATTERNS["reg_df_ctx"].search(own_ctx)
+        tbl_df = float(m_df.group("df")) if m_df is not None else None
+        use_scale: Literal["linear", "ratio"] = "ratio" if is_ratio_tbl else "linear"
+        est_col = ratio_col if use_scale == "ratio" else coef_col
+        if est_col is None:
+            continue
+
+        parsed_rows: list[dict[str, Any]] = []
+        row_lines: list[int] = []
+        for ridx, row in enumerate(tbl.rows):
+            lbl = _clean_cell(row[0]) if row else ""
+            if not lbl or _V24_PATTERNS["reg_skip_row"].match(lbl):
+                continue
+            if est_col >= len(row):
+                continue
+            est_cell = _clean_cell(row[est_col]).strip()
+            if not est_cell or _V24_PATTERNS["reg_ref_cell"].match(est_cell):
+                continue
+
+            entry: dict[str, Any] = {
+                "label": lbl,
+                "allow_asymmetric_ci": allow_asym,
+                "unsigned_stat": unsigned_stat,
+            }
+            m_comb = _V24_PATTERNS["est_with_ci"].match(est_cell)
+            if m_comb:
+                ev = _parse_dec(m_comb.group("est"), lang=lang)
+                ci_pair = _parse_ci_bounds(m_comb.group("ci"), lang=lang)
+                if ev is None:
+                    continue
+                entry["ratio" if use_scale == "ratio" else "beta"] = ev.value
+                if ci_pair is not None:
+                    entry["ci_low"] = ci_pair[0].value
+                    entry["ci_high"] = ci_pair[1].value
+            else:
+                cleaned_est = _V24_PATTERNS["strip_stars"].sub("", est_cell).strip()
+                ev = _parse_dec(cleaned_est, lang=lang)
+                if ev is None:
+                    continue
+                entry["ratio" if use_scale == "ratio" else "beta"] = ev.value
+
+            if se_col is not None and se_col < len(row):
+                se_v = _parse_dec(_clean_cell(row[se_col]), lang=lang)
+                if se_v is not None:
+                    entry["se"] = se_v.value
+            if stat_col is not None and stat_col < len(row):
+                st_cell = _V24_PATTERNS["strip_stars"].sub("", _clean_cell(row[stat_col])).strip()
+                st_v = _parse_dec(st_cell, lang=lang)
+                if st_v is not None:
+                    entry[stat_kind] = st_v.value
+            if p_col is not None and p_col < len(row):
+                p_expr = _parse_p_expr(row[p_col], lang=lang)
+                if p_expr is not None:
+                    entry["p_op"] = p_expr[0]
+                    entry["p"] = p_expr[1].value
+            if "ci_low" not in entry:
+                if ci_col is not None and ci_col < len(row):
+                    ci_pair = _parse_ci_bounds(row[ci_col], lang=lang)
+                    if ci_pair is not None:
+                        entry["ci_low"] = ci_pair[0].value
+                        entry["ci_high"] = ci_pair[1].value
+                elif ci_lo_col is not None and ci_hi_col is not None and ci_hi_col < len(row):
+                    lo_v = _parse_dec(_clean_cell(row[ci_lo_col]), lang=lang)
+                    hi_v = _parse_dec(_clean_cell(row[ci_hi_col]), lang=lang)
+                    if lo_v is not None and hi_v is not None:
+                        entry["ci_low"] = lo_v.value
+                        entry["ci_high"] = hi_v.value
+
+            # Require at least one cross-checkable partner on this row
+            has_partner = (
+                ("se" in entry and (stat_kind in entry or "p" in entry or "ci_low" in entry))
+                or (stat_kind in entry and "p" in entry)
+                or ("ci_low" in entry and "ci_high" in entry)
+            )
+            if has_partner:
+                parsed_rows.append(entry)
+                row_lines.append(int(tbl.start_line) + 2 + ridx)
+
+        if not parsed_rows:
+            continue
+
+        checked += 1
+        res = regression_table_check(
+            parsed_rows,
+            scale=use_scale,
+            df=tbl_df,
+            alpha=alpha,
+            allow_asymmetric_ci=allow_asym,
+        )
+        for rr, rline in zip(res["row_results"], row_lines, strict=True):
+            if rr["consistent"]:
+                continue
+            sev: Severity = SEVERITY_ERROR if rr["status"] == "impossible" else SEVERITY_WARNING
+            issues_str = ", ".join(rr["issues"])
+            findings.append(
+                _make_finding(
+                    "FORENSICS_REGRESSION_TABLE_MISMATCH",
+                    sev,
+                    "regression_table",
+                    f"Regression table row '{rr['label']}' ({rr['scale']}) failed consistency "
+                    f"checks [{issues_str}] (line {rline}).",
+                    doc=doc,
+                    line=rline,
+                    excerpt=f"{rr['label']}: {issues_str}",
+                    details=rr,
+                )
+            )
+
+    return findings, checked
+
+
+def contingency_2x2_check(
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    *,
+    chi2_reported: Any | None = None,
+    p_reported: Any | None = None,
+    p_op: str = "=",
+    fisher_p_reported: Any | None = None,
+    fisher_p_op: str = "=",
+    or_reported: Any | None = None,
+    rr_reported: Any | None = None,
+    allow_orientation_swap: bool = False,
+) -> dict[str, Any]:
+    """Deterministically verify 2x2 contingency table chi2, Fisher exact p, OR, and RR."""
+    a_i = _validate_pos_int(a, "a", minimum=0)
+    b_i = _validate_pos_int(b, "b", minimum=0)
+    c_i = _validate_pos_int(c, "c", minimum=0)
+    d_i = _validate_pos_int(d, "d", minimum=0)
+    n_tot = a_i + b_i + c_i + d_i
+    if n_tot <= 0:
+        raise ValueError("2x2 contingency table total count (a+b+c+d) must be > 0.")
+
+    r1 = a_i + b_i
+    r2 = c_i + d_i
+    c1 = a_i + c_i
+    c2 = b_i + d_i
+    denom = r1 * r2 * c1 * c2
+
+    if denom > 0:
+        det = a_i * d_i - b_i * c_i
+        chi2_pearson = float(n_tot * det * det) / float(denom)
+        p_pearson = min(1.0, max(0.0, math.erfc(math.sqrt(max(0.0, chi2_pearson) * 0.5))))
+        yates_num = max(0.0, abs(float(det)) - 0.5 * float(n_tot))
+        chi2_yates = float(n_tot) * (yates_num * yates_num) / float(denom)
+        p_yates = min(1.0, max(0.0, math.erfc(math.sqrt(max(0.0, chi2_yates) * 0.5))))
+        chi2_n1 = (float(n_tot - 1) / float(n_tot)) * chi2_pearson
+        p_n1 = min(1.0, max(0.0, math.erfc(math.sqrt(max(0.0, chi2_n1) * 0.5))))
+    else:
+        chi2_pearson = chi2_yates = chi2_n1 = 0.0
+        p_pearson = p_yates = p_n1 = 1.0
+
+    st = _scipy_stats()
+    raw_fisher = float(st.fisher_exact([[a_i, b_i], [c_i, d_i]], alternative="two-sided").pvalue)
+    fisher_p = min(1.0, max(0.0, raw_fisher))
+
+    has_zero = 0 in (a_i, b_i, c_i, d_i)
+    or_exact: float | None = (
+        float(a_i * d_i) / float(b_i * c_i) if (b_i > 0 and c_i > 0) else None
+    )
+    or_cc: float = ((a_i + 0.5) * (d_i + 0.5)) / ((b_i + 0.5) * (c_i + 0.5))
+    rr_exact: float | None = (
+        (float(a_i) / float(r1)) / (float(c_i) / float(r2))
+        if (r1 > 0 and r2 > 0 and c_i > 0)
+        else None
+    )
+    rr_cc: float = ((a_i + 0.5) / (r1 + 1.0)) / ((c_i + 0.5) / (r2 + 1.0))
+
+    mismatches: list[str] = []
+    impossible = False
+    chi2_matched_method: str | None = None
+    any_reported = False
+
+    if chi2_reported is not None:
+        any_reported = True
+        chi2_d = _to_decimal(chi2_reported)
+        if chi2_d < 0:
+            impossible = True
+            mismatches.append("chi2_negative")
+        else:
+            cv = float(chi2_d)
+            ec = float(_half_ulp_of(chi2_d))
+            for m_name, m_val in (
+                ("pearson", chi2_pearson),
+                ("yates", chi2_yates),
+                ("n_minus_1", chi2_n1),
+            ):
+                if abs(m_val - cv) <= ec + _FLOAT_TOL:
+                    chi2_matched_method = m_name
+                    break
+            if chi2_matched_method is None:
+                mismatches.append("chi2")
+
+    if fisher_p_reported is not None:
+        any_reported = True
+        fp_parsed = _parse_p_expr(fisher_p_reported)
+        if fp_parsed is None:
+            raise ValueError(f"Cannot parse fisher_p_reported {fisher_p_reported!r}.")
+        if fisher_p_op != "=" and fp_parsed[0] == "=":
+            fp_parsed = (_norm_p_op(fisher_p_op), fp_parsed[1])
+        if fp_parsed[1].value < 0 or fp_parsed[1].value > 1:
+            impossible = True
+            mismatches.append("fisher_p_out_of_bounds")
+        elif not _p_matches_interval(fp_parsed[1], fp_parsed[0], fisher_p, fisher_p):
+            mismatches.append("fisher_p")
+
+    if p_reported is not None:
+        any_reported = True
+        p_parsed = _parse_p_expr(p_reported)
+        if p_parsed is None:
+            raise ValueError(f"Cannot parse p_reported {p_reported!r}.")
+        if p_op != "=" and p_parsed[0] == "=":
+            p_parsed = (_norm_p_op(p_op), p_parsed[1])
+        if p_parsed[1].value < 0 or p_parsed[1].value > 1:
+            impossible = True
+            mismatches.append("p_out_of_bounds")
+        else:
+            cand_ps = (p_pearson, p_yates, p_n1, fisher_p)
+            if not any(_p_matches_interval(p_parsed[1], p_parsed[0], cp, cp) for cp in cand_ps):
+                mismatches.append("p")
+
+    if or_reported is not None:
+        any_reported = True
+        or_d = _to_decimal(or_reported)
+        if or_d < 0:
+            impossible = True
+            mismatches.append("or_negative")
+        else:
+            ov = float(or_d)
+            eo = float(_half_ulp_of(or_d))
+            or_cands: list[float] = []
+            if or_exact is not None:
+                or_cands.append(or_exact)
+            if has_zero:
+                or_cands.append(or_cc)
+            if allow_orientation_swap:
+                if a_i > 0 and d_i > 0:
+                    or_cands.append(float(b_i * c_i) / float(a_i * d_i))
+                if has_zero:
+                    or_cands.append(1.0 / or_cc)
+            if not any(abs(c_or - ov) <= eo + _FLOAT_TOL for c_or in or_cands):
+                mismatches.append("or")
+
+    if rr_reported is not None:
+        any_reported = True
+        rr_d = _to_decimal(rr_reported)
+        if rr_d < 0:
+            impossible = True
+            mismatches.append("rr_negative")
+        else:
+            rv = float(rr_d)
+            er = float(_half_ulp_of(rr_d))
+            rr_cands: list[float] = []
+            if rr_exact is not None:
+                rr_cands.append(rr_exact)
+            if has_zero:
+                rr_cands.append(rr_cc)
+            if allow_orientation_swap:
+                if r1 > 0 and r2 > 0 and a_i > 0:
+                    rr_cands.append((float(c_i) / float(r2)) / (float(a_i) / float(r1)))
+                if c1 > 0 and c2 > 0 and b_i > 0:
+                    rr_cands.append((float(a_i) / float(c1)) / (float(b_i) / float(c2)))
+                if c1 > 0 and c2 > 0 and a_i > 0:
+                    rr_cands.append((float(b_i) / float(c2)) / (float(a_i) / float(c1)))
+                if has_zero:
+                    rr_cands.append(1.0 / rr_cc)
+                    rr_cands.append(((a_i + 0.5) / (c1 + 1.0)) / ((b_i + 0.5) / (c2 + 1.0)))
+                    rr_cands.append(((b_i + 0.5) / (c2 + 1.0)) / ((a_i + 0.5) / (c1 + 1.0)))
+            if not any(abs(c_rr - rv) <= er + _FLOAT_TOL for c_rr in rr_cands):
+                mismatches.append("rr")
+
+    if impossible:
+        status = "impossible"
+        consistent = False
+    elif not any_reported:
+        status = "computed"
+        consistent = True
+    elif mismatches:
+        status = "inconsistent"
+        consistent = False
+    else:
+        status = "consistent"
+        consistent = True
+
+    return {
+        "test": "contingency_2x2",
+        "cells": {"a": a_i, "b": b_i, "c": c_i, "d": d_i},
+        "n_total": n_tot,
+        "chi2_pearson": _safe_float(chi2_pearson),
+        "p_pearson": _safe_float(p_pearson),
+        "chi2_yates": _safe_float(chi2_yates),
+        "p_yates": _safe_float(p_yates),
+        "chi2_n_minus_1": _safe_float(chi2_n1),
+        "fisher_exact_p": _safe_float(fisher_p),
+        "odds_ratio": _safe_float(or_exact) if or_exact is not None else None,
+        "odds_ratio_cc": _safe_float(or_cc),
+        "risk_ratio": _safe_float(rr_exact) if rr_exact is not None else None,
+        "risk_ratio_cc": _safe_float(rr_cc),
+        "chi2_matched_method": chi2_matched_method,
+        "mismatches": mismatches,
+        "consistent": consistent,
+        "status": status,
+    }
+
+
+def _parse_nonneg_count_cell(cell: str, lang: str) -> int | None:
+    c = _clean_cell(cell).strip()
+    if not c or "±" in c or "+/-" in c:
+        return None
+    m_npct = _NPCT_LEADING_INT_RE.match(c)
+    if m_npct:
+        c = m_npct.group("n")
+    elif "%" in c:
+        return None
+    p = _parse_dec(c.rstrip(".,"), lang=lang, integer_context=True)
+    if p is None or p.decimals != 0 or p.value < 0:
+        return None
+    return int(p.value)
+
+
+def scan_contingency_2x2_tables(
+    tables: Sequence[Any],
+    *,
+    lang: str,
+    doc: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Conservative zero-FP Markdown 2x2 contingency table scanner."""
+    findings: list[dict[str, Any]] = []
+    checked = 0
+
+    for tbl in tables:
+        headers = [_clean_cell(h) for h in tbl.headers]
+        own_ctx = _table_own_context_local(tbl)
+        if not own_ctx:
+            continue
+        full_ctx = own_ctx + "\n" + " ".join(headers)
+        if _V24_PATTERNS["cont_exclude_ctx"].search(full_ctx):
+            continue
+
+        m_chi = _V24_PATTERNS["cont_chi2"].search(own_ctx)
+        m_fish = _V24_PATTERNS["cont_fisher"].search(own_ctx)
+        m_or = _V24_PATTERNS["cont_or"].search(own_ctx)
+        m_rr = _V24_PATTERNS["cont_rr"].search(own_ctx)
+        if not (m_chi or m_fish or m_or or m_rr):
+            continue
+
+        data_cols = [
+            j
+            for j, h in enumerate(headers)
+            if j > 0
+            and not _TOTAL_LABEL_RE.match(h.casefold())
+            and not _SUBTOTAL_RE.search(h.casefold())
+        ]
+        if len(data_cols) != 2:
+            continue
+        data_rows = [
+            r
+            for r in tbl.rows
+            if r
+            and any(_clean_cell(c) for c in r)
+            and not _TOTAL_LABEL_RE.match(_clean_cell(r[0]).casefold())
+            and not _SUBTOTAL_RE.search(_clean_cell(r[0]).casefold())
+        ]
+        if len(data_rows) != 2:
+            continue
+
+        c0, c1 = data_cols[0], data_cols[1]
+        a_v = _parse_nonneg_count_cell(data_rows[0][c0], lang) if c0 < len(data_rows[0]) else None
+        b_v = _parse_nonneg_count_cell(data_rows[0][c1], lang) if c1 < len(data_rows[0]) else None
+        c_v = _parse_nonneg_count_cell(data_rows[1][c0], lang) if c0 < len(data_rows[1]) else None
+        d_v = _parse_nonneg_count_cell(data_rows[1][c1], lang) if c1 < len(data_rows[1]) else None
+        if a_v is None or b_v is None or c_v is None or d_v is None or (a_v + b_v + c_v + d_v) <= 0:
+            continue
+
+        chi2_p = _parse_dec(m_chi.group("chi2"), lang=lang) if m_chi else None
+        p_p = _parse_dec(m_chi.group("p"), lang=lang) if (m_chi and m_chi.group("p")) else None
+        p_op = _norm_p_op(m_chi.group("pop")) if (m_chi and m_chi.group("pop")) else "="
+        fp_p = _parse_dec(m_fish.group("p"), lang=lang) if m_fish else None
+        fp_op = _norm_p_op(m_fish.group("pop")) if m_fish else "="
+        or_p = _parse_dec(m_or.group("or"), lang=lang) if m_or else None
+        rr_p = _parse_dec(m_rr.group("rr"), lang=lang) if m_rr else None
+        if not any(v is not None for v in (chi2_p, p_p, fp_p, or_p, rr_p)):
+            continue
+
+        checked += 1
+        res = contingency_2x2_check(
+            a_v,
+            b_v,
+            c_v,
+            d_v,
+            chi2_reported=chi2_p.value if chi2_p is not None else None,
+            p_reported=p_p.value if p_p is not None else None,
+            p_op=p_op,
+            fisher_p_reported=fp_p.value if fp_p is not None else None,
+            fisher_p_op=fp_op,
+            or_reported=or_p.value if or_p is not None else None,
+            rr_reported=rr_p.value if rr_p is not None else None,
+            allow_orientation_swap=True,
+        )
+        if not res["consistent"]:
+            line = int(tbl.start_line)
+            sev: Severity = SEVERITY_ERROR if res["status"] == "impossible" else SEVERITY_WARNING
+            mism = ", ".join(res["mismatches"])
+            findings.append(
+                _make_finding(
+                    "FORENSICS_CONTINGENCY_2X2_MISMATCH",
+                    sev,
+                    "contingency_2x2",
+                    f"2x2 contingency table [[{a_v}, {b_v}], [{c_v}, {d_v}]] disagrees on [{mism}] "
+                    f"(Pearson chi2 = {_fmt_opt_float(res['chi2_pearson'])}, "
+                    f"Fisher p = {_fmt_opt_float(res['fisher_exact_p'], digits=4)}, "
+                    f"OR = {_fmt_opt_float(res['odds_ratio'])}, "
+                    f"RR = {_fmt_opt_float(res['risk_ratio'])}; line {line}).",
+                    doc=doc,
+                    line=line,
+                    excerpt=f"2x2 [[{a_v},{b_v}],[{c_v},{d_v}]] mismatch: {mism}",
+                    details=res,
+                )
+            )
+
+    return findings, checked
+
+
 __all__ = [
     "FORENSICS_CHECKS",
     "FORENSICS_REMEDIATION",
@@ -2189,11 +3910,17 @@ __all__ = [
     "VALID_ROUNDING",
     "anchor_variance_check",
     "bhatia_davis_check",
+    "contingency_2x2_check",
     "debit_check",
+    "group_f_recalc_check",
     "group_t_recalc_check",
+    "regression_table_check",
     "scan_anchor_tables",
     "scan_bhatia_davis_text",
+    "scan_contingency_2x2_tables",
     "scan_debit_text",
     "scan_duplicate_summary_tuples",
+    "scan_group_f_text",
     "scan_group_t_text",
+    "scan_regression_tables",
 ]

@@ -1,4 +1,4 @@
-"""Deterministic critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2) & GRADE certainty engine.
+"""Deterministic critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2, INSPECT-SR) & GRADE engine.
 
 Zero LLM API calls, zero external dependencies beyond Python stdlib and Pydantic, and
 fail-closed persistence into ``sources/appraisal.jsonl`` with hash-chained
@@ -8,7 +8,8 @@ Methodological references:
     RoB 2          Sterne et al. (2019), BMJ 366:l4898
     ROBINS-I v2    Sterne et al. (2016), BMJ 355:i4919; ROBINS-I V2 (Nov 2024)
     QUADAS-2       Whiting et al. (2011), Ann. Intern. Med. 155:529-536
-    GRADE          Guyatt et al. (2011), J. Clin. Epidemiol. 64:383-394;
+    INSPECT-SR     Wilkinson et al. (2025/2026), BMJ — Trustworthiness Assessment
+    GRADE          Guyatt et al. (2011), J. Clin. Epidemiol. 64:383-394 & 64:1283-1293 (OIS);
                    Schunemann et al. (2019), J. Clin. Epidemiol. 111:105-114
 """
 
@@ -23,40 +24,51 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import NormalDist
 from typing import Any, Literal, cast
 
 from research_intel.core.errors import IntegrityBlockedError, UsageOrSchemaError
-from research_intel.core.io_utils import read_jsonl, sha256_bytes, workspace_file_lock
+from research_intel.core.io_utils import read_json, read_jsonl, sha256_bytes, workspace_file_lock
 from research_intel.core.provenance import generate_prov_id, record_event
+from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.appraisal import (
     GRADE_DOWNGRADE_DOMAINS,
     GRADE_LEVEL_TO_SCORE,
     GRADE_SCORE_TO_LEVEL,
     GRADE_UPGRADE_DOMAINS,
+    INSPECT_SR_DOMAINS,
     QUADAS2_APPLICABILITY_DOMAINS,
     TOOL_ALLOWED_JUDGMENTS,
     TOOL_DOMAINS,
     AppraisalJudgment,
     AppraisalSummary,
     AppraisalTool,
+    DomainCategory,
     DomainJudgment,
     GradeAdjustment,
     GradeCertaintyLevel,
     GradeDomainAssessment,
     GradeOutcomeCertainty,
     GradeStudyDesign,
+    InspectSrJudgment,
     Quadas2Judgment,
     Rob2Judgment,
     RobinsIJudgment,
     SignalingAnswer,
     StudyAppraisalRecord,
 )
+from research_intel.schemas.catalog import SourceRecord
 from research_intel.schemas.common import VERIFIED_EVIDENCE_TIERS, EvidenceTier, Locale
 
 APPRAISAL_LEDGER_FILENAME = "appraisal.jsonl"
 
-_HIGH_RISK_JUDGMENTS: frozenset[str] = frozenset({"high", "serious", "critical"})
+_STD_NORM = NormalDist()
+_MAX_SEED_DOC_BYTES = 10 * 1024 * 1024
+
+_HIGH_RISK_JUDGMENTS: frozenset[str] = frozenset(
+    {"high", "serious", "critical", "serious_concerns"}
+)
 _MODERATE_RISK_JUDGMENTS: frozenset[str] = frozenset(
     {"some_concerns", "moderate", "unclear", "no_information"}
 )
@@ -196,6 +208,42 @@ _QUADAS2_APP_ALIASES: dict[str, str] = {
     "reference_standard": "A3",
 }
 
+_INSPECT_SR_ALIASES: dict[str, str] = {
+    "d1": "D1",
+    "post_publication_notices": "D1",
+    "post_publication": "D1",
+    "notices": "D1",
+    "d2": "D2",
+    "study_governance_and_conduct": "D2",
+    "study_conduct_governance": "D2",
+    "study_conduct_governance_and_transparency": "D2",
+    "governance_and_conduct": "D2",
+    "governance": "D2",
+    "conduct": "D2",
+    "d3": "D3",
+    "text_and_figures": "D3",
+    "text_figures": "D3",
+    "d4": "D4",
+    "study_results": "D4",
+    "results": "D4",
+}
+
+_INSPECT_SR_JUDGMENT_ALIASES: dict[str, InspectSrJudgment] = {
+    "low_concerns": "low_concerns",
+    "no_concerns": "low_concerns",
+    "low": "low_concerns",
+    "some_concerns": "some_concerns",
+    "moderate_concerns": "some_concerns",
+    "moderate": "some_concerns",
+    "serious_concerns": "serious_concerns",
+    "high_concerns": "serious_concerns",
+    "serious": "serious_concerns",
+    "high": "serious_concerns",
+    "not_applicable": "not_applicable",
+    "na": "not_applicable",
+    "n_a": "not_applicable",
+}
+
 
 class AppraisalError(UsageOrSchemaError):
     """Schema, validation, or argument error in critical appraisal / GRADE (exit code 2)."""
@@ -221,7 +269,12 @@ def appraisal_ledger_path(ws: Workspace) -> Path:
 
 def generate_appraisal_id(tool: AppraisalTool) -> str:
     """Generate a deterministic-pattern ``apr-*`` identifier for an appraisal record."""
-    prefix = {"rob2": "rob2", "robins_i_v2": "robins", "quadas2": "q2"}[tool]
+    prefix = {
+        "rob2": "rob2",
+        "robins_i_v2": "robins",
+        "quadas2": "q2",
+        "inspect_sr": "inspsr",
+    }[tool]
     stamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     token = secrets.token_hex(4)
     return f"apr-{prefix}-{stamp}-{token}"
@@ -475,6 +528,67 @@ def compute_quadas2_overall(
     return overall_rob, overall_app
 
 
+def compute_inspect_sr_overall(
+    judgments: Sequence[str],
+    *,
+    substantially_lower_confidence: bool = False,
+) -> tuple[InspectSrJudgment, list[str]]:
+    """Compute Cochrane 2026 INSPECT-SR overall trustworthiness across all 4 domains.
+
+    Rules (Wilkinson et al. 2025/2026, *BMJ*):
+    - ``serious_concerns`` if ANY domain is ``serious_concerns`` OR (>= 2 domains are
+      ``some_concerns`` AND ``substantially_lower_confidence=True``).
+    - ``some_concerns`` if >= 1 domain is ``some_concerns`` and none are ``serious_concerns``
+      (emits an advisory when >= 2 domains raise some concerns without escalation).
+    - ``not_applicable`` if ALL 4 domains are ``not_applicable`` (emits an advisory).
+    - ``low_concerns`` otherwise (all assessed domains rated ``low_concerns``).
+    """
+    allowed = set(TOOL_ALLOWED_JUDGMENTS["inspect_sr"])
+    if len(judgments) != 4:
+        raise AppraisalError(
+            f"Cochrane INSPECT-SR requires exactly 4 domain judgments; got {len(judgments)}.",
+            code="INVALID_DOMAIN_COUNT",
+        )
+    invalid = [j for j in judgments if j not in allowed]
+    if invalid:
+        raise AppraisalError(
+            f"Invalid INSPECT-SR judgment(s): {invalid}; allowed: {sorted(allowed)}.",
+            code="INVALID_APPRAISAL_JUDGMENT",
+        )
+
+    advisories: list[str] = []
+    if "serious_concerns" in judgments:
+        return "serious_concerns", advisories
+
+    concerns_count = sum(1 for j in judgments if j == "some_concerns")
+    if concerns_count >= 2:
+        if substantially_lower_confidence:
+            advisories.append(
+                f"Escalated INSPECT-SR overall trustworthiness to 'serious_concerns' "
+                f"({concerns_count} domains rated 'some_concerns' with "
+                "substantially_lower_confidence=True)."
+            )
+            return "serious_concerns", advisories
+        advisories.append(
+            f"{concerns_count} INSPECT-SR domains rated 'some_concerns'; set "
+            "substantially_lower_confidence=True if these jointly trigger serious "
+            "trustworthiness concerns."
+        )
+        return "some_concerns", advisories
+
+    if concerns_count == 1:
+        return "some_concerns", advisories
+
+    if all(j == "not_applicable" for j in judgments):
+        advisories.append(
+            "All four INSPECT-SR domains are rated 'not_applicable'; obtain full text or "
+            "governance documentation before drawing trustworthiness conclusions."
+        )
+        return "not_applicable", advisories
+
+    return "low_concerns", advisories
+
+
 # ---------------------------------------------------------------------------
 # Flexible Payload Canonicalization -> Strict StudyAppraisalRecord
 # ---------------------------------------------------------------------------
@@ -490,15 +604,23 @@ def _domain_spec_lookup(
         "rob2": _ROB2_ALIASES,
         "robins_i_v2": _ROBINS_ALIASES,
         "quadas2": _QUADAS2_ROB_ALIASES,
+        "inspect_sr": _INSPECT_SR_ALIASES,
     }[tool]
     return id_map, aliases
+
+
+def _normalize_judgment_for_tool(tool: AppraisalTool, raw_judgment: Any) -> str:
+    norm = _norm_key(str(raw_judgment))
+    if tool == "inspect_sr" and norm in _INSPECT_SR_JUDGMENT_ALIASES:
+        return _INSPECT_SR_JUDGMENT_ALIASES[norm]
+    return norm
 
 
 def _parse_domain_entries(
     raw_domains: Any,
     *,
     tool: AppraisalTool,
-    category: Literal["risk_of_bias", "applicability"],
+    category: DomainCategory,
     allow_quadas2_applicability_split: bool = False,
 ) -> tuple[list[DomainJudgment], list[DomainJudgment]]:
     if category == "applicability":
@@ -548,9 +670,12 @@ def _parse_domain_entries(
                 code="MISSING_DOMAIN_ID",
             )
         norm_did = _norm_key(raw_did)
-        entry_cat = str(obj.get("category") or category).strip().lower()
+        default_cat: DomainCategory = (
+            "trustworthiness" if tool == "inspect_sr" and category != "applicability" else category
+        )
+        entry_cat = str(obj.get("category") or default_cat).strip().lower()
 
-        target_cat: Literal["risk_of_bias", "applicability"] = category
+        target_cat: DomainCategory = default_cat
         canonical_did: str | None = None
         if (
             allow_quadas2_applicability_split
@@ -565,6 +690,8 @@ def _parse_domain_entries(
             target_cat = "applicability"
         else:
             canonical_did = aliases.get(norm_did)
+            if tool == "inspect_sr" and entry_cat in {"risk_of_bias", "trustworthiness"}:
+                target_cat = cast(DomainCategory, entry_cat)
 
         if canonical_did is None:
             raise AppraisalError(
@@ -591,7 +718,7 @@ def _parse_domain_entries(
                     code="MISSING_DOMAIN_JUDGMENT",
                 )
 
-        judgment_str = _norm_key(str(raw_judgment))
+        judgment_str = _normalize_judgment_for_tool(tool, raw_judgment)
         allowed_set = set(TOOL_ALLOWED_JUDGMENTS[tool])
         if judgment_str not in allowed_set:
             raise AppraisalError(
@@ -633,10 +760,12 @@ def build_study_appraisal(
         )
 
     raw_tool = str(raw_dict.get("tool") or "").strip().lower().replace("-", "_")
-    if raw_tool not in ("rob2", "robins_i_v2", "quadas2"):
+    if raw_tool == "inspectsr":
+        raw_tool = "inspect_sr"
+    if raw_tool not in ("rob2", "robins_i_v2", "quadas2", "inspect_sr"):
         raise AppraisalError(
             f"Unsupported appraisal tool {raw_dict.get('tool')!r}; "
-            "expected 'rob2', 'robins_i_v2', or 'quadas2'.",
+            "expected 'rob2', 'robins_i_v2', 'quadas2', or 'inspect_sr'.",
             code="UNSUPPORTED_APPRAISAL_TOOL",
         )
     tool = cast(AppraisalTool, raw_tool)
@@ -650,7 +779,7 @@ def build_study_appraisal(
     rob_domains, split_app_domains = _parse_domain_entries(
         raw_dict["domains"],
         tool=tool,
-        category="risk_of_bias",
+        category="trustworthiness" if tool == "inspect_sr" else "risk_of_bias",
         allow_quadas2_applicability_split=True,
     )
 
@@ -699,6 +828,11 @@ def build_study_appraisal(
         )
     elif tool == "robins_i_v2":
         computed_overall = compute_robins_i_v2_overall([d.judgment for d in rob_domains])
+    elif tool == "inspect_sr":
+        computed_overall, advisories = compute_inspect_sr_overall(
+            [d.judgment for d in rob_domains],
+            substantially_lower_confidence=substantially_lower,
+        )
     else:
         if app_domains:
             expected_app_ids = [spec[0] for spec in QUADAS2_APPLICABILITY_DOMAINS]
@@ -718,7 +852,14 @@ def build_study_appraisal(
 
     supplied_overall = raw_dict.get("overall_judgment")
     if supplied_overall is not None:
-        final_overall = cast(AppraisalJudgment, _norm_key(str(supplied_overall)))
+        norm_overall = _normalize_judgment_for_tool(tool, supplied_overall)
+        if norm_overall not in set(TOOL_ALLOWED_JUDGMENTS[tool]):
+            raise AppraisalError(
+                f"Supplied overall_judgment {supplied_overall!r} is invalid for tool '{tool}'; "
+                f"allowed: {sorted(TOOL_ALLOWED_JUDGMENTS[tool])}.",
+                code="INVALID_APPRAISAL_JUDGMENT",
+            )
+        final_overall = cast(AppraisalJudgment, norm_overall)
     else:
         final_overall = computed_overall
 
@@ -768,6 +909,771 @@ def build_study_appraisal(
 
 
 # ---------------------------------------------------------------------------
+# INSPECT-SR Deterministic Signal Auto-Seeding & Advisory Citation Integrity
+# ---------------------------------------------------------------------------
+
+
+def _load_source_seed_text(ws: Workspace, src: SourceRecord) -> tuple[str, str, list[str]]:
+    """Collect local text & document warnings for ``src`` (zero network, bounded bytes)."""
+    chunks: list[str] = []
+    scopes: list[str] = []
+    doc_warnings: list[str] = []
+
+    if src.csl.title:
+        chunks.append(src.csl.title)
+        scopes.append("title")
+    if src.csl.abstract and src.csl.abstract.strip():
+        chunks.append(src.csl.abstract.strip())
+        scopes.append("abstract")
+
+    tmp_dir = ws.research_dir / "tmp"
+    try:
+        doc_path = resolve_safe_path(tmp_dir, f"{src.source_id}.doc.json")
+    except (ValueError, PathEscapeError):
+        doc_path = None
+    if doc_path is not None and doc_path.is_file():
+        try:
+            if doc_path.stat().st_size <= _MAX_SEED_DOC_BYTES:
+                raw_doc = read_json(doc_path)
+                if isinstance(raw_doc, Mapping):
+                    full_text = raw_doc.get("full_text")
+                    if isinstance(full_text, str) and full_text.strip():
+                        chunks.append(full_text.strip())
+                        scopes.append("full_text")
+                    elif isinstance(raw_doc.get("sections"), list):
+                        sec_texts = [
+                            str(sec.get("text") or "").strip()
+                            for sec in raw_doc["sections"]
+                            if isinstance(sec, Mapping) and str(sec.get("text") or "").strip()
+                        ]
+                        if sec_texts:
+                            chunks.append("\n\n".join(sec_texts))
+                            scopes.append("full_text_sections")
+                    raw_warns = raw_doc.get("warnings")
+                    if isinstance(raw_warns, list):
+                        doc_warnings = [str(w) for w in raw_warns if str(w).strip()]
+        except (OSError, ValueError):
+            pass
+
+    if ws.evidence_path.is_file():
+        try:
+            ev_quotes = [
+                str(row.get("verbatim_quote") or "").strip()
+                for row in read_jsonl(ws.evidence_path)
+                if isinstance(row, Mapping)
+                and row.get("source_id") == src.source_id
+                and str(row.get("verbatim_quote") or "").strip()
+            ]
+            if ev_quotes:
+                chunks.append("\n\n".join(ev_quotes))
+                scopes.append("evidence_quotes")
+        except (OSError, ValueError):
+            pass
+
+    combined = "\n\n".join(chunks)
+    if len(combined.encode("utf-8")) > _MAX_SEED_DOC_BYTES:
+        combined = combined[: _MAX_SEED_DOC_BYTES // 2]
+    scope_label = "+".join(scopes) if scopes else "none"
+    return combined, scope_label, doc_warnings
+
+
+def seed_inspect_sr_checks(ws: Workspace, source_id: str) -> dict[str, Any]:
+    """Auto-seed Cochrane 2026 INSPECT-SR 4-domain checks from deterministic workspace signals.
+
+    Aggregates zero-LLM offline signals across all four INSPECT-SR domains:
+    - **D1 (`post_publication_notices`):** Retraction/EoC/correction status, VoR status, and
+      offline Retraction Watch Hijacked Journal domain checks.
+    - **D2 (`study_governance_and_conduct`):** Verification tier, peer-review / preprint status,
+      metadata reconciliation issues, and author/ORCID/ROR presence.
+    - **D3 (`text_and_figures`):** Cabanac et al. (2021) tortured phrases scanner and PDF
+      hidden-text / prompt-injection warnings.
+    - **D4 (`study_results`):** Deterministic statistical forensics (`statcheck`, GRIM,
+      A-GRIMMER, DEBIT, Bhatia-Davis, group-t, ANCHOR, duplicate summary stats,
+      Carlisle-Stouffer baseline balance, and PORT correlation PSD).
+    """
+    from research_intel.audit.forensics_tortured import scan_tortured_phrases
+    from research_intel.audit.stats_integrity import (
+        SEVERITY_ERROR,
+        SEVERITY_WARNING,
+        audit_text,
+    )
+    from research_intel.verify.hijacked_journals import load_hijacked_journal_index
+
+    sid = str(source_id).strip()
+    if not sid:
+        raise AppraisalError(
+            "seed_inspect_sr_checks requires a non-empty 'source_id'.",
+            code="MISSING_SOURCE_ID",
+        )
+    catalog = ws.load_catalog()
+    src = catalog.get_by_id(sid)
+    if src is None:
+        raise AppraisalBlockedError(
+            f"Source '{sid}' does not exist in sources/catalog.json.",
+            code="APPRAISAL_SOURCE_NOT_FOUND",
+            source_id=sid,
+            remediation="Verify and save the source first via 'ri verify source' or 'ri discover'.",
+        )
+
+    combined_text, text_scope, doc_warnings = _load_source_seed_text(ws, src)
+    has_body_text = any(
+        part in text_scope for part in ("abstract", "full_text", "evidence_quotes")
+    )
+
+    # D1: Post-publication notices (retractions, EoC, corrections, hijacked journal URLs)
+    hijacked_idx = load_hijacked_journal_index(ws)
+    candidate_urls = [src.csl.URL, src.files.oa_pdf_url]
+    hijacked_matches = hijacked_idx.check_urls(candidate_urls)
+    hijacked_summary = [
+        {
+            "url": m.url,
+            "matched_host": m.matched_host,
+            "hijacked_domain": m.entry.hijacked_domain,
+            "hijacked_journal_name": m.entry.hijacked_journal_name,
+            "match_type": m.match_type,
+        }
+        for m in hijacked_matches
+    ]
+
+    d1_reasons: list[str] = []
+    d1_sig: dict[str, SignalingAnswer] = {}
+    d1_judgment: InspectSrJudgment = "low_concerns"
+
+    if (
+        src.verification.retraction_status == "retracted"
+        or src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+        or src.lifecycle_status == "blocked_retracted"
+    ):
+        d1_judgment = "serious_concerns"
+        d1_sig["1.1_retraction_notice"] = "yes"
+        reason_detail = (
+            f" ({src.verification.retraction_reason})"
+            if src.verification.retraction_reason
+            else ""
+        )
+        d1_reasons.append(f"Source is marked RETRACTED{reason_detail}.")
+    elif src.verification.retraction_status == "expression_of_concern":
+        d1_judgment = "serious_concerns"
+        d1_sig["1.2_expression_of_concern"] = "yes"
+        d1_reasons.append("Source carries an active Expression of Concern.")
+    elif src.verification.retraction_status == "corrected_notice":
+        d1_judgment = "some_concerns"
+        d1_sig["1.3_correction_notice"] = "yes"
+        d1_reasons.append("Source has a post-publication correction notice requiring verification.")
+    elif src.verification.retraction_status == "unchecked":
+        d1_judgment = "some_concerns"
+        d1_sig["1.1_retraction_notice"] = "no_information"
+        d1_reasons.append("Retraction status is unchecked; run 'ri verify retractions'.")
+    else:
+        d1_sig["1.1_retraction_notice"] = "no"
+
+    if hijacked_matches:
+        d1_judgment = "serious_concerns"
+        d1_sig["1.4_hijacked_journal"] = "yes"
+        hosts = ", ".join(m.matched_host for m in hijacked_matches)
+        d1_reasons.append(f"Matched offline Hijacked Journal Checker domain(s): {hosts}.")
+    else:
+        d1_sig["1.4_hijacked_journal"] = "no"
+
+    if src.verification.vor_status == "superseded_by_vor":
+        if d1_judgment == "low_concerns":
+            d1_judgment = "some_concerns"
+        d1_sig["1.5_superseded_preprint"] = "yes"
+        d1_reasons.append(
+            f"Preprint is superseded by Version of Record "
+            f"({src.verification.superseded_by_doi or 'DOI pending'})."
+        )
+
+    if not d1_reasons:
+        d1_reasons.append(
+            "No retraction, expression of concern, correction, or hijacked-journal signal detected."
+        )
+
+    # D2: Study conduct, governance and transparency
+    d2_reasons: list[str] = []
+    d2_sig: dict[str, SignalingAnswer] = {}
+    d2_judgment: InspectSrJudgment = "low_concerns"
+
+    if (
+        src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED
+        or src.lifecycle_status == "blocked_unverified"
+    ):
+        d2_judgment = "serious_concerns"
+        d2_sig["2.1_bibliographic_verified"] = "no"
+        d2_reasons.append("Source is UNVERIFIED_BLOCKED and lacks Layer A reconciliation.")
+    else:
+        d2_sig["2.1_bibliographic_verified"] = "yes"
+
+    if src.verification.peer_reviewed is False or src.verification.vor_status == "preprint_only":
+        if d2_judgment == "low_concerns":
+            d2_judgment = "some_concerns"
+        d2_sig["2.2_peer_reviewed_vor"] = "no"
+        d2_reasons.append("Source is a non-peer-reviewed preprint (vor_status='preprint_only').")
+    elif src.verification.peer_reviewed is True:
+        d2_sig["2.2_peer_reviewed_vor"] = "yes"
+    else:
+        d2_sig["2.2_peer_reviewed_vor"] = "no_information"
+
+    if src.verification.issues:
+        if d2_judgment == "low_concerns":
+            d2_judgment = "some_concerns"
+        d2_sig["2.3_verification_discrepancies"] = "yes"
+        d2_reasons.append(
+            f"{len(src.verification.issues)} bibliographic verification issue(s): "
+            + "; ".join(src.verification.issues[:3])
+        )
+    else:
+        d2_sig["2.3_verification_discrepancies"] = "no"
+
+    authors = src.csl.author or []
+    orcid_count = sum(
+        1 for a in authors if isinstance(a.model_dump(mode="python").get("orcid"), str)
+    )
+    ror_count = sum(
+        1
+        for a in authors
+        if a.model_dump(mode="python").get("ror") or a.model_dump(mode="python").get("rors")
+    )
+    if not authors:
+        if d2_judgment == "low_concerns":
+            d2_judgment = "some_concerns"
+        d2_sig["2.4_authorship_metadata"] = "no"
+        d2_reasons.append("No structured authors recorded in CSL metadata.")
+    else:
+        d2_sig["2.4_authorship_metadata"] = "yes"
+
+    if not d2_reasons:
+        d2_reasons.append(
+            f"Bibliographic provenance verified (tier={src.evidence_tier.value}, "
+            f"authors={len(authors)}, orcid={orcid_count}, ror={ror_count})."
+        )
+
+    # D3: Text and figures (tortured phrases + PDF hidden-text/injection warnings)
+    d3_reasons: list[str] = []
+    d3_sig: dict[str, SignalingAnswer] = {}
+    d3_judgment: InspectSrJudgment = "low_concerns"
+
+    tortured_findings = scan_tortured_phrases(combined_text, doc=sid) if combined_text else []
+    tortured_phrases = [
+        str(f.get("details", {}).get("tortured_phrase") or f.get("message", ""))
+        for f in tortured_findings
+    ]
+    if len(tortured_findings) >= 2:
+        d3_judgment = "serious_concerns"
+        d3_sig["3.1_tortured_phrases"] = "yes"
+        d3_reasons.append(
+            f"Detected {len(tortured_findings)} paper-mill tortured phrase(s): "
+            + ", ".join(tortured_phrases[:5])
+        )
+    elif len(tortured_findings) == 1:
+        d3_judgment = "some_concerns"
+        d3_sig["3.1_tortured_phrases"] = "yes"
+        d3_reasons.append(f"Detected 1 tortured phrase: {tortured_phrases[0]}.")
+    else:
+        d3_sig["3.1_tortured_phrases"] = "no"
+
+    suspicious_pdf_warns = [
+        w
+        for w in doc_warnings
+        if any(
+            kw in w.lower()
+            for kw in ("hidden", "invisible", "prompt", "injection", "white", "tiny", "overlay")
+        )
+    ]
+    if suspicious_pdf_warns:
+        if d3_judgment == "low_concerns":
+            d3_judgment = "some_concerns"
+        d3_sig["3.2_pdf_hidden_text_artifacts"] = "yes"
+        d3_reasons.append(
+            f"Ingested PDF carried {len(suspicious_pdf_warns)} hidden/suspicious text warning(s)."
+        )
+    else:
+        d3_sig["3.2_pdf_hidden_text_artifacts"] = "no"
+
+    if not d3_reasons:
+        d3_reasons.append(
+            f"No tortured phrases or suspicious text artifacts detected (scope={text_scope})."
+        )
+
+    # D4: Study results (statistical forensics)
+    d4_reasons: list[str] = []
+    d4_sig: dict[str, SignalingAnswer] = {}
+    forensics_errors: list[dict[str, Any]] = []
+    forensics_warnings: list[dict[str, Any]] = []
+    forensics_codes: list[str] = []
+
+    if has_body_text:
+        forensics_report = audit_text(
+            combined_text,
+            doc=sid,
+            checks=(
+                "statcheck",
+                "grim",
+                "grimmer",
+                "debit",
+                "bhatia_davis",
+                "group_t",
+                "anchor",
+                "duplicate_stats",
+                "carlisle_stouffer",
+                "port",
+            ),
+        )
+        all_findings = forensics_report.get("findings", [])
+        forensics_errors = [f for f in all_findings if f.get("severity") == SEVERITY_ERROR]
+        forensics_warnings = [f for f in all_findings if f.get("severity") == SEVERITY_WARNING]
+        forensics_codes = sorted(
+            {
+                str(f.get("code"))
+                for f in (*forensics_errors, *forensics_warnings)
+                if f.get("code")
+            }
+        )
+        if forensics_errors:
+            d4_judgment: InspectSrJudgment = "serious_concerns"
+            d4_sig["4.1_statistical_forensics_anomaly"] = "yes"
+            d4_reasons.append(
+                f"Detected {len(forensics_errors)} ERROR-level statistical integrity finding(s) "
+                f"({', '.join(forensics_codes[:6])})."
+            )
+        elif forensics_warnings:
+            d4_judgment = "some_concerns"
+            d4_sig["4.1_statistical_forensics_anomaly"] = "probably_yes"
+            d4_reasons.append(
+                f"Detected {len(forensics_warnings)} WARNING-level statistical integrity "
+                f"finding(s) ({', '.join(forensics_codes[:6])})."
+            )
+        else:
+            d4_judgment = "low_concerns"
+            d4_sig["4.1_statistical_forensics_anomaly"] = "no"
+            d4_reasons.append(
+                f"No automated statistical integrity anomalies detected (scope={text_scope})."
+            )
+    else:
+        d4_judgment = "not_applicable"
+        d4_sig["4.1_statistical_forensics_anomaly"] = "no_information"
+        d4_reasons.append(
+            "Only title metadata available (no abstract, full text, or evidence quotes to inspect)."
+        )
+
+    domain_specs = {did: label_en for did, _, label_en, _ in INSPECT_SR_DOMAINS}
+    seeded_domains: list[dict[str, Any]] = [
+        {
+            "domain_id": "D1",
+            "domain_name": domain_specs["D1"],
+            "category": "trustworthiness",
+            "judgment": d1_judgment,
+            "rationale": " ".join(d1_reasons),
+            "signaling_questions": d1_sig,
+        },
+        {
+            "domain_id": "D2",
+            "domain_name": domain_specs["D2"],
+            "category": "trustworthiness",
+            "judgment": d2_judgment,
+            "rationale": " ".join(d2_reasons),
+            "signaling_questions": d2_sig,
+        },
+        {
+            "domain_id": "D3",
+            "domain_name": domain_specs["D3"],
+            "category": "trustworthiness",
+            "judgment": d3_judgment,
+            "rationale": " ".join(d3_reasons),
+            "signaling_questions": d3_sig,
+        },
+        {
+            "domain_id": "D4",
+            "domain_name": domain_specs["D4"],
+            "category": "trustworthiness",
+            "judgment": d4_judgment,
+            "rationale": " ".join(d4_reasons),
+            "signaling_questions": d4_sig,
+        },
+    ]
+
+    overall_judgment, advisories = compute_inspect_sr_overall(
+        [d["judgment"] for d in seeded_domains]
+    )
+    eligible = (
+        src.evidence_tier in VERIFIED_EVIDENCE_TIERS
+        and src.lifecycle_status not in {"blocked_retracted", "blocked_unverified"}
+        and src.verification.retraction_status != "retracted"
+    )
+    payload: dict[str, Any] = {
+        "source_id": sid,
+        "study_label": src.citekey or sid,
+        "tool": "inspect_sr",
+        "domains": seeded_domains,
+        "assessor_id": "inspect-sr-auto-seed",
+        "assessor_kind": "consensus",
+        "notes": (
+            f"Auto-seeded INSPECT-SR signals from workspace metadata/text (scope={text_scope})."
+        ),
+    }
+    return {
+        "source_id": sid,
+        "citekey": src.citekey,
+        "tool": "inspect_sr",
+        "eligible_for_synthesis": eligible,
+        "domains": seeded_domains,
+        "computed_overall_judgment": overall_judgment,
+        "overall_judgment": overall_judgment,
+        "advisories": advisories,
+        "signals": {
+            "evidence_tier": src.evidence_tier.value,
+            "lifecycle_status": src.lifecycle_status,
+            "retraction_status": src.verification.retraction_status,
+            "vor_status": src.verification.vor_status,
+            "hijacked_journal_matches": hijacked_summary,
+            "orcid_author_count": orcid_count,
+            "ror_author_count": ror_count,
+            "tortured_phrases_count": len(tortured_findings),
+            "tortured_phrases": tortured_phrases,
+            "pdf_suspicious_warnings": suspicious_pdf_warns,
+            "forensics_error_count": len(forensics_errors),
+            "forensics_warning_count": len(forensics_warnings),
+            "forensics_codes": forensics_codes,
+            "text_scope": text_scope,
+            "text_chars": len(combined_text),
+        },
+        "payload": payload,
+    }
+
+
+def _extract_source_author_and_ror_sets(
+    item: SourceRecord | Mapping[str, Any],
+) -> tuple[str, set[str], set[str], set[str], set[str]]:
+    """Return ``(work_id, author_keys, orcids, rors, alias_ids)`` for a source record or dict."""
+    alias_ids: set[str] = set()
+    raw_authors: list[Any] = []
+
+    if isinstance(item, SourceRecord):
+        work_id = item.source_id
+        alias_ids.add(item.source_id)
+        if item.identifiers.openalex_id:
+            alias_ids.add(item.identifiers.openalex_id)
+        if item.identifiers.doi:
+            alias_ids.add(item.identifiers.doi.lower())
+        if item.csl.DOI:
+            alias_ids.add(item.csl.DOI.lower())
+        raw_authors = [a.model_dump(mode="python") for a in (item.csl.author or [])]
+    elif isinstance(item, Mapping):
+        work_id = str(
+            item.get("source_id")
+            or item.get("openalex_id")
+            or item.get("doi")
+            or item.get("id")
+            or "unknown"
+        ).strip()
+        alias_ids.add(work_id)
+        for k in ("source_id", "openalex_id", "id"):
+            v = item.get(k)
+            if isinstance(v, str) and v.strip():
+                alias_ids.add(v.strip())
+        for k in ("doi", "DOI"):
+            v = item.get(k)
+            if isinstance(v, str) and v.strip():
+                alias_ids.add(v.strip().lower())
+        ids_blk = item.get("identifiers")
+        if isinstance(ids_blk, Mapping):
+            if isinstance(ids_blk.get("openalex_id"), str) and ids_blk["openalex_id"].strip():
+                alias_ids.add(ids_blk["openalex_id"].strip())
+            if isinstance(ids_blk.get("doi"), str) and ids_blk["doi"].strip():
+                alias_ids.add(ids_blk["doi"].strip().lower())
+        csl_blk = item.get("csl")
+        if isinstance(csl_blk, Mapping) and isinstance(csl_blk.get("author"), list):
+            raw_authors = list(csl_blk["author"])
+        elif isinstance(item.get("authors"), list):
+            raw_authors = list(item["authors"])
+        elif isinstance(item.get("author"), list):
+            raw_authors = list(item["author"])
+    else:
+        return "unknown", set(), set(), set(), set()
+
+    author_keys: set[str] = set()
+    orcids: set[str] = set()
+    rors: set[str] = set()
+
+    for auth in raw_authors:
+        if hasattr(auth, "model_dump"):
+            ad = auth.model_dump(mode="python")
+        elif isinstance(auth, Mapping):
+            ad = dict(auth)
+        else:
+            continue
+
+        raw_orcid = ad.get("orcid") or ad.get("ORCID")
+        if isinstance(raw_orcid, str) and raw_orcid.strip():
+            norm_o = raw_orcid.strip()
+            if not norm_o.lower().startswith("http"):
+                norm_o = f"https://orcid.org/{norm_o.upper()}"
+            orcids.add(norm_o)
+            author_keys.add(norm_o)
+        else:
+            fam = str(ad.get("family") or "").strip().lower()
+            giv = str(ad.get("given") or "").strip().lower()
+            lit = str(ad.get("literal") or "").strip().lower()
+            if fam:
+                given_init = giv[:1] if giv else ""
+                author_keys.add(f"name:{fam},{given_init}")
+            elif lit:
+                author_keys.add(f"name:{lit}")
+
+        raw_rors: list[Any] = []
+        if isinstance(ad.get("rors"), list):
+            raw_rors.extend(ad["rors"])
+        if isinstance(ad.get("ror"), str):
+            raw_rors.append(ad["ror"])
+        for r in raw_rors:
+            if isinstance(r, str) and r.strip():
+                norm_r = r.strip().lower()
+                if not norm_r.startswith("http"):
+                    norm_r = f"https://ror.org/{norm_r}"
+                rors.add(norm_r)
+
+    return work_id, author_keys, orcids, rors, alias_ids
+
+
+def analyze_citation_integrity(
+    sources: Sequence[SourceRecord | Mapping[str, Any]],
+    *,
+    reference_graph: Mapping[str, Sequence[str]] | None = None,
+    author_concentration_threshold: float = 0.40,
+    institution_concentration_threshold: float = 0.50,
+    self_citation_threshold: float = 0.40,
+    min_sources: int = 3,
+) -> dict[str, Any]:
+    """Pure-deterministic ADVISORY audit of ORCID/ROR concentration & reciprocal/self-citations.
+
+    Strictly ``advisory_only=True`` (never fail-closed). Inspects a corpus of ``SourceRecord``
+    entries (or dicts with CSL authors / ORCID / ROR metadata) and an optional citation
+    reference graph to flag:
+    - Excessive single-author (ORCID or normalized surname) corpus concentration;
+    - Excessive single-institution (ROR) corpus concentration;
+    - Elevated within-corpus author/institution self-citation rates;
+    - Mutual / reciprocal citation pairs (``A -> B`` and ``B -> A``).
+    """
+    n_sources = len(sources)
+    work_authors: dict[str, set[str]] = {}
+    work_rors: dict[str, set[str]] = {}
+    alias_to_work: dict[str, str] = {}
+    inline_refs: dict[str, list[str]] = {}
+
+    author_doc_counts: Counter[str] = Counter()
+    ror_doc_counts: Counter[str] = Counter()
+    all_orcids: set[str] = set()
+    all_rors: set[str] = set()
+    sources_with_orcid = 0
+    sources_with_ror = 0
+
+    for idx, src in enumerate(sources):
+        wid, a_keys, orcids, rors, aliases = _extract_source_author_and_ror_sets(src)
+        if wid == "unknown" or wid in work_authors:
+            wid = f"{wid}#{idx}"
+        work_authors[wid] = a_keys
+        work_rors[wid] = rors
+        for al in aliases:
+            alias_to_work.setdefault(al, wid)
+        alias_to_work[wid] = wid
+
+        if orcids:
+            sources_with_orcid += 1
+            all_orcids.update(orcids)
+        if rors:
+            sources_with_ror += 1
+            all_rors.update(rors)
+        for ak in a_keys:
+            author_doc_counts[ak] += 1
+        for rk in rors:
+            ror_doc_counts[rk] += 1
+
+        if isinstance(src, Mapping):
+            refs = (
+                src.get("referenced_openalex_ids")
+                or src.get("referenced_works")
+                or src.get("references")
+            )
+            if isinstance(refs, Sequence) and not isinstance(refs, (str, bytes)):
+                inline_refs[wid] = [str(r).strip() for r in refs if str(r).strip()]
+
+    # Build normalized directed within-corpus citation edges
+    edges: set[tuple[str, str]] = set()
+    merged_refs: dict[str, list[str]] = {k: list(v) for k, v in inline_refs.items()}
+    if reference_graph:
+        for src_key, targets in reference_graph.items():
+            resolved_src = alias_to_work.get(str(src_key).strip()) or alias_to_work.get(
+                str(src_key).strip().lower()
+            )
+            if resolved_src is None:
+                continue
+            merged_refs.setdefault(resolved_src, []).extend(
+                str(t).strip() for t in targets if str(t).strip()
+            )
+
+    for u, targets in merged_refs.items():
+        for raw_t in targets:
+            v = alias_to_work.get(raw_t) or alias_to_work.get(raw_t.lower())
+            if v is not None and v != u:
+                edges.add((u, v))
+
+    author_self_cites = 0
+    inst_self_cites = 0
+    for u, v in edges:
+        if work_authors.get(u, set()) & work_authors.get(v, set()):
+            author_self_cites += 1
+        if work_rors.get(u, set()) & work_rors.get(v, set()):
+            inst_self_cites += 1
+
+    reciprocal_pairs: list[list[str]] = sorted(
+        [u, v] for u, v in edges if u < v and (v, u) in edges
+    )
+
+    within_cites = len(edges)
+    author_self_rate = (author_self_cites / within_cites) if within_cites > 0 else None
+    inst_self_rate = (inst_self_cites / within_cites) if within_cites > 0 else None
+
+    def _hhi(counts: Counter[str]) -> float:
+        tot = sum(counts.values())
+        if tot <= 0:
+            return 0.0
+        return round(sum((c / tot) ** 2 for c in counts.values()), 6)
+
+    top_authors: list[dict[str, Any]] = [
+        {
+            "author_id": aid,
+            "source_count": cnt,
+            "corpus_share": round(cnt / n_sources, 6) if n_sources > 0 else 0.0,
+        }
+        for aid, cnt in sorted(author_doc_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    top_institutions: list[dict[str, Any]] = [
+        {
+            "ror": rid,
+            "source_count": cnt,
+            "corpus_share": round(cnt / n_sources, 6) if n_sources > 0 else 0.0,
+        }
+        for rid, cnt in sorted(ror_doc_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+
+    max_author_share = top_authors[0]["corpus_share"] if top_authors else 0.0
+    max_ror_share = top_institutions[0]["corpus_share"] if top_institutions else 0.0
+
+    advisories: list[dict[str, Any]] = []
+    if n_sources >= min_sources:
+        for entry in top_authors:
+            if (
+                entry["source_count"] >= 2
+                and float(entry["corpus_share"]) >= author_concentration_threshold
+            ):
+                advisories.append(
+                    {
+                        "code": "AUTHOR_CONCENTRATION_ADVISORY",
+                        "severity": "ADVISORY",
+                        "author_id": entry["author_id"],
+                        "source_count": entry["source_count"],
+                        "corpus_share": entry["corpus_share"],
+                        "message": (
+                            f"Author {entry['author_id']} appears in {entry['source_count']}/"
+                            f"{n_sources} sources ({float(entry['corpus_share']) * 100:.1f}% >= "
+                            f"{author_concentration_threshold * 100:.0f}% threshold); check for "
+                            "research-group dominance or overlapping cohorts."
+                        ),
+                    }
+                )
+        for entry in top_institutions:
+            if (
+                entry["source_count"] >= 2
+                and float(entry["corpus_share"]) >= institution_concentration_threshold
+            ):
+                advisories.append(
+                    {
+                        "code": "INSTITUTION_ROR_CONCENTRATION_ADVISORY",
+                        "severity": "ADVISORY",
+                        "ror": entry["ror"],
+                        "source_count": entry["source_count"],
+                        "corpus_share": entry["corpus_share"],
+                        "message": (
+                            f"Institution {entry['ror']} appears in {entry['source_count']}/"
+                            f"{n_sources} sources ({float(entry['corpus_share']) * 100:.1f}% >= "
+                            f"{institution_concentration_threshold * 100:.0f}% threshold); verify "
+                            "independent external replication."
+                        ),
+                    }
+                )
+
+    if (
+        within_cites >= 2
+        and author_self_rate is not None
+        and author_self_rate >= self_citation_threshold
+    ):
+        advisories.append(
+            {
+                "code": "HIGH_SELF_CITATION_RATE_ADVISORY",
+                "severity": "ADVISORY",
+                "within_corpus_citations": within_cites,
+                "author_self_citations": author_self_cites,
+                "author_self_citation_rate": round(author_self_rate, 6),
+                "message": (
+                    f"Elevated within-corpus author self-citation rate: {author_self_cites}/"
+                    f"{within_cites} ({author_self_rate * 100:.1f}% >= "
+                    f"{self_citation_threshold * 100:.0f}%)."
+                ),
+            }
+        )
+
+    if reciprocal_pairs:
+        advisories.append(
+            {
+                "code": "RECIPROCAL_CITATION_ADVISORY",
+                "severity": "ADVISORY",
+                "pair_count": len(reciprocal_pairs),
+                "pairs": reciprocal_pairs,
+                "message": (
+                    f"Detected {len(reciprocal_pairs)} reciprocal citation pair(s) (A <-> B) "
+                    "within the corpus; verify independence and publication chronology."
+                ),
+            }
+        )
+
+    return {
+        "advisory_only": True,
+        "total_sources": n_sources,
+        "sources_with_orcid": sources_with_orcid,
+        "sources_with_ror": sources_with_ror,
+        "orcid_coverage": round(sources_with_orcid / n_sources, 6) if n_sources > 0 else 0.0,
+        "ror_coverage": round(sources_with_ror / n_sources, 6) if n_sources > 0 else 0.0,
+        "unique_orcids": len(all_orcids),
+        "unique_rors": len(all_rors),
+        "author_concentration": {
+            "threshold": author_concentration_threshold,
+            "max_share": max_author_share,
+            "hhi": _hhi(author_doc_counts),
+            "top_authors": top_authors,
+        },
+        "institution_concentration": {
+            "threshold": institution_concentration_threshold,
+            "max_share": max_ror_share,
+            "hhi": _hhi(ror_doc_counts),
+            "top_institutions": top_institutions,
+        },
+        "self_citation": {
+            "within_corpus_citations": within_cites,
+            "author_self_citations": author_self_cites,
+            "author_self_citation_rate": (
+                round(author_self_rate, 6) if author_self_rate is not None else None
+            ),
+            "institution_self_citations": inst_self_cites,
+            "institution_self_citation_rate": (
+                round(inst_self_rate, 6) if inst_self_rate is not None else None
+            ),
+        },
+        "reciprocal_citations": reciprocal_pairs,
+        "advisories": advisories,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fail-Closed Workspace Ledger Storage & Summary
 # ---------------------------------------------------------------------------
 
@@ -775,18 +1681,53 @@ def build_study_appraisal(
 def record_appraisal(
     ws: Workspace,
     payload: Mapping[str, Any] | StudyAppraisalRecord,
+    *,
+    tool: AppraisalTool | None = None,
 ) -> dict[str, Any]:
     """Verify source eligibility (fail-closed), persist to ``sources/appraisal.jsonl``, log PROV.
 
     Fails closed with :class:`AppraisalBlockedError` (exit code 4) if:
     - ``source_id`` is missing from ``sources/catalog.json``;
-    - source is ``RETRACTED_BLOCKED`` / ``blocked_retracted`` / ``retracted``;
+    - source is ``RETRACTED_BLOCKED`` / ``blocked_retracted`` / ``retracted`` (unless
+      ``verification.allow_retracted_as_subject=True`` for meta-research);
     - source is ``UNVERIFIED_BLOCKED`` / ``blocked_unverified`` or not in verified evidence tiers.
     """
+    effective_payload: Mapping[str, Any] | StudyAppraisalRecord = payload
+    if tool is not None:
+        norm_arg_tool = str(tool).strip().lower().replace("-", "_")
+        if norm_arg_tool == "inspectsr":
+            norm_arg_tool = "inspect_sr"
+        if isinstance(payload, StudyAppraisalRecord):
+            if payload.tool != norm_arg_tool:
+                raise AppraisalError(
+                    f"Appraisal record tool '{payload.tool}' does not match requested "
+                    f"tool='{norm_arg_tool}'.",
+                    code="APPRAISAL_TOOL_MISMATCH",
+                )
+        elif isinstance(payload, Mapping):
+            copied = dict(payload)
+            existing_raw = copied.get("tool")
+            if existing_raw is not None and str(existing_raw).strip():
+                existing_norm = str(existing_raw).strip().lower().replace("-", "_")
+                if existing_norm == "inspectsr":
+                    existing_norm = "inspect_sr"
+                if existing_norm != norm_arg_tool:
+                    raise AppraisalError(
+                        f"Payload tool {existing_raw!r} conflicts with explicit "
+                        f"tool={tool!r}.",
+                        code="APPRAISAL_TOOL_MISMATCH",
+                    )
+            copied["tool"] = norm_arg_tool
+            effective_payload = copied
+
     raw_source_id = (
-        payload.source_id
-        if isinstance(payload, StudyAppraisalRecord)
-        else (payload.get("source_id") if isinstance(payload, Mapping) else None)
+        effective_payload.source_id
+        if isinstance(effective_payload, StudyAppraisalRecord)
+        else (
+            effective_payload.get("source_id")
+            if isinstance(effective_payload, Mapping)
+            else None
+        )
     )
     if not isinstance(raw_source_id, str) or not raw_source_id.strip():
         raise AppraisalError(
@@ -806,23 +1747,29 @@ def record_appraisal(
             remediation="Verify and save the source first via 'ri verify source' or 'ri discover'.",
         )
 
-    if (
+    retracted_meta_advisory: list[str] = []
+    is_retracted = (
         src.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
         or src.lifecycle_status == "blocked_retracted"
         or src.verification.retraction_status == "retracted"
-    ):
-        raise AppraisalBlockedError(
-            f"Source '{source_id}' is RETRACTED_BLOCKED and cannot be appraised for evidence "
-            "synthesis.",
-            code="APPRAISAL_SOURCE_RETRACTED_BLOCKED",
-            source_id=source_id,
-            remediation=(
-                "Exclude retracted studies from synthesis and document the retraction in the "
-                "PRISMA flow record."
-            ),
+    )
+    if is_retracted:
+        if not src.verification.allow_retracted_as_subject:
+            raise AppraisalBlockedError(
+                f"Source '{source_id}' is RETRACTED_BLOCKED and cannot be appraised for evidence "
+                "synthesis.",
+                code="APPRAISAL_SOURCE_RETRACTED_BLOCKED",
+                source_id=source_id,
+                remediation=(
+                    "Exclude retracted studies from synthesis and document the retraction in the "
+                    "PRISMA flow record."
+                ),
+            )
+        retracted_meta_advisory.append(
+            f"Source '{source_id}' is retracted and appraised solely under "
+            "allow_retracted_as_subject=True meta-research approval."
         )
-
-    if (
+    elif (
         src.evidence_tier == EvidenceTier.UNVERIFIED_BLOCKED
         or src.lifecycle_status == "blocked_unverified"
         or src.evidence_tier not in VERIFIED_EVIDENCE_TIERS
@@ -838,7 +1785,10 @@ def record_appraisal(
         )
 
     default_label = src.citekey or source_id
-    record, advisories = build_study_appraisal(payload, default_study_label=default_label)
+    record, advisories = build_study_appraisal(
+        effective_payload, default_study_label=default_label
+    )
+    advisories = [*retracted_meta_advisory, *advisories]
 
     prov_id = generate_prov_id()
     persisted = record.model_copy(update={"provenance_event_id": prov_id})
@@ -1399,6 +2349,236 @@ def _infer_participants_from_meta(meta_result: Mapping[str, Any] | None) -> int 
     return total if found else None
 
 
+def _infer_baseline_risk_from_meta(meta_result: Mapping[str, Any] | None) -> float | None:
+    """Infer pooled control-arm baseline event rate ``p0`` from binary meta-analysis studies."""
+    if not meta_result or not isinstance(meta_result.get("studies"), list):
+        return None
+    ctrl_events = 0.0
+    ctrl_total = 0.0
+    for st in meta_result["studies"]:
+        if not isinstance(st, Mapping):
+            continue
+        ev = (
+            st.get("event2")
+            if st.get("event2") is not None
+            else (st.get("c") if st.get("c") is not None else st.get("events_ctrl"))
+        )
+        tot = (
+            st.get("total2")
+            if st.get("total2") is not None
+            else (st.get("n2") if st.get("n2") is not None else st.get("n_ctrl"))
+        )
+        if (
+            isinstance(ev, (int, float))
+            and isinstance(tot, (int, float))
+            and not isinstance(ev, bool)
+            and not isinstance(tot, bool)
+            and tot > 0
+            and 0 <= ev <= tot
+        ):
+            ctrl_events += float(ev)
+            ctrl_total += float(tot)
+    if ctrl_total <= 0.0:
+        return None
+    p0 = ctrl_events / ctrl_total
+    return p0 if 0.0 < p0 < 1.0 else None
+
+
+def compute_grade_ois(
+    *,
+    meta_result: Mapping[str, Any] | None = None,
+    alpha: float = 0.05,
+    power: float = 0.80,
+    effect_size: float | None = None,
+    mid: float | None = None,
+    baseline_risk: float | None = None,
+    rrr: float | None = None,
+    i2_percent: float | None = None,
+) -> dict[str, Any]:
+    """Compute GRADE Optimal Information Size (OIS) deterministically (Guyatt et al. 2011).
+
+    Supports:
+    - **Binary outcomes (two-arm Fleiss/Guyatt OIS):** when ``baseline_risk`` is supplied or
+      inferred from binary study arm counts in ``meta_result``, using ``rrr`` (default ``0.25``
+      per GRADE Handbook).
+    - **Continuous outcomes (two-arm SMD / Cohen's d OIS):** ``2 * ceil(2*(z_a + z_b)^2 / d^2)``
+      using ``effect_size`` -> ``mid`` -> pooled ``meta_result`` SMD (if ``|d| >= 0.10``) ->
+      default medium-small ``0.30`` fallback.
+    - **Correlation (Fisher's z):** when ``meta_result["measure"] == "fisher_z"``.
+    - Also reports optional heterogeneity-adjusted Required Information Size (``ris``) using
+      ``I^2`` when ``0 < I^2 < 95%``.
+    """
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not (0.0 < alpha < 0.5):
+        raise AppraisalError(
+            "OIS alpha must be a finite number strictly inside (0, 0.5).",
+            code="INVALID_OIS_PARAMETERS",
+        )
+    if isinstance(power, bool) or not math.isfinite(power) or not (0.5 < power < 1.0):
+        raise AppraisalError(
+            "OIS power must be a finite number strictly inside (0.5, 1.0).",
+            code="INVALID_OIS_PARAMETERS",
+        )
+    if effect_size is not None and (
+        isinstance(effect_size, bool)
+        or not math.isfinite(float(effect_size))
+        or abs(float(effect_size)) <= 0.0
+    ):
+        raise AppraisalError(
+            "OIS effect_size must be a finite non-zero number.",
+            code="INVALID_OIS_PARAMETERS",
+        )
+    if mid is not None and (
+        isinstance(mid, bool)
+        or not math.isfinite(float(mid))
+        or float(mid) <= 0.0
+    ):
+        raise AppraisalError(
+            "OIS mid must be a finite positive number.",
+            code="INVALID_OIS_PARAMETERS",
+        )
+    if baseline_risk is not None and (
+        isinstance(baseline_risk, bool)
+        or not math.isfinite(float(baseline_risk))
+        or not (0.0 < float(baseline_risk) < 1.0)
+    ):
+        raise AppraisalError(
+            "OIS baseline_risk must be a finite probability in (0, 1).",
+            code="INVALID_OIS_PARAMETERS",
+        )
+    if rrr is not None and (
+        isinstance(rrr, bool)
+        or not math.isfinite(float(rrr))
+        or not (0.0 < float(rrr) < 1.0)
+    ):
+        raise AppraisalError(
+            "OIS rrr (relative risk reduction) must be a finite number in (0, 1).",
+            code="INVALID_OIS_PARAMETERS",
+        )
+
+    z_alpha = float(_STD_NORM.inv_cdf(1.0 - alpha / 2.0))
+    z_beta = float(_STD_NORM.inv_cdf(power))
+
+    measure = str(meta_result.get("measure") or "generic").lower() if meta_result else "generic"
+    resolved_p0 = (
+        float(baseline_risk)
+        if baseline_risk is not None
+        else _infer_baseline_risk_from_meta(meta_result)
+    )
+
+    ois_total: int
+    method: str
+    assumed_effect: float
+    details: dict[str, Any] = {
+        "alpha": float(alpha),
+        "power": float(power),
+        "measure": measure,
+    }
+
+    if resolved_p0 is not None and effect_size is None:
+        eff_rrr = float(rrr) if rrr is not None else 0.25
+        p1 = max(1e-6, min(1.0 - 1e-6, resolved_p0 * (1.0 - eff_rrr)))
+        p_bar = 0.5 * (resolved_p0 + p1)
+        diff = abs(resolved_p0 - p1)
+        num = (
+            z_alpha * math.sqrt(2.0 * p_bar * (1.0 - p_bar))
+            + z_beta * math.sqrt(resolved_p0 * (1.0 - resolved_p0) + p1 * (1.0 - p1))
+        ) ** 2
+        n_per_arm = max(1, math.ceil(num / (diff * diff)))
+        ois_total = 2 * n_per_arm
+        method = "binary_two_proportion"
+        assumed_effect = eff_rrr
+        details.update(
+            {
+                "baseline_risk": round(resolved_p0, 6),
+                "intervention_risk": round(p1, 6),
+                "rrr": round(eff_rrr, 6),
+                "n_per_arm": n_per_arm,
+            }
+        )
+    elif measure == "fisher_z" and (effect_size is not None or mid is not None or meta_result):
+        re_est = (
+            meta_result.get("random_effects", {}).get("estimate")
+            if isinstance(meta_result, Mapping)
+            and isinstance(meta_result.get("random_effects"), Mapping)
+            else None
+        )
+        raw_z = (
+            abs(float(effect_size))
+            if effect_size is not None
+            else (
+                abs(float(mid))
+                if mid is not None
+                else (
+                    abs(float(re_est))
+                    if isinstance(re_est, (int, float))
+                    and not isinstance(re_est, bool)
+                    and abs(float(re_est)) >= 0.05
+                    else 0.30
+                )
+            )
+        )
+        ois_total = max(4, math.ceil(((z_alpha + z_beta) / raw_z) ** 2) + 3)
+        method = "correlation_fisher_z"
+        assumed_effect = raw_z
+    else:
+        re_est = (
+            meta_result.get("random_effects", {}).get("estimate")
+            if isinstance(meta_result, Mapping)
+            and isinstance(meta_result.get("random_effects"), Mapping)
+            else None
+        )
+        if effect_size is not None:
+            delta = abs(float(effect_size))
+            effect_source = "explicit_effect_size"
+        elif mid is not None:
+            delta = abs(float(mid))
+            effect_source = "mid"
+        elif (
+            measure in ("smd", "generic")
+            and isinstance(re_est, (int, float))
+            and not isinstance(re_est, bool)
+            and math.isfinite(float(re_est))
+            and abs(float(re_est)) >= 0.10
+        ):
+            delta = abs(float(re_est))
+            effect_source = "meta_random_effects_estimate"
+        else:
+            delta = 0.30
+            effect_source = "default_grade_small_moderate_smd"
+
+        n_per_arm = max(1, math.ceil(2.0 * ((z_alpha + z_beta) ** 2) / (delta * delta)))
+        ois_total = 2 * n_per_arm
+        method = "continuous_smd_two_arm"
+        assumed_effect = delta
+        details.update({"effect_source": effect_source, "n_per_arm": n_per_arm})
+
+    resolved_i2: float | None = i2_percent
+    if resolved_i2 is None and isinstance(meta_result, Mapping):
+        het = meta_result.get("heterogeneity")
+        if isinstance(het, Mapping):
+            raw_i2 = het.get("i2_percent")
+            if raw_i2 is None and het.get("i2") is not None:
+                raw_i2 = float(het["i2"]) * 100.0
+            if isinstance(raw_i2, (int, float)) and not isinstance(raw_i2, bool):
+                resolved_i2 = float(raw_i2)
+
+    ris_adjusted: int | None = None
+    if resolved_i2 is not None and math.isfinite(resolved_i2) and 0.0 <= resolved_i2 < 95.0:
+        frac = resolved_i2 / 100.0
+        ris_adjusted = math.ceil(ois_total / (1.0 - frac)) if frac > 0.0 else ois_total
+
+    details.update(
+        {
+            "ois": ois_total,
+            "method": method,
+            "assumed_effect": round(assumed_effect, 6),
+            "i2_percent": round(resolved_i2, 2) if resolved_i2 is not None else None,
+            "heterogeneity_adjusted_ris": ris_adjusted,
+        }
+    )
+    return details
+
+
 def evaluate_grade_certainty(
     *,
     outcome_name: str,
@@ -1414,6 +2594,12 @@ def evaluate_grade_certainty(
     effect_summary: str | None = None,
     ois: int | None = None,
     mid: float | None = None,
+    auto_ois: bool = False,
+    ois_alpha: float = 0.05,
+    ois_power: float = 0.80,
+    ois_effect_size: float | None = None,
+    ois_baseline_risk: float | None = None,
+    ois_rrr: float | None = None,
     baseline_confounding_downgrade: int = 0,
     allow_upgrade_with_downgrades: bool = False,
     locale: Locale = "en",
@@ -1426,6 +2612,8 @@ def evaluate_grade_certainty(
     - 5 downgrade domains (``0 | -1 | -2``), 3 upgrade domains (``0 | +1 | +2``).
     - Upgrades are suppressed whenever ``total_downgrade < 0`` unless
       ``allow_upgrade_with_downgrades=True``.
+    - When ``auto_ois=True`` and explicit ``ois`` is omitted, deterministically computes the
+      GRADE Optimal Information Size via :func:`compute_grade_ois`.
     - Final score clamped to ``[1..4]`` -> ``very_low | low | moderate | high``.
     """
     clean_name = str(outcome_name).strip()
@@ -1493,6 +2681,20 @@ def evaluate_grade_certainty(
     ):
         raise AppraisalError("mid must be a finite positive number.", code="INVALID_MID")
 
+    resolved_ois = ois
+    auto_ois_details: dict[str, Any] | None = None
+    if resolved_ois is None and auto_ois:
+        auto_ois_details = compute_grade_ois(
+            meta_result=meta_result,
+            alpha=ois_alpha,
+            power=ois_power,
+            effect_size=ois_effect_size,
+            mid=mid,
+            baseline_risk=ois_baseline_risk,
+            rrr=ois_rrr,
+        )
+        resolved_ois = int(auto_ois_details["ois"])
+
     starting_certainty: GradeCertaintyLevel = (
         "low" if resolved_design == "observational" else "high"
     )
@@ -1530,9 +2732,12 @@ def evaluate_grade_certainty(
             s_adj, seeded, s_rat, s_met = _seed_imprecision(
                 meta_result,
                 n_participants=resolved_participants,
-                ois=ois,
+                ois=resolved_ois,
                 mid=mid,
             )
+            if auto_ois_details is not None:
+                s_met["ois_auto_computed"] = True
+                s_met["ois_details"] = auto_ois_details
         elif dom == "publication_bias":
             s_adj, seeded, s_rat, s_met, pb_warns = _seed_publication_bias(meta_result)
             warnings_list.extend(pb_warns)
@@ -1842,8 +3047,11 @@ __all__ = [
     "APPRAISAL_LEDGER_FILENAME",
     "AppraisalBlockedError",
     "AppraisalError",
+    "analyze_citation_integrity",
     "appraisal_ledger_path",
     "build_study_appraisal",
+    "compute_grade_ois",
+    "compute_inspect_sr_overall",
     "compute_quadas2_overall",
     "compute_rob2_overall",
     "compute_robins_i_v2_overall",
@@ -1853,5 +3061,6 @@ __all__ = [
     "load_appraisals",
     "record_appraisal",
     "render_sof_markdown",
+    "seed_inspect_sr_checks",
     "summarize_appraisals",
 ]

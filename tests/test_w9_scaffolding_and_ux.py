@@ -270,7 +270,9 @@ def test_status_human_output_shows_next_step_and_preserves_json_schema(
         "pack_stage",
         "counters",
         "live_counts",
+        "next_actions",
     }
+    assert isinstance(res_j["data"]["next_actions"], list)
 
 
 def test_doctor_gitignore_parser_gitattributes_warning_and_global_install_hint(

@@ -20,9 +20,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import difflib
 import importlib
 import io
 import json
+import re
 import sys
 import threading
 import time
@@ -66,6 +68,9 @@ COMMAND_MODULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # v2.3 pluggable command modules (Wave 5 DX: shell completions & cache management).
     ("research_intel.cli.cmd_completion", ("completion",)),
     ("research_intel.cli.cmd_cache", ("cache",)),
+    # v2.4 pluggable command modules (Wave 3 DX: offline explain & 60-second demo).
+    ("research_intel.cli.cmd_explain", ("explain",)),
+    ("research_intel.cli.cmd_demo", ("demo",)),
 )
 
 # Lightweight stdlib command summaries used for fast lazy ``ri --help``.
@@ -82,8 +87,8 @@ _COMMAND_HELP: dict[str, str] = {
     "claim": "Add and list evidence-linked scientific claims.",
     "search": "Fast Turkish-folded in-memory search across sources, evidence, and claims.",
     "export": (
-        "Export BibTeX, CSL-JSON, citations, XLSX matrix, DOCX, PDF, PRISMA 2020 flow, "
-        "AI disclosure, and PROV-O JSON-LD."
+        "Export BibTeX, CSL-JSON, RIS, citations, XLSX matrix, DOCX, PDF, PRISMA 2020 flow, "
+        "HTML dossier, AI disclosure, and PROV-O JSON-LD."
     ),
     "check": (
         "Run capability gates, stats integrity, living watch, claim drift, consistency, "
@@ -100,7 +105,7 @@ _COMMAND_HELP: dict[str, str] = {
         "Run statistical tests (Wilson, Holm, McNemar, Kappa, t-test, ANOVA) and "
         "FE/RE meta-analysis with Forest/Funnel plots."
     ),
-    "interop": "Interoperate with Zotero, Better BibTeX, Obsidian vaults, and Pandoc bundles.",
+    "interop": "Interoperate with Zotero, Better BibTeX, Obsidian vaults, Pandoc, and Quarto.",
     "compile-roles": "Compile declarative role specs into Claude Code, Codex, and Antigravity.",
     "build-plugins": "Build portable dual-host Claude/Codex plugin bundles with zero symlinks.",
     "eval": "Run deterministic MAST trace scans, 3-host parity checks, and eval suites.",
@@ -115,11 +120,19 @@ _COMMAND_HELP: dict[str, str] = {
         "(--prioritize), and agreement statistics."
     ),
     "appraisal": (
-        "Run critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2), GRADE certainty, "
+        "Run critical appraisal (RoB 2, ROBINS-I v2, QUADAS-2, INSPECT-SR), GRADE certainty, "
         "bilingual SoF tables, and Okabe-Ito plots."
     ),
     "completion": "Generate bash, zsh, or PowerShell completion scripts from the live CLI parser.",
     "cache": "Inspect status and safely prune disposable HTTP cache entries (.research/cache/).",
+    "explain": (
+        "Explain exit codes (0..4), CG1..CG5 gates, evidence tiers, and forensic codes "
+        "offline in TR/EN."
+    ),
+    "demo": (
+        "Create a 60-second offline synthetic_demo workspace with PRISMA SVG, Synthesis Graph, "
+        "forensic checks, and interactive HTML Evidence Dossier."
+    ),
 }
 
 # Unconditionally value-taking options across CLI subcommands (fallback when parser isn't loaded).
@@ -132,9 +145,12 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--author",
         "--base-url",
         "--batch-size",
+        "--binary-method",
+        "--bubble-out",
         "--cache-dir",
         "--checks",
         "--ci",
+        "--cluster-col",
         "--collection",
         "--compare-input",
         "--csl",
@@ -168,7 +184,9 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--max-pages",
         "--max-spread",
         "--measure",
+        "--meta-input",
         "--model-id",
+        "--moderators",
         "--notes",
         "--older-than-days",
         "--out",
@@ -180,9 +198,11 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--port",
         "--project-type",
         "--providers",
+        "--random-sample",
         "--ranker",
         "--reason",
         "--report-md",
+        "--rho",
         "--rollback",
         "--rounding",
         "--rules-file",
@@ -200,6 +220,8 @@ _VALUE_TAKING_OPTIONS: frozenset[str] = frozenset(
         "--spec",
         "--stage",
         "--style",
+        "--subgroup-col",
+        "--suite",
         "--summary-out",
         "--target-recall",
         "--task-id",
@@ -239,6 +261,12 @@ _ARGPARSE_ERROR_AS_EXCEPTION_VAR: contextvars.ContextVar[bool] = contextvars.Con
     "ri_argparse_error_as_exception",
     default=False,
 )
+_ACTIVE_ARGV_VAR: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+    "ri_active_argv",
+    default=(),
+)
+_INVALID_CHOICE_RE = re.compile(r"invalid choice:\s*'([^']+)'")
+_CHOOSE_FROM_RE = re.compile(r"\(choose from ([^)]+)\)")
 
 # Thread/context-isolated stdout capture used by main() to uniformly attach telemetry.duration_ms
 # and honor --quiet across all non-streaming CLI commands without modifying core/cli_envelope.py.
@@ -332,6 +360,89 @@ def _extension_fingerprint() -> tuple[tuple[str, ...], ...]:
     return tuple(fp)
 
 
+def _find_active_subparser(
+    parser: argparse.ArgumentParser,
+    argv: Sequence[str],
+) -> argparse.ArgumentParser:
+    """Walk ``parser`` down recognized command tokens in ``argv`` to locate the active node."""
+    cur = parser
+    cmd_path = _extract_command_path(argv, max_depth=3)
+    for tok in cmd_path:
+        sub_actions = [a for a in cur._actions if isinstance(a, argparse._SubParsersAction)]
+        if not sub_actions:
+            break
+        choices = sub_actions[0].choices
+        if not isinstance(choices, dict) or tok not in choices:
+            break
+        nxt = choices[tok]
+        if not isinstance(nxt, argparse.ArgumentParser):
+            break
+        cur = nxt
+    return cur
+
+
+def _collect_parser_choices_and_flags(
+    base_parser: argparse.ArgumentParser,
+    active_parser: argparse.ArgumentParser,
+) -> tuple[list[str], list[str]]:
+    subcommands: list[str] = []
+    for action in active_parser._actions:
+        if isinstance(action, argparse._SubParsersAction) and isinstance(action.choices, dict):
+            subcommands.extend(str(k) for k in action.choices)
+
+    flags: set[str] = set()
+    for node in (base_parser, active_parser):
+        for action in node._actions:
+            for opt in action.option_strings:
+                flags.add(opt)
+
+    return sorted(set(subcommands)), sorted(flags)
+
+
+def _suggest_argparse_corrections(
+    parser: argparse.ArgumentParser,
+    error_message: str,
+    argv: Sequence[str] | None = None,
+) -> list[str]:
+    """Compute stdlib ``difflib.get_close_matches`` suggestions for unknown commands or flags."""
+    active = _find_active_subparser(parser, argv or ())
+    subcommands, flags = _collect_parser_choices_and_flags(parser, active)
+    suggestions: list[str] = []
+    seen: set[str] = set()
+
+    def _extend(items: Sequence[str]) -> None:
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                suggestions.append(item)
+
+    choice_match = _INVALID_CHOICE_RE.search(error_message)
+    if choice_match is not None:
+        bad_token = choice_match.group(1).strip()
+        msg_choices: list[str] = []
+        cf_match = _CHOOSE_FROM_RE.search(error_message)
+        if cf_match is not None:
+            for raw_item in cf_match.group(1).split(","):
+                cleaned = raw_item.strip().strip("'\"")
+                if cleaned:
+                    msg_choices.append(cleaned)
+        candidates = msg_choices or subcommands
+        if bad_token and candidates:
+            _extend(difflib.get_close_matches(bad_token, candidates, n=3, cutoff=0.55))
+
+    unrec_marker = "unrecognized arguments:"
+    if unrec_marker in error_message:
+        tail = error_message.split(unrec_marker, 1)[1].strip()
+        for raw_tok in tail.split():
+            if raw_tok.startswith("-"):
+                flag_tok = raw_tok.split("=", 1)[0]
+                _extend(difflib.get_close_matches(flag_tok, flags, n=3, cutoff=0.6))
+            elif subcommands:
+                _extend(difflib.get_close_matches(raw_tok, subcommands, n=3, cutoff=0.55))
+
+    return suggestions[:5]
+
+
 class _ArgparseUsageError(Exception):
     """Internal exception raised when argparse detects a usage error in --json mode."""
 
@@ -347,6 +458,10 @@ class _ResearchIntelArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         if _ARGPARSE_ERROR_AS_EXCEPTION_VAR.get():
             raise _ArgparseUsageError(self.prog, message)
+        suggestions = _suggest_argparse_corrections(self, message, _ACTIVE_ARGV_VAR.get())
+        if suggestions:
+            hint = ", ".join(suggestions)
+            super().error(f"{message}\nDid you mean: {hint}?")
         super().error(message)
 
 
@@ -917,16 +1032,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     as_json_hint = _has_hoisted_json_flag(hoisted_argv)
 
     token = _ARGPARSE_ERROR_AS_EXCEPTION_VAR.set(as_json_hint)
+    argv_token = _ACTIVE_ARGV_VAR.set(tuple(hoisted_argv))
     try:
         args = parser.parse_args(hoisted_argv)
     except _ArgparseUsageError as exc:
+        suggestions = _suggest_argparse_corrections(parser, exc.message, hoisted_argv)
+        remediation = (
+            f"Did you mean: {', '.join(suggestions)}? "
+            f"Run '{exc.prog} --help' to inspect valid subcommands and options."
+            if suggestions
+            else f"Run '{exc.prog} --help' to inspect valid subcommands and options."
+        )
         return _emit_cli_error(
             exc.prog,
             code="ARGPARSE_ERROR",
             message=exc.message,
             exit_code=2,
             as_json=True,
-            remediation=f"Run '{exc.prog} --help' to inspect valid subcommands and options.",
+            remediation=remediation,
+            details={"suggestions": suggestions} if suggestions else None,
             duration_ms=_elapsed_ms(t0),
         )
     except SystemExit as exc:
@@ -934,6 +1058,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         return int(exc.code) if isinstance(exc.code, int) else 1
     finally:
+        _ACTIVE_ARGV_VAR.reset(argv_token)
         _ARGPARSE_ERROR_AS_EXCEPTION_VAR.reset(token)
 
     handler = getattr(args, "handler", None)

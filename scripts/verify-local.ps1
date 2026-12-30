@@ -21,15 +21,17 @@ try {
     Write-Host "==> [1/5] ruff check"
     Invoke-CheckedStep -Exe "uv" -Args @("run", "--frozen", "ruff", "check", ".")
 
-    Write-Host "==> [2/5] mypy (optional)"
-    $MypyCmd = Get-Command mypy -ErrorAction SilentlyContinue
+    Write-Host "==> [2/5] mypy (mypy==2.5.0)"
+    $MypyPin = "mypy==2.5.0"
+    $MypyArgs = @("--python-version", "3.11", "--ignore-missing-imports", "--follow-imports=silent", "src/research_intel")
     $UvxCmd = Get-Command uvx -ErrorAction SilentlyContinue
-    if ($null -ne $MypyCmd) {
-        Invoke-CheckedStep -Exe $MypyCmd.Source -Args @("--python-version", "3.11", "--ignore-missing-imports", "--follow-imports=silent", "src/research_intel")
-    } elseif ($null -ne $UvxCmd) {
-        Invoke-CheckedStep -Exe $UvxCmd.Source -Args @("--from", "mypy", "mypy", "--python-version", "3.11", "--ignore-missing-imports", "--follow-imports=silent", "src/research_intel")
+    $MypyCmd = Get-Command mypy -ErrorAction SilentlyContinue
+    if ($null -ne $UvxCmd) {
+        Invoke-CheckedStep -Exe $UvxCmd.Source -Args (@("--from", $MypyPin, "mypy") + $MypyArgs)
+    } elseif ($null -ne $MypyCmd) {
+        Invoke-CheckedStep -Exe $MypyCmd.Source -Args $MypyArgs
     } else {
-        Write-Host "[SKIP] mypy not found on PATH or via uvx"
+        Write-Host "[SKIP] mypy not found via uvx ($MypyPin) or on PATH"
     }
 
     Write-Host "==> [3/5] pytest"

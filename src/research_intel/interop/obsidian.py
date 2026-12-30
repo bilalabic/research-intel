@@ -14,6 +14,7 @@ and ``knowledge/synthesis/`` into Obsidian-ready Markdown notes with:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping
@@ -47,6 +48,19 @@ _PANDOC_CITEKEY_RE = re.compile(r"@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
 _FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n", re.DOTALL)
 
+# JSON Canvas 1.0 Okabe-Ito relation hex colors (zero dependencies).
+_CANVAS_RELATION_COLORS: dict[str, str] = {
+    "SUPPORTS": "#009E73",
+    "CONTRADICTS": "#D55E00",
+    "QUALIFIES": "#E69F00",
+    "EXTENDS": "#0072B2",
+}
+_CANVAS_NODE_COLORS: dict[str, str] = {
+    "evidence": "#009E73",
+    "claim": "#0072B2",
+    "gap": "#CC79A7",
+}
+
 _BLOCKING_ENTAILMENT: frozenset[EntailmentStatus] = frozenset(
     {
         EntailmentStatus.OVERREACH,
@@ -69,6 +83,8 @@ class ObsidianExportResult:
     files_written: list[str] = field(default_factory=list)
     warnings: list[CliMessage] = field(default_factory=list)
     provenance_event_id: str | None = None
+    canvas_path: str | None = None
+    base_path: str | None = None
 
 
 def _safe_note_stem(raw: str, *, max_len: int = _MAX_NOTE_STEM_LEN) -> str:
@@ -948,9 +964,32 @@ def export_obsidian_vault(
             index_lines.append(f"- [[synthesis/{name}|{name}]]")
     else:
         index_lines.append("_No synthesis notes found._")
-    index_lines.append("")
+    index_lines.extend(
+        [
+            "",
+            "## Obsidian 2026 Cockpit",
+            "",
+            "- [[Synthesis-Graph.canvas]] — Interactive JSON Canvas 1.0 synthesis map",
+            "- [[Dashboard.base]] — Obsidian Bases view (Sources by Tier & Claims Pending Audit)",
+            "",
+        ]
+    )
 
     _write_vault_note(Path("Index.md"), "\n".join(index_lines))
+
+    # Render JSON Canvas 1.0 Synthesis-Graph.canvas (zero dependencies)
+    canvas_text = _render_synthesis_canvas_json(
+        ws,
+        evidence_list=evidence_list,
+        claims_list=claims_list,
+        evidence_stems=evidence_stems,
+        claim_stems=claim_stems,
+    )
+    canvas_dest = _write_vault_note(Path("Synthesis-Graph.canvas"), canvas_text)
+
+    # Render Obsidian 1.9+ YAML Bases Dashboard.base (zero dependencies)
+    base_text = _render_dashboard_base_yaml(locale=cfg.locale)
+    base_dest = _write_vault_note(Path("Dashboard.base"), base_text)
 
     # Compute deterministic vault manifest hash from in-memory UTF-8 bytes (zero disk re-reads)
     hasher = hashlib.sha256()
@@ -969,7 +1008,8 @@ def export_obsidian_vault(
     safe_note = redact_secrets(
         f"Exported Obsidian vault to {target_dir.name} "
         f"(sources={len(sorted_sources)}, evidence={len(evidence_list)}, "
-        f"claims={len(claims_list)}, synthesis={synthesis_exported})."
+        f"claims={len(claims_list)}, synthesis={synthesis_exported}, "
+        "canvas=Synthesis-Graph.canvas, base=Dashboard.base)."
     )[:480]
     prov = record_event(
         ws,
@@ -993,4 +1033,278 @@ def export_obsidian_vault(
         files_written=[str(p) for p in files_written],
         warnings=warnings,
         provenance_event_id=prov.prov_id,
+        canvas_path=str(canvas_dest),
+        base_path=str(base_dest),
     )
+
+
+def _render_synthesis_canvas_json(
+    ws: Workspace,
+    *,
+    evidence_list: list[EvidenceUnit],
+    claims_list: list[ClaimRecord],
+    evidence_stems: Mapping[str, str],
+    claim_stems: Mapping[str, str],
+) -> str:
+    """Build an Obsidian JSON Canvas 1.0 document for ``Synthesis-Graph.canvas``.
+
+    Prefers ``knowledge/synthesis_graph.json`` (including colored ``SUPPORTS``,
+    ``CONTRADICTS``, ``QUALIFIES``, ``EXTENDS`` edges and Research Gaps), falling back to
+    claim-to-evidence links when no saved synthesis graph exists yet.
+    """
+    from research_intel.knowledge.synthesis_graph import load_synthesis_graph
+
+    try:
+        graph = load_synthesis_graph(ws)
+    except Exception:  # noqa: BLE001
+        graph = None
+
+    evidence_by_id = {ev.evidence_id: ev for ev in evidence_list}
+    claims_by_id = {clm.claim_id: clm for clm in claims_list}
+
+    raw_edges: list[tuple[str, str, str, str, str | None]] = []
+    node_order: list[str] = []
+    seen_nodes: set[str] = set()
+
+    def _add_node_id(nid: str) -> None:
+        if nid not in seen_nodes:
+            seen_nodes.add(nid)
+            node_order.append(nid)
+
+    if graph is not None and (graph.edges or graph.gaps):
+        for edge in graph.edges:
+            _add_node_id(edge.from_id)
+            _add_node_id(edge.to_id)
+            raw_edges.append(
+                (edge.edge_id, edge.from_id, edge.to_id, edge.relation, edge.difference_axis)
+            )
+        for gap in graph.gaps:
+            for ev_id in gap.supporting_evidence_ids:
+                _add_node_id(ev_id)
+    else:
+        relation_map = {
+            "supports": "SUPPORTS",
+            "contradicts": "CONTRADICTS",
+            "qualifies": "QUALIFIES",
+        }
+        edge_idx = 0
+        for clm in claims_list:
+            _add_node_id(clm.claim_id)
+            for link in clm.evidence_links:
+                _add_node_id(link.evidence_id)
+                edge_idx += 1
+                rel = relation_map.get(link.relation.lower(), "SUPPORTS")
+                raw_edges.append(
+                    (f"link-{edge_idx:03d}", link.evidence_id, clm.claim_id, rel, None)
+                )
+
+    ev_nodes = [n for n in node_order if n in evidence_by_id or n.startswith("ev-")]
+    clm_nodes = [n for n in node_order if n not in set(ev_nodes)]
+
+    canvas_nodes: list[dict[str, Any]] = []
+    node_side_x: dict[str, int] = {}
+
+    for idx, nid in enumerate(ev_nodes):
+        y = idx * 220
+        node_side_x[nid] = 0
+        if nid in evidence_stems:
+            canvas_nodes.append(
+                {
+                    "id": nid,
+                    "type": "file",
+                    "file": f"evidence/{evidence_stems[nid]}.md",
+                    "x": 0,
+                    "y": y,
+                    "width": 360,
+                    "height": 170,
+                    "color": _CANVAS_NODE_COLORS["evidence"],
+                }
+            )
+        else:
+            canvas_nodes.append(
+                {
+                    "id": nid,
+                    "type": "text",
+                    "text": redact_secrets(f"Evidence `{nid}`"),
+                    "x": 0,
+                    "y": y,
+                    "width": 360,
+                    "height": 140,
+                    "color": _CANVAS_NODE_COLORS["evidence"],
+                }
+            )
+
+    for idx, nid in enumerate(clm_nodes):
+        y = idx * 240
+        node_side_x[nid] = 520
+        if nid in claim_stems:
+            canvas_nodes.append(
+                {
+                    "id": nid,
+                    "type": "file",
+                    "file": f"claims/{claim_stems[nid]}.md",
+                    "x": 520,
+                    "y": y,
+                    "width": 400,
+                    "height": 190,
+                    "color": _CANVAS_NODE_COLORS["claim"],
+                }
+            )
+        else:
+            clm_rec = claims_by_id.get(nid)
+            txt = clm_rec.statement if clm_rec is not None else nid
+            canvas_nodes.append(
+                {
+                    "id": nid,
+                    "type": "text",
+                    "text": redact_secrets(f"**{nid}**\n\n{txt}"),
+                    "x": 520,
+                    "y": y,
+                    "width": 400,
+                    "height": 170,
+                    "color": _CANVAS_NODE_COLORS["claim"],
+                }
+            )
+
+    canvas_edges: list[dict[str, Any]] = []
+    for edge_id, from_id, to_id, relation, diff_axis in raw_edges:
+        same_col = node_side_x.get(from_id, 0) == node_side_x.get(to_id, 0)
+        label = f"{relation} ({diff_axis})" if diff_axis else relation
+        canvas_edges.append(
+            {
+                "id": edge_id,
+                "fromNode": from_id,
+                "fromSide": "right" if not same_col else "bottom",
+                "toNode": to_id,
+                "toSide": "left" if not same_col else "top",
+                "toEnd": "arrow",
+                "color": _CANVAS_RELATION_COLORS.get(relation, "#0072B2"),
+                "label": label,
+            }
+        )
+
+    if graph is not None and graph.gaps:
+        for idx, gap in enumerate(graph.gaps):
+            gap_node_id = f"gap-{gap.gap_id}" if not gap.gap_id.startswith("gap-") else gap.gap_id
+            canvas_nodes.append(
+                {
+                    "id": gap_node_id,
+                    "type": "text",
+                    "text": redact_secrets(
+                        f"### Research Gap `{gap.gap_id}` (`{gap.priority}`)\n\n{gap.statement}"
+                    ),
+                    "x": 1060,
+                    "y": idx * 220,
+                    "width": 360,
+                    "height": 170,
+                    "color": _CANVAS_NODE_COLORS["gap"],
+                }
+            )
+            for ev_id in gap.supporting_evidence_ids:
+                if ev_id in node_side_x:
+                    canvas_edges.append(
+                        {
+                            "id": f"edge-{ev_id}-{gap_node_id}",
+                            "fromNode": ev_id,
+                            "fromSide": "right",
+                            "toNode": gap_node_id,
+                            "toSide": "left",
+                            "toEnd": "arrow",
+                            "color": _CANVAS_NODE_COLORS["gap"],
+                            "label": "MOTIVATES_GAP",
+                        }
+                    )
+
+    payload = {"nodes": canvas_nodes, "edges": canvas_edges}
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def _render_dashboard_base_yaml(*, locale: str = "en") -> str:
+    """Build an Obsidian 1.9+ YAML Bases cockpit (``Dashboard.base``)."""
+    is_tr = locale == "tr"
+    doc: dict[str, Any] = {
+        "filters": {
+            "or": [
+                'file.inFolder("sources")',
+                'file.inFolder("claims")',
+                'file.inFolder("evidence")',
+            ]
+        },
+        "properties": {
+            "citekey": {"displayName": "Atıf Anahtarı" if is_tr else "Citekey"},
+            "evidence_tier": {"displayName": "Kanıt Katmanı" if is_tr else "Evidence Tier"},
+            "retraction_status": {"displayName": "Geri Çekme" if is_tr else "Retraction Status"},
+            "entailment_status": {
+                "displayName": "Denetim Durumu" if is_tr else "Entailment Status"
+            },
+            "modality": {"displayName": "Kip" if is_tr else "Modality"},
+            "year": {"displayName": "Yıl" if is_tr else "Year"},
+            "doi": {"displayName": "DOI"},
+        },
+        "views": [
+            {
+                "type": "table",
+                "name": "Tier'a göre Kaynaklar" if is_tr else "Sources by Tier",
+                "filters": {"and": ['file.inFolder("sources")']},
+                "order": [
+                    "file.name",
+                    "citekey",
+                    "evidence_tier",
+                    "retraction_status",
+                    "year",
+                    "doi",
+                ],
+                "sort": [
+                    {"property": "evidence_tier", "direction": "ASC"},
+                    {"property": "year", "direction": "DESC"},
+                ],
+            },
+            {
+                "type": "table",
+                "name": "Denetim Bekleyen İddialar" if is_tr else "Claims Pending Audit",
+                "filters": {
+                    "and": [
+                        'file.inFolder("claims")',
+                        {
+                            "or": [
+                                'entailment_status == "PENDING"',
+                                'entailment_status == "OVERREACH"',
+                                'entailment_status == "UNSUPPORTED_NEI"',
+                                'entailment_status == "CONTRADICTED"',
+                            ]
+                        },
+                    ]
+                },
+                "order": [
+                    "file.name",
+                    "entailment_status",
+                    "evidence_tier",
+                    "modality",
+                    "citekey",
+                ],
+                "sort": [{"property": "entailment_status", "direction": "ASC"}],
+            },
+            {
+                "type": "table",
+                "name": (
+                    "Engelli / Geri Çekilmiş Kaynaklar"
+                    if is_tr
+                    else "Blocked & Retracted Sources"
+                ),
+                "filters": {
+                    "and": [
+                        'file.inFolder("sources")',
+                        {
+                            "or": [
+                                'evidence_tier == "RETRACTED_BLOCKED"',
+                                'evidence_tier == "UNVERIFIED_BLOCKED"',
+                                'retraction_status == "retracted"',
+                            ]
+                        },
+                    ]
+                },
+                "order": ["file.name", "citekey", "evidence_tier", "retraction_status", "doi"],
+            },
+        ],
+    }
+    return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, default_flow_style=False)

@@ -579,14 +579,150 @@ def handle_export_prov_jsonld(args: argparse.Namespace) -> int:
     )
 
 
+def handle_export_ris(args: argparse.Namespace) -> int:
+    from research_intel.export.bib_csl import export_ris, is_source_blocked
+
+    as_json = bool(getattr(args, "json", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export ris")
+    if ws is None or cfg is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    catalog = ws.load_catalog()
+    include_blocked = bool(args.include_blocked)
+    blocked_count = sum(1 for rec in catalog.sources if is_source_blocked(rec))
+    content = export_ris(catalog, include_blocked=include_blocked)
+
+    out_path = (
+        Path(args.out).resolve()
+        if args.out
+        else (ws.outputs_dir / "references.ris").resolve()
+    )
+    try:
+        write_text_utf8(out_path, content)
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export ris",
+            exc,
+            path=out_path,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+        )
+    digest = sha256_file(out_path)
+    entry_count = sum(1 for line in content.splitlines() if line.startswith("TY  - "))
+
+    warnings: list[CliMessage] = []
+    if include_blocked and blocked_count > 0:
+        warnings.append(
+            CliMessage(
+                code="BLOCKED_SOURCES_INCLUDED",
+                message=(
+                    f"Exported RIS includes {blocked_count} blocked "
+                    "(retracted/unverified) source(s) via --include-blocked."
+                ),
+                remediation="Do not cite blocked sources in submission deliverables.",
+            )
+        )
+
+    prov = record_event(
+        ws,
+        activity_type="export_artifact",
+        tool_name="ri export ris",
+        output_sha256=digest,
+        summary_note=(
+            f"Exported {entry_count} RIS entries to {out_path.name}"
+            f"{' (include_blocked=True)' if include_blocked else ''}."
+        ),
+    )
+    return emit_result(
+        "ri export ris",
+        ok=True,
+        exit_code=ExitCode.OK,
+        as_json=as_json,
+        workspace_id=cfg.workspace_id,
+        locale=cfg.locale,
+        provenance_event_id=prov.prov_id,
+        warnings=warnings,
+        data={
+            "output_path": str(out_path),
+            "entries_count": entry_count,
+            "include_blocked": include_blocked,
+            "sha256": digest,
+        },
+    )
+
+
+def handle_export_report_html(args: argparse.Namespace) -> int:
+    from research_intel.export.html_dossier import export_html_dossier
+
+    as_json = bool(getattr(args, "json", False))
+    ws, cfg, err_code = open_workspace_and_config(args, "ri export report-html")
+    if ws is None or cfg is None:
+        return err_code or int(ExitCode.USAGE_ERROR)
+
+    try:
+        info = export_html_dossier(
+            ws,
+            out_path=args.out,
+            meta_input=args.meta_input,
+            locale=args.locale,
+            record_provenance=False,
+        )
+    except PermissionError as exc:
+        return emit_permission_error(
+            "ri export report-html",
+            exc,
+            path=args.out or (ws.outputs_dir / "evidence-dossier.html"),
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        return emit_result(
+            "ri export report-html",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=cfg.workspace_id,
+            locale=cfg.locale,
+            errors=[CliMessage(code="EXPORT_HTML_DOSSIER_ERROR", message=str(exc))],
+        )
+
+    prov = record_event(
+        ws,
+        activity_type="export_artifact",
+        tool_name="ri export report-html",
+        output_sha256=str(info["sha256"]),
+        summary_note=(
+            f"Exported single-file offline HTML5 Evidence Dossier to "
+            f"{Path(str(info['output_path'])).name} ({len(info['sections'])} sections)."
+        ),
+    )
+    warnings = [
+        CliMessage(code="HTML_DOSSIER_WARNING", message=str(w))
+        for w in info.get("warnings", [])
+    ]
+    return emit_result(
+        "ri export report-html",
+        ok=True,
+        exit_code=ExitCode.OK,
+        as_json=as_json,
+        workspace_id=cfg.workspace_id,
+        locale=cfg.locale,
+        provenance_event_id=prov.prov_id,
+        warnings=warnings,
+        data=info,
+    )
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register ``ri export ...`` commands."""
     p_export = subparsers.add_parser(
         "export",
         parents=[GLOBAL_PARENT_PARSER],
         help=(
-            "Export BibTeX, CSL-JSON, citations, Excel matrix, DOCX, PDF, PRISMA 2020 flow, "
-            "AI disclosure, and PROV-O JSON-LD."
+            "Export BibTeX, CSL-JSON, RIS, citations, Excel matrix, DOCX, PDF, "
+            "offline HTML Evidence Dossier, PRISMA 2020 flow, AI disclosure, and PROV-O JSON-LD."
         ),
     )
     p_export.set_defaults(
@@ -596,10 +732,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
             valid_subcommands=(
                 "bib",
                 "csl",
+                "ris",
                 "citations",
                 "table",
                 "docx",
                 "pdf",
+                "report-html",
                 "ai-disclosure",
                 "prov-jsonld",
                 "prisma-flow",
@@ -608,7 +746,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     sub = p_export.add_subparsers(
         dest="export_action",
-        metavar="<bib|csl|citations|table|docx|pdf|ai-disclosure|prov-jsonld|prisma-flow>",
+        metavar="<bib|csl|ris|citations|table|docx|pdf|report-html|ai-disclosure|prov-jsonld|prisma-flow>",
     )
 
     p_bib = sub.add_parser(
@@ -636,6 +774,19 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Include blocked sources in CSL-JSON export (default: skip blocked).",
     )
     p_csl.set_defaults(handler=handle_export_csl)
+
+    p_ris = sub.add_parser(
+        "ris",
+        parents=[GLOBAL_PARENT_PARSER],
+        help="Export sources/catalog.json to standard RIS (default: outputs/references.ris).",
+    )
+    p_ris.add_argument("--out", default=None, help="Output .ris path.")
+    p_ris.add_argument(
+        "--include-blocked",
+        action="store_true",
+        help="Include blocked sources in RIS export (default: skip blocked).",
+    )
+    p_ris.set_defaults(handler=handle_export_ris)
 
     p_cites = sub.add_parser(
         "citations",
@@ -705,6 +856,35 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_pdf.add_argument("pdf", nargs="?", default=None, help="Optional output PDF path.")
     p_pdf.set_defaults(handler=handle_export_pdf)
 
+    p_html = sub.add_parser(
+        "report-html",
+        parents=[GLOBAL_PARENT_PARSER],
+        help=(
+            "Export a single-file offline interactive HTML5 Evidence Dossier "
+            "(strict CSP, zero CDN, PRISMA SVG, Synthesis Graph, Appraisal/GRADE, "
+            "optional Meta-Analysis, 1-click Traceability Drawer, Provenance SHA-256)."
+        ),
+    )
+    p_html.add_argument(
+        "--out",
+        default=None,
+        metavar="PATH",
+        help="Output HTML file path (default: outputs/evidence-dossier.html).",
+    )
+    p_html.add_argument(
+        "--meta-input",
+        default=None,
+        metavar="FILE",
+        help="Optional meta-analysis JSON/YAML studies input or precomputed result file.",
+    )
+    p_html.add_argument(
+        "--locale",
+        choices=["auto", "tr", "en"],
+        default="auto",
+        help="Dossier UI language: auto (workspace locale), tr, or en (default: auto).",
+    )
+    p_html.set_defaults(handler=handle_export_report_html)
+
     p_ai = sub.add_parser(
         "ai-disclosure",
         parents=[GLOBAL_PARENT_PARSER],
@@ -712,9 +892,12 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     p_ai.add_argument(
         "--format",
-        choices=["tubitak-uyz", "ieee", "elsevier", "generic"],
+        choices=["tubitak-uyz", "ieee", "elsevier", "generic", "raise-2025"],
         default="tubitak-uyz",
-        help="AI disclosure statement format ('tubitak-uyz', 'ieee', 'elsevier', or 'generic').",
+        help=(
+            "AI disclosure statement format "
+            "('tubitak-uyz', 'ieee', 'elsevier', 'generic', or 'raise-2025')."
+        ),
     )
     p_ai.add_argument("--out", default=None, help="Optional output Markdown path.")
     p_ai.set_defaults(handler=handle_export_ai_disclosure)
