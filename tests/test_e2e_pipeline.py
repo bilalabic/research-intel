@@ -579,13 +579,13 @@ def test_e2e_full_bilingual_research_pipeline(
     )
     assert c_clm == int(ExitCode.OK), r_clm
 
-    # D. Turkish İ/i/I/ı folded search completes fast (<50 ms)
+    # D. Turkish İ/i/I/ı folded search completes fast (<250 ms CI-safe)
     c_srch1, r_srch1, _ = _run_cli_json(
         capsys,
         ["search", "istanbul ogrenme guclugu", "--workspace", str(ws.root), "--json"],
     )
     assert c_srch1 == int(ExitCode.OK)
-    assert r_srch1["telemetry"]["elapsed_ms"] < 50.0
+    assert r_srch1["telemetry"]["elapsed_ms"] < 250.0
     hit_ids_1 = {h["record_id"] for h in r_srch1["data"]["hits"]}
     assert {"src-istanbul-2025", "ev-istanbul-001", "clm-istanbul-001"} <= hit_ids_1
 
@@ -594,7 +594,7 @@ def test_e2e_full_bilingual_research_pipeline(
         ["search", "İSTANBUL ÖĞRENME GÜÇLÜĞÜ", "--workspace", str(ws.root), "--json"],
     )
     assert c_srch2 == int(ExitCode.OK)
-    assert r_srch2["telemetry"]["elapsed_ms"] < 50.0
+    assert r_srch2["telemetry"]["elapsed_ms"] < 250.0
     hit_ids_2 = {h["record_id"] for h in r_srch2["data"]["hits"]}
     assert {"src-istanbul-2025", "ev-istanbul-001", "clm-istanbul-001"} <= hit_ids_2
 

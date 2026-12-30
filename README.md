@@ -1,10 +1,11 @@
 # Research Intelligence Kit (`research-intel`)
 
+[![CI](https://github.com/bilalabic/research-intel/actions/workflows/ci.yml/badge.svg)](https://github.com/bilalabic/research-intel/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.11%20%E2%80%93%203.14-3776ab.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Layer 0](https://img.shields.io/badge/Layer%200-Zero%20LLM%20SDKs-0f766e.svg)](docs/ARCHITECTURE.md)
-[![Tests](https://img.shields.io/badge/tests-1%2C011%2B%20offline-16a34a.svg)](scripts/verify-local.sh)
+[![Tests](https://img.shields.io/badge/tests-1%2C019%2B%20offline-16a34a.svg)](scripts/verify-local.sh)
 [![Gates](https://img.shields.io/badge/portability-CI--G1..CI--G9-0284c7.svg)](AGENTS.md)
 
 [Setup](SETUP.md) · [Docs Hub](docs/README.md) · [Architecture & ADRs](docs/ARCHITECTURE.md) · [Quality Blueprint](docs/guides/project-quality-blueprint.md) · [Custom Packs](docs/guides/custom-packs.md) · [Agent Constitution](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Cite](CITATION.cff)

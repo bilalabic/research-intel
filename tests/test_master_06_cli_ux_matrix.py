@@ -1530,9 +1530,16 @@ def test_c5_flag_hoisting_stdin_exit_codes_completion_and_cache(
         script = capsys.readouterr().out
         assert rc_comp == int(ExitCode.OK)
         assert marker in script
-        if shell == "bash" and shutil.which("bash"):
+        bash_bin = shutil.which("bash") if shell == "bash" and sys.platform != "win32" else None
+        if bash_bin is not None:
             proc = subprocess.run(
-                ["bash", "-n"], input=script, text=True, capture_output=True, check=False
+                [bash_bin, "-n"],
+                input=script,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                check=False,
             )
             assert proc.returncode == 0, f"bash -n syntax error: {proc.stderr}"
 

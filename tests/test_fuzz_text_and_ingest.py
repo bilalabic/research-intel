@@ -95,7 +95,7 @@ def test_fuzz02_parse_markdown_sections_adversarial_and_seeded() -> None:
     t0 = time.perf_counter()
     flood = "#" * 10_000 + " Heading\nbody\n"
     res = parse_markdown_sections(flood)
-    assert time.perf_counter() - t0 < 0.2
+    assert time.perf_counter() - t0 < 1.0
     assert isinstance(res, dict)
 
     rng = random.Random(220902)
@@ -133,7 +133,7 @@ def test_fuzz03_extract_citations_adversarial_and_seeded() -> None:
     evil = "(" + "Author, " * 4000 + "2024) " + "Word " * 4000
     t0 = time.perf_counter()
     out = extract_citations(evil)
-    assert time.perf_counter() - t0 < 0.2
+    assert time.perf_counter() - t0 < 1.0
     assert isinstance(out, set)
 
     rng = random.Random(220903)

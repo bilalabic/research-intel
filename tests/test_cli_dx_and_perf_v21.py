@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -149,7 +150,10 @@ def test_ri_version_startup_latency_and_zero_runpy_warning() -> None:
     warm_ms = (time.perf_counter() - t0) * 1000.0
     assert warm.returncode == 0
     assert "research-intel 2.3.0" in warm.stdout
-    assert warm_ms < 500.0, f"Warm ri --version took {warm_ms:.1f} ms (expected < 500 ms)"
+    warm_limit_ms = 2000.0 if (sys.platform == "win32" or os.environ.get("CI")) else 500.0
+    assert warm_ms < warm_limit_ms, (
+        f"Warm ri --version took {warm_ms:.1f} ms (expected < {warm_limit_ms:.0f} ms)"
+    )
 
     # python -m research_intel --version and python -m research_intel.cli.app --version: 0 warnings
     for mod in ("research_intel", "research_intel.cli.app"):

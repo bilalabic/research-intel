@@ -808,6 +808,8 @@ def test_zero_circular_imports_from_any_entry_package() -> None:
             [sys.executable, "-B", "-c", f"import {module}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return module, proc
