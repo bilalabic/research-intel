@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import argparse
 import importlib
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +24,29 @@ from research_intel.core.cli_envelope import (
     render_table,
 )
 from research_intel.core.cli_helpers import (
+    dicts_to_cli_messages,
+    extract_workspace_meta,
     make_missing_subcommand_handler,
     open_workspace_and_config,
+    try_open_workspace,
 )
 from research_intel.core.io_utils import load_structured_input
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import CapabilityGateId, CliMessage, ExitCode, Locale
 
 # Avoid eager python-docx import from research_intel.audit.privacy at parser build time.
-_VALID_PRIVACY_SCOPES: tuple[str, ...] = ("provenance", "outputs", "cache")
+_VALID_PRIVACY_SCOPES: tuple[str, ...] = ("provenance", "outputs", "cache", "traces")
+
+_CHECK_ALL_SKIPPABLE: tuple[str, ...] = (
+    "gates",
+    "privacy",
+    "consistency",
+    "writing",
+    "stats-integrity",
+    "claim-drift",
+    "living-watch",
+    "provenance-chain",
+)
 
 # Wave B zero-collision pluggable extension hooks (RT-03).
 CHECK_EXTENSION_MODULES: tuple[str, ...] = (
@@ -71,44 +86,11 @@ def _open_workspace_or_error(
     args: argparse.Namespace,
     command: str,
 ) -> tuple[Workspace | None, int | None]:
-    explicit = getattr(args, "workspace", None)
-    try:
-        ws = Workspace.open(explicit)
-        return ws, None
-    except FileNotFoundError as exc:
-        code = emit_result(
-            command,
-            ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
-            as_json=bool(getattr(args, "json", False)),
-            errors=[
-                CliMessage(
-                    code="WORKSPACE_NOT_FOUND",
-                    message=str(exc),
-                    remediation="Run 'ri init' or pass '--workspace <dir>'.",
-                )
-            ],
-        )
-        return None, code
+    return try_open_workspace(args, command)
 
 
 def _ws_meta(ws: Workspace | None) -> tuple[str | None, Locale | None, dict[str, str] | None]:
-    if ws is None:
-        return None, None, None
-    ws_id: str | None = None
-    locale: Locale | None = None
-    gates: dict[str, str] | None = None
-    try:
-        cfg = ws.load_config()
-        ws_id = cfg.workspace_id
-        locale = cfg.locale
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        gates = ws.load_state().capability_gates.as_status_dict()
-    except Exception:  # noqa: BLE001
-        pass
-    return ws_id, locale, gates
+    return extract_workspace_meta(ws)
 
 
 def _parse_gate_args(raw_gates: list[str] | None) -> list[CapabilityGateId]:
@@ -126,28 +108,32 @@ def _parse_gate_args(raw_gates: list[str] | None) -> list[CapabilityGateId]:
     return parsed
 
 
-def _to_cli_messages(items: list[dict[str, Any]], *, default_code: str) -> list[CliMessage]:
-    out: list[CliMessage] = []
-    for item in items:
-        code = str(item.get("code") or item.get("id") or default_code)
-        msg = str(item.get("message") or code)
-        source_id = item.get("source_id")
-        remediation = item.get("remediation")
-        details = {
-            k: v
-            for k, v in item.items()
-            if k not in {"code", "message", "source_id", "remediation"} and v is not None
-        }
-        out.append(
-            CliMessage(
-                code=code,
-                message=msg,
-                source_id=str(source_id) if source_id is not None else None,
-                remediation=str(remediation) if remediation is not None else None,
-                details=details,
-            )
-        )
-    return out
+def _parse_skip_args(raw_skips: list[str] | None) -> set[str]:
+    if not raw_skips:
+        return set()
+    valid = set(_CHECK_ALL_SKIPPABLE)
+    skipped: set[str] = set()
+    for item in raw_skips:
+        for token in item.split(","):
+            cleaned = token.strip().lower().replace("_", "-")
+            if not cleaned:
+                continue
+            if cleaned not in valid:
+                raise ValueError(
+                    f"Unknown --skip check {token!r}; valid checks: "
+                    + ", ".join(_CHECK_ALL_SKIPPABLE)
+                )
+            skipped.add(cleaned)
+    return skipped
+
+
+def _to_cli_messages(
+    items: Sequence[Mapping[str, Any] | CliMessage],
+    *,
+    default_code: str,
+) -> list[CliMessage]:
+    return dicts_to_cli_messages(items, default_code=default_code)
+
 
 
 # ---------------------------------------------------------------------------
@@ -451,11 +437,23 @@ def handle_check_privacy(args: argparse.Namespace) -> int:
     )
 
 
+def _timed_ms(start_perf: float) -> float:
+    return round(max(0.0, (time.perf_counter() - start_perf) * 1000.0), 3)
+
+
 def handle_check_all(args: argparse.Namespace) -> int:
     from research_intel.audit.capability_gates import evaluate_gates
+    from research_intel.audit.claim_drift import ClaimDriftError, run_claim_drift
     from research_intel.audit.consistency import check_consistency
+    from research_intel.audit.living_watch import LivingWatchError, run_living_watch
     from research_intel.audit.privacy import scan_workspace_privacy
+    from research_intel.audit.stats_integrity import (
+        SEVERITY_ERROR,
+        SEVERITY_WARNING,
+        run_stats_integrity,
+    )
     from research_intel.audit.writing_lint import check_writing, is_generated_report
+    from research_intel.core.provenance import verify_provenance_chain
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -463,125 +461,500 @@ def handle_check_all(args: argparse.Namespace) -> int:
     if err_code is not None or ws is None:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
+    try:
+        skip_set = _parse_skip_args(getattr(args, "skip", None))
+    except ValueError as exc:
+        ws_id_err, locale_err, gates_err = _ws_meta(ws)
+        return emit_result(
+            "ri check all",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id_err,
+            locale=locale_err,
+            capability_gates=gates_err,
+            errors=[
+                CliMessage(
+                    code="INVALID_SKIP_CHECK",
+                    message=str(exc),
+                    remediation=(
+                        "Valid --skip values: " + ", ".join(_CHECK_ALL_SKIPPABLE) + "."
+                    ),
+                )
+            ],
+        )
+
     strict = bool(getattr(args, "strict", False))
     stage = getattr(args, "stage", None)
+    check_durations_ms: dict[str, float] = {}
 
-    gates_rep = evaluate_gates(ws, stage=stage, strict=strict, persist=True)
-    privacy_rep = scan_workspace_privacy(ws)
-    consistency_rep = check_consistency(ws)
+    # 1. Privacy scan (run ONCE and passed into evaluate_gates -> CG5 to eliminate double-scan).
+    privacy_rep: dict[str, Any] | None = None
+    if "privacy" not in skip_set:
+        t0 = time.perf_counter()
+        privacy_rep = scan_workspace_privacy(ws)
+        check_durations_ms["privacy"] = _timed_ms(t0)
 
+    # 2. Consistency + synthetic leaks (run ONCE and passed into evaluate_gates -> CG4).
+    consistency_rep: dict[str, Any] | None = None
+    if "consistency" not in skip_set:
+        t0 = time.perf_counter()
+        consistency_rep = check_consistency(ws)
+        check_durations_ms["consistency"] = _timed_ms(t0)
+
+    # 3. Capability Gates CG1..CG5 (reusing pre-computed consistency/synthetic/privacy reports;
+    #    _eval_cg5 automatically scopes privacy_report to 'provenance' when strict=False per G2).
+    gates_rep: dict[str, Any] | None = None
+    if "gates" not in skip_set:
+        t0 = time.perf_counter()
+        gates_rep = evaluate_gates(
+            ws,
+            stage=stage,
+            strict=strict,
+            persist=True,
+            consistency_report=consistency_rep,
+            privacy_report=privacy_rep,
+            synthetic_report=(
+                consistency_rep.get("synthetic_leaks")
+                if consistency_rep is not None
+                else None
+            ),
+        )
+        check_durations_ms["gates"] = _timed_ms(t0)
+
+    # 4. Writing lint over non-generated outputs/**/*.md.
     writing_reports: list[dict[str, Any]] = []
-    if ws.outputs_dir.is_dir():
-        for md_path in sorted(ws.outputs_dir.rglob("*.md")):
-            if is_generated_report(md_path):
-                continue
-            writing_reports.append(check_writing(md_path, workspace=ws, strict=strict))
+    if "writing" not in skip_set:
+        t0 = time.perf_counter()
+        if ws.outputs_dir.is_dir():
+            for md_path in sorted(ws.outputs_dir.rglob("*.md")):
+                if is_generated_report(md_path):
+                    continue
+                writing_reports.append(check_writing(md_path, workspace=ws, strict=strict))
+        check_durations_ms["writing"] = _timed_ms(t0)
+
+    # 5. Deterministic MIT stats-integrity (statcheck, GRIM/A-GRIMMER, table sums, claim numbers).
+    stats_rep: dict[str, Any] | None = None
+    stats_runtime_err: str | None = None
+    if "stats-integrity" not in skip_set:
+        t0 = time.perf_counter()
+        try:
+            stats_rep = run_stats_integrity(ws, strict=strict)
+        except (ValidationError, ValueError, OSError) as exc:
+            stats_runtime_err = str(exc)
+        check_durations_ms["stats-integrity"] = _timed_ms(t0)
+
+    # 6. Zero-LLM draft-vs-claim provenance drift audit (read-only, no extra provenance spam).
+    drift_rep: dict[str, Any] | None = None
+    drift_runtime_err: str | None = None
+    if "claim-drift" not in skip_set:
+        t0 = time.perf_counter()
+        try:
+            drift_rep = run_claim_drift(
+                ws,
+                strict=strict,
+                prepare_drift_packet=False,
+                record_provenance=False,
+            )
+        except (ClaimDriftError, ValidationError, ValueError, OSError) as exc:
+            drift_runtime_err = str(exc)
+        check_durations_ms["claim-drift"] = _timed_ms(t0)
+
+    # 7. Strictly offline 5-hop living-watch surveillance (zero network, no provenance spam).
+    living_rep: dict[str, Any] | None = None
+    living_runtime_err: str | None = None
+    if "living-watch" not in skip_set:
+        t0 = time.perf_counter()
+        try:
+            living_rep = run_living_watch(
+                ws,
+                strict=strict,
+                online=False,
+                sync_retractions=False,
+                record_provenance=False,
+            )
+        except (LivingWatchError, ValidationError, ValueError, OSError) as exc:
+            living_runtime_err = str(exc)
+        check_durations_ms["living-watch"] = _timed_ms(t0)
+
+    # 8. Cryptographic SHA-256 provenance hash-chain verification.
+    prov_chain_rep: dict[str, Any] | None = None
+    if "provenance-chain" not in skip_set:
+        t0 = time.perf_counter()
+        prov_chain_rep = verify_provenance_chain(ws)
+        check_durations_ms["provenance-chain"] = _timed_ms(t0)
 
     warnings_list: list[CliMessage] = []
     errors_list: list[CliMessage] = []
+    seen_errors: set[str] = set()
+    seen_warnings: set[tuple[str, str]] = set()
 
-    warnings_list.extend(_to_cli_messages(gates_rep["warnings"], default_code="GATE_WARNING"))
-    errors_list.extend(_to_cli_messages(gates_rep["errors"], default_code="GATE_FAILED"))
+    def _add_errors(items: Sequence[CliMessage]) -> None:
+        for item in items:
+            if item.message not in seen_errors:
+                errors_list.append(item)
+                seen_errors.add(item.message)
 
-    seen_errors = {e.message for e in errors_list}
-    for item in _to_cli_messages(privacy_rep["errors"], default_code="PRIVACY_VIOLATION"):
-        if item.message not in seen_errors:
-            errors_list.append(item)
-            seen_errors.add(item.message)
-    warnings_list.extend(_to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING"))
+    def _add_warnings(items: Sequence[CliMessage]) -> None:
+        for item in items:
+            key = (item.code, item.message)
+            if key not in seen_warnings:
+                warnings_list.append(item)
+                seen_warnings.add(key)
 
-    for item in _to_cli_messages(consistency_rep["problems"], default_code="CONSISTENCY_PROBLEM"):
-        if item.message not in seen_errors:
-            errors_list.append(item)
-            seen_errors.add(item.message)
-    warnings_list.extend(
-        _to_cli_messages(consistency_rep["warnings"], default_code="CONSISTENCY_WARNING")
-    )
+    if gates_rep is not None:
+        _add_warnings(_to_cli_messages(gates_rep["warnings"], default_code="GATE_WARNING"))
+        _add_errors(_to_cli_messages(gates_rep["errors"], default_code="GATE_FAILED"))
+
+    if privacy_rep is not None:
+        _add_errors(_to_cli_messages(privacy_rep["errors"], default_code="PRIVACY_VIOLATION"))
+        _add_warnings(_to_cli_messages(privacy_rep["warnings"], default_code="PRIVACY_WARNING"))
+
+    if consistency_rep is not None:
+        _add_errors(
+            _to_cli_messages(consistency_rep["problems"], default_code="CONSISTENCY_PROBLEM")
+        )
+        _add_warnings(
+            _to_cli_messages(consistency_rep["warnings"], default_code="CONSISTENCY_WARNING")
+        )
 
     writing_ok = True
-    for wrep in writing_reports:
-        warnings_list.extend(_to_cli_messages(wrep["warnings"], default_code="WRITING_WARNING"))
-        if strict and not wrep["ok"]:
-            writing_ok = False
-            errors_list.append(
-                CliMessage(
-                    code="WRITING_LINT_STRICT_FAILED",
-                    message=(
-                        f"Writing lint failed in --strict mode for '{wrep['file']}' "
-                        f"({wrep['warning_count']} warning(s))."
-                    ),
-                    remediation="Review and fix writing lint warnings in the draft Markdown file.",
+    if "writing" not in skip_set:
+        for wrep in writing_reports:
+            _add_warnings(_to_cli_messages(wrep["warnings"], default_code="WRITING_WARNING"))
+            if strict and not wrep["ok"]:
+                writing_ok = False
+                _add_errors(
+                    [
+                        CliMessage(
+                            code="WRITING_LINT_STRICT_FAILED",
+                            message=(
+                                f"Writing lint failed in --strict mode for '{wrep['file']}' "
+                                f"({wrep['warning_count']} warning(s))."
+                            ),
+                            remediation=(
+                                "Review and fix writing lint warnings in the draft Markdown file."
+                            ),
+                        )
+                    ]
                 )
+
+    stats_ok = True
+    if "stats-integrity" not in skip_set:
+        if stats_runtime_err is not None:
+            stats_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="STATS_INTEGRITY_ERROR",
+                        message=f"Stats integrity audit failed: {stats_runtime_err}",
+                        remediation="Inspect knowledge/claims.jsonl and outputs/**/*.md.",
+                    )
+                ]
             )
+        elif stats_rep is not None:
+            stats_ok = bool(stats_rep["ok"])
+            s_findings = stats_rep.get("findings") or []
+            s_errs = [
+                f
+                for f in s_findings
+                if f.get("severity") == SEVERITY_ERROR
+                or (strict and f.get("severity") == SEVERITY_WARNING)
+            ]
+            s_warns = [
+                f
+                for f in s_findings
+                if not strict and f.get("severity") == SEVERITY_WARNING
+            ]
+            _add_errors(_to_cli_messages(s_errs, default_code="STATS_INTEGRITY_ERROR"))
+            _add_warnings(_to_cli_messages(s_warns, default_code="STATS_INTEGRITY_WARNING"))
+
+    drift_ok = True
+    if "claim-drift" not in skip_set:
+        if drift_runtime_err is not None:
+            drift_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="CLAIM_DRIFT_ERROR",
+                        message=f"Claim drift audit failed: {drift_runtime_err}",
+                        remediation="Inspect knowledge/claims.jsonl and outputs/**/*.md.",
+                    )
+                ]
+            )
+        elif drift_rep is not None:
+            drift_ok = bool(drift_rep["ok"])
+            _add_errors(_to_cli_messages(drift_rep["errors"], default_code="CLAIM_DRIFT"))
+            _add_warnings(_to_cli_messages(drift_rep["warnings"], default_code="CLAIM_DRIFT"))
+            if drift_rep.get("strict_failed") and not drift_rep["errors"]:
+                _add_errors(
+                    [
+                        CliMessage(
+                            code="CLAIM_DRIFT_STRICT_FAILED",
+                            message=(
+                                "Claim drift audit failed in --strict mode with "
+                                f"{drift_rep['counters']['warnings']} warning(s)."
+                            ),
+                            remediation=(
+                                "Resolve warnings or add justified '<!-- drift-ok: reason -->' "
+                                "waivers."
+                            ),
+                        )
+                    ]
+                )
+
+    living_ok = True
+    if "living-watch" not in skip_set:
+        if living_runtime_err is not None:
+            living_ok = False
+            _add_errors(
+                [
+                    CliMessage(
+                        code="LIVING_WATCH_ERROR",
+                        message=f"Living watch audit failed: {living_runtime_err}",
+                        remediation=(
+                            "Validate sources/catalog.json and "
+                            "state/living_watch_snapshot.json."
+                        ),
+                    )
+                ]
+            )
+        elif living_rep is not None:
+            living_ok = bool(living_rep["ok"])
+            _add_errors(_to_cli_messages(living_rep["errors"], default_code="LIVING_WATCH"))
+            _add_warnings(_to_cli_messages(living_rep["warnings"], default_code="LIVING_WATCH"))
+
+    prov_chain_ok = True
+    if prov_chain_rep is not None:
+        prov_chain_ok = bool(prov_chain_rep["ok"])
+        _add_errors(
+            _to_cli_messages(prov_chain_rep["errors"], default_code="PROVENANCE_CHAIN_ERROR")
+        )
+        _add_warnings(
+            _to_cli_messages(prov_chain_rep["warnings"], default_code="PROVENANCE_CHAIN_WARNING")
+        )
+
+    gates_ok = bool(gates_rep["ok"]) if gates_rep is not None else True
+    privacy_ok = bool(privacy_rep["ok"]) if privacy_rep is not None else True
+    consistency_ok = bool(consistency_rep["ok"]) if consistency_rep is not None else True
 
     all_ok = (
-        bool(gates_rep["ok"])
-        and bool(privacy_rep["ok"])
-        and bool(consistency_rep["ok"])
+        gates_ok
+        and privacy_ok
+        and consistency_ok
         and writing_ok
+        and stats_ok
+        and drift_ok
+        and living_ok
+        and prov_chain_ok
     )
+
+    if gates_rep is not None:
+        ws_id = gates_rep["workspace_id"]
+        locale = gates_rep["locale"]
+        cap_gates = gates_rep["capability_gates"]
+    else:
+        ws_id, locale, cap_gates = _ws_meta(ws)
+
+    def _status_str(skipped: bool, ok_flag: bool, detail: str) -> str:
+        if skipped:
+            return "SKIPPED"
+        return f"{'PASS' if ok_flag else 'FAIL'} ({detail})"
 
     human_text: str | None = None
     if not as_json:
         status_label = "OK" if all_ok else f"ERROR ({int(ExitCode.GATE_BLOCKED)})"
-        human_text = "\n".join(
-            [
-                f"[{status_label}] ri check all ({gates_rep['workspace_id'] or ws.root.name})",
-                "  Capability Gates:",
-                render_gates_table(gates_rep["capability_gates"], indent="    "),
-                "  Audit Summary:",
-                render_kv(
-                    [
-                        (
-                            "privacy",
-                            f"{'PASS' if privacy_rep['ok'] else 'FAIL'} "
-                            f"({privacy_rep['scanned_files']} files)",
-                        ),
-                        (
-                            "consistency",
-                            f"{'PASS' if consistency_rep['ok'] else 'FAIL'} "
-                            f"({consistency_rep['docs_checked']} docs, "
-                            f"{len(consistency_rep['synthetic_leaks'])} synthetic leaks)",
-                        ),
-                        (
-                            "writing",
-                            f"{'PASS' if writing_ok else 'FAIL'} ({len(writing_reports)} docs)",
-                        ),
-                    ],
-                    indent="    ",
+        lines = [f"[{status_label}] ri check all ({ws_id or ws.root.name})"]
+        if cap_gates:
+            lines.append("  Capability Gates:")
+            lines.append(render_gates_table(cap_gates, indent="    "))
+        summary_pairs = [
+            (
+                "privacy",
+                _status_str(
+                    "privacy" in skip_set,
+                    privacy_ok,
+                    f"{privacy_rep['scanned_files']} files" if privacy_rep else "0 files",
                 ),
-            ]
-        )
+            ),
+            (
+                "consistency",
+                _status_str(
+                    "consistency" in skip_set,
+                    consistency_ok,
+                    (
+                        f"{consistency_rep['docs_checked']} docs, "
+                        f"{len(consistency_rep['synthetic_leaks'])} synthetic leaks"
+                    )
+                    if consistency_rep
+                    else "0 docs",
+                ),
+            ),
+            (
+                "writing",
+                _status_str("writing" in skip_set, writing_ok, f"{len(writing_reports)} docs"),
+            ),
+            (
+                "stats_integrity",
+                _status_str(
+                    "stats-integrity" in skip_set,
+                    stats_ok,
+                    (
+                        f"{len(stats_rep['docs'])} docs, "
+                        f"{stats_rep['summary']['claims_checked']} claims"
+                    )
+                    if stats_rep
+                    else "error",
+                ),
+            ),
+            (
+                "claim_drift",
+                _status_str(
+                    "claim-drift" in skip_set,
+                    drift_ok,
+                    (
+                        f"{len(drift_rep['docs_checked'])} docs, "
+                        f"{drift_rep['sentences_analyzed']} sentences"
+                    )
+                    if drift_rep
+                    else "error",
+                ),
+            ),
+            (
+                "living_watch",
+                _status_str(
+                    "living-watch" in skip_set,
+                    living_ok,
+                    (
+                        f"offline, {living_rep['counters']['sources_checked']} sources, "
+                        f"{living_rep['counters']['deltas']} deltas"
+                    )
+                    if living_rep
+                    else "error",
+                ),
+            ),
+            (
+                "provenance_chain",
+                _status_str(
+                    "provenance-chain" in skip_set,
+                    prov_chain_ok,
+                    (
+                        f"{prov_chain_rep['chained_events']} chained, "
+                        f"{prov_chain_rep['legacy_unchained_events']} legacy"
+                    )
+                    if prov_chain_rep
+                    else "0 events",
+                ),
+            ),
+        ]
+        lines.append("  Audit Summary:")
+        lines.append(render_kv(summary_pairs, indent="    "))
+        human_text = "\n".join(lines)
 
     return emit_result(
         "ri check all",
         ok=all_ok,
         exit_code=ExitCode.OK if all_ok else ExitCode.GATE_BLOCKED,
         as_json=as_json,
-        workspace_id=gates_rep["workspace_id"],
-        locale=gates_rep["locale"],
-        capability_gates=gates_rep["capability_gates"],
+        workspace_id=ws_id,
+        locale=locale,
+        capability_gates=cap_gates,
         warnings=warnings_list,
         errors=errors_list,
         human_text=human_text,
         quiet=quiet,
+        telemetry={"check_durations_ms": check_durations_ms},
         data={
-            "gates": gates_rep["gates"],
-            "counters": gates_rep["counters"],
+            "skipped": sorted(skip_set),
+            "gates": gates_rep["gates"] if gates_rep is not None else {},
+            "counters": gates_rep["counters"] if gates_rep is not None else {},
             "privacy": {
-                "ok": privacy_rep["ok"],
-                "scanned_files": privacy_rep["scanned_files"],
-                "scopes": privacy_rep["scopes"],
+                "ok": privacy_ok,
+                "skipped": "privacy" in skip_set,
+                "scanned_files": privacy_rep["scanned_files"] if privacy_rep is not None else 0,
+                "scopes": privacy_rep["scopes"] if privacy_rep is not None else {},
             },
             "consistency": {
-                "ok": consistency_rep["ok"],
-                "docs_checked": consistency_rep["docs_checked"],
-                "synthetic_leaks_count": len(consistency_rep["synthetic_leaks"]),
+                "ok": consistency_ok,
+                "skipped": "consistency" in skip_set,
+                "docs_checked": (
+                    consistency_rep["docs_checked"] if consistency_rep is not None else 0
+                ),
+                "synthetic_leaks_count": (
+                    len(consistency_rep["synthetic_leaks"])
+                    if consistency_rep is not None
+                    else 0
+                ),
             },
             "writing_checked": len(writing_reports),
             "writing_ok": writing_ok,
+            "stats_integrity": {
+                "ok": stats_ok,
+                "skipped": "stats-integrity" in skip_set,
+                "docs_checked": len(stats_rep["docs"]) if stats_rep is not None else 0,
+                "claims_checked": (
+                    stats_rep["summary"]["claims_checked"] if stats_rep is not None else 0
+                ),
+                "errors_count": (
+                    stats_rep["summary"]["errors"]
+                    if stats_rep is not None
+                    else (1 if stats_runtime_err else 0)
+                ),
+                "warnings_count": (
+                    stats_rep["summary"]["warnings"] if stats_rep is not None else 0
+                ),
+            },
+            "claim_drift": {
+                "ok": drift_ok,
+                "skipped": "claim-drift" in skip_set,
+                "docs_checked": len(drift_rep["docs_checked"]) if drift_rep is not None else 0,
+                "sentences_analyzed": (
+                    drift_rep["sentences_analyzed"] if drift_rep is not None else 0
+                ),
+                "errors_count": (
+                    drift_rep["counters"]["errors"]
+                    if drift_rep is not None
+                    else (1 if drift_runtime_err else 0)
+                ),
+                "warnings_count": (
+                    drift_rep["counters"]["warnings"] if drift_rep is not None else 0
+                ),
+            },
+            "living_watch": {
+                "ok": living_ok,
+                "skipped": "living-watch" in skip_set,
+                "mode": "offline",
+                "sources_checked": (
+                    living_rep["counters"]["sources_checked"] if living_rep is not None else 0
+                ),
+                "deltas": living_rep["counters"]["deltas"] if living_rep is not None else 0,
+                "blocking": (
+                    living_rep["counters"]["blocking"]
+                    if living_rep is not None
+                    else (1 if living_runtime_err else 0)
+                ),
+            },
+            "provenance_chain": {
+                "ok": prov_chain_ok,
+                "skipped": "provenance-chain" in skip_set,
+                "events_total": (
+                    prov_chain_rep["events_total"] if prov_chain_rep is not None else 0
+                ),
+                "chained_events": (
+                    prov_chain_rep["chained_events"] if prov_chain_rep is not None else 0
+                ),
+                "legacy_unchained_events": (
+                    prov_chain_rep["legacy_unchained_events"]
+                    if prov_chain_rep is not None
+                    else 0
+                ),
+                "head_sha256": (
+                    prov_chain_rep["head_sha256"] if prov_chain_rep is not None else None
+                ),
+            },
         },
     )
+
 
 
 # ---------------------------------------------------------------------------
@@ -837,13 +1210,26 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_check = subparsers.add_parser(
         "check",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Run deterministic gates, writing lint, consistency, report, and privacy checks.",
+        help=(
+            "Run capability gates, stats-integrity, living-watch, claim-drift, consistency, "
+            "writing lint, report, privacy, and combined 'all' checks."
+        ),
     )
     p_check.set_defaults(
         handler=make_missing_subcommand_handler(
             p_check,
             "ri check",
-            valid_subcommands=("gates", "writing", "consistency", "report", "privacy", "all"),
+            valid_subcommands=(
+                "gates",
+                "writing",
+                "consistency",
+                "report",
+                "privacy",
+                "all",
+                "stats-integrity",
+                "living-watch",
+                "claim-drift",
+            ),
         )
     )
     check_sub = p_check.add_subparsers(dest="check_action", metavar="<subcommand>")
@@ -916,24 +1302,38 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_privacy = check_sub.add_parser(
         "privacy",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Scan provenance, outputs, and cache for leaked API keys, tokens, emails, or PII.",
+        help="Scan provenance, outputs, cache, and traces for leaked API keys, tokens, or PII.",
     )
     p_privacy.add_argument(
         "--scope",
         action="append",
         choices=list(_VALID_PRIVACY_SCOPES),
         default=None,
-        help="Optional scope(s) to scan (default: provenance, outputs, cache).",
+        help="Optional scope(s) to scan (default: provenance, outputs, cache, traces).",
     )
     p_privacy.set_defaults(handler=handle_check_privacy)
 
     p_all = check_sub.add_parser(
         "all",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Run all capability gates (CG1..CG5), privacy, consistency, and writing checks.",
+        help=(
+            "Run capability gates (CG1..CG5), privacy, consistency, writing, stats-integrity, "
+            "claim-drift, offline living-watch, and provenance-chain verification."
+        ),
     )
     p_all.add_argument("--stage", default=None, help="Optional Domain Pack stage for CG5.")
     p_all.add_argument("--strict", action="store_true", help="Enable strict enforcement.")
+    p_all.add_argument(
+        "--skip",
+        action="append",
+        default=None,
+        metavar="CHECK",
+        help=(
+            "Skip specific check(s), repeatable or comma-separated ("
+            + ", ".join(_CHECK_ALL_SKIPPABLE)
+            + ")."
+        ),
+    )
     p_all.set_defaults(handler=handle_check_all)
 
     # Wave B pluggable `ri check` extensions (stats-integrity, living-watch, claim-drift).
@@ -943,15 +1343,24 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_audit = subparsers.add_parser(
         "audit",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Layer B context-isolated entailment bridge (zero LLM calls in Layer 1).",
+        help=(
+            "Layer B context-isolated entailment and citation-context verification bridges "
+            "(zero LLM calls in Layer 0)."
+        ),
     )
     p_audit.set_defaults(
         handler=make_missing_subcommand_handler(
             p_audit,
             "ri audit",
-            valid_subcommands=("prepare-entailment", "record-entailment"),
+            valid_subcommands=(
+                "prepare-entailment",
+                "record-entailment",
+                "prepare-citation-context",
+                "record-citation-context",
+            ),
         )
     )
+
     audit_sub = p_audit.add_subparsers(dest="audit_action", metavar="<subcommand>")
 
     p_prep = audit_sub.add_parser(

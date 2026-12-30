@@ -1,0 +1,70 @@
+name: Bug Report
+description: Report a deterministic bug, gate false positive/negative, or cross-platform issue in research-intel.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! For security vulnerabilities, please do **not** open a public issue — use [GitHub Security Advisories](https://github.com/bilalabic/research-intel/security/advisories/new) as described in `SECURITY.md`.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+      placeholder: "Running `ri check all --strict --json` returned exit code 4 when..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproduction Steps
+      description: Provide exact CLI commands and minimal sanitized inputs (never paste secrets or real PII).
+      placeholder: |
+        1. `ri init ./demo --pack journal-article --locale en --json`
+        2. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Layer 0 CLI / Workspace / Core
+        - Discovery / TR Connectors / Verification
+        - PDF / JATS Ingestion & FTS5 / Semantic Index
+        - PRISMA Screening / Appraisal / Meta-Analysis / Forensics
+        - Domain Packs (Built-in or Declarative Custom)
+        - Skills / Compiled Roles / 3-Host Adapters (CI-G1..G9)
+        - MCP 2026-07-28 Server / Batch Runner / Interop
+        - Documentation / Setup / Packaging
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment (`ri --version`, Python, OS, Host Agent)
+      placeholder: "research-intel 2.3.0 | Python 3.12 | Ubuntu 24.04 / Windows 11 | Claude Code / Codex / Antigravity"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized CLI JSON Output or Traceback
+      description: Redact any API keys, emails, or private paths before pasting.
+      render: shell
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Verification Checklist
+      options:
+        - label: I confirmed this report contains no API keys, tokens, or personal data (PII).
+          required: true
+        - label: I tested with `ri doctor --json` and checked existing open issues.
+          required: false

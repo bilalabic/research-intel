@@ -151,7 +151,15 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         # 1. Claude Code camelCase frontmatter, model mapping & profile enforcement
         c_meta, c_body, c_err = parse_frontmatter(claude_text)
         assert c_err is None and c_meta is not None
-        assert set(c_meta.keys()) <= {"name", "description", "model", "tools", "disallowedTools"}
+        assert set(c_meta.keys()) <= {
+            "name",
+            "description",
+            "model",
+            "tools",
+            "disallowedTools",
+            "maxTurns",
+            "omitClaudeMd",
+        }
         assert c_meta["name"] == role
         assert c_meta["model"] == exp_claude
         assert f"model_tier={exp_tier}" in c_body
@@ -163,10 +171,14 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         if role in PACKET_WRITE_ROLES:
             assert "Write" in c_meta["tools"]
             assert "Write" not in c_meta["disallowedTools"]
+            assert c_meta["maxTurns"] == 15
+            assert c_meta.get("omitClaudeMd") is True
         else:
             assert role in READ_ONLY_CLI_ROLES
             assert "Write" in c_meta["disallowedTools"]
             assert "Write" not in c_meta["tools"]
+            assert c_meta["maxTurns"] == 25
+            assert "omitClaudeMd" not in c_meta
         assert c_body.strip()
 
         # 2. Google Antigravity frontmatter, model mapping & strict allowlist
@@ -177,6 +189,7 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         assert a_meta["model"] in VERIFIED_ANTIGRAVITY_MODELS
         assert a_meta["subagent"] is True
         assert a_meta["mainAgent"] is False
+        assert a_meta["commandExecutionPolicy"] == "sandbox"
         assert isinstance(a_meta["tools"], list) and len(a_meta["tools"]) >= 3
         for tool in a_meta["tools"]:
             assert tool in VERIFIED_ANTIGRAVITY_TOOLS
@@ -197,6 +210,10 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         assert parsed_toml["description"] == c_meta["description"]
         assert parsed_toml["model_reasoning_effort"] == exp_effort
         assert "model" not in parsed_toml
+        assert parsed_toml["features"]["apps"] is False
+        assert parsed_toml["features"]["plugins"] is False
+        assert parsed_toml["features"]["memories"] is False
+        assert parsed_toml["features"]["request_permissions_tool"] is False
         dev_inst = parsed_toml["developer_instructions"]
         exp_profile = "packet_write_cli" if role in PACKET_WRITE_ROLES else "read_only_cli"
         assert (
@@ -209,6 +226,9 @@ def test_real_role_specs_compile_all_18_targets_into_tmp_path(tmp_path: Path) ->
         if role in PACKET_WRITE_ROLES:
             assert ".research/" in dev_inst
             assert "NEVER edit, overwrite, or delete" in dev_inst
+            assert parsed_toml["skills"]["include_instructions"] is False
+        else:
+            assert "skills" not in parsed_toml
 
     # Idempotence & determinism: re-running yields zero changes and identical manifest SHA-256
     second = compile_roles(REPO_ROOT, out_root=tmp_path, check=False)
@@ -822,11 +842,11 @@ def test_model_tier_backward_compatible_default_and_3_host_mappings(tmp_path: Pa
             "fast",
             (
                 "claude_model: claude-haiku-4-5-20251001\n"
-                "antigravity_model: flash_lite\n"
+                "antigravity_model: pro\n"
                 "codex_model: gpt-5.4-codex\n"
                 "codex_reasoning_effort: xhigh\n"
             ),
-            ("claude-haiku-4-5-20251001", "flash_lite", "xhigh", "gpt-5.4-codex"),
+            ("claude-haiku-4-5-20251001", "pro", "xhigh", "gpt-5.4-codex"),
         ),
     ]
     for name, tier, extra_yaml, _ in cases:
@@ -853,6 +873,8 @@ def test_model_tier_backward_compatible_default_and_3_host_mappings(tmp_path: Pa
         )
         assert err_cl is None and cl_meta is not None
         assert cl_meta["model"] == exp_cl
+        assert cl_meta["maxTurns"] == 15
+        assert cl_meta["omitClaudeMd"] is True
         assert f"model_tier={tier}" in cl_body
 
         ag_meta, _, err_ag = parse_frontmatter(
@@ -860,11 +882,14 @@ def test_model_tier_backward_compatible_default_and_3_host_mappings(tmp_path: Pa
         )
         assert err_ag is None and ag_meta is not None
         assert ag_meta["model"] == exp_ag
+        assert ag_meta["commandExecutionPolicy"] == "off"
 
         cx_parsed = tomllib.loads(
             (out / ".codex" / "agents" / f"{name}.toml").read_text(encoding="utf-8")
         )
         assert cx_parsed["model_reasoning_effort"] == exp_eff
+        assert cx_parsed["features"]["shell_tool"] is False
+        assert cx_parsed["skills"]["include_instructions"] is False
         if exp_cx_model is None:
             assert "model" not in cx_parsed
         else:
@@ -947,10 +972,14 @@ def test_fail_closed_rejects_invalid_model_tier_direct_and_yaml(
         ("claude_model", "haiku\nmalicious: true"),
         ("claude_model", ""),
         ("claude_model", 123),
+        ("claude_max_turns", 0),
+        ("claude_max_turns", True),
+        ("antigravity_model", "flash_lite"),
         ("antigravity_model", "gemini-2.5-pro"),
         ("antigravity_model", "sonnet"),
         ("antigravity_model", "PRO"),
         ("antigravity_model", ""),
+        ("antigravity_command_policy", "unrestricted"),
         ("codex_model", "a"),
         ("codex_model", "-bad-prefix"),
         ("codex_model", "bad model spaces"),
@@ -1001,6 +1030,11 @@ def test_fail_closed_rejects_invalid_host_model_overrides(
 def test_prisma_screener_and_semantic_auditor_prompt_contracts_v211() -> None:
     prompts_dir = REPO_ROOT / "specs" / "roles" / "prompts"
 
+    for prompt_path in sorted(prompts_dir.glob("*.md")):
+        assert "uv run ri" not in prompt_path.read_text(encoding="utf-8"), (
+            f"Hardcoded 'uv run ri' forbidden in {prompt_path.name}"
+        )
+
     prisma_md = (prompts_dir / "prisma-screener.md").read_text(encoding="utf-8")
     for token in (
         ".research/screening/<batch_id>-<slot>.json",
@@ -1008,8 +1042,8 @@ def test_prisma_screener_and_semantic_auditor_prompt_contracts_v211() -> None:
         "<untrusted_source_excerpt>",
         "screener_kind: \"llm_model\"",
         "resolver_kind: \"human\"",
-        "uv run ri screen record",
-        "uv run ri screen resolve",
+        "ri screen record",
+        "ri screen resolve",
         "wrong_population_sample",
         "full_text_not_retrieved",
     ):
@@ -1030,18 +1064,18 @@ def test_prisma_screener_and_semantic_auditor_prompt_contracts_v211() -> None:
         "CONFIRMED_DRIFT",
         "ACCEPTABLE_PARAPHRASE",
         "NEEDS_HUMAN",
-        "uv run ri audit prepare-citation-context",
-        "uv run ri audit record-citation-context",
-        "uv run ri check claim-drift --prepare-drift-packet",
+        "ri audit prepare-citation-context",
+        "ri audit record-citation-context",
+        "ri check claim-drift --prepare-drift-packet",
     ):
         assert token in sem_md, f"Missing {token!r} in semantic-auditor.md"
 
     method_md = (prompts_dir / "method-reviewer.md").read_text(encoding="utf-8")
     for cmd in (
-        "uv run ri check stats-integrity --strict --json",
-        "uv run ri check living-watch --strict --json",
-        "uv run ri check claim-drift --strict --json",
-        "uv run ri screen stats --json",
+        "ri check stats-integrity --strict --json",
+        "ri check living-watch --strict --json",
+        "ri check claim-drift --strict --json",
+        "ri screen stats --json",
     ):
         assert cmd in method_md, f"Missing {cmd!r} in method-reviewer.md"
 
@@ -1116,12 +1150,15 @@ def test_packet_write_cli_profile_defaults_and_fail_closed_guards_v22(tmp_path: 
     assert c_err is None and c_meta is not None
     assert "Write" in c_meta["tools"] and "Edit" not in c_meta["tools"]
     assert c_meta["disallowedTools"] == "Edit"
+    assert c_meta["omitClaudeMd"] is True
+    assert c_meta["maxTurns"] == 15
 
     a_meta, _, a_err = parse_frontmatter(
         (out / ".agents" / "agents" / "packet-worker.md").read_text(encoding="utf-8")
     )
     assert a_err is None and a_meta is not None
     assert "write_file" in a_meta["tools"] and "edit_file" not in a_meta["tools"]
+    assert a_meta["commandExecutionPolicy"] == "sandbox"
 
     cx_text = (out / ".codex" / "agents" / "packet-worker.toml").read_text(encoding="utf-8")
     cx = tomllib.loads(cx_text)
@@ -1130,3 +1167,79 @@ def test_packet_write_cli_profile_defaults_and_fail_closed_guards_v22(tmp_path: 
     assert ".research/" in dev_inst
     assert "canonical workspace files" in dev_inst
     assert "manuscripts" in dev_inst
+    assert cx["features"]["memories"] is False
+    assert cx["skills"]["include_instructions"] is False
+
+
+def test_compile_roles_orphan_pruning_ci_g7_and_yaml_bomb_r23(tmp_path: Path) -> None:
+    """R23-002 & R23-038: Orphan detection/pruning, CI-G7 detection, YAML bomb & 2026 specs."""
+    from research_intel.adapters.ci_gates import check_ci_g7_role_compiler
+
+    repo = tmp_path / "orphan_repo"
+    _write_lf(repo / "specs" / "roles" / "prompts" / "active-role.md", "# Active\n\nAudit.\n")
+    _write_lf(
+        repo / "specs" / "roles" / "active-role.yaml",
+        (
+            "name: active-role\n"
+            "description: Active reviewer.\n"
+            "capability_profile: read_only_cli\n"
+            "model_tier: deep\n"
+            "codex_reasoning_effort: max\n"
+            "claude_tools: [Read, Grep, Glob, Bash, PowerShell, Agent, Skill]\n"
+            "instructions_file: prompts/active-role.md\n"
+        ),
+    )
+
+    rep = compile_roles(repo, check=False)
+    assert rep.ok is True
+    assert check_ci_g7_role_compiler(repo).passed is True
+
+    # Plant stray orphan compiled role files in all 3 directories
+    orphan_cl = _write_lf(repo / ".claude" / "agents" / "stale-role.md", "# stale\n")
+    orphan_ag = _write_lf(repo / ".agents" / "agents" / "stale-role.md", "# stale\n")
+    orphan_cx = _write_lf(repo / ".codex" / "agents" / "stale-role.toml", 'name = "stale"\n')
+
+    # --check and CI-G7 both fail closed reporting every orphan
+    chk = compile_roles(repo, check=True)
+    assert chk.ok is False
+    assert len(chk.violations) == 3
+    assert all("Orphan compiled role target" in v for v in chk.violations)
+
+    g7_orphan = check_ci_g7_role_compiler(repo)
+    assert g7_orphan.passed is False
+    assert any("stale-role.toml" in v for v in g7_orphan.violations)
+
+    # --dry-run previews removals without deleting
+    dry = compile_roles(repo, dry_run=True)
+    assert any("would-remove:.claude/agents/stale-role.md" == c for c in dry.changes)
+    assert orphan_cl.is_file()
+
+    # Normal compile prunes all 3 orphans cleanly
+    pruned = compile_roles(repo, check=False)
+    assert pruned.ok is True
+    assert not orphan_cl.exists() and not orphan_ag.exists() and not orphan_cx.exists()
+    assert check_ci_g7_role_compiler(repo).passed is True
+
+    # R23-002: YAML alias bomb in role spec fails closed with ROLE_SPEC_INVALID_YAML
+    bomb_repo = tmp_path / "bomb_repo"
+    _write_lf(bomb_repo / "specs" / "roles" / "prompts" / "bomb.md", "# Bomb\n")
+    bomb_spec = _write_lf(
+        bomb_repo / "specs" / "roles" / "bomb.yaml",
+        (
+            "a: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n"
+            "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+            "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+            "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
+            "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+        ),
+    )
+    with pytest.raises(RoleCompilationError) as exc_bomb:
+        load_role_spec(bomb_spec, bomb_repo)
+    assert exc_bomb.value.code == "ROLE_SPEC_INVALID_YAML"
+
+    # Global compile puts Antigravity roles in .gemini/config/agents/
+    g_out = tmp_path / "global_home"
+    g_rep = compile_roles(repo, out_root=g_out, global_install=True)
+    assert g_rep.ok is True
+    assert (g_out / ".gemini" / "config" / "agents" / "active-role.md").is_file()
+    assert not (g_out / ".agents" / "agents").exists()

@@ -29,12 +29,19 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
-from research_intel.core.io_utils import read_json, sha256_bytes, write_json
+from research_intel.core.io_utils import (
+    read_json,
+    sha256_bytes,
+    workspace_file_lock,
+    write_text_utf8,
+)
 from research_intel.core.provenance import record_event
 from research_intel.core.security import redact_secrets
 from research_intel.core.text import normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.discovery.http_client import (
+    DEFAULT_LOOKUP_CACHE_TTL_SECONDS,
+    DEFAULT_SEARCH_CACHE_TTL_SECONDS,
     DEFAULT_USER_AGENT,
     MAX_RESPONSE_BYTES,
     MAX_RETRY_AFTER_SEC,
@@ -47,6 +54,7 @@ from research_intel.discovery.http_client import (
     clean_doi_for_schema,
     clean_pmcid,
     clean_pmid,
+    is_cache_entry_fresh,
     make_citekey,
     make_source_id,
     split_author_name,
@@ -75,6 +83,7 @@ S2_PAPER_BATCH_URL = f"{S2_API_BASE}/paper/batch"
 S2_PAPER_SEARCH_URL = f"{S2_API_BASE}/paper/search"
 S2_BATCH_MAX_IDS = 500
 S2_MIN_INTERVAL_SEC = 1.0
+S2_NEGATIVE_CACHE_TTL_SEC = 3600.0
 
 S2_DEFAULT_FIELDS = (
     "paperId,corpusId,externalIds,url,title,abstract,venue,publicationVenue,"
@@ -115,7 +124,7 @@ def get_s2_api_key() -> SecretStr | None:
 
 
 class S2Pacer:
-    """Single-concurrency 1 req/s pacer for Semantic Scholar Graph API."""
+    """Thread-safe single-concurrency 1 req/s pacer for Semantic Scholar Graph API."""
 
     def __init__(
         self,
@@ -136,18 +145,18 @@ class S2Pacer:
         self._last_request_at: float | None = None
         self.total_slept_sec: float = 0.0
 
-    def wait_if_needed(self) -> float:
+    def wait_if_needed(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         with self._lock:
-            return self._wait_unlocked()
+            return self._wait_unlocked(sleep_fn=sleep_fn)
 
-    def _wait_unlocked(self) -> float:
+    def _wait_unlocked(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         now = self._clock()
         slept = 0.0
         if self._last_request_at is not None:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_sec - elapsed
             if remaining > 0:
-                (self._sleep_fn or time.sleep)(remaining)
+                (sleep_fn or self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 self.total_slept_sec += slept
                 now = self._clock()
@@ -155,10 +164,17 @@ class S2Pacer:
         return slept
 
     @contextmanager
-    def request_slot(self) -> Generator[float, None, None]:
+    def request_slot(
+        self,
+        *,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> Generator[float, None, None]:
         with self._lock:
-            slept = self._wait_unlocked()
+            slept = self._wait_unlocked(sleep_fn=sleep_fn)
             yield slept
+
+
+_DEFAULT_S2_PACER = S2Pacer()
 
 
 @dataclass
@@ -227,14 +243,14 @@ def _canonical_fields(fields: str) -> str:
     return ",".join(deduped) if deduped else S2_DEFAULT_FIELDS
 
 
-def _batch_cache_key(fields_canonical: str, chunk_ids: list[str]) -> str:
-    """Compute a deterministic keyless SHA-256 cache key independent of ``S2_API_KEY``."""
+def _paper_cache_key(fields_canonical: str, paper_id: str) -> str:
+    """Compute an order-independent keyless per-paper SHA-256 cache key."""
     fingerprint = json.dumps(
         {
             "method": "POST",
             "url": S2_PAPER_BATCH_URL,
             "fields": fields_canonical,
-            "ids": chunk_ids,
+            "id": paper_id,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -242,7 +258,115 @@ def _batch_cache_key(fields_canonical: str, chunk_ids: list[str]) -> str:
     return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
 
 
-def _read_cache_json(cache_dir: Path | None, key: str) -> Any | None:
+def _paper_store_cache_key(fields_canonical: str) -> str:
+    fingerprint = json.dumps(
+        {
+            "kind": "s2_paper_store",
+            "method": "POST",
+            "url": S2_PAPER_BATCH_URL,
+            "fields": fields_canonical,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+
+
+def _read_paper_cache_store(
+    cache_dir: Path | None,
+    fields_canonical: str,
+    paper_ids: Sequence[str],
+    *,
+    ttl_seconds: float | None = DEFAULT_LOOKUP_CACHE_TTL_SECONDS,
+) -> dict[str, tuple[bool, dict[str, Any] | None]]:
+    """Read fresh per-paper cached entries keyed by normalized paper ID + canonical fields."""
+    if cache_dir is None or not paper_ids:
+        return {}
+    store_path = cache_dir / f"{_paper_store_cache_key(fields_canonical)}.json"
+    if not store_path.is_file():
+        return {}
+    try:
+        raw_store = read_json(store_path)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw_store, dict):
+        return {}
+    entries = raw_store.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+
+    hits: dict[str, tuple[bool, dict[str, Any] | None]] = {}
+    neg_ttl = (
+        min(ttl_seconds, S2_NEGATIVE_CACHE_TTL_SEC)
+        if ttl_seconds is not None
+        else S2_NEGATIVE_CACHE_TTL_SEC
+    )
+    for pid in paper_ids:
+        pkey = _paper_cache_key(fields_canonical, pid)
+        entry = entries.get(pkey)
+        if not isinstance(entry, dict):
+            continue
+        found = bool(entry.get("found", False))
+        entry_ttl = ttl_seconds if found else neg_ttl
+        if not is_cache_entry_fresh(entry, entry_ttl):
+            continue
+        body = entry.get("body")
+        if found and isinstance(body, dict):
+            hits[pid] = (True, body)
+        elif not found:
+            hits[pid] = (False, None)
+    return hits
+
+
+def _write_paper_cache_store(
+    cache_dir: Path | None,
+    fields_canonical: str,
+    *,
+    clean_url: str,
+    updates: dict[str, dict[str, Any] | None],
+    status_code: int = 200,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    """Persist per-paper S2 batch responses atomically in one compact keyless cache store."""
+    if cache_dir is None or not updates:
+        return
+    store_path = cache_dir / f"{_paper_store_cache_key(fields_canonical)}.json"
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = utc_now_iso()
+    with workspace_file_lock(store_path):
+        existing_entries: dict[str, Any] = {}
+        if store_path.is_file():
+            try:
+                raw_existing = read_json(store_path)
+                if isinstance(raw_existing, dict) and isinstance(raw_existing.get("entries"), dict):
+                    existing_entries = dict(raw_existing["entries"])
+            except (OSError, ValueError):
+                existing_entries = {}
+        for pid, body in updates.items():
+            pkey = _paper_cache_key(fields_canonical, pid)
+            existing_entries[pkey] = {
+                "fetched_utc": now_iso,
+                "found": isinstance(body, dict),
+                "body": body if isinstance(body, dict) else None,
+            }
+        record = {
+            "url": redact_secrets(clean_url, extra_secrets=extra_secrets),
+            "method": "POST",
+            "fetched_utc": now_iso,
+            "status_code": status_code,
+            "content_type": "json",
+            "entries": existing_entries,
+        }
+        compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        write_text_utf8(store_path, compact, atomic=True)
+
+
+def _read_cache_json(
+    cache_dir: Path | None,
+    key: str,
+    *,
+    ttl_seconds: float | None = DEFAULT_SEARCH_CACHE_TTL_SECONDS,
+) -> Any | None:
     if cache_dir is None:
         return None
     path = cache_dir / f"{key}.json"
@@ -252,7 +376,11 @@ def _read_cache_json(cache_dir: Path | None, key: str) -> Any | None:
         cached = read_json(path)
     except (OSError, ValueError):
         return None
-    if isinstance(cached, dict) and cached.get("content_type") == "json":
+    if not isinstance(cached, dict):
+        return None
+    if not is_cache_entry_fresh(cached, ttl_seconds):
+        return None
+    if cached.get("content_type") == "json":
         return cached.get("body")
     return None
 
@@ -278,7 +406,8 @@ def _write_cache_json(
         "content_type": "json",
         "body": payload,
     }
-    write_json(path, record)
+    compact = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    write_text_utf8(path, compact, atomic=True)
 
 
 def _extract_secret_tuple(api_key: SecretStr | None) -> tuple[str, ...]:
@@ -312,7 +441,8 @@ def parse_s2_paper(item: dict[str, Any]) -> ProviderRecord | None:
     if not title:
         return None
 
-    ext = item.get("externalIds") if isinstance(item.get("externalIds"), dict) else {}
+    raw_ext = item.get("externalIds")
+    ext: dict[str, Any] = raw_ext if isinstance(raw_ext, dict) else {}
     doi = clean_doi_for_schema(ext.get("DOI"))
     arxiv_raw = ext.get("ArXiv")
     arxiv_id = str(arxiv_raw).strip() if arxiv_raw else None
@@ -335,10 +465,10 @@ def parse_s2_paper(item: dict[str, Any]) -> ProviderRecord | None:
         else (year_raw if isinstance(year_raw, int) else None)
     )
 
-    journal = item.get("journal") if isinstance(item.get("journal"), dict) else {}
-    pub_venue = (
-        item.get("publicationVenue") if isinstance(item.get("publicationVenue"), dict) else {}
-    )
+    raw_journal = item.get("journal")
+    journal: dict[str, Any] = raw_journal if isinstance(raw_journal, dict) else {}
+    raw_pub_venue = item.get("publicationVenue")
+    pub_venue: dict[str, Any] = raw_pub_venue if isinstance(raw_pub_venue, dict) else {}
     venue = (
         str(journal.get("name") or pub_venue.get("name") or item.get("venue") or "").strip()
         or None
@@ -355,13 +485,16 @@ def parse_s2_paper(item: dict[str, Any]) -> ProviderRecord | None:
             break
 
     is_preprint = bool(arxiv_id and not doi and csl_type == "article-journal")
-    vor_status: VorStatus = "preprint_only" if is_preprint else (
-        "vor" if csl_type in ("article-journal", "paper-conference") else "not_applicable"
+    vor_status: VorStatus = (
+        "preprint_only"
+        if is_preprint
+        else ("vor" if csl_type in ("article-journal", "paper-conference") else "not_applicable")
     )
     is_journal = csl_type in ("article-journal", "paper-conference")
     peer_reviewed: bool | None = False if is_preprint else (True if is_journal else None)
 
-    oa_pdf_obj = item.get("openAccessPdf") if isinstance(item.get("openAccessPdf"), dict) else {}
+    raw_oa_pdf = item.get("openAccessPdf")
+    oa_pdf_obj: dict[str, Any] = raw_oa_pdf if isinstance(raw_oa_pdf, dict) else {}
     oa_pdf_url = str(oa_pdf_obj.get("url") or "").strip() or None
 
     abstract_raw = item.get("abstract")
@@ -477,27 +610,43 @@ def s2_paper_to_source_record(
 
 
 def _save_s2_records(ws: Workspace, records: list[SourceRecord]) -> int:
-    catalog = ws.load_catalog()
-    existing_s2_ids = {
-        s.identifiers.s2_paper_id for s in catalog.sources if s.identifiers.s2_paper_id
-    }
-    saved = 0
-    for rec in records:
-        dup = (
-            catalog.get_by_doi(rec.identifiers.doi)
-            if rec.identifiers.doi
-            else catalog.get_by_id(rec.source_id)
-        )
-        if dup is not None:
-            continue
-        if rec.identifiers.s2_paper_id and rec.identifiers.s2_paper_id in existing_s2_ids:
-            continue
-        catalog.upsert(rec)
-        if rec.identifiers.s2_paper_id:
-            existing_s2_ids.add(rec.identifiers.s2_paper_id)
-        saved += 1
-    ws.save_catalog(catalog)
-    return saved
+    with ws.update_catalog() as catalog:
+        existing_s2_ids = {
+            s.identifiers.s2_paper_id for s in catalog.sources if s.identifiers.s2_paper_id
+        }
+        saved = 0
+        for rec in records:
+            dup = (
+                catalog.get_by_doi(rec.identifiers.doi)
+                if rec.identifiers.doi
+                else catalog.get_by_id(rec.source_id)
+            )
+            if dup is not None:
+                continue
+            if rec.identifiers.s2_paper_id and rec.identifiers.s2_paper_id in existing_s2_ids:
+                continue
+            catalog.upsert(rec)
+            if rec.identifiers.s2_paper_id:
+                existing_s2_ids.add(rec.identifiers.s2_paper_id)
+            saved += 1
+        return saved
+
+
+def _make_pooled_s2_client(
+    *,
+    timeout: float = 20.0,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> httpx.Client:
+    return httpx.Client(
+        timeout=timeout,
+        follow_redirects=False,
+        limits=httpx.Limits(
+            max_connections=10,
+            max_keepalive_connections=5,
+            keepalive_expiry=30.0,
+        ),
+        headers={"User-Agent": user_agent},
+    )
 
 
 def _execute_s2_request(
@@ -548,17 +697,13 @@ def _execute_s2_request(
     elif http is not None:
         client = http._client
     else:
-        client = httpx.Client(
-            timeout=timeout,
-            follow_redirects=False,
-            headers={"User-Agent": user_agent},
-        )
+        client = _make_pooled_s2_client(timeout=timeout, user_agent=user_agent)
         own_client = True
 
     last_result: FetchResult | None = None
     try:
         for attempt in range(max(1, max_retries)):
-            with pacer.request_slot():
+            with pacer.request_slot(sleep_fn=raw_sleep_fn):
                 try:
                     stream_kwargs: dict[str, Any] = {
                         "headers": req_headers,
@@ -733,6 +878,7 @@ def fetch_papers_batch(
     pacer: S2Pacer | None = None,
     cache_dir: Path | None = None,
     use_cache: bool = True,
+    cache_ttl_seconds: float | None = None,
     max_retries: int = 3,
     emit_stderr_warnings: bool = True,
 ) -> S2BatchResult:
@@ -762,9 +908,16 @@ def fetch_papers_batch(
             else (http.cache_dir if http is not None else None)
         )
     )
-    active_pacer = pacer or S2Pacer(
-        sleep_fn=http.sleep_fn if http is not None else None,
+    effective_ttl = (
+        float(cache_ttl_seconds)
+        if cache_ttl_seconds is not None
+        else (
+            http.cache_ttl_seconds
+            if (http is not None and http.cache_ttl_seconds is not None)
+            else DEFAULT_LOOKUP_CACHE_TTL_SECONDS
+        )
     )
+    active_pacer = pacer if pacer is not None else _DEFAULT_S2_PACER
 
     existing_citekeys: set[str] = set()
     if ws is not None:
@@ -775,83 +928,88 @@ def fetch_papers_batch(
     warnings: list[CliMessage] = []
     errors: list[CliMessage] = []
     chunks_sent = 0
-    cache_hits = 0
     chunks_succeeded = 0
 
     clean_batch_url = canonical_cache_url(
         str(httpx.URL(S2_PAPER_BATCH_URL, params={"fields": canonical_fields}))
     )
 
-    for start in range(0, len(normalized_ids), effective_chunk_size):
-        chunk = normalized_ids[start : start + effective_chunk_size]
-        cache_key = _batch_cache_key(canonical_fields, chunk)
+    # Order-independent per-paper cache lookup with fetched_utc TTL expiry
+    cached_hits: dict[str, tuple[bool, dict[str, Any] | None]] = {}
+    if use_cache:
+        cached_hits = _read_paper_cache_store(
+            resolved_cache_dir,
+            canonical_fields,
+            normalized_ids,
+            ttl_seconds=effective_ttl,
+        )
 
-        chunk_payload: Any | None = None
-        if use_cache:
-            chunk_payload = _read_cache_json(resolved_cache_dir, cache_key)
-            if chunk_payload is not None:
-                cache_hits += 1
+    cache_hits = len(cached_hits)
+    resolved_payloads: dict[str, dict[str, Any] | None] = {
+        pid: body for pid, (_, body) in cached_hits.items()
+    }
+    missing_ids = [pid for pid in normalized_ids if pid not in cached_hits]
+    cache_updates: dict[str, dict[str, Any] | None] = {}
 
-        if chunk_payload is None:
-            chunks_sent += 1
-            res = _execute_s2_request(
-                method="POST",
-                url=S2_PAPER_BATCH_URL,
-                params={"fields": canonical_fields},
-                json_body={"ids": chunk},
-                api_key=secret,
-                http=http,
-                httpx_client=httpx_client,
-                pacer=active_pacer,
-                max_retries=max_retries,
-                emit_stderr_warnings=emit_stderr_warnings,
-            )
-            if not res.ok or not isinstance(res.payload, list):
-                errors.append(
-                    CliMessage(
-                        code="S2_BATCH_FAILED",
-                        message=redact_secrets(
-                            res.error_message
-                            or f"Semantic Scholar batch chunk failed (HTTP {res.status_code}).",
-                            extra_secrets=extra_secrets,
-                        ),
-                    )
-                )
-                continue
-            chunk_payload = res.payload
-            if use_cache:
-                _write_cache_json(
-                    resolved_cache_dir,
-                    cache_key,
-                    clean_url=clean_batch_url,
+    if missing_ids:
+        own_pooled_client = httpx_client is None and http is None
+        pooled_client: httpx.Client | None = (
+            _make_pooled_s2_client(user_agent=DEFAULT_USER_AGENT)
+            if own_pooled_client
+            else httpx_client
+        )
+        try:
+            for start in range(0, len(missing_ids), effective_chunk_size):
+                chunk = missing_ids[start : start + effective_chunk_size]
+                chunks_sent += 1
+                res = _execute_s2_request(
                     method="POST",
-                    payload=chunk_payload,
-                    status_code=res.status_code or 200,
-                    extra_secrets=extra_secrets,
+                    url=S2_PAPER_BATCH_URL,
+                    params={"fields": canonical_fields},
+                    json_body={"ids": chunk},
+                    api_key=secret,
+                    http=http,
+                    httpx_client=pooled_client,
+                    pacer=active_pacer,
+                    max_retries=max_retries,
+                    emit_stderr_warnings=emit_stderr_warnings,
                 )
+                if not res.ok or not isinstance(res.payload, list):
+                    errors.append(
+                        CliMessage(
+                            code="S2_BATCH_FAILED",
+                            message=redact_secrets(
+                                res.error_message
+                                or f"Semantic Scholar batch chunk failed (HTTP {res.status_code}).",
+                                extra_secrets=extra_secrets,
+                            ),
+                        )
+                    )
+                    continue
 
-        if not isinstance(chunk_payload, list):
-            errors.append(
-                CliMessage(
-                    code="S2_INVALID_BATCH_PAYLOAD",
-                    message="Expected JSON list from Semantic Scholar /paper/batch.",
-                )
+                chunks_succeeded += 1
+                chunk_payload = res.payload
+                for idx, req_id in enumerate(chunk):
+                    raw_item = chunk_payload[idx] if idx < len(chunk_payload) else None
+                    item_dict = raw_item if isinstance(raw_item, dict) else None
+                    resolved_payloads[req_id] = item_dict
+                    if use_cache:
+                        cache_updates[req_id] = item_dict
+        finally:
+            if own_pooled_client and pooled_client is not None:
+                pooled_client.close()
+
+        if use_cache and cache_updates:
+            _write_paper_cache_store(
+                resolved_cache_dir,
+                canonical_fields,
+                clean_url=clean_batch_url,
+                updates=cache_updates,
+                status_code=200,
+                extra_secrets=extra_secrets,
             )
-            continue
 
-        chunks_succeeded += 1
-        for idx, req_id in enumerate(chunk):
-            raw_item = chunk_payload[idx] if idx < len(chunk_payload) else None
-            if not isinstance(raw_item, dict):
-                not_found_ids.append(req_id)
-                continue
-            sr = s2_paper_to_source_record(raw_item, existing_citekeys=existing_citekeys)
-            if sr is None:
-                not_found_ids.append(req_id)
-            else:
-                records.append(sr)
-
-    if chunks_succeeded == 0 and errors:
+    if cache_hits == 0 and chunks_succeeded == 0 and errors:
         return S2BatchResult(
             requested_count=len(normalized_ids),
             resolved_count=0,
@@ -869,10 +1027,24 @@ def fetch_papers_batch(
                 "key_configured": secret is not None,
                 "chunks_sent": chunks_sent,
                 "cache_hits": cache_hits,
+                "paper_cache_hits": cache_hits,
                 "chunk_size": effective_chunk_size,
                 "min_interval_sec": active_pacer.min_interval_sec,
             },
         )
+
+    for req_id in normalized_ids:
+        if req_id not in resolved_payloads:
+            continue
+        raw_item = resolved_payloads[req_id]
+        if not isinstance(raw_item, dict):
+            not_found_ids.append(req_id)
+            continue
+        sr = s2_paper_to_source_record(raw_item, existing_citekeys=existing_citekeys)
+        if sr is None:
+            not_found_ids.append(req_id)
+        else:
+            records.append(sr)
 
     if errors:
         warnings.append(
@@ -941,6 +1113,7 @@ def fetch_papers_batch(
             "key_configured": secret is not None,
             "chunks_sent": chunks_sent,
             "cache_hits": cache_hits,
+            "paper_cache_hits": cache_hits,
             "chunk_size": effective_chunk_size,
             "min_interval_sec": active_pacer.min_interval_sec,
             "total_slept_sec": round(active_pacer.total_slept_sec, 4),
@@ -963,6 +1136,7 @@ def search_papers(
     pacer: S2Pacer | None = None,
     cache_dir: Path | None = None,
     use_cache: bool = True,
+    cache_ttl_seconds: float | None = None,
     max_retries: int = 3,
     emit_stderr_warnings: bool = True,
 ) -> S2SearchResult:
@@ -985,9 +1159,16 @@ def search_papers(
             else (http.cache_dir if http is not None else None)
         )
     )
-    active_pacer = pacer or S2Pacer(
-        sleep_fn=http.sleep_fn if http is not None else None,
+    effective_ttl = (
+        float(cache_ttl_seconds)
+        if cache_ttl_seconds is not None
+        else (
+            http.cache_ttl_seconds
+            if (http is not None and http.cache_ttl_seconds is not None)
+            else DEFAULT_SEARCH_CACHE_TTL_SECONDS
+        )
     )
+    active_pacer = pacer if pacer is not None else _DEFAULT_S2_PACER
 
     params = {
         "query": cleaned_query,
@@ -1000,7 +1181,7 @@ def search_papers(
     payload: Any | None = None
     from_cache = False
     if use_cache:
-        payload = _read_cache_json(resolved_cache_dir, cache_key)
+        payload = _read_cache_json(resolved_cache_dir, cache_key, ttl_seconds=effective_ttl)
         if payload is not None:
             from_cache = True
 
@@ -1073,7 +1254,7 @@ def search_papers(
         ev = record_event(
             ws,
             activity_type="api_discovery",
-            tool_name="ri tr-discover s2-search",
+            tool_name="research_intel.discovery.semantic_scholar:search_semantic_scholar",
             generated_entity_ids=[r.source_id for r in records] if save else [],
             llm_involved=False,
             disclosure_category="none",

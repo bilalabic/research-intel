@@ -18,11 +18,12 @@
    - Timeout, DNS failure, HTTP `429`, HTTP `5xx` -> `TRANSIENT_ERROR` (`exit_code=3`). Retry later; never fabricate a verification result or mislabel as `CONFLICT`.
 3. **Preprint-to-VoR Resolution:** When Crossref `is-preprint-of` / `has-preprint` or OpenAlex links an arXiv/bioRxiv/medRxiv preprint to a published peer-reviewed article (`vor_doi`), a `VOR_AVAILABLE` warning is emitted. Upgrade to the peer-reviewed VoR unless the preprint version itself is specifically under study.
 4. **Offline Retraction Watch Cache:** Cached at `.research/cache/retraction_watch.csv` (Crossref GitLab Retraction Watch dataset, with proper attribution). Cross-checked alongside Crossref `update-to` and OpenAlex `is_retracted`.
-5. **User Attestation (`L3_METADATA_CITED`):** For legitimate non-DOI works (printed textbooks, laws/regulations, institutional reports, paywalled papers verified via university access), record explicit `UserAttestation` metadata (method, date, physical/portal identifier) rather than faking API verification.
+5. **Offline Hijacked Journal Guard (`HIJACKED_JOURNAL_SUSPECTED`):** Runs deterministically during both `ri verify source` and `ri verify catalog` (including `--offline`) with zero network calls. Matches candidate URLs/domains against the curated built-in Retraction Watch Hijacked Journal Checker database plus an optional workspace-local `.research/cache/hijacked_journals.csv` overlay, protected by a legitimate-publisher domain safeguard (preventing false positives on authentic publisher hosts). Matched records emit an **advisory** `HIJACKED_JOURNAL_SUSPECTED` warning naming the matched clone domain — audit the authentic ISSN/publisher DOI and replace compromised URLs before extraction or citation.
+6. **User Attestation (`L3_METADATA_CITED`):** For legitimate non-DOI works (printed textbooks, laws/regulations, institutional reports, paywalled papers verified via university access), record explicit `UserAttestation` metadata (method, date, physical/portal identifier) rather than faking API verification.
 
 ## Post-Verification Living Surveillance & 5-Hop Impact Tracing
 
-Run `uv run ri check living-watch --sync-retractions --strict --json` (default `--offline`; pass `--online` for live registry re-checks, `--all-flagged` to audit persisting notices, and `--report-md outputs/living-watch.md` for a PRISMA-LSR surveillance report).
+Run `ri check living-watch --sync-retractions --strict --json` (default `--offline`; pass `--online` for live registry re-checks, `--all-flagged` to audit persisting notices, and `--report-md outputs/living-watch.md` for a PRISMA-LSR surveillance report).
 
 ### Delta Codes & Fail-Closed Policy
 

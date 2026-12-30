@@ -42,7 +42,6 @@ TransportKind = Literal["stdio", "http"]
 StdioLauncher = Literal["ri", "uv-run"]
 DEFAULT_STDIO_LAUNCHER: StdioLauncher = "ri"
 _ALLOWED_TRANSPORTS: frozenset[str] = frozenset({"stdio", "http"})
-_ALLOWED_LAUNCHERS: frozenset[str] = frozenset({"ri", "uv-run"})
 
 
 def _validate_launcher(launcher: str) -> StdioLauncher:

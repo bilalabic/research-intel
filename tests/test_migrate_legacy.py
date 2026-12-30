@@ -413,7 +413,21 @@ def test_migrate_legacy_out_lossless_and_schema_valid(
     assert (out_dir / "data" / "clean.csv").is_file()
     assert (out_dir / "logs" / "decisions.md").is_file()
     assert (out_dir / "knowledge" / "synthesis" / "legacy-search-log.md").is_file()
-    assert (out_dir / "logs" / "search-history.jsonl").is_file()
+    assert (out_dir / "sources" / "search_log.jsonl").is_file()
+    from research_intel.audit.screening import load_search_log
+
+    search_log_entries = load_search_log(ws)
+    assert len(search_log_entries) == 1
+    assert search_log_entries[0].schema_version == "2.0.0"
+    assert search_log_entries[0].raw_count == 42
+    assert search_log_entries[0].dedup_count == 15
+    assert search_log_entries[0].saved_count == 1
+    assert search_log_entries[0].providers == ["crossref"]
+    assert search_log_entries[0].query == "nominal agreement kappa"
+    assert (out_dir / ".gitattributes").is_file()
+    gitattributes_text = (out_dir / ".gitattributes").read_text(encoding="utf-8")
+    assert "* text=auto eol=lf" in gitattributes_text
+    assert "*.ps1 text eol=crlf" in gitattributes_text
     assert (out_dir / ".research" / "traces" / "legacy-ai-use-log.md").is_file()
     assert not (out_dir / "sources" / "cache").exists()
     assert not (out_dir / ".claude" / "skills").exists()

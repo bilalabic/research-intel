@@ -2,69 +2,146 @@
 
 from __future__ import annotations
 
+import bisect
+import functools
 import re
 from pathlib import Path
 from typing import Any
 
 from research_intel.core.io_utils import read_text_utf8
 from research_intel.core.text import (
+    GENERATED_REPORT_MARKER,
     fold_tr,
     parse_markdown_sections,
     parse_pipe_tables,
+    strip_fenced_blocks,
     strip_markdown,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
 )
 from research_intel.core.workspace import Workspace
 from research_intel.rules import SUPPORTED_WRITING_LOCALES, load_writing_rules
 from research_intel.schemas.common import Locale
 
-_FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_INLINE_TRIPLE_TICK_RE = re.compile(r"```[^`\n]*+```")
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*#*\s*$")
 _NUM_PREFIX_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*")
 _TRAILING_WEIGHT_RE = re.compile(r"(?:%\s*\d+[.,]?\d*|\d+[.,]?\d*\s*%)\s*$")
 _LIST_ITEM_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md"}
+_WS_RE = re.compile(r"\s+")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
+
+# Zero-dep Academ-AI undeclared LLM copy-paste artifact patterns (EN + TR)
+_LLM_ARTIFACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:certainly|sure|of\s+course)\s*,\s*here(?:'s|\s+is|\s+are)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bhere(?:'s|\s+is)\s+(?:a|the)\s+(?:revised|rewritten|updated|polished|draft)\s+"
+        r"(?:version|paragraph|section|abstract|manuscript|text)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:regenerate\s+response|continue\s+generating)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:as\s+an\s+ai(?:\s+language)?\s+model|as\s+a\s+large\s+language\s+model|"
+        r"as\s+an\s+artificial\s+intelligence|i\s+am\s+an\s+ai\s+(?:language\s+)?model)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:my\s+knowledge\s+cutoff|knowledge\s+cutoff|training\s+data\s+cutoff|"
+        r"up\s+to\s+my\s+last\s+(?:knowledge\s+)?update)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i\s+cannot\s+fulfill\s+this\s+request|i\s+apologize\s+for\s+the\s+confusion|"
+        r"feel\s+free\s+to\s+ask\s+if\s+you\s+need|let\s+me\s+know\s+if\s+you(?:'d|\s+would)\s+like\s+me\s+to|"
+        r"hope\s+this\s+helps!)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:elbette|tabii(?:\s+ki)?)\s*,\s*i[şs]te\b|"
+        r"\b(?:bir\s+yapay\s+zeka\s+(?:dil\s+)?modeli\s+olarak|yapay\s+zeka\s+modeli\s+olarak|"
+        r"bilgi\s+kesim\s+tarihim|yan[ıi]t[ıi]\s+yeniden\s+olu[şs]tur)\b",
+        re.IGNORECASE,
+    ),
 )
 
 
-def is_generated_report(path: Path, text: str | None = None) -> bool:
-    """Return True if ``path`` is a machine-generated system report (living-watch/ai-disclosure)."""
-    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
-        return True
-    if text is None:
-        try:
-            with path.open("rb") as fh:
-                head = fh.read(256).decode("utf-8-sig", errors="ignore")
-        except OSError:
-            return False
-    else:
-        head = text.lstrip("\ufeff")[:256]
-    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+@functools.lru_cache(maxsize=256)
+def _compile_rule_regex(pattern: str, *, ignore_case: bool = True) -> re.Pattern[str] | None:
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        return None
+
+
+def is_generated_report(path: Path | str, text: str | None = None) -> bool:
+    """Return True if ``path`` is an allowlisted machine-generated system report."""
+    # Restrict skipping strictly to allowlisted report filenames (prevents line-1 marker bypass)
+    return _core_is_generated_report(path, text, allow_marker=False)
+
+
+def _strip_fenced_code_lines(text: str) -> str:
+    """Blank CommonMark fenced code blocks line-by-line preserving exact line counts."""
+    stripped = strip_fenced_blocks(text, preserve_newlines=True)
+    if "```" not in stripped:
+        return stripped
+    return _INLINE_TRIPLE_TICK_RE.sub(lambda m: " " * len(m.group(0)), stripped)
+
+
+def _strip_html_comments_linear(text: str) -> str:
+    """Linear-time HTML comment blanker preserving newlines (bounds unclosed ``<!--``)."""
+    if "<!--" not in text:
+        return text
+    pieces: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find("<!--", pos)
+        if idx == -1:
+            pieces.append(text[pos:])
+            break
+        pieces.append(text[pos:idx])
+        end = text.find("-->", idx + 4)
+        next_open = text.find("<!--", idx + 4)
+        if end == -1 or (next_open != -1 and next_open < end):
+            # Bound unterminated <!-- to the current line (or next <!--) so later prose stays intact
+            line_end = text.find("\n", idx + 4)
+            stop = n if line_end == -1 else line_end
+            if next_open != -1 and next_open < stop:
+                stop = next_open
+            pieces.append(" " * (stop - idx))
+            pos = stop
+        else:
+            stop = end + 3
+            pieces.append("\n" * text.count("\n", idx, stop))
+            pos = stop
+    return "".join(pieces)
 
 
 def strip_noise(md: str) -> str:
-    """Blank out fenced code blocks and HTML comments while preserving line numbers."""
+    """Blank out fenced code blocks and HTML comments in O(N) while preserving line numbers."""
     normalized = md.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-
-    def _keep_newlines(match: re.Match[str]) -> str:
-        return "\n" * match.group(0).count("\n")
-
-    cleaned = _FENCE_RE.sub(_keep_newlines, normalized)
-    cleaned = _COMMENT_RE.sub(_keep_newlines, cleaned)
+    cleaned = _strip_fenced_code_lines(normalized)
+    cleaned = _strip_html_comments_linear(cleaned)
     return cleaned
 
 
-def _build_line_index(text: str) -> list[int]:
-    idx: list[int] = []
-    line = 1
-    for ch in text:
-        idx.append(line)
-        if ch == "\n":
-            line += 1
-    idx.append(line)
-    return idx
+def _build_line_starts(text: str) -> list[int]:
+    """Return 0-based start offset of every line for O(log L) ``bisect_right`` lookup."""
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
+def _line_no_at(line_starts: list[int], offset: int) -> int:
+    return bisect.bisect_right(line_starts, offset)
 
 
 def _section_line_map(md: str) -> list[tuple[int, str]]:
@@ -133,7 +210,7 @@ def _quote(text: str, start: int, end: int, width: int = 72) -> str:
     hi = text.find("\n", end)
     if hi == -1:
         hi = len(text)
-    snippet = re.sub(r"\s+", " ", text[lo:hi].strip())
+    snippet = _WS_RE.sub(" ", text[lo:hi].strip())
     if len(snippet) > width:
         rel = start - lo
         half = width // 2
@@ -143,7 +220,7 @@ def _quote(text: str, start: int, end: int, width: int = 72) -> str:
 
 
 def _shorten(text: str, width: int = 72) -> str:
-    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = _WS_RE.sub(" ", text).strip()
     return cleaned if len(cleaned) <= width else cleaned[: width - 1] + "…"
 
 
@@ -197,7 +274,7 @@ def _check_patterns(
     md: str,
     rules: dict[str, Any],
     section_lines: list[tuple[int, str]],
-    line_idx: list[int],
+    line_starts: list[int],
     untitled_label: str,
 ) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
@@ -205,13 +282,12 @@ def _check_patterns(
         raw_pat = entry.get("pattern")
         if not raw_pat:
             continue
-        try:
-            rx = re.compile(raw_pat, re.IGNORECASE)
-        except re.error:
+        rx = _compile_rule_regex(str(raw_pat), ignore_case=True)
+        if rx is None:
             continue
         secs_filter = entry.get("sections") or []
         for match in rx.finditer(md):
-            ln = line_idx[match.start()] if match.start() < len(line_idx) else line_idx[-1]
+            ln = _line_no_at(line_starts, match.start())
             sec_title = _section_of(ln, section_lines, untitled_label)
             if secs_filter and not any(_title_matches_key(sec_title, p) for p in secs_filter):
                 continue
@@ -223,6 +299,47 @@ def _check_patterns(
                     quote=_quote(md, match.start(), match.end()),
                     message=str(entry["message"]),
                     suggestion=str(entry["suggestion"]),
+                )
+            )
+    return warnings
+
+
+def _check_undeclared_llm_artifacts(
+    md: str,
+    section_lines: list[tuple[int, str]],
+    line_starts: list[int],
+    untitled_label: str,
+    lang: Locale,
+) -> list[dict[str, Any]]:
+    """Detect undeclared LLM conversational copy-paste artifacts (Academ-AI hygiene)."""
+    warnings: list[dict[str, Any]] = []
+    seen_lines: set[int] = set()
+    msg = (
+        "Taslakta beyan edilmemiş sohbet-yapay-zeka (LLM) kopyala-yapıştır kalıntısı saptandı."
+        if lang == "tr"
+        else "Undeclared conversational LLM copy-paste artifact detected in manuscript prose."
+    )
+    suggestion = (
+        "Sohbet modeli kalıplarını temizleyin ve YZ kullanımını "
+        "`ri export ai-disclosure` ile beyan edin."
+        if lang == "tr"
+        else "Remove chatbot boilerplate and disclose AI assistance via `ri export ai-disclosure`."
+    )
+    for rx in _LLM_ARTIFACT_PATTERNS:
+        for match in rx.finditer(md):
+            ln = _line_no_at(line_starts, match.start())
+            if ln in seen_lines:
+                continue
+            seen_lines.add(ln)
+            sec_title = _section_of(ln, section_lines, untitled_label)
+            warnings.append(
+                _warn(
+                    check_id="undeclared-llm-artifact",
+                    section=sec_title,
+                    line=ln,
+                    quote=_quote(md, match.start(), match.end()),
+                    message=msg,
+                    suggestion=suggestion,
                 )
             )
     return warnings
@@ -287,7 +404,8 @@ def _check_objectives_measurable(
         return []
 
     title, body = matches[0]
-    if re.search(pat, strip_markdown(body), re.IGNORECASE):
+    rx = _compile_rule_regex(str(pat), ignore_case=True)
+    if rx is not None and rx.search(strip_markdown(body)):
         return []
     tmpl = rules.get("messages", {}).get("unmeasured_objective", {})
     return [
@@ -322,7 +440,8 @@ def _check_citations_present(
         return []
 
     title, body = matches[0]
-    if re.search(pat, body):
+    rx = _compile_rule_regex(str(pat), ignore_case=False)
+    if rx is not None and rx.search(body):
         return []
     tmpl = rules.get("messages", {}).get("missing_citation", {})
     return [
@@ -347,6 +466,9 @@ def _check_work_plan_metrics(
     col_keys = [fold_tr(str(k), ascii_fold=False) for k in raw_cols]
     pat = (rules.get("success_metric_number") or {}).get("pattern")
     if not wp_keys or not col_keys or not pat:
+        return []
+    rx = _compile_rule_regex(str(pat), ignore_case=True)
+    if rx is None:
         return []
     matches = _find_matching_sections(sections, wp_keys)
     if not matches:
@@ -378,7 +500,7 @@ def _check_work_plan_metrics(
             metric_text = _TRAILING_WEIGHT_RE.sub("", cell).strip(" —–-")
             if not metric_text:
                 metric_text = cell
-            if not re.search(pat, metric_text, re.IGNORECASE):
+            if not rx.search(metric_text):
                 warnings.append(
                     _warn(
                         check_id="unmeasured-success-metric",
@@ -436,7 +558,7 @@ def _check_long_sentences(
         long_count = 0
         for block in _split_prose_blocks(body):
             plain = strip_markdown(block)
-            for sentence in re.split(r"(?<=[.!?])\s+|\n{2,}", plain):
+            for sentence in _SENT_SPLIT_RE.split(plain):
                 if len(sentence.split()) > max_words:
                     long_count += 1
         if long_count > 0:
@@ -515,10 +637,13 @@ def lint_markdown_text(
     sections = parse_markdown_sections(cleaned, max_level=3)
     section_lines = _section_line_map(cleaned)
     section_levels = _section_levels(cleaned)
-    line_idx = _build_line_index(cleaned)
+    line_starts = _build_line_starts(cleaned)
 
     warnings: list[dict[str, Any]] = []
-    warnings.extend(_check_patterns(cleaned, rules, section_lines, line_idx, untitled))
+    warnings.extend(_check_patterns(cleaned, rules, section_lines, line_starts, untitled))
+    warnings.extend(
+        _check_undeclared_llm_artifacts(cleaned, section_lines, line_starts, untitled, lang)
+    )
     warnings.extend(_check_work_plan_metrics(sections, rules, section_lines))
     warnings.extend(_check_objectives_measurable(sections, rules, section_lines))
     warnings.extend(_check_citations_present(sections, rules, section_lines, section_levels))
@@ -534,7 +659,7 @@ def lint_markdown_text(
         "strict": strict,
         "warnings": warnings,
         "warning_count": len(warnings),
-        "max_sentence_words": int((rules.get("long_sentence_words") or {}).get("max_words", 40)),
+        "max_sentence_words": max_words,
     }
 
 

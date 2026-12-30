@@ -1,8 +1,8 @@
 # Academic English Style, IMRaD Cohesion & Semantic Critique Guide (`locale: "en"`)
 
-## 1. Two-Tier Quality Gate (Mechanical Floor + Semantic Manuscript Critique)
+## 1. Three-Tier Writing & Provenance Quality Gate (Layer 0 Floor + Layer 1 Semantic Triage + Layer 2 Critique)
 
-`uv run ri check writing <file.md> --lang en --strict --json` is **ONLY a fast mechanical floor** (regex detection of promotional buzzwords, vague fillers, placeholder tokens, and extreme sentence lengths via `writing-en.json`). Passing regex lint NEVER certifies scientific writing quality. Immediately follow with the Host Agent's **5-Axis Semantic Manuscript Critique**:
+Writing quality is audited across **three coordinated layers**: **Layer 0** deterministic checks (`ri check writing <file.md> --lang en --strict --json`, `ri check claim-drift`, `ri check stats-integrity`) form a fast mechanical floor only — passing regex lint NEVER certifies scientific writing quality; **Layer 1** isolated `fast`-tier `semantic-auditor` triages drift packets and 4-class citation contexts; and **Layer 2** executes the Host Agent's **5-Axis Semantic Manuscript Critique**:
 
 | Semantic Failure Mode | Typical Defect Missed by Regex Lint | Required Remediation |
 | :--- | :--- | :--- |
@@ -28,4 +28,4 @@
 - **Methods:** Reproducible protocol (design, participants/data, instruments/baselines, variables, pre-specified statistical tests, ethics/random seeds).
 - **Results:** Objective quantitative/qualitative findings tied to numbered tables/figures without speculative commentary.
 - **Discussion:** Interpretation calibrated by evidence tier (`L1`/`L2`/`L3`), explicit **Limitations**, comparison with contradicting/supporting literature, and realistic implications.
-- **Citation Hygiene:** Run `uv run ri check writing <file.md> --lang en --strict --json` and verify 1:1 citation-to-catalog parity before DOCX/PDF export.
+- **Citation Hygiene:** Run `ri check writing <file.md> --lang en --strict --json` and verify 1:1 citation-to-catalog parity before DOCX/PDF export.

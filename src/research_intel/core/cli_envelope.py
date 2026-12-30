@@ -21,7 +21,7 @@ _GATE_DISPLAY_STATUS: dict[str, str] = {
 
 
 def _normalize_messages(
-    items: list[CliMessage | dict[str, Any]] | None,
+    items: Sequence[CliMessage | Mapping[str, Any]] | None,
 ) -> list[CliMessage]:
     if not items:
         return []
@@ -30,7 +30,7 @@ def _normalize_messages(
         if isinstance(item, CliMessage):
             out.append(item)
         else:
-            out.append(CliMessage.model_validate(item))
+            out.append(CliMessage.model_validate(dict(item)))
     return out
 
 
@@ -286,15 +286,15 @@ def emit_result(
     ok: bool,
     exit_code: int | ExitCode,
     *,
-    data: dict[str, Any] | None = None,
-    warnings: list[CliMessage | dict[str, Any]] | None = None,
-    errors: list[CliMessage | dict[str, Any]] | None = None,
+    data: Mapping[str, Any] | None = None,
+    warnings: Sequence[CliMessage | Mapping[str, Any]] | None = None,
+    errors: Sequence[CliMessage | Mapping[str, Any]] | None = None,
     as_json: bool = True,
     workspace_id: str | None = None,
     locale: Locale | None = None,
-    capability_gates: dict[str, str] | None = None,
+    capability_gates: Mapping[str, str] | None = None,
     provenance_event_id: str | None = None,
-    telemetry: dict[str, Any] | None = None,
+    telemetry: Mapping[str, Any] | None = None,
     human_text: str | None = None,
     quiet: bool = False,
 ) -> int:
@@ -306,7 +306,7 @@ def emit_result(
         exit_code=code_int,
         workspace_id=workspace_id,
         locale=locale,
-        capability_gates=capability_gates,
+        capability_gates=dict(capability_gates) if capability_gates is not None else None,
         data=dict(data or {}),
         warnings=_normalize_messages(warnings),
         errors=_normalize_messages(errors),

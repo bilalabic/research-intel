@@ -1,132 +1,145 @@
 # Research Intelligence Kit (`research-intel`)
 
-**Deterministic, evidence-grounded Research Intelligence Operating System** built for zero vendor lock-in across **Claude Code**, **OpenAI Codex**, and **Google Antigravity** (Windows 11 CPU-first, macOS, Linux; Python `>=3.11` including `3.14`).
+[![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/python-3.11%20%E2%80%93%203.14-3776ab.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Layer 0](https://img.shields.io/badge/Layer%200-Zero%20LLM%20SDKs-0f766e.svg)](docs/ARCHITECTURE.md)
+[![Tests](https://img.shields.io/badge/tests-1%2C011%2B%20offline-16a34a.svg)](scripts/verify-local.sh)
+[![Gates](https://img.shields.io/badge/portability-CI--G1..CI--G9-0284c7.svg)](AGENTS.md)
 
-`research-intel` keeps cognitive research intelligence **lean and bloat-free**: zero PydanticAI, LangChain, CrewAI, or heavy LLM SDKs in Python. Instead, a deterministic Python kernel enforces the fail-closed scientific safety floor while strong Host Agents execute structured cognitive playbooks.
+[Setup](SETUP.md) · [Docs Hub](docs/README.md) · [Architecture & ADRs](docs/ARCHITECTURE.md) · [Quality Blueprint](docs/guides/project-quality-blueprint.md) · [Custom Packs](docs/guides/custom-packs.md) · [Agent Constitution](AGENTS.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Cite](CITATION.cff)
 
-## Architecture at a Glance
+**Deterministic, evidence-grounded Research Intelligence Operating System** built for zero vendor lock-in across **Claude Code**, **OpenAI Codex**, and **Google Antigravity** (Windows 11 CPU-first, macOS, Linux).
 
-- **Layer 0 — Deterministic Python Kernel (`src/research_intel/`, CLI `ri`):** Zero LLM API calls inside Python.
-  - **Discovery, Verification & Living Watch:** Zero-Key Day-1 discovery (OpenAlex, Crossref Polite, Europe PMC, arXiv), Turkish ecosystem connectors (`ri tr-discover`: TR Dizin paced JSON + CSV/XLSX, DergiPark OAI-PMH v2.0, YÖK Tez HITL, ULAKBİM Harman) + Semantic Scholar batch, Layer A reconciliation, offline Retraction Watch, Preprint-to-VoR resolution, and 5-hop retraction/EoC/VoR impact tracing (`ri check living-watch`).
-  - **Ingestion, Indexing, Graphs & Statistical Integrity:** MIT-clean XY-Cut++ PDF (`pypdfium2` + `pdfplumber`) & JATS XML ingestion with deterministic 4-stage `page_no`/`charspan` span locking, optional `--extra parse` IBM Docling ONNX (`<3.14`), fast Turkish-folded search + disposable SQLite FTS5 (`ri index`, opt-in `--extra semantic` `sqlite-vec`), fail-closed **Argument & Contradiction Graph** validator/renderer (`ri synthesis validate` / `ri synthesis render`), deterministic statistics (`ri stats`), MIT `statcheck`/GRIM/A-GRIMMER (`ri check stats-integrity`), zero-LLM draft-vs-claim provenance drift (`ri check claim-drift`), and SHA-256 tamper-sealed review packets (`.research/screening/`, `.research/entailment/`, `.research/citation_context/`, `.research/drift/`).
-  - **Governance, PRISMA Screening, Interop, MCP `2026-07-28`, Batch & Exports:** 5 non-linear Core Capability Gates (`CG1`..`CG5`), **5 Declarative Domain Packs**, PRISMA 2020 isolated dual-screening ledger & agreement statistics (`ri screen`) + Mermaid/SVG flow export (`ri export prisma-flow`), 4-class citation context ledger (`ri audit prepare-citation-context` / `ri audit record-citation-context`), Zotero/BBT/Obsidian/Pandoc interop (`ri interop`), Thin Dual-Surface **MCP `2026-07-28`** server (`ri mcp`) + offline MCP Apps UI (`ui://research-intel/evidence-explorer`), **Optional Headless Batch Runner** (`ri batch`, optional `--extra batch` Prefect 3.0), privacy-scrubbed PROV-O provenance, multi-format exports (`BibTeX`, `CSL-JSON`, `citations`, `XLSX`, `DOCX` with `--template`, `PDF`, AI disclosures), and evaluation harness (`ri eval`, opt-in `--extra eval`).
-- **Layer 1 — Parallel `fast` / `balanced` Host Subagents (16 Flat Skills + 6 Compiled 3-Host Roles):**
-  - **PRISMA 2020 Context-Isolated Dual Screening** (`literature-review-run-prisma`, `prisma-screener`, `fast`): Parallel independent slot `a` (high-sensitivity) and slot `b` (strict PICO/SPIDER) screening over `.research/screening/` SHA-256 packets with Cohen's kappa, PABAK, and Gwet's AC1 (`ri screen stats`).
-  - **PaperQA2 RCS Extraction + Hidden-Flaw Audit** (`extract-paper-evidence`, `paper-reader`, `fast`): Question-conditioned extraction of RQ relevance, effect sizes, design/sample, and unreported methodological flaws written to `.research/tmp/worker_<source_id>.json` and committed via `ri evidence add --input <file.json> --doc <doc.json>`.
-  - **Isolated Layer B Entailment & 4-Class Citation / Claim-Drift Semantic Audit** (`audit-and-review-research`, `evidence-verifier`, `semantic-auditor`, `fast`): Context-isolated entailment (`ri audit prepare-entailment` / `ri audit record-entailment` with optional dual-pass cross-check), 4-class citation polarity verification (`supporting`/`contrasting`/`method_borrowed`/`background`), and semantic paraphrase cross-checks over `.research/drift/` packets.
-  - **STORM Multi-Perspective Discovery + OpenScholar 2nd-Round Gap Search** (`discover-academic-sources`, `lit-scout`, `balanced`): 3–5 competing lenses + TR↔EN synonym mapping driving `ri discover` & `ri tr-discover`.
-- **Layer 2 — High-Reasoning `deep` Referee & Lead Synthesis:**
-  - **Escalation Referee & Cross-Study Synthesis** (`synthesize-literature-claims`, `method-reviewer`, `deep`): Resolves low-density/multi-table PDF ambiguities, split entailment/screening verdicts, and borderline `claim-drift` escalations; executes Host-Agent TR↔EN semantic reranking over top-40 FTS5 hits + `SUPPORTS`/`CONTRADICTS`/`QUALIFIES`/`EXTENDS` graph validation (`ri synthesis validate` / `ri synthesis render`).
-  - **5-Axis Semantic Manuscript Critique, 3-Persona Adversarial Peer Review & Human Tie-Breaks** (`write-and-publish-manuscript`, `audit-and-review-research`, `method-reviewer`, `deep`): Pairs `ri check writing` mechanical floor with correlation-vs-causation, spin/overclaim, method-to-result, and limitation audits, 3 isolated adversarial review personas + Meta-Editor synthesis, and mandatory **human** PRISMA conflict resolution (`ri screen resolve`).
-  - Strict 5-field `agentskills.io` frontmatter, 1-level flat kebab-case directories, 3-target `model_tier`-aware role compiler (`specs/roles/*.yaml` -> 18 targets across `.claude/agents/*.md`, `.agents/agents/*.md`, `.codex/agents/*.toml`), dual plugin packager, zero symlinks, physical mirroring, and mechanical CLI/doc grammar verification enforced by `CI-G1`..`CI-G9`.
+`research-intel` runs **zero LLM SDKs and zero LLM API calls inside Python**. A lean 11-dependency MIT/Apache/BSD Python kernel (`ri` CLI) enforces the fail-closed scientific safety floor — bibliographic verification, retraction/hijacked-journal screening, exact PDF/JATS span anchoring, PRISMA dual screening, RoB 2 / GRADE appraisal, meta-analysis, and 15 forensic metascience checks — while your host AI agent executes portable cognitive playbooks.
 
-## Quick Start
+---
 
-### Standalone Researcher Install (Works From Any Folder)
+## 60-Second Quickstart
 
 ```bash
-# 1. Install the `ri` CLI globally with bundled packs, skills, and role specs
+# 1. Install `ri` globally with bundled packs, skills, role specs, and schemas
 uv tool install .
 # (Alternative without uv: pip install .)
 
-# 2. Verify environment & install 16 portable skills + 6 compiled 3-host roles globally (zero symlinks)
+# 2. Verify environment & install 16 portable skills + 6 compiled 3-host roles (zero symlinks)
 ri doctor --json
 ri install-skills --global --include-roles --json
 
-# 3. Initialize a clean research workspace anywhere (bilingual tr | en, zero copied motor skills)
-ri init ./my-study --pack tubitak-2209a --locale tr --title "My Empirical Study" --json
+# 3. Initialize a clean research workspace anywhere (bilingual tr | en)
+ri init ./my-study --pack journal-article --locale en --title "My Empirical Study" --with-templates --json
 ri quickstart --workspace ./my-study --json
 ri status --workspace ./my-study --json
 ```
 
-### Engine Contributors (Editable Checkout)
+> **Next Steps:** See [`SETUP.md`](SETUP.md) for OS-specific setup, optional extras (`parse`, `semantic`, `eval`, `batch`), MCP `2026-07-28` host configs, headless batch specs, and environment variables. For engine development, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-```bash
-uv sync --group dev
-uv run ri doctor --json
+---
+
+## Three-Tier Hybrid Architecture
+
+```text
+Layer 2 (Host `deep` Referee)   : Escalation referee, cross-study synthesis, 5-axis critique, 3-persona peer review, human tie-breaks
+              ^  SHA-256 tamper-sealed packets (.research/)
+Layer 1 (Host `fast`/`balanced`): 16 flat portable skills + 6 compiled 3-host roles (18 targets, read_only_cli / packet_write_cli)
+              ^  `ri <cmd> --json` or thin stateless MCP 2026-07-28
+Layer 0 (Python Kernel `ri`)    : 100% deterministic · 0 LLM SDKs · 11 MIT-clean deps · CG1..CG5 · 10 JSON schemas · hash-chained provenance
 ```
 
-See [SETUP.md](SETUP.md) for Windows, macOS, Linux, optional extras (`--extra parse`, `--extra semantic`, `--extra eval`, `--extra batch`), MCP `2026-07-28` host configs, headless batch specs, and Claude Code / Codex / Antigravity setup instructions.
+| Layer | Surface | Key Guarantees |
+| :--- | :--- | :--- |
+| **Layer 0 — Python Kernel** | `src/research_intel/` (`ri` CLI) | Zero LLM calls; concurrent zero-key discovery + ASySD dedup + TR connectors; Layer A verify/retractions + Hijacked Journal Guard; XY-Cut++ PDF/Booktabs + hidden-text stripping; TR/EN FTS5 + optional semantic passages; synthesis graph analytics; REML/mKH meta-analysis; RoB 2/ROBINS-I v2/QUADAS-2 & GRADE; 15 forensic checks; SHA-256 provenance chain |
+| **Layer 1 — Host Subagents** | 16 Skills + 6 Compiled Roles | Isolated PRISMA dual screening (`prisma-screener`), PaperQA2 RCS extraction (`paper-reader`), isolated Layer B entailment (`evidence-verifier`), 4-class citation & drift checks (`semantic-auditor`), STORM TR/EN discovery (`lit-scout`) |
+| **Layer 2 — Deep Referee** | `method-reviewer` + Human-in-the-Loop | Split-verdict escalation, TR↔EN semantic reranking, 3-persona adversarial peer review, and mandatory human PRISMA conflict resolution (`ri screen resolve`) |
+
+Full subpackage map & canonical **`ADR-001` / `ADR-004`–`ADR-013` registry**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+---
 
 ## Core Scientific Guarantees
 
 ### Tiered Evidence Model (`ADR-009`)
 
-| Tier | Status | Guarantee |
+| Tier | Status | Fail-Closed Guarantee |
 | :--- | :--- | :--- |
-| `L1_FULLTEXT_SPAN` | Verified | Full text ingested (JATS or PDF) with `anchor_verified=True` (`page_no` + `charspan` or JATS `xpath`) |
-| `L2_ABSTRACT_ONLY` | Verified | Bibliographically verified with abstract only (`full_text_read=False`); overreach blocked in Layer B |
-| `L3_METADATA_CITED` | Verified | Real paywalled/book/legislation/thesis citation (`span_verified=False`); never fabricated as full text |
+| `L1_FULLTEXT_SPAN` | Verified | Full text ingested (JATS/PDF) with `anchor_verified=True` (`page_no` + `charspan` / `bbox` or JATS `xpath`) |
+| `L2_ABSTRACT_ONLY` | Verified | Verified abstract only (`full_text_read=False`); overreach blocked in Layer B |
+| `L3_METADATA_CITED` | Verified | Real paywalled/book/thesis/legislation record (`span_verified=False`); never misrepresented as full text |
 | `UNVERIFIED_BLOCKED` | **Blocked (`exit=4`)** | Fabricated or unresolved citation; fails closed |
-| `RETRACTED_BLOCKED` | **Blocked (`exit=4`)** | Retracted work (Retraction Watch / Crossref / OpenAlex); fails closed unless `--allow-retracted-as-subject` |
+| `RETRACTED_BLOCKED` | **Blocked (`exit=4`)** | Retracted source (Retraction Watch / Crossref / OpenAlex); fails closed unless `--allow-retracted-as-subject` |
 
-### Five Non-Linear Core Capability Gates (`CG1`..`CG5`)
+### Five Core Capability Gates (`CG1`..`CG5`)
 
 1. **`CG1_WORKSPACE_VALID`** — Valid `workspace.json` (`locale: tr|en`), `state/workflow.json`, and active Domain Pack.
 2. **`CG2_SOURCES_VERIFIED`** — Verified `sources/catalog.json`, zero blocked sources, explicit `L1`/`L2`/`L3` tiers.
-3. **`CG3_EVIDENCE_LINKED`** — `knowledge/evidence.jsonl` units linked to verified sources with honest span anchors.
-4. **`CG4_CLAIMS_AUDITED`** — `knowledge/claims.jsonl` linked (zero orphans), isolated Layer B entailment verified, zero synthetic leaks, consistent cross-doc numbers.
+3. **`CG3_EVIDENCE_LINKED`** — `knowledge/evidence.jsonl` units anchored to verified sources.
+4. **`CG4_CLAIMS_AUDITED`** — `knowledge/claims.jsonl` linked (zero orphans), Layer B entailment verified, zero synthetic leaks, consistent numbers.
 5. **`CG5_PACK_VALIDATED`** — Active Domain Pack validators pass, privacy scan clean, AI disclosure exported.
 
-## Five Declarative Domain Packs & Sixteen Lifecycle Skills
+---
 
-| # | Layer / Pack | Canonical Skill Name | Progressive `references/` |
-| --: | :--- | :--- | :--- |
-| 1 | Core | `init-research-workspace` | `workspace-layout.md` |
-| 2 | Core | `design-research-study` | `methodology-checklists.md` |
-| 3 | Core | `discover-academic-sources` | `search-databases.md` |
-| 4 | Core | `verify-academic-sources` | `evidence-tiers.md` |
-| 5 | Core | `extract-paper-evidence` | `rcs-rubric.md` |
-| 6 | Core | `synthesize-literature-claims` | `synthesis-patterns.md` |
-| 7 | Core | `analyze-and-visualize-data` | `stats-and-plots.md` |
-| 8 | Core | `write-and-publish-manuscript` | `style-tr.md`, `style-en.md`, `docx-pdf-rules.md` |
-| 9 | Core | `audit-and-review-research` | `audit-checklist.md`, `reviewer-rubric.md`, `ai-disclosure.md` |
-| 10 | `tubitak-2209a` | `tubitak-2209a-prepare-proposal` | `tybs-rules.md`, `budget-timeline.md` |
-| 11 | `tubitak-2209a` | `tubitak-2209a-prepare-final-report` | `t07-template.md` |
-| 12 | `tubitak-2209a` | `tubitak-2209a-sync-call-rules` | `call-update-guide.md` |
-| 13 | `literature-review` | `literature-review-run-prisma` | `prisma-2020.md` |
-| 14 | `journal-article` | `journal-article-prepare-manuscript` | `journal-styles.md` |
-| 15 | `thesis` | `thesis-prepare-dissertation` | `thesis-standards.md` |
-| 16 | `grant-proposal` | `grant-proposal-prepare-application` | `grant-budget-risks.md` |
+## Domain Packs (5 Built-In + Zero-Python Custom Packs)
 
-## Six Compiled 3-Host Roles & `model_tier` Mapping (`CI-G7`)
+| Pack ID | Domain & Standards | Templates & Skills |
+| :--- | :--- | :--- |
+| `tubitak-2209a` | TÜBİTAK 2209-A Turkish proposals, TYBS & T07 final reports | Native TR `.md` / preserved T07 `.docx`; 3 pack skills |
+| `literature-review` | PRISMA 2020 + RAISE (2025/2026) + Cochrane/Campbell/JBI/CEE 2025 | EN + `.tr.md` protocol & review templates; `literature-review-run-prisma` |
+| `journal-article` | Peer-reviewed IMRaD articles (APA 7, IEEE, Vancouver) & R&R | EN + `.tr.md` manuscript & response templates; `journal-article-prepare-manuscript` |
+| `thesis` | MSc / PhD dissertations with bilingual TR+EN abstracts | EN + `.tr.md` thesis outline; `thesis-prepare-dissertation` |
+| `grant-proposal` | Competitive grants (Horizon, NSF, ERC, BAP) | EN + `.tr.md` proposal template; `grant-proposal-prepare-application` |
+| *Custom JSON Packs* | Lab/journal rules in `.research/packs/` or `~/.research-intel/packs/` | Zero-Python JSON rules — [`docs/guides/custom-packs.md`](docs/guides/custom-packs.md) |
 
-| Role (`specs/roles/*.yaml`) | `model_tier` | Claude Code (`.claude/agents/*.md`) | Google Antigravity (`.agents/agents/*.md`) | OpenAI Codex (`.codex/agents/*.toml`) | Profile & Primary Responsibility |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `prisma-screener` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — Context-isolated PRISMA slot `a`/`b` dual screening (`.research/screening/`) |
-| `paper-reader` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — PaperQA2 RCS extraction & flaw audit (`.research/tmp/`) |
-| `evidence-verifier` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — Isolated Layer B entailment & dual-pass cross-check (`.research/entailment/`) |
-| `semantic-auditor` | `fast` | `model: haiku` | `model: flash` | `model_reasoning_effort = "low"` | `packet_write_cli` — 4-class citation context & `claim-drift` paraphrase check (`.research/citation_context/`, `.research/drift/`) |
-| `lit-scout` | `balanced` | `model: sonnet` | `model: inherit` | `model_reasoning_effort = "medium"` | `read_only_cli` — STORM TR/EN multi-perspective literature discovery |
-| `method-reviewer` | `deep` | `model: opus` | `model: pro` | `model_reasoning_effort = "high"` | `read_only_cli` — Escalation referee & 3-Persona adversarial peer review |
+Full pack catalog, checklists, and stage graphs: [`packs/README.md`](packs/README.md).
 
-## CLI Capabilities
+---
 
-| Capability | Commands |
+## CLI Command Families (All 32 `ri` Commands)
+
+All commands support `--json` and standard exit codes (`0` OK · `1` Error · `2` Schema/Usage · `3` Network/429 · `4` Integrity/Gate Block). Full flag reference: [`AGENTS.md`](AGENTS.md) §6.
+
+| Domain | Commands |
 | :--- | :--- |
-| **TR Ecosystem & S2** | `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` |
-| **PRISMA Dual-Screening & Flow** | `ri screen init-rubric (--input FILE \| --stdin)` · `ri screen prepare --stage title_abstract\|full_text --slot a\|b [--batch-size N] [--auto-advance-uncertain]` · `ri screen record (--input FILE \| --stdin)` · `ri screen resolve (--input FILE \| --stdin)` · `ri screen stats [--stage title_abstract\|full_text]` · `ri export prisma-flow [--format mermaid\|svg\|both\|json] [--locale auto\|tr\|en] [--out PATH] [--strict]` |
-| **Ingest, FTS5 & Synthesis Graph** | `ri ingest pdf\|jats <path> --source-id <id> --out <out.doc.json> [--no-catalog-update]` · `ri index rebuild` · `ri index status` · `ri index query <q> [--limit 20] [--semantic] [--include-excluded]` *(use `--limit 40` for wide synthesis recall)* · `ri synthesis validate --input <f> [--out <out.md>]` · `ri synthesis render [--out <out.md>]` |
-| **Statistical & Provenance Integrity** | `ri check stats-integrity [--docs FILE ...] [--claims] [--update-claims] [--lang tr\|en\|auto] [--strict]` · `ri check living-watch [--sync-retractions] [--online] [--all-flagged] [--report-md PATH] [--strict]` · `ri check claim-drift [--docs FILE ...] [--prepare-drift-packet] [--strict]` |
-| **Entailment & Citation Context** | `ri audit prepare-entailment [--batch-size N]` · `ri audit record-entailment (--input FILE \| --stdin) [--compare-input FILE] [--strict]` · `ri audit prepare-citation-context [--docs FILE ...] [--batch-size N]` · `ri audit record-citation-context (--input FILE \| --stdin) [--strict]` |
-| **Extended Statistics** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power\|holm\|mcnemar (--input FILE \| --stdin)` |
-| **Researcher Interop** | `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` |
-| **MCP `2026-07-28` & UI** | `ri mcp serve\|discover\|call\|generate-configs` (stdio + OAuth 2.1 Streamable HTTP `POST /mcp`, zero legacy SSE; offline MCP App `ui://research-intel/evidence-explorer`) |
-| **Headless Batch Runner** | `ri batch validate --spec <file.yaml>` · `ri batch run --spec <file.yaml> [--run-id ID] [--resume]` · `ri batch status [--run-id ID]` *(opt-in `--extra batch` Prefect 3.0 wrapper)* |
-| **Roles & Dual Plugins** | `ri compile-roles [--out-root DIR] [--check]` · `ri build-plugins --out DIR [--packs ID ...]` |
-| **Evaluation & Migration** | `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` · `ri migrate-legacy <old> --out <new> [--dry-run]` |
+| **Workspace & Diagnostics** | `ri init` · `ri quickstart` · `ri status` · `ri doctor` · `ri config show\|set` · `ri migrate-legacy` |
+| **Discovery & Verify** | `ri discover search\|snowball\|import` · `ri tr-discover trdizin\|trdizin-import\|dergipark-oai\|yok-plan\|yok-import\|harman-oai\|s2-batch` · `ri verify source\|catalog\|retractions` |
+| **PRISMA Screening** | `ri screen init-rubric\|prepare\|record\|resolve\|stats` *(isolated slots `a`/`b`, SAFE `--prioritize`, hypergeometric stopping)* · `ri export prisma-flow` |
+| **Ingest, Index & Graph** | `ri ingest pdf\|jats\|draft` · `ri evidence add\|list\|query` · `ri claim add\|list` · `ri search` · `ri index rebuild\|status\|query` · `ri synthesis validate\|render\|analyze` |
+| **Stats & Appraisal** | `ri stats wilson\|ttest\|mannwhitney\|anova\|kruskal\|kappa\|alpha\|power\|holm\|mcnemar\|meta` · `ri appraisal record\|list\|grade\|plot` *(RoB 2, ROBINS-I v2, QUADAS-2, GRADE SoF)* |
+| **Forensic, Drift & Audit** | `ri check stats-integrity` *(15 MIT checks: statcheck, GRIM/A-GRIMMER, SPRITE, Carlisle-Stouffer, PORT)* · `ri check living-watch` · `ri check claim-drift` · `ri check gates\|writing\|consistency\|report\|privacy\|all` · `ri audit prepare-entailment\|record-entailment\|prepare-citation-context\|record-citation-context` |
+| **Exports & Interop** | `ri export bib\|csl\|citations\|table\|docx\|pdf\|ai-disclosure\|prov-jsonld\|prisma-flow` · `ri interop zotero-pull\|zotero-push\|bbt-import\|obsidian-export\|pandoc-bundle` |
+| **Packs, MCP & Batch** | `ri pack list\|validate\|enable\|check\|watch` · `ri mcp serve\|discover\|call\|generate-configs` *(MCP `2026-07-28`, `SEP-2640`, `SEP-2663`, RFC 9728, offline `ui://`)* · `ri batch validate\|run\|status` |
+| **Adapters, DX & Evals** | `ri install-skills` · `ri sync-adapters` · `ri compile-roles` · `ri build-plugins` · `ri completion bash\|zsh\|powershell` · `ri cache status\|prune` · `ri eval list-tasks\|metrics\|mast\|parity\|score-offline` |
 
-## Development & CI Portability Verification
+---
 
-```bash
-uv run ruff check .
-uv run pytest
-uv run ri sync-adapters --check --json
-uv run ri compile-roles --check --json
-```
+## Three-Host Compatibility (`CI-G1`..`CI-G9`)
 
-`ri sync-adapters --check` enforces all nine portability & grammar gates (`CI-G1` mirror parity, `CI-G2` zero symlinks, `CI-G3` 5-field frontmatter & macro lint, `CI-G4` 1-level flat kebab-case & zero wildcard manifests, `CI-G5` size budgets, `CI-G6` `CLAUDE.md` bridge, `CI-G7` live 3-target role compiler freshness & Antigravity tool allowlist, `CI-G8` UTF-8 no-BOM LF/`.ps1` CRLF + MIT-clean dependency hygiene, `CI-G9` mechanical CLI-vs-Skills/Checklists/Docs grammar drift & zero legacy `tools/*.py`).
+`ri install-skills --global --include-roles --json` installs **16 flat skills** and compiles **6 neutral roles → 18 host targets** with **zero symlinks**:
+
+| Host Agent | Skills Root | Compiled Roles (`CI-G7`) | `model_tier` (`fast` / `balanced` / `deep`) | Root Bridge |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | `~/.claude/skills/` *(physical mirror)* | `~/.claude/agents/*.md` *(local: `.claude/agents/`)* | `haiku` / `sonnet` / `opus` | `CLAUDE.md` (`@AGENTS.md`) |
+| **OpenAI Codex** | `$HOME/.agents/skills/` | `~/.codex/agents/*.toml` *(local: `.codex/agents/`)* | `low` / `medium` / `high` | `AGENTS.md` + `.codex/config.toml` |
+| **Google Antigravity** | `~/.agents/skills/` | `~/.gemini/config/agents/*.md` *(local: `.agents/agents/`)* | `flash` / `inherit` / `pro` | `AGENTS.md` |
+
+---
+
+## Documentation Hub & Verification
+
+| Document | Purpose |
+| :--- | :--- |
+| [`SETUP.md`](SETUP.md) | Install, optional extras, 3-host config, MCP `2026-07-28`, batch, env vars & troubleshooting |
+| [`docs/README.md`](docs/README.md) | Diátaxis documentation index |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Three-tier design, subpackage map, and canonical `ADR-001` / `ADR-004`–`ADR-013` registry |
+| [`docs/guides/project-quality-blueprint.md`](docs/guides/project-quality-blueprint.md) | Reusable `L0 → L4` Project Quality Blueprint & Day-1 Kickoff Protocol (TR + EN) |
+| [`docs/guides/custom-packs.md`](docs/guides/custom-packs.md) | 60-second Zero-Python declarative custom Domain Pack guide |
+| [`packs/README.md`](packs/README.md) | Built-in Domain Packs reference index |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Developer workflow, SSOT skill/role editing, `./scripts/verify-local.{sh,ps1}`, AI PR disclosure |
+| [`SECURITY.md`](SECURITY.md) | Supported versions, private vulnerability reporting, and fail-closed threat model |
+| [`CHANGELOG.md`](CHANGELOG.md) | Full `v2.3.0` release notes (`SCHEMA_VERSION = "2.0.0"`) |
+| [`docs/research/v2.3-autonomous-rd-report.md`](docs/research/v2.3-autonomous-rd-report.md) | Archived `v2.2.0 → v2.3.0` R&D audit, B1–B8 benchmarks, coverage & 16/16 mutation report |
+
+**Local verification (contributors):** run `./scripts/verify-local.sh` (Linux/macOS) or `.\scripts\verify-local.ps1` (Windows) to execute `ruff`, `mypy`, `pytest`, `ri compile-roles --check --json`, and `ri sync-adapters --check --json`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Cite via [CITATION.cff](CITATION.cff).

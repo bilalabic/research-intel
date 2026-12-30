@@ -5,61 +5,31 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
-import importlib.util
-import json
-import os
-import shutil
-import sys
-from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from research_intel import __version__
 from research_intel.cli.app import GLOBAL_PARENT_PARSER, INITIAL_STDOUT_ENCODING
-
-_CORE_DISTRIBUTIONS: tuple[tuple[str, str], ...] = (
-    ("pydantic", "pydantic"),
-    ("httpx", "httpx"),
-    ("pypdfium2", "pypdfium2"),
-    ("pdfplumber", "pdfplumber"),
-    ("python-docx", "docx"),
-    ("openpyxl", "openpyxl"),
-    ("scipy", "scipy"),
-    ("numpy", "numpy"),
-    ("matplotlib", "matplotlib"),
-    ("pypdf", "pypdf"),
-    ("PyYAML", "yaml"),
+from research_intel.core.doctor import (
+    _API_KEY_ENV_VARS as _API_KEY_ENV_VARS,
 )
-
-# Optional extras declared in pyproject.toml.
-_OPTIONAL_EXTRAS: tuple[tuple[str, str, str], ...] = (
-    ("parse", "docling", "docling"),
-    ("semantic", "sqlite-vec", "sqlite_vec"),
-    ("eval", "inspect-ai", "inspect_ai"),
-    ("batch", "prefect", "prefect"),
+from research_intel.core.doctor import (
+    _CORE_DISTRIBUTIONS as _CORE_DISTRIBUTIONS,
 )
-
-# Full 10-entry forbidden dependency blocklist matching adapters/ci_gates.py (CI-G8 / ADR-011).
-_FORBIDDEN_MODULES: tuple[tuple[str, str, str], ...] = (
-    ("pymupdf", "fitz", "PyMuPDF (AGPL-3.0) is forbidden in MIT-clean core"),
-    ("fitz", "fitz", "PyMuPDF/fitz (AGPL-3.0) is forbidden in MIT-clean core"),
-    ("mineru", "mineru", "MinerU (non-OSI commercial-threshold license) is forbidden in core"),
-    ("magic-pdf", "magic_pdf", "MinerU/magic-pdf is forbidden in MIT-clean core"),
-    ("marker-pdf", "marker", "marker-pdf (GPL-3.0) is forbidden in MIT-clean core"),
-    ("langgraph", "langgraph", "LangGraph agent framework is forbidden in zero-framework core"),
-    ("crewai", "crewai", "CrewAI agent framework is forbidden in zero-framework core"),
-    ("langchain", "langchain", "LangChain framework is forbidden in zero-framework core"),
-    ("autogen", "autogen", "AutoGen framework is forbidden in zero-framework core"),
-    ("pyautogen", "autogen", "pyautogen framework is forbidden in zero-framework core"),
+from research_intel.core.doctor import (
+    _FORBIDDEN_MODULES as _FORBIDDEN_MODULES,
 )
-
-_API_KEY_ENV_VARS: tuple[str, ...] = (
-    "OPENALEX_API_KEY",
-    "CROSSREF_MAILTO",
-    "S2_API_KEY",
-    "ZOTERO_API_KEY",
-    "RI_MCP_AUTH_TOKEN",
+from research_intel.core.doctor import (
+    _OPTIONAL_EXTRAS as _OPTIONAL_EXTRAS,
 )
+from research_intel.core.doctor import (
+    _check_dist_or_module as _check_dist_or_module,
+)
+from research_intel.core.doctor import (
+    _emit_doctor_fallback as _emit_doctor_fallback,
+)
+from research_intel.core.doctor import (
+    _safe_console_cp as _safe_console_cp,
+)
+from research_intel.core.quickstart import build_next_steps as _build_next_steps
 
 
 def _deep_merge(target: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
@@ -95,73 +65,6 @@ _DEFAULT_PROJECT_TYPE_BY_PACK: dict[str, str] = {
 }
 
 
-def _copy_localized_pack_templates(ws: Any, *, force: bool = False) -> list[str]:
-    """Copy pack starter templates, preferring ``<stem>.<locale>.md`` when available."""
-    from research_intel.core.security import resolve_safe_path
-    from research_intel.packs.registry import get_pack, pack_root
-
-    config = ws.load_config()
-    manifest = get_pack(config.active_pack.pack_id)
-    p_root = pack_root(manifest.pack_id)
-    copied: list[str] = []
-
-    for tpl in manifest.templates:
-        base_src = resolve_safe_path(p_root, tpl.path)
-        src_path = base_src
-        if config.locale != "en" and base_src.suffix.lower() == ".md":
-            tpl_rel = Path(tpl.path)
-            localized_rel = tpl_rel.with_name(f"{base_src.stem}.{config.locale}{base_src.suffix}")
-            localized_cand = resolve_safe_path(p_root, localized_rel.as_posix())
-            if localized_cand.is_file():
-                src_path = localized_cand
-        if not src_path.is_file():
-            continue
-        target_subdir = "drafts" if tpl.format == "markdown" else "templates"
-        dest_dir = ws.outputs_dir / target_subdir
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = resolve_safe_path(dest_dir, base_src.name)
-        if dest_path.exists() and not force:
-            continue
-        shutil.copy2(src_path, dest_path)
-        copied.append(dest_path.relative_to(ws.root).as_posix())
-
-    return copied
-
-
-def _build_next_steps(
-    pack_id: str,
-    *,
-    locale: str = "tr",
-    first_stage: str | None = None,
-    workspace_dir: str | None = None,
-) -> list[str]:
-    ws_flag = f" --workspace {workspace_dir}" if workspace_dir else ""
-    stage_flag = f" --stage {first_stage}" if first_stage else ""
-    if pack_id == "literature-review":
-        query_ph = "<konu>" if locale == "tr" else "<topic>"
-        return [
-            f"ri status{ws_flag}",
-            f'ri discover search "{query_ph}" --save{ws_flag} --json',
-            f"ri verify catalog{ws_flag} --json",
-            f"ri screen prepare --stage title_abstract --slot a{ws_flag} --json",
-            f"ri export prisma-flow --format both --locale {locale}{ws_flag} --json",
-            f"ri pack check{stage_flag}{ws_flag}",
-        ]
-    if locale == "tr":
-        return [
-            f"ri status{ws_flag}",
-            f'ri discover search "<konu>" --save{ws_flag} --json',
-            f"ri verify catalog{ws_flag} --json",
-            f"ri pack check{stage_flag}{ws_flag}",
-        ]
-    return [
-        f"ri status{ws_flag}",
-        f'ri discover search "<topic>" --save{ws_flag} --json',
-        f"ri verify catalog{ws_flag} --json",
-        f"ri pack check{stage_flag}{ws_flag}",
-    ]
-
-
 def handle_init(args: argparse.Namespace) -> int:
     from pydantic import ValidationError
 
@@ -169,7 +72,13 @@ def handle_init(args: argparse.Namespace) -> int:
     from research_intel.core.io_utils import load_structured_input
     from research_intel.core.workspace import Workspace
     from research_intel.packs.registry import get_pack
-    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.schemas.common import (
+        CliMessage,
+        ExitCode,
+        Locale,
+        SkillDistributionMode,
+    )
+    from research_intel.schemas.workspace import ProjectType
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
@@ -224,13 +133,13 @@ def handle_init(args: argparse.Namespace) -> int:
         ws = Workspace.init_workspace(
             target_dir,
             pack_id=pack_id,
-            locale=locale,
+            locale=cast(Locale, locale),
             title=title,
             workspace_id=workspace_id,
-            project_type=project_type,
+            project_type=cast(ProjectType, project_type),
             pack_version=pack_version,
             rules_file=rules_file,
-            skill_distribution_mode=skill_mode,
+            skill_distribution_mode=cast(SkillDistributionMode, skill_mode),
             pack_config=pack_config,
             force=bool(args.force),
             with_templates=False,
@@ -250,11 +159,12 @@ def handle_init(args: argparse.Namespace) -> int:
         )
 
     copied_templates = (
-        _copy_localized_pack_templates(ws, force=bool(args.force)) if with_templates else []
+        ws.copy_pack_templates(force=bool(args.force)) if with_templates else []
     )
+
     config = ws.load_config()
     state = ws.load_state()
-    manifest = get_pack(config.active_pack.pack_id)
+    manifest = get_pack(config.active_pack.pack_id, workspace_root=ws.root)
 
     warnings: list[CliMessage] = []
     if config.locale not in manifest.supported_locales:
@@ -272,11 +182,17 @@ def handle_init(args: argparse.Namespace) -> int:
             )
         )
 
+    from pathlib import Path
+
     first_stage = state.pack_stage.current_stage if state.pack_stage else None
+    ws_dir_arg: str | None = None
+    if ws.root != Path.cwd().resolve():
+        ws_dir_arg = str(target_dir) if target_dir and str(target_dir) != "." else str(ws.root)
     next_steps = _build_next_steps(
         config.active_pack.pack_id,
         locale=config.locale,
         first_stage=first_stage,
+        workspace_dir=ws_dir_arg,
     )
     gates_dict = state.capability_gates.as_status_dict()
 
@@ -332,6 +248,33 @@ def handle_init(args: argparse.Namespace) -> int:
             "next_steps": next_steps,
         },
     )
+
+
+def _status_next_step_hint(
+    gates_dict: dict[str, str],
+    *,
+    live_counts: dict[str, int],
+    stage_label: str,
+    locale: str,
+) -> str | None:
+    """Return a crisp 1-line next-step command pointer when any CG1..CG5 gate is pending/failed."""
+    done_states = {"passed", "waived_with_human_approval"}
+    if gates_dict.get("CG1_WORKSPACE_VALID") not in done_states:
+        return "ri doctor --fix"
+    if gates_dict.get("CG2_SOURCES_VERIFIED") not in done_states:
+        if live_counts.get("catalog_sources", 0) > 0:
+            return "ri verify catalog --json"
+        query_ph = "<konu>" if locale == "tr" else "<topic>"
+        return f'ri discover search "{query_ph}" --save --json'
+    if gates_dict.get("CG3_EVIDENCE_LINKED") not in done_states:
+        return "ri ingest pdf <file.pdf> --source-id <src-id> --json"
+    if gates_dict.get("CG4_CLAIMS_AUDITED") not in done_states:
+        return "ri audit prepare-entailment --json"
+    if gates_dict.get("CG5_PACK_VALIDATED") not in done_states:
+        if stage_label and stage_label != "-":
+            return f"ri pack check --stage {stage_label} --strict --json"
+        return "ri check all --strict --json"
+    return None
 
 
 def handle_status(args: argparse.Namespace) -> int:
@@ -412,6 +355,14 @@ def handle_status(args: argparse.Namespace) -> int:
                 indent="    ",
             ),
         ]
+        next_hint = _status_next_step_hint(
+            gates_dict,
+            live_counts=live_counts,
+            stage_label=stage_label,
+            locale=config.locale,
+        )
+        if next_hint:
+            lines.append(f"  Next Step: {next_hint}  (or run 'ri quickstart')")
         human_text = "\n".join(lines)
 
     return emit_result(
@@ -439,953 +390,104 @@ def handle_status(args: argparse.Namespace) -> int:
     )
 
 
-def _check_dist_or_module(dist_name: str, mod_name: str) -> tuple[bool, str | None]:
-    present = importlib.util.find_spec(mod_name) is not None
-    version: str | None = None
-    if present:
-        try:
-            version = importlib.metadata.version(dist_name)
-        except importlib.metadata.PackageNotFoundError:
-            version = "installed"
-    else:
-        try:
-            version = importlib.metadata.version(dist_name)
-            present = True
-        except importlib.metadata.PackageNotFoundError:
-            pass
-    return present, version
-
-
-def _safe_console_cp() -> int | None:
-    try:
-        from research_intel.core.cli_helpers import get_console_output_cp
-
-        return get_console_output_cp()
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _emit_doctor_fallback(
-    *,
-    ok: bool,
-    exit_code: int,
-    as_json: bool,
-    checks: dict[str, Any],
-    warnings: list[dict[str, Any]],
-    errors: list[dict[str, Any]],
-    fixes_applied: list[str],
-) -> int:
-    """Stdlib-only output fallback when pydantic/core schemas are not installed."""
-    if as_json:
-        payload = {
-            "schema_version": "2.0.0",
-            "command": "ri doctor",
-            "ok": ok,
-            "exit_code": exit_code,
-            "workspace_id": None,
-            "locale": None,
-            "capability_gates": None,
-            "data": {
-                "engine_version": __version__,
-                "checks": checks,
-                "fixes_applied": fixes_applied,
-            },
-            "warnings": warnings,
-            "errors": errors,
-            "provenance_event_id": None,
-            "telemetry": {},
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2), file=sys.stdout)
-        sys.stdout.flush()
-    else:
-        status_label = "OK" if ok else f"ERROR ({exit_code})"
-        print(f"[{status_label}] ri doctor (engine {__version__})", file=sys.stdout)
-        for w in warnings:
-            print(f"  [WARN {w['code']}] {w['message']}", file=sys.stdout)
-            if w.get("remediation"):
-                print(f"    -> Remediation: {w['remediation']}", file=sys.stdout)
-        sys.stdout.flush()
-        for e in errors:
-            print(f"  [ERR {e['code']}] {e['message']}", file=sys.stderr)
-            if e.get("remediation"):
-                print(f"    -> Remediation: {e['remediation']}", file=sys.stderr)
-        sys.stderr.flush()
-    return exit_code
-
-
 def handle_doctor(args: argparse.Namespace) -> int:
+    from research_intel.core.doctor import format_doctor_human, run_doctor
+
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
     do_fix = bool(getattr(args, "fix", False))
-    checks: dict[str, Any] = {}
-    raw_warnings: list[dict[str, Any]] = []
-    raw_errors: list[dict[str, Any]] = []
-    fixes_applied: list[str] = []
-
-    # 1. Python version check
-    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    py_ok = sys.version_info >= (3, 11)
-    checks["python"] = {"version": py_ver, "ok": py_ok}
-    if not py_ok:
-        raw_errors.append(
-            {
-                "code": "PYTHON_TOO_OLD",
-                "message": f"Python >=3.11 required, found {py_ver}.",
-                "remediation": "Install Python 3.11+ and recreate the virtual environment.",
-            }
-        )
-
-    # 2. Core 11 dependencies
-    dep_status: dict[str, dict[str, Any]] = {}
-    missing_deps: list[str] = []
-    for dist_name, mod_name in _CORE_DISTRIBUTIONS:
-        present, version = _check_dist_or_module(dist_name, mod_name)
-        if not present:
-            missing_deps.append(dist_name)
-        dep_status[dist_name] = {"installed": present, "version": version}
-    checks["dependencies"] = dep_status
-    if missing_deps:
-        raw_errors.append(
-            {
-                "code": "MISSING_DEPENDENCIES",
-                "message": f"Missing core dependencies: {', '.join(missing_deps)}",
-                "remediation": "Run 'uv sync --group dev' (or 'pip install -e .').",
-            }
-        )
-
-    # 3. Optional extras (including Python 3.14 docling compatibility note)
-    extras_status: dict[str, dict[str, Any]] = {}
-    for extra_name, dist_name, mod_name in _OPTIONAL_EXTRAS:
-        present, version = _check_dist_or_module(dist_name, mod_name)
-        note: str | None = None
-        if extra_name == "parse" and sys.version_info >= (3, 14) and not present:
-            note = "docling is gated to python_version < 3.14; core PDF Tier 1 works natively."
-        extras_status[extra_name] = {
-            "package": dist_name,
-            "installed": present,
-            "version": version,
-            "note": note,
-        }
-    checks["optional_extras"] = extras_status
-
-    # 4. License hygiene (full 10/10 forbidden dependency list)
-    forbidden_found: list[str] = []
-    seen_forbidden: set[str] = set()
-    for dist_name, mod_name, reason in _FORBIDDEN_MODULES:
-        present, _ = _check_dist_or_module(dist_name, mod_name)
-        if present and dist_name not in seen_forbidden:
-            seen_forbidden.add(dist_name)
-            forbidden_found.append(dist_name)
-            raw_warnings.append(
-                {
-                    "code": "FORBIDDEN_DEPENDENCY",
-                    "message": reason,
-                    "remediation": f"Remove forbidden package '{dist_name}' from this environment.",
-                }
-            )
-    checks["license_hygiene"] = {
-        "ok": not forbidden_found,
-        "checked_count": len(_FORBIDDEN_MODULES),
-        "forbidden_found": forbidden_found,
-    }
-
-    # 5. Real UTF-8 stdio & Windows OEM console codepage diagnostics
-    stdout_enc = getattr(sys.stdout, "encoding", "") or ""
-    utf8_ok = "utf" in stdout_enc.lower()
-    console_cp = _safe_console_cp()
-    checks["utf8_stdio"] = {
-        "encoding": stdout_enc,
-        "initial_encoding": INITIAL_STDOUT_ENCODING or stdout_enc,
-        "console_output_cp": console_cp,
-        "ok": utf8_ok,
-    }
-    if not utf8_ok:
-        raw_warnings.append(
-            {
-                "code": "NON_UTF8_STDIO",
-                "message": f"stdout encoding is {stdout_enc!r} instead of UTF-8.",
-                "remediation": "Set PYTHONUTF8=1 in your shell environment.",
-            }
-        )
-    if sys.platform == "win32" and console_cp is not None and console_cp != 65001:
-        raw_warnings.append(
-            {
-                "code": "NON_UTF8_CONSOLE_CP",
-                "message": (
-                    f"Windows console output codepage is CP{console_cp} (not CP65001 UTF-8); "
-                    "Turkish characters may appear garbled in interactive terminals."
-                ),
-                "remediation": (
-                    "Run 'chcp 65001' or set '$OutputEncoding = [Console]::OutputEncoding = "
-                    "[Text.UTF8Encoding]::new()' in PowerShell 5.1."
-                ),
-            }
-        )
-
-    # 6. External tools (pure shutil.which - zero subprocess overhead)
-    ext_tools: dict[str, dict[str, Any]] = {}
-    for tool_name, candidates in (
-        ("ri", ("ri",)),
-        ("uv", ("uv",)),
-        ("git", ("git",)),
-        ("pandoc", ("pandoc",)),
-        ("soffice", ("soffice", "libreoffice")),
-        ("powershell", ("powershell", "pwsh")),
-    ):
-        found_path: str | None = None
-        for cand in candidates:
-            found_path = shutil.which(cand)
-            if found_path:
-                break
-        ext_tools[tool_name] = {"available": found_path is not None, "path": found_path}
-    checks["external_tools"] = ext_tools
-
-    # 7. Environment API key presence (booleans ONLY - never values!)
-    checks["api_env_keys"] = {
-        name: bool((os.environ.get(name) or "").strip()) for name in _API_KEY_ENV_VARS
-    }
-
-    # 8. Global skills & installed packs diagnostics
-    home_dir = Path.home()
-    agents_skills_dir = home_dir / ".agents" / "skills"
-    claude_skills_dir = home_dir / ".claude" / "skills"
-    agents_count = (
-        sum(1 for p in agents_skills_dir.iterdir() if p.is_dir())
-        if agents_skills_dir.is_dir()
-        else 0
-    )
-    claude_count = (
-        sum(1 for p in claude_skills_dir.iterdir() if p.is_dir())
-        if claude_skills_dir.is_dir()
-        else 0
-    )
-    packs_count = 0
-    packs_ids: list[str] = []
-    try:
-        from research_intel.packs.registry import list_packs
-
-        manifests = list_packs()
-        packs_ids = [m.pack_id for m in manifests]
-        packs_count = len(packs_ids)
-    except Exception:  # noqa: BLE001
-        pass
-    checks["skills_and_packs"] = {
-        "packs_count": packs_count,
-        "packs": packs_ids,
-        "global_agents_skills_count": agents_count,
-        "global_claude_skills_count": claude_count,
-    }
-
-    # 9. Workspace checks (and safe --fix repairs when requested)
-    ws_id: str | None = None
-    locale = None
-    gates: dict[str, str] | None = None
     explicit_ws = getattr(args, "workspace", None)
 
-    try:
-        from pydantic import ValidationError
-
-        from research_intel.core.cli_envelope import (
-            emit_result,
-            render_kv,
-            render_table,
-        )
-        from research_intel.core.io_utils import read_text_utf8, write_text_utf8
-        from research_intel.core.provenance import load_events
-        from research_intel.core.workspace import (
-            _WORKSPACE_GITATTRIBUTES,
-            _WORKSPACE_GITIGNORE,
-            Workspace,
-        )
-        from research_intel.schemas.common import CliMessage, ExitCode, utc_now_iso
-        from research_intel.schemas.state import PackStageState
-    except ImportError:
-        ok = len(raw_errors) == 0
-        return _emit_doctor_fallback(
-            ok=ok,
-            exit_code=0 if ok else 2,
-            as_json=as_json,
-            checks=checks,
-            warnings=raw_warnings,
-            errors=raw_errors,
-            fixes_applied=fixes_applied,
-        )
-
-    ws_root = (
-        Workspace.find_root(explicit_ws)
-        if explicit_ws is None
-        else (
-            Path(explicit_ws).resolve()
-            if (Path(explicit_ws).resolve() / "workspace.json").is_file()
-            else Workspace.find_root(explicit_ws)
-        )
+    report = run_doctor(
+        workspace=explicit_ws,
+        fix=do_fix,
+        initial_stdout_encoding=INITIAL_STDOUT_ENCODING,
     )
-
-    if explicit_ws is not None and ws_root is None:
-        raw_errors.append(
-            {
-                "code": "WORKSPACE_NOT_FOUND",
-                "message": f"Explicit --workspace path has no workspace.json: {explicit_ws}",
-                "remediation": "Verify '--workspace <dir>' or run 'ri init <dir>'.",
-            }
+    if not report.core_schemas_available:
+        return _emit_doctor_fallback(
+            ok=report.ok,
+            exit_code=report.exit_code,
+            as_json=as_json,
+            checks=report.checks,
+            warnings=report.warnings,
+            errors=report.errors,
+            fixes_applied=report.fixes_applied,
         )
-    elif ws_root is not None:
-        ws = Workspace(ws_root)
-        ws_checks: dict[str, Any] = {"root": str(ws.root)}
 
-        # Safe --fix step A: recreate missing canonical & .research subdirectories
-        required_dirs = (
-            ws.state_dir,
-            ws.sources_dir,
-            ws.pdfs_dir,
-            ws.knowledge_dir,
-            ws.synthesis_dir,
-            ws.analysis_dir,
-            ws.outputs_dir,
-            ws.logs_dir,
-            ws.cache_dir,
-            ws.entailment_dir,
-            ws.traces_dir,
-            ws.tmp_dir,
-        )
-        missing_dirs = [d for d in required_dirs if not d.is_dir()]
-        if do_fix and missing_dirs:
-            for d in missing_dirs:
-                d.mkdir(parents=True, exist_ok=True)
-                rel_d = d.relative_to(ws.root).as_posix()
-                fixes_applied.append(f"Created missing directory: {rel_d}")
-            missing_dirs = []
-        ws_checks["research_subdirs_ok"] = len(missing_dirs) == 0
-        if missing_dirs:
-            raw_warnings.append(
-                {
-                    "code": "MISSING_WORKSPACE_DIRS",
-                    "message": (
-                        "Missing workspace directories: "
-                        + ", ".join(d.relative_to(ws.root).as_posix() for d in missing_dirs)
-                    ),
-                    "remediation": "Run 'ri doctor --fix' to recreate missing directories safely.",
-                }
-            )
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.schemas.common import CliMessage, ExitCode, Locale
 
-        config = None
-        try:
-            config = ws.load_config()
-            ws_id = config.workspace_id
-            locale = config.locale
-            ws_checks["workspace_json"] = {"ok": True}
-        except (ValidationError, ValueError, FileNotFoundError) as exc:
-            ws_checks["workspace_json"] = {"ok": False, "error": str(exc)}
-            raw_errors.append(
-                {
-                    "code": "INVALID_WORKSPACE_JSON",
-                    "message": str(exc),
-                    "remediation": "Fix syntax/schema errors in workspace.json.",
-                }
-            )
-
-        # Safe --fix step B: verify & repair active_pack.rules_file against installed pack manifest
-        if config is not None:
-            try:
-                from research_intel.packs.registry import get_pack, pack_root
-
-                manifest = get_pack(config.active_pack.pack_id)
-                p_root = pack_root(manifest.pack_id)
-                rules_path = (p_root / config.active_pack.rules_file).resolve()
-                rules_ok = rules_path.is_file()
-                if not rules_ok and do_fix:
-                    default_path = (p_root / manifest.default_rules).resolve()
-                    if default_path.is_file():
-                        old_rules = config.active_pack.rules_file
-                        config.active_pack.rules_file = manifest.default_rules
-                        config.updated_at = utc_now_iso()
-                        ws.save_config(config)
-                        rules_ok = True
-                        fixes_applied.append(
-                            f"Repaired active_pack.rules_file: {old_rules!r} "
-                            f"-> {manifest.default_rules!r}"
-                        )
-                ws_checks["active_pack_rules"] = {
-                    "ok": rules_ok,
-                    "pack_id": config.active_pack.pack_id,
-                    "rules_file": config.active_pack.rules_file,
-                }
-                if not rules_ok:
-                    raw_warnings.append(
-                        {
-                            "code": "INVALID_PACK_RULES_FILE",
-                            "message": (
-                                f"Configured rules_file {config.active_pack.rules_file!r} was not "
-                                f"found in pack {config.active_pack.pack_id!r}."
-                            ),
-                            "remediation": (
-                                f"Run 'ri doctor --fix' to restore '{manifest.default_rules}'."
-                            ),
-                        }
-                    )
-            except (FileNotFoundError, ValueError) as exc:
-                ws_checks["active_pack_rules"] = {"ok": False, "error": str(exc)}
-                raw_warnings.append(
-                    {
-                        "code": "PACK_MANIFEST_UNAVAILABLE",
-                        "message": str(exc),
-                        "remediation": (
-                            "Run 'ri pack list' and select a valid pack via 'ri pack enable'."
-                        ),
-                    }
-                )
-
-        try:
-            state = ws.load_state()
-            if (
-                do_fix
-                and config is not None
-                and state.pack_stage is None
-            ):
-                try:
-                    from research_intel.packs.registry import get_pack
-
-                    manifest = get_pack(config.active_pack.pack_id)
-                    if manifest.workflow_stages and manifest.workflow_stages.stages:
-                        first_stage = manifest.workflow_stages.stages[0].id
-                        state.pack_stage = PackStageState(
-                            pack_id=manifest.pack_id,
-                            current_stage=first_stage,
-                            completed_stages=[],
-                        )
-                        state.updated_at = utc_now_iso()
-                        ws.save_state(state)
-                        fixes_applied.append(
-                            f"Initialized state.pack_stage to {manifest.pack_id}:{first_stage}"
-                        )
-                except Exception:  # noqa: BLE001
-                    pass
-            gates = state.capability_gates.as_status_dict()
-            ws_checks["workflow_state"] = {"ok": True}
-        except (ValidationError, ValueError, FileNotFoundError) as exc:
-            ws_checks["workflow_state"] = {"ok": False, "error": str(exc)}
-            raw_errors.append(
-                {
-                    "code": "INVALID_WORKFLOW_STATE",
-                    "message": str(exc),
-                    "remediation": "Inspect state/workflow.json or re-run 'ri check gates'.",
-                }
-            )
-
-        try:
-            ws.load_catalog()
-            ws_checks["catalog"] = {"ok": True}
-        except (ValidationError, ValueError) as exc:
-            ws_checks["catalog"] = {"ok": False, "error": str(exc)}
-            raw_errors.append(
-                {
-                    "code": "INVALID_CATALOG",
-                    "message": str(exc),
-                    "remediation": "Validate sources/catalog.json against SourceCatalog schema.",
-                }
-            )
-
-        try:
-            events = load_events(ws)
-            ws_checks["provenance"] = {"ok": True, "events": len(events)}
-        except (ValidationError, ValueError) as exc:
-            ws_checks["provenance"] = {"ok": False, "error": str(exc)}
-            raw_errors.append(
-                {
-                    "code": "INVALID_PROVENANCE",
-                    "message": str(exc),
-                    "remediation": "Inspect logs/provenance.jsonl for malformed lines or secrets.",
-                }
-            )
-
-        # Safe --fix step C: repair missing/incomplete .gitignore & .gitattributes
-        gitignore_path = ws.root / ".gitignore"
-        gi_ok = gitignore_path.is_file() and ".research/" in read_text_utf8(gitignore_path)
-        if not gi_ok and do_fix:
-            if gitignore_path.is_file():
-                existing_gi = read_text_utf8(gitignore_path).rstrip("\n")
-                write_text_utf8(
-                    gitignore_path,
-                    f"{existing_gi}\n\n# Research Intelligence disposable cache\n.research/\n",
-                )
-                fixes_applied.append("Appended '.research/' to existing .gitignore")
-            else:
-                write_text_utf8(gitignore_path, _WORKSPACE_GITIGNORE)
-                fixes_applied.append("Created missing .gitignore with '.research/' isolation")
-            gi_ok = True
-        ws_checks["gitignore_research_isolated"] = gi_ok
-        if not gi_ok:
-            raw_warnings.append(
-                {
-                    "code": "MISSING_RESEARCH_GITIGNORE",
-                    "message": "Workspace .gitignore does not explicitly ignore '.research/'.",
-                    "remediation": "Run 'ri doctor --fix' to add '.research/' to .gitignore.",
-                }
-            )
-
-        gitattributes_path = ws.root / ".gitattributes"
-        ga_ok = gitattributes_path.is_file()
-        if not ga_ok and do_fix:
-            write_text_utf8(gitattributes_path, _WORKSPACE_GITATTRIBUTES)
-            fixes_applied.append("Created missing .gitattributes (pure LF hygiene)")
-            ga_ok = True
-        ws_checks["gitattributes_present"] = ga_ok
-
-        checks["workspace"] = ws_checks
-    else:
-        checks["workspace"] = {"present": False}
-
-    warnings = [CliMessage(**w) for w in raw_warnings]
-    errors = [CliMessage(**e) for e in raw_errors]
-    ok = len(errors) == 0
-
-    human_text: str | None = None
-    if not as_json:
-        status_label = "OK" if ok else f"ERROR ({int(ExitCode.USAGE_ERROR)})"
-        lines = [
-            f"[{status_label}] ri doctor (engine {__version__})",
-            render_kv(
-                [
-                    ("python", f"{py_ver} ({'OK' if py_ok else 'FAIL'})"),
-                    (
-                        "core_deps",
-                        f"{len(_CORE_DISTRIBUTIONS) - len(missing_deps)}/"
-                        f"{len(_CORE_DISTRIBUTIONS)} installed",
-                    ),
-                    (
-                        "license_hygiene",
-                        f"{'OK' if not forbidden_found else 'WARN'} "
-                        f"({len(_FORBIDDEN_MODULES)} checked)",
-                    ),
-                    (
-                        "utf8_stdio",
-                        f"{stdout_enc} (initial={INITIAL_STDOUT_ENCODING or stdout_enc}"
-                        + (f", CP{console_cp}" if console_cp else "")
-                        + ")",
-                    ),
-                    ("packs_discovered", f"{packs_count} ({', '.join(packs_ids) or 'none'})"),
-                    ("global_skills", f".agents={agents_count}, .claude={claude_count}"),
-                ]
-            ),
-            "  External Tools:",
-            render_table(
-                ["Tool", "Available", "Path"],
-                [
-                    [name, "yes" if info["available"] else "no", info["path"] or "-"]
-                    for name, info in ext_tools.items()
-                ],
-                indent="    ",
-                max_col_width=48,
-            ),
-            "  Optional Extras:",
-            render_table(
-                ["Extra", "Package", "Installed", "Note"],
-                [
-                    [
-                        name,
-                        info["package"],
-                        info["version"] if info["installed"] else "no",
-                        info["note"] or "-",
-                    ]
-                    for name, info in extras_status.items()
-                ],
-                indent="    ",
-                max_col_width=52,
-            ),
-        ]
-        if ws_root is not None:
-            ws_c = checks["workspace"]
-            lines.append("  Workspace Checks:")
-            lines.append(
-                render_table(
-                    ["Check", "Status"],
-                    [
-                        [
-                            "workspace.json",
-                            "OK" if ws_c.get("workspace_json", {}).get("ok") else "FAIL",
-                        ],
-                        [
-                            "workflow.json",
-                            "OK" if ws_c.get("workflow_state", {}).get("ok") else "FAIL",
-                        ],
-                        ["catalog.json", "OK" if ws_c.get("catalog", {}).get("ok") else "FAIL"],
-                        [
-                            "provenance.jsonl",
-                            "OK" if ws_c.get("provenance", {}).get("ok") else "FAIL",
-                        ],
-                        [
-                            ".gitignore (.research/)",
-                            "OK" if ws_c.get("gitignore_research_isolated") else "WARN",
-                        ],
-                        ["research_subdirs", "OK" if ws_c.get("research_subdirs_ok") else "WARN"],
-                        [
-                            "active_pack.rules_file",
-                            "OK" if ws_c.get("active_pack_rules", {}).get("ok") else "WARN",
-                        ],
-                    ],
-                    indent="    ",
-                )
-            )
-        if fixes_applied:
-            lines.append("  Fixes Applied (--fix):")
-            for fix in fixes_applied:
-                lines.append(f"    + {fix}")
-        human_text = "\n".join(lines)
+    warnings = [CliMessage(**w) for w in report.warnings]
+    errors = [CliMessage(**e) for e in report.errors]
+    human_text = None if as_json else format_doctor_human(report)
+    resolved_locale = cast("Locale", report.locale) if report.locale in ("tr", "en") else None
 
     return emit_result(
         "ri doctor",
-        ok=ok,
-        exit_code=ExitCode.OK if ok else ExitCode.USAGE_ERROR,
+        ok=report.ok,
+        exit_code=ExitCode.OK if report.ok else ExitCode.USAGE_ERROR,
         as_json=as_json,
-        workspace_id=ws_id,
-        locale=locale,
-        capability_gates=gates,
+        workspace_id=report.workspace_id,
+        locale=resolved_locale,
+        capability_gates=report.capability_gates,
         warnings=warnings,
         errors=errors,
         human_text=human_text,
         quiet=quiet,
         data={
-            "engine_version": __version__,
-            "checks": checks,
-            "fixes_applied": fixes_applied,
+            "engine_version": report.engine_version,
+            "checks": report.checks,
+            "fixes_applied": report.fixes_applied,
         },
     )
 
 
 def handle_quickstart(args: argparse.Namespace) -> int:
     """Display guided non-interactive workflow steps tailored to workspace & Domain Pack."""
-    from research_intel.core.cli_envelope import (
-        emit_result,
-        render_gates_table,
-        render_kv,
-        render_table,
-    )
-    from research_intel.core.workspace import Workspace
-    from research_intel.packs.registry import get_pack, list_packs
-    from research_intel.schemas.common import CliMessage, ExitCode
+    from research_intel.core.cli_envelope import emit_result
+    from research_intel.core.quickstart import format_quickstart_human, run_quickstart
+    from research_intel.schemas.common import CliMessage, ExitCode, Locale
 
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
-    explicit_ws = getattr(args, "workspace", None)
 
-    ws: Workspace | None = None
-    ws_id: str | None = None
-    gates: dict[str, str] | None = None
-    detected_pack: str | None = None
-    detected_locale: str | None = None
-    current_stage: str | None = None
-
-    if explicit_ws is not None:
-        try:
-            ws = Workspace.open(explicit_ws)
-        except FileNotFoundError as exc:
-            return emit_result(
-                "ri quickstart",
-                ok=False,
-                exit_code=ExitCode.USAGE_ERROR,
-                as_json=as_json,
-                errors=[
-                    CliMessage(
-                        code="WORKSPACE_NOT_FOUND",
-                        message=str(exc),
-                        remediation=(
-                            "Run 'ri init <dir>' or omit '--workspace' for general setup steps."
-                        ),
-                    )
-                ],
-            )
-    else:
-        found = Workspace.find_root()
-        if found is not None:
-            ws = Workspace(found)
-
-    if ws is not None:
-        try:
-            cfg = ws.load_config()
-            ws_id = cfg.workspace_id
-            detected_pack = cfg.active_pack.pack_id
-            detected_locale = cfg.locale
-            state = ws.load_state()
-            gates = state.capability_gates.as_status_dict()
-            if state.pack_stage is not None:
-                current_stage = state.pack_stage.current_stage
-        except Exception:  # noqa: BLE001
-            pass
-
-    pack_id = getattr(args, "pack", None) or detected_pack or "tubitak-2209a"
-    locale = getattr(args, "locale", None) or detected_locale or "tr"
-
-    try:
-        manifest = get_pack(pack_id)
-    except (FileNotFoundError, ValueError) as exc:
-        avail = ", ".join(m.pack_id for m in list_packs())
+    report = run_quickstart(
+        workspace=getattr(args, "workspace", None),
+        pack=getattr(args, "pack", None),
+        locale=getattr(args, "locale", None),
+    )
+    if not report.ok:
         return emit_result(
             "ri quickstart",
             ok=False,
-            exit_code=ExitCode.USAGE_ERROR,
+            exit_code=ExitCode(report.exit_code),
             as_json=as_json,
-            errors=[
-                CliMessage(
-                    code="PACK_NOT_FOUND",
-                    message=str(exc),
-                    remediation=(
-                        f"Choose a valid pack with '--pack <id>'. Installed packs: {avail}."
-                    ),
-                )
-            ],
+            errors=[CliMessage(**e) for e in report.errors],
         )
 
-    stages = [s.id for s in manifest.workflow_stages.stages] if manifest.workflow_stages else []
-    first_stage = current_stage or (stages[0] if stages else None)
-    templates = [t.path for t in manifest.templates]
-
-    is_prisma = manifest.pack_id == "literature-review"
-    query_token = "<sorgu>" if locale == "tr" else "<query>"
-
-    if ws is None:
-        steps = [
-            {
-                "step": 1,
-                "goal": (
-                    "Initialize workspace" if locale == "en" else "Çalışma alanını oluştur"
-                ),
-                "command": (
-                    f"ri init ./my-study --pack {manifest.pack_id} "
-                    f"--locale {locale} --with-templates"
-                ),
-            },
-            {
-                "step": 2,
-                "goal": (
-                    "Verify environment & tools" if locale == "en" else "Ortam sağlığını doğrula"
-                ),
-                "command": "ri doctor --workspace ./my-study",
-            },
-            {
-                "step": 3,
-                "goal": (
-                    "Discover & verify sources (CG2)"
-                    if locale == "en"
-                    else "Kaynak tara ve doğrula (CG2)"
-                ),
-                "command": (
-                    f'ri discover search "{query_token}" --save --workspace ./my-study --json'
-                ),
-            },
-        ]
-        if is_prisma:
-            steps.extend(
-                [
-                    {
-                        "step": 4,
-                        "goal": (
-                            "Run PRISMA 2020 dual screening"
-                            if locale == "en"
-                            else "PRISMA 2020 çift tarama yürüt"
-                        ),
-                        "command": (
-                            "ri screen prepare --stage title_abstract --slot a "
-                            "--workspace ./my-study --json"
-                        ),
-                    },
-                    {
-                        "step": 5,
-                        "goal": (
-                            "Export PRISMA 2020 flow & validate pack (CG5)"
-                            if locale == "en"
-                            else "PRISMA 2020 akış şemasını dışa aktar ve paketi denetle (CG5)"
-                        ),
-                        "command": (
-                            f"ri export prisma-flow --format both --locale {locale} "
-                            "--workspace ./my-study --json"
-                        ),
-                    },
-                ]
-            )
-        else:
-            steps.append(
-                {
-                    "step": 4,
-                    "goal": (
-                        "Run capability gates & pack check"
-                        if locale == "en"
-                        else "Kapıları ve paket kurallarını denetle"
-                    ),
-                    "command": (
-                        f"ri pack check --stage {first_stage} --workspace ./my-study"
-                        if first_stage
-                        else "ri check gates --workspace ./my-study"
-                    ),
-                }
-            )
-    elif is_prisma:
-        steps = [
-            {
-                "step": 1,
-                "goal": (
-                    "Check workspace & gates" if locale == "en" else "Durumu ve kapıları görüntüle"
-                ),
-                "command": "ri status",
-            },
-            {
-                "step": 2,
-                "goal": (
-                    "Discover sources & log search (CG2)"
-                    if locale == "en"
-                    else "Kaynak tara ve tarama günlüğünü kaydet (CG2)"
-                ),
-                "command": f'ri discover search "{query_token}" --save --json',
-            },
-            {
-                "step": 3,
-                "goal": (
-                    "Verify catalog sources (CG2)"
-                    if locale == "en"
-                    else "Katalog kaynaklarını doğrula (CG2)"
-                ),
-                "command": "ri verify catalog --json",
-            },
-            {
-                "step": 4,
-                "goal": (
-                    "Run PRISMA dual screening (Slot A/B + human tie-break)"
-                    if locale == "en"
-                    else "PRISMA çift tarama yürüt (Slot A/B + insan hakem)"
-                ),
-                "command": "ri screen prepare --stage title_abstract --slot a --json",
-            },
-            {
-                "step": 5,
-                "goal": (
-                    "Export PRISMA 2020 flow diagram"
-                    if locale == "en"
-                    else "PRISMA 2020 akış diyagramını dışa aktar"
-                ),
-                "command": f"ri export prisma-flow --format both --locale {locale} --json",
-            },
-            {
-                "step": 6,
-                "goal": (
-                    "Validate PRISMA Domain Pack (CG5)"
-                    if locale == "en"
-                    else "PRISMA paket kurallarını doğrula (CG5)"
-                ),
-                "command": (
-                    f"ri pack check --stage {first_stage}" if first_stage else "ri pack check"
-                ),
-            },
-        ]
-    else:
-        steps = [
-            {
-                "step": 1,
-                "goal": (
-                    "Check workspace & gates" if locale == "en" else "Durumu ve kapıları görüntüle"
-                ),
-                "command": "ri status",
-            },
-            {
-                "step": 2,
-                "goal": (
-                    "Discover & save candidate sources (CG2)"
-                    if locale == "en"
-                    else "Aday kaynakları tara ve kaydet (CG2)"
-                ),
-                "command": f'ri discover search "{query_token}" --save --json',
-            },
-            {
-                "step": 3,
-                "goal": (
-                    "Verify catalog sources (CG2)"
-                    if locale == "en"
-                    else "Katalog kaynaklarını doğrula (CG2)"
-                ),
-                "command": "ri verify catalog --json",
-            },
-            {
-                "step": 4,
-                "goal": (
-                    "Ingest PDF/JATS & link evidence (CG3)"
-                    if locale == "en"
-                    else "Tam metin al ve kanıt bağla (CG3)"
-                ),
-                "command": "ri ingest pdf <file.pdf> --source-id <src-id> --json",
-            },
-            {
-                "step": 5,
-                "goal": (
-                    "Audit claims & synthesis graph (CG4)"
-                    if locale == "en"
-                    else "İddia ve sentez grafını denetle (CG4)"
-                ),
-                "command": "ri synthesis validate --input <graph.json> --out outputs/synthesis.md",
-            },
-            {
-                "step": 6,
-                "goal": (
-                    "Validate active Domain Pack (CG5)"
-                    if locale == "en"
-                    else "Aktif paket kurallarını doğrula (CG5)"
-                ),
-                "command": (
-                    f"ri pack check --stage {first_stage}" if first_stage else "ri pack check"
-                ),
-            },
-        ]
-
-    human_text: str | None = None
-    if not as_json:
-        header = (
-            f"[OK] ri quickstart - {manifest.display_name} ({manifest.pack_id})"
-        )
-        lines = [
-            header,
-            render_kv(
-                [
-                    ("workspace", str(ws.root) if ws is not None else "(not initialized yet)"),
-                    ("pack_id", f"{manifest.pack_id} v{manifest.version}"),
-                    ("default_rules", manifest.default_rules),
-                    ("locale", locale),
-                    ("stages", " -> ".join(stages) if stages else "-"),
-                    ("templates", ", ".join(templates) if templates else "-"),
-                ]
-            ),
-        ]
-        if gates:
-            lines.append("  Current Capability Gates:")
-            lines.append(render_gates_table(gates, indent="    "))
-        lines.append("  Guided Steps:")
-        lines.append(
-            render_table(
-                ["#", "Goal", "Command"],
-                [[s["step"], s["goal"], s["command"]] for s in steps],
-                indent="    ",
-                max_col_width=72,
-            )
-        )
-        human_text = "\n".join(lines)
-
+    human_text = None if as_json else format_quickstart_human(report)
+    resolved_locale = cast("Locale", report.locale) if report.locale in ("tr", "en") else None
     return emit_result(
         "ri quickstart",
         ok=True,
         exit_code=ExitCode.OK,
         as_json=as_json,
-        workspace_id=ws_id,
-        locale=locale,  # type: ignore[arg-type]
-        capability_gates=gates,
+        workspace_id=report.workspace_id,
+        locale=resolved_locale,
+        capability_gates=report.capability_gates,
         human_text=human_text,
         quiet=quiet,
         data={
-            "pack_id": manifest.pack_id,
-            "display_name": manifest.display_name,
-            "default_rules": manifest.default_rules,
-            "locale": locale,
-            "workspace_detected": ws is not None,
-            "workspace_root": str(ws.root) if ws is not None else None,
-            "stages": stages,
-            "current_stage": first_stage,
-            "templates": templates,
-            "steps": steps,
+            "pack_id": report.pack_id,
+            "display_name": report.display_name,
+            "default_rules": report.default_rules,
+            "locale": report.locale,
+            "workspace_detected": report.workspace_detected,
+            "workspace_root": report.workspace_root,
+            "stages": report.stages,
+            "current_stage": report.current_stage,
+            "templates": report.templates,
+            "steps": report.steps,
         },
     )
 
@@ -1538,7 +640,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_init = subparsers.add_parser(
         "init",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Initialize a clean v2.0 Research Intelligence workspace.",
+        help="Initialize a clean Research Intelligence workspace.",
     )
     p_init.add_argument("path", nargs="?", default=None, help="Target workspace directory.")
     p_init.add_argument("--pack", default=None, help="Domain pack ID (default: tubitak-2209a).")
@@ -1603,7 +705,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         default=None,
         help=(
             "Optional Domain Pack ID to display guidance for "
-            "(defaults to active pack or tubitak-2209a)."
+            "(defaults to active pack, journal-article for en, or tubitak-2209a for tr)."
         ),
     )
     p_quickstart.add_argument(

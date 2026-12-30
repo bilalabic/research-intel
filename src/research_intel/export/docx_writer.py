@@ -13,9 +13,10 @@ from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Cm, Pt
+from docx.shared import Cm, Pt, RGBColor
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
@@ -49,7 +50,24 @@ DEFAULT_HEADING_LABELS: tuple[str, ...] = (
 GENERAL_INFO_ROWS: tuple[str, ...] = ("subject", "lead", "advisor", "dates")
 COVER_PLACEHOLDER = "(koyu harflerle yazılacak)"
 
-_INLINE_RE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*)")
+# Single-pass priority inline Markdown tokenizer:
+# code spans and math ($...$ / $$...$$) match first so underscores/asterisks inside them
+# are NEVER mangled into bold/italic runs.
+_INLINE_TOKEN_RE = re.compile(
+    r"(?P<code2>``[^`]+``)"
+    r"|(?P<code1>`[^`\n]+`)"
+    r"|(?P<dmath>\$\$[^$\n]+?\$\$)"
+    r"|(?P<imath>(?<!\\)\$(?!\s)(?:[^$\n\\]|\\.)+?(?<!\s)\$(?!\d))"
+    r"|(?P<link>\[(?P<link_label>[^\[\]\n]+)\]\((?P<link_url>(?:https?://|mailto:)[^)\s]+)\))"
+    r"|(?P<bold_italic>\*\*\*[^*\n]+\*\*\*)"
+    r"|(?P<bold>\*\*[^*\n]+\*\*)"
+    r"|(?P<ubold>(?<!\w)__[^_\s](?:[^_\n]*?[^_\s])?__(?!\w))"
+    r"|(?P<strike>~~[^~\n]+~~)"
+    r"|(?P<italic>\*[^*\n]+\*)"
+    r"|(?P<uitalic>(?<!\w)_[^_\s](?:[^_\n]*?[^_\s])?_(?!\w))"
+)
+_CURRENCY_PLAIN_RE = re.compile(r"^\d[\d.,]*(?:\s+[A-Za-zÇĞİÖŞÜçğıöşü]+)+\s*$")
+_MATH_OP_CHARS = frozenset("=+-*/^_\\<>|{}[]()")
 ALLOWED_SEQ_KINDS: frozenset[str] = frozenset(
     {"Şekil", "Tablo", "Figure", "Table", "Denklem", "Equation"}
 )
@@ -70,7 +88,7 @@ def set_outline_level(ppr: Any, level: int) -> None:
 
 
 def ensure_styles(doc: Any, *, font: str = FONT) -> None:
-    """Ensure neutral ``RI Body``, ``RI Caption``, ``RI Reference``, ``RI Note``, ``Heading 2``."""
+    """Ensure neutral ``RI`` styles and ``Heading 1``..``Heading 6`` exist."""
     styles = doc.styles
     names = {s.name for s in styles}
 
@@ -83,32 +101,24 @@ def ensure_styles(doc: Any, *, font: str = FONT) -> None:
         pf.space_after, pf.line_spacing = Pt(6), 1.15
         pf.widow_control = True
 
-    if "Heading 1" not in names:
-        st = styles.add_style("Heading 1", WD_STYLE_TYPE.PARAGRAPH)
-        st.base_style = styles["Normal"]
-        st.font.name, st.font.size, st.font.bold = font, Pt(14), True
-        pf = st.paragraph_format
-        pf.space_before, pf.space_after = Pt(14), Pt(6)
-        pf.keep_with_next = True
-        set_outline_level(st.element.get_or_add_pPr(), 0)
-
-    if "Heading 2" not in names:
-        st = styles.add_style("Heading 2", WD_STYLE_TYPE.PARAGRAPH)
-        st.base_style = styles["Normal"]
-        st.font.name, st.font.size, st.font.bold = font, Pt(11), True
-        pf = st.paragraph_format
-        pf.space_before, pf.space_after = Pt(10), Pt(4)
-        pf.keep_with_next = True
-        set_outline_level(st.element.get_or_add_pPr(), 1)
-
-    if "Heading 3" not in names:
-        st = styles.add_style("Heading 3", WD_STYLE_TYPE.PARAGRAPH)
-        st.base_style = styles["Normal"]
-        st.font.name, st.font.size, st.font.bold = font, Pt(11), True
-        pf = st.paragraph_format
-        pf.space_before, pf.space_after = Pt(8), Pt(4)
-        pf.keep_with_next = True
-        set_outline_level(st.element.get_or_add_pPr(), 2)
+    heading_specs: tuple[tuple[str, float, float, float, int, bool], ...] = (
+        ("Heading 1", 14.0, 14.0, 6.0, 0, False),
+        ("Heading 2", 11.0, 10.0, 4.0, 1, False),
+        ("Heading 3", 11.0, 8.0, 4.0, 2, False),
+        ("Heading 4", 10.5, 6.0, 3.0, 3, False),
+        ("Heading 5", 10.0, 6.0, 2.0, 4, True),
+        ("Heading 6", 10.0, 4.0, 2.0, 5, True),
+    )
+    for h_name, h_size, sp_before, sp_after, outline_lvl, is_italic in heading_specs:
+        if h_name not in names:
+            st = styles.add_style(h_name, WD_STYLE_TYPE.PARAGRAPH)
+            st.base_style = styles["Normal"]
+            st.font.name, st.font.size, st.font.bold = font, Pt(h_size), True
+            st.font.italic = is_italic
+            pf = st.paragraph_format
+            pf.space_before, pf.space_after = Pt(sp_before), Pt(sp_after)
+            pf.keep_with_next = True
+            set_outline_level(st.element.get_or_add_pPr(), outline_lvl)
 
     if STYLE_CAPTION not in names:
         st = styles.add_style(STYLE_CAPTION, WD_STYLE_TYPE.PARAGRAPH)
@@ -150,7 +160,17 @@ def ensure_styles(doc: Any, *, font: str = FONT) -> None:
         bdr.append(left)
         ppr.append(bdr)
 
-    managed = {STYLE_BODY, "Heading 2", STYLE_CAPTION, STYLE_REFERENCE, STYLE_NOTE}
+    managed = {
+        STYLE_BODY,
+        "Heading 2",
+        "Heading 3",
+        "Heading 4",
+        "Heading 5",
+        "Heading 6",
+        STYLE_CAPTION,
+        STYLE_REFERENCE,
+        STYLE_NOTE,
+    }
     for s in styles:
         if s.type == WD_STYLE_TYPE.PARAGRAPH and s.name in managed:
             rfonts = s.element.get_or_add_rPr().get_or_add_rFonts()
@@ -403,14 +423,17 @@ class SectionWriter:
         return para
 
     def heading(self, text: str, *, level: int = 2) -> Paragraph:
-        style_name = f"Heading {min(max(level, 1), 3)}"
+        clamped = min(max(level, 1), 6)
+        style_name = f"Heading {clamped}"
+        if style_name not in {s.name for s in self.doc.styles}:
+            ensure_styles(self.doc, font=self.font)
         para = self._para(style_name)
-        para.add_run(text)
-        set_outline_level(para._p.get_or_add_pPr(), level - 1)
+        add_inline_runs(para, text)
+        set_outline_level(para._p.get_or_add_pPr(), clamped - 1)
         return para
 
     def text(self, text: str) -> Paragraph:
-        """Body paragraph supporting inline ``**bold**`` and ``*italic*``."""
+        """Body paragraph supporting inline Markdown (bold/italic/code/math/links)."""
         para = self._para(STYLE_BODY)
         add_inline_runs(para, text)
         return para
@@ -437,7 +460,7 @@ class SectionWriter:
         para.add_run(f"{kind} ").bold = True
         add_seq_field(para, kind, n)
         para.add_run(". ").bold = True
-        para.add_run(text)
+        add_inline_runs(para, text)
         return para
 
     def table(
@@ -446,6 +469,7 @@ class SectionWriter:
         caption: str,
         *,
         col_widths_cm: Sequence[float] | None = None,
+        col_alignments: Sequence[Any] | None = None,
         number_format: str = "{:.2f}",
         decimal_sep: str | None = None,
         kind: str | None = None,
@@ -481,11 +505,20 @@ class SectionWriter:
         apply_table_borders(tbl)
 
         for j, name in enumerate(headers):
+            hdr_align = (
+                col_alignments[j]
+                if (
+                    col_alignments is not None
+                    and j < len(col_alignments)
+                    and col_alignments[j] is not None
+                )
+                else WD_ALIGN_PARAGRAPH.CENTER
+            )
             _cell_text(
                 tbl.cell(0, j),
                 str(name),
                 bold=True,
-                align=WD_ALIGN_PARAGRAPH.CENTER,
+                align=hdr_align,
                 font=self.font,
             )
         repeat_table_header(tbl.rows[0])
@@ -498,10 +531,20 @@ class SectionWriter:
                     shown = number_format.format(val).replace(".", sep)
                 else:
                     shown = str(val)
+                explicit_align = (
+                    col_alignments[j]
+                    if (col_alignments is not None and j < len(col_alignments))
+                    else None
+                )
+                cell_align = (
+                    explicit_align
+                    if explicit_align is not None
+                    else (WD_ALIGN_PARAGRAPH.RIGHT if numeric else WD_ALIGN_PARAGRAPH.LEFT)
+                )
                 _cell_text(
                     tbl.cell(i, j),
                     shown,
-                    align=WD_ALIGN_PARAGRAPH.RIGHT if numeric else WD_ALIGN_PARAGRAPH.LEFT,
+                    align=cell_align,
                     font=self.font,
                 )
 
@@ -546,17 +589,166 @@ class SectionWriter:
         self._para(STYLE_BODY).add_run().add_break(WD_BREAK.PAGE)
 
 
-def add_inline_runs(paragraph: Paragraph, text: str) -> None:
-    """Append runs for inline ``**bold**`` and ``*italic*`` markup."""
-    for part in _INLINE_RE.split(text):
-        if not part:
-            continue
-        if part.startswith("**"):
-            paragraph.add_run(part[2:-2]).bold = True
-        elif part.startswith("*"):
-            paragraph.add_run(part[1:-1]).italic = True
+def _apply_base_style(
+    run: Any,
+    *,
+    base_bold: bool = False,
+    font: str | None = None,
+    font_size_pt: float | None = None,
+) -> None:
+    if base_bold:
+        run.bold = True
+    if font is not None:
+        run.font.name = font
+    if font_size_pt is not None:
+        run.font.size = Pt(font_size_pt)
+
+
+def _append_hyperlink(
+    paragraph: Paragraph,
+    label: str,
+    url: str,
+    *,
+    base_bold: bool = False,
+    font: str | None = None,
+    font_size_pt: float | None = None,
+) -> None:
+    """Append a clickable OOXML ``w:hyperlink`` run (http/https/mailto only)."""
+    part = getattr(paragraph, "part", None)
+    if part is not None and hasattr(part, "relate_to"):
+        r_id = part.relate_to(url, RT.HYPERLINK, is_external=True)
+        hl = OxmlElement("w:hyperlink")
+        hl.set(qn("r:id"), r_id)
+        r = OxmlElement("w:r")
+        rpr = OxmlElement("w:rPr")
+        color = OxmlElement("w:color")
+        color.set(qn("w:val"), "0563C1")
+        rpr.append(color)
+        u = OxmlElement("w:u")
+        u.set(qn("w:val"), "single")
+        rpr.append(u)
+        if base_bold:
+            rpr.append(OxmlElement("w:b"))
+        if font is not None:
+            rfonts = OxmlElement("w:rFonts")
+            rfonts.set(qn("w:ascii"), font)
+            rfonts.set(qn("w:hAnsi"), font)
+            rpr.append(rfonts)
+        if font_size_pt is not None:
+            sz = OxmlElement("w:sz")
+            sz.set(qn("w:val"), str(int(round(font_size_pt * 2))))
+            rpr.append(sz)
+        r.append(rpr)
+        t = OxmlElement("w:t")
+        t.set(qn("xml:space"), "preserve")
+        t.text = label
+        r.append(t)
+        hl.append(r)
+        paragraph._p.append(hl)
+        return
+
+    run = paragraph.add_run(label)
+    _apply_base_style(run, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
+    run.underline = True
+    run.font.color.rgb = RGBColor(0x05, 0x63, 0xC1)
+
+
+def _is_probable_inline_math(inner: str) -> bool:
+    """Distinguish LaTeX inline math (``$x_1 + y_2$``) from prose currency (``$100 and $200``)."""
+    if not inner:
+        return False
+    if any(ch in _MATH_OP_CHARS for ch in inner):
+        return True
+    if _CURRENCY_PLAIN_RE.match(inner):
+        return False
+    return True
+
+
+def add_inline_runs(
+    paragraph: Paragraph,
+    text: str,
+    *,
+    base_bold: bool = False,
+    font: str | None = None,
+    font_size_pt: float | None = None,
+) -> None:
+    """Append runs for inline code, protected math, links, bold, italic, and strikethrough."""
+    if not text:
+        return
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            plain = paragraph.add_run(text[pos:start])
+            _apply_base_style(plain, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
+
+        kind = match.lastgroup
+        raw = match.group(0)
+        if kind in {"code1", "code2"}:
+            code_text = raw[2:-2] if kind == "code2" else raw[1:-1]
+            run = paragraph.add_run(code_text)
+            _apply_base_style(
+                run,
+                base_bold=base_bold,
+                font="Consolas",
+                font_size_pt=(font_size_pt - 0.5) if font_size_pt is not None else 9.5,
+            )
+        elif kind == "dmath":
+            run = paragraph.add_run(raw)
+            _apply_base_style(
+                run,
+                base_bold=base_bold,
+                font="Cambria Math",
+                font_size_pt=font_size_pt,
+            )
+        elif kind == "imath":
+            inner = raw[1:-1]
+            if _is_probable_inline_math(inner):
+                run = paragraph.add_run(raw)
+                _apply_base_style(
+                    run,
+                    base_bold=base_bold,
+                    font="Cambria Math",
+                    font_size_pt=font_size_pt,
+                )
+            else:
+                # Re-emit currency text literally without breaking math protection
+                plain = paragraph.add_run(raw)
+                _apply_base_style(
+                    plain, base_bold=base_bold, font=font, font_size_pt=font_size_pt
+                )
+        elif kind == "link":
+            _append_hyperlink(
+                paragraph,
+                match.group("link_label"),
+                match.group("link_url"),
+                base_bold=base_bold,
+                font=font,
+                font_size_pt=font_size_pt,
+            )
+        elif kind == "bold_italic":
+            run = paragraph.add_run(raw[3:-3])
+            _apply_base_style(run, base_bold=True, font=font, font_size_pt=font_size_pt)
+            run.italic = True
+        elif kind in {"bold", "ubold"}:
+            run = paragraph.add_run(raw[2:-2])
+            _apply_base_style(run, base_bold=True, font=font, font_size_pt=font_size_pt)
+        elif kind == "strike":
+            run = paragraph.add_run(raw[2:-2])
+            _apply_base_style(run, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
+            run.font.strike = True
+        elif kind in {"italic", "uitalic"}:
+            run = paragraph.add_run(raw[1:-1])
+            _apply_base_style(run, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
+            run.italic = True
         else:
-            paragraph.add_run(part)
+            run = paragraph.add_run(raw)
+            _apply_base_style(run, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
+        pos = end
+
+    if pos < len(text):
+        tail = paragraph.add_run(text[pos:])
+        _apply_base_style(tail, base_bold=base_bold, font=font, font_size_pt=font_size_pt)
 
 
 def add_seq_field(para: Paragraph, kind: str, cached: int) -> None:
@@ -589,8 +781,7 @@ def _cell_text(
     para = cell.paragraphs[0]
     para.alignment = align
     para.paragraph_format.space_after = Pt(0)
-    run = para.add_run(text)
-    run.font.name, run.font.size, run.bold = font, Pt(9.5), bold
+    add_inline_runs(para, text, base_bold=bold, font=font, font_size_pt=9.5)
 
 
 def apply_table_borders(tbl: Table) -> None:

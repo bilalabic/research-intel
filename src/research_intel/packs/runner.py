@@ -63,7 +63,11 @@ def validate_active_pack(
     warnings: list[str] = []
     checks: dict[str, Any] = {}
 
-    manifest_report = validate_pack_manifest(pack_id, packs_dir=packs_dir)
+    manifest_report = validate_pack_manifest(
+        pack_id,
+        packs_dir=packs_dir,
+        workspace_root=ws.root,
+    )
     checks["manifest"] = manifest_report["checks"]
     errors.extend(manifest_report["errors"])
     warnings.extend(manifest_report["warnings"])
@@ -77,7 +81,7 @@ def validate_active_pack(
             "checks": checks,
         }
 
-    manifest = get_pack(pack_id, packs_dir=packs_dir)
+    manifest = get_pack(pack_id, packs_dir=packs_dir, workspace_root=ws.root)
 
     # 1. Locale compatibility check
     locale_ok = config.locale in manifest.supported_locales
@@ -92,7 +96,7 @@ def validate_active_pack(
             f"(supported: {manifest.supported_locales})"
         )
 
-    # 2. Stage validation against pack workflow_stages (if specified)
+    # 2. Stage validation against pack workflow_stages (if specified) — fail fast on invalid stage
     norm_stage = normalize_stage(stage)
     if norm_stage is not None and manifest.workflow_stages is not None:
         valid_stage_ids = {s.id for s in manifest.workflow_stages.stages}
@@ -102,8 +106,15 @@ def validate_active_pack(
                 f"valid stages: {sorted(valid_stage_ids)}"
             )
             checks["stage"] = {"ok": False, "requested": stage, "valid": sorted(valid_stage_ids)}
-        else:
-            checks["stage"] = {"ok": True, "stage": norm_stage}
+            checks["validators"] = {}
+            return {
+                "ok": False,
+                "pack_id": pack_id,
+                "errors": errors,
+                "warnings": warnings,
+                "checks": checks,
+            }
+        checks["stage"] = {"ok": True, "stage": norm_stage}
 
     # 3. Execute declarative validators from pack.json
     validator_checks: dict[str, Any] = {}

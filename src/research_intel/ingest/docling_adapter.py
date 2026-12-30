@@ -153,13 +153,34 @@ def _extract_page_sizes(doc_dict: dict[str, Any]) -> dict[int, tuple[float | Non
             continue
         if pno < 1:
             continue
-        size = entry.get("size") if isinstance(entry.get("size"), dict) else {}
+        raw_size = entry.get("size")
+        size: dict[str, Any] = raw_size if isinstance(raw_size, dict) else {}
         w_raw = size.get("width", entry.get("width_pt"))
         h_raw = size.get("height", entry.get("height_pt"))
         width_pt = round(float(w_raw), 2) if w_raw is not None else None
         height_pt = round(float(h_raw), 2) if h_raw is not None else None
         sizes[pno] = (width_pt, height_pt)
     return sizes
+
+
+def _normalize_bbox_topdown(
+    bbox: tuple[float, float, float, float],
+    coord_origin: str | None,
+    page_height: float | None,
+) -> tuple[float, float, float, float]:
+    """Normalize Docling bbox into top-down PDF coordinates ``(x0, top, x1, bottom)``."""
+    left, y_a, right, y_b = bbox
+    x0 = round(min(left, right), 2)
+    x1 = round(max(left, right), 2)
+    origin_norm = (coord_origin or "").strip().upper()
+    is_bottom_left = origin_norm == "BOTTOMLEFT" or (origin_norm == "" and y_a > y_b)
+    if is_bottom_left and page_height is not None and page_height > 0:
+        top = round(max(0.0, page_height - max(y_a, y_b)), 2)
+        bottom = round(max(top, page_height - min(y_a, y_b)), 2)
+        return (x0, top, x1, bottom)
+    top = round(min(y_a, y_b), 2)
+    bottom = round(max(y_a, y_b), 2)
+    return (x0, top, x1, bottom)
 
 
 def _extract_table_grid(table_item: dict[str, Any]) -> tuple[list[str], list[list[str]]]:
@@ -217,20 +238,25 @@ def _extract_table_grid(table_item: dict[str, Any]) -> tuple[list[str], list[lis
 
         table_cells = data.get("table_cells")
         if isinstance(table_cells, list) and table_cells:
-            row_indices = [
-                int(c.get("start_row_offset_idx", 0)) for c in table_cells if isinstance(c, dict)
-            ]
-            col_indices = [
-                int(c.get("start_col_offset_idx", 0)) for c in table_cells if isinstance(c, dict)
-            ]
-            if not row_indices or not col_indices:
+            cell_bounds: list[tuple[int, int, int, int, dict[str, Any]]] = []
+            for cell in table_cells:
+                if not isinstance(cell, dict):
+                    continue
+                r0 = int(cell.get("start_row_offset_idx", 0))
+                c0 = int(cell.get("start_col_offset_idx", 0))
+                raw_r1 = cell.get("end_row_offset_idx")
+                raw_c1 = cell.get("end_col_offset_idx")
+                r1 = int(raw_r1) if raw_r1 is not None else (r0 + 1)
+                c1 = int(raw_c1) if raw_c1 is not None else (c0 + 1)
+                if r0 < 0 or c0 < 0 or r1 < r0 or c1 < c0:
+                    raise ValueError("Docling sparse table indices must be non-negative.")
+                r1 = max(r1, r0 + 1)
+                c1 = max(c1, c0 + 1)
+                cell_bounds.append((r0, r1, c0, c1, cell))
+            if not cell_bounds:
                 return [], []
-            if min(row_indices) < 0 or min(col_indices) < 0:
-                raise ValueError("Docling sparse table indices must be non-negative.")
-            max_row = max(row_indices)
-            max_col = max(col_indices)
-            n_rows = max_row + 1
-            n_cols = max_col + 1
+            n_rows = max(b[1] for b in cell_bounds)
+            n_cols = max(b[3] for b in cell_bounds)
             if (
                 n_rows > MAX_DOCLING_TABLE_ROWS
                 or n_cols > MAX_DOCLING_TABLE_COLS
@@ -243,15 +269,17 @@ def _extract_table_grid(table_item: dict[str, Any]) -> tuple[list[str], list[lis
                 )
             matrix = [["" for _ in range(n_cols)] for _ in range(n_rows)]
             header_rows: set[int] = set()
-            for cell in table_cells:
-                if not isinstance(cell, dict):
-                    continue
-                r_idx = int(cell.get("start_row_offset_idx", 0))
-                c_idx = int(cell.get("start_col_offset_idx", 0))
-                if 0 <= r_idx <= max_row and 0 <= c_idx <= max_col:
-                    matrix[r_idx][c_idx] = _clean_text(cell.get("text", ""))
-                    if bool(cell.get("column_header")):
-                        header_rows.add(r_idx)
+            for r0, r1, c0, c1, cell in cell_bounds:
+                text = _clean_text(cell.get("text", ""))
+                is_col_hdr = bool(cell.get("column_header"))
+                for rr in range(r0, r1):
+                    if is_col_hdr:
+                        header_rows.add(rr)
+                    for cc in range(c0, c1):
+                        if rr == r0 and cc == c0:
+                            matrix[rr][cc] = text
+                        elif not matrix[rr][cc]:
+                            matrix[rr][cc] = text if is_col_hdr else ""
             non_empty = [
                 (r_idx, row) for r_idx, row in enumerate(matrix) if any(cell for cell in row)
             ]
@@ -310,8 +338,8 @@ def convert_docling_dict(
 
     Preserves native Docling provenance (``page_no``, ``bbox``, ``charspan``) for every
     text item and table in ``metadata["item_provenance"]`` / ``metadata["table_provenance"]``
-    while building page-aligned ``DocumentPage``, ``DocumentSection``, and ``ExtractedTable``
-    structures compatible with ``anchor_quote()``.
+    AND emits compact top-down ``metadata["page_line_spans"]`` so ``anchor_quote()`` produces
+    exact ``SourceSpan.bbox`` coordinates across all parser tiers.
     """
     if not isinstance(doc_dict, dict):
         raise ValueError("doc_dict must be a dictionary exported from DoclingDocument.")
@@ -360,15 +388,19 @@ def convert_docling_dict(
             }
         )
 
-    # Walk text items, grouping text by page and sections while preserving native .prov
-    page_blocks: dict[int, list[str]] = {}
+    # Walk text items, tracking exact per-page items + section ownership for deterministic offsets
+    # Each entry: (text, bbox, coord_origin, section_idx_or_none, is_heading)
+    page_items: dict[
+        int,
+        list[tuple[str, tuple[float, float, float, float] | None, str | None, int | None, bool]],
+    ] = {}
     item_provenance: list[dict[str, Any]] = []
     doc_title: str | None = (
         _clean_text(doc_dict.get("title")) if isinstance(doc_dict.get("title"), str) else None
     )
 
     section_builders: list[dict[str, Any]] = []
-    active_section: dict[str, Any] | None = None
+    active_section_idx: int | None = None
 
     for idx, item in enumerate(raw_texts):
         if not isinstance(item, dict):
@@ -385,29 +417,41 @@ def convert_docling_dict(
         if label == "title" and not doc_title:
             doc_title = text
 
-        if label not in _SKIP_BODY_LABELS:
-            page_blocks.setdefault(pno, []).append(text)
-
-        if label in _HEADING_LABELS:
+        is_heading = label in _HEADING_LABELS
+        if is_heading:
             raw_level = item.get("level", 1)
             try:
                 level = min(max(int(raw_level), 1), 6)
             except (TypeError, ValueError):
                 level = 1
-            active_section = {
-                "section_id": self_ref or f"sec-{len(section_builders) + 1}",
-                "title": text,
-                "level": level,
-                "xpath": self_ref,
-                "page_no": pno,
-                "body_parts": [],
-                "native_charspan": prov["charspan"],
-                "native_bbox": prov["bbox"],
-            }
-            section_builders.append(active_section)
-        elif label not in _SKIP_BODY_LABELS and active_section is not None:
-            active_section["body_parts"].append(text)
+            active_section_idx = len(section_builders)
+            section_builders.append(
+                {
+                    "section_id": self_ref or f"sec-{active_section_idx + 1}",
+                    "title": text,
+                    "level": level,
+                    "xpath": self_ref,
+                    "page_no": pno,
+                    "body_parts": [],
+                    "char_start": None,
+                    "char_end": None,
+                    "native_charspan": prov["charspan"],
+                    "native_bbox": prov["bbox"],
+                }
+            )
+        elif label not in _SKIP_BODY_LABELS and active_section_idx is not None:
+            section_builders[active_section_idx]["body_parts"].append(text)
 
+        if label not in _SKIP_BODY_LABELS:
+            page_items.setdefault(pno, []).append(
+                (text, prov["bbox"], prov["coord_origin"], active_section_idx, is_heading)
+            )
+
+        active_title = (
+            section_builders[active_section_idx]["title"]
+            if active_section_idx is not None
+            else None
+        )
         item_provenance.append(
             {
                 "item_index": idx,
@@ -420,7 +464,7 @@ def convert_docling_dict(
                 "charspan": list(prov["charspan"]) if prov["charspan"] is not None else None,
                 "char_start": prov["charspan"][0] if prov["charspan"] is not None else None,
                 "char_end": prov["charspan"][1] if prov["charspan"] is not None else None,
-                "section_path": active_section["title"] if active_section else None,
+                "section_path": active_title,
             }
         )
 
@@ -428,27 +472,58 @@ def convert_docling_dict(
         doc_title = _clean_text(doc_dict["name"])
 
     # Determine full page range (union of declared pages, text pages, and table pages)
-    page_numbers = sorted(set(page_sizes) | set(page_blocks) | set(tables_by_page))
+    page_numbers = sorted(set(page_sizes) | set(page_items) | set(tables_by_page))
     pages: list[DocumentPage] = []
     full_chunks: list[str] = []
+    page_line_spans: dict[str, list[list[float | int]]] = {}
     cursor = 0
     non_ws_total = 0
 
     for pno in page_numbers:
-        page_text = "\n".join(page_blocks.get(pno, []))
         if full_chunks:
             cursor += 2  # "\n\n" page separator
-        start = cursor
-        full_chunks.append(page_text)
-        cursor += len(page_text)
-        non_ws_total += len(re.sub(r"\s+", "", page_text))
+        page_start = cursor
         width_pt, height_pt = page_sizes.get(pno, (None, None))
+        entries = page_items.get(pno, [])
+
+        local_parts: list[str] = []
+        local_spans: list[list[float | int]] = []
+        local_cursor = 0
+        for text, raw_bbox, coord_origin, sec_idx, is_heading in entries:
+            if local_parts:
+                local_cursor += 1  # "\n" separator within page
+            item_local_start = local_cursor
+            item_local_end = item_local_start + len(text)
+            local_parts.append(text)
+            local_cursor = item_local_end
+
+            if raw_bbox is not None:
+                x0, top, x1, bottom = _normalize_bbox_topdown(raw_bbox, coord_origin, height_pt)
+                local_spans.append([item_local_start, item_local_end, x0, top, x1, bottom])
+
+            if sec_idx is not None:
+                sec_rec = section_builders[sec_idx]
+                g_start = page_start + item_local_start
+                g_end = page_start + item_local_end
+                if is_heading or sec_rec["char_start"] is None:
+                    sec_rec["char_start"] = g_start
+                    sec_rec["page_no"] = pno
+                if sec_rec["char_end"] is None or g_end > sec_rec["char_end"]:
+                    sec_rec["char_end"] = g_end
+
+        page_text = "\n".join(local_parts)
+        full_chunks.append(page_text)
+        cursor = page_start + len(page_text)
+        non_ws_total += len(re.sub(r"\s+", "", page_text))
+        if local_spans:
+            page_line_spans[str(pno)] = local_spans
+
         pages.append(
             DocumentPage(
                 page_no=pno,
                 text=page_text,
                 char_count=len(page_text),
-                char_start=start,
+                char_start=page_start,
                 char_end=cursor,
                 width_pt=width_pt,
                 height_pt=height_pt,
@@ -457,40 +532,14 @@ def convert_docling_dict(
         )
 
     full_text = "\n\n".join(full_chunks)
-    page_by_no = {p.page_no: p for p in pages}
 
-    # Build DocumentSections with accurate offsets into full_text
+    # Build DocumentSections from exact tracked offsets
     sections: list[DocumentSection] = []
     abstract_text: str | None = None
-    search_cursor = 0
 
     for sec in section_builders:
         sec_title: str = sec["title"]
         sec_body = "\n".join(sec["body_parts"])
-        pno = sec["page_no"]
-        page_obj = page_by_no.get(pno)
-        char_start: int | None = None
-        char_end: int | None = None
-
-        if page_obj is not None:
-            rel_idx = page_obj.text.find(sec_title)
-            if rel_idx != -1:
-                char_start = page_obj.char_start + rel_idx
-                if sec["body_parts"]:
-                    last_part = sec["body_parts"][-1]
-                    last_idx = full_text.find(last_part, char_start)
-                    if last_idx != -1:
-                        char_end = last_idx + len(last_part)
-                if char_end is None:
-                    char_end = char_start + len(sec_title)
-                search_cursor = max(search_cursor, char_end)
-        if char_start is None:
-            pos = full_text.find(sec_title, search_cursor)
-            if pos != -1:
-                char_start = pos
-                char_end = pos + len(sec_title)
-                search_cursor = char_end
-
         if (
             abstract_text is None
             and fold_tr(sec_title.strip(), ascii_fold=False) in _ABSTRACT_TITLES
@@ -505,9 +554,9 @@ def convert_docling_dict(
                 level=sec["level"],
                 text=sec_body,
                 xpath=sec["xpath"],
-                page_no=pno,
-                char_start=char_start,
-                char_end=char_end,
+                page_no=sec["page_no"],
+                char_start=sec["char_start"],
+                char_end=sec["char_end"],
             )
         )
 
@@ -539,6 +588,7 @@ def convert_docling_dict(
             "avg_non_ws_chars_per_page": round(avg_chars, 2),
             "item_provenance": item_provenance,
             "table_provenance": table_provenance,
+            "page_line_spans": page_line_spans,
         },
         warnings=warnings,
     )

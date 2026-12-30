@@ -24,11 +24,38 @@ from research_intel.schemas.workspace import ActivePackRef
 _DEFAULT_PACK_ID = "tubitak-2209a"
 
 
+def _resolve_optional_workspace_root(
+    args: argparse.Namespace,
+    command: str,
+) -> tuple[Path | None, int | None]:
+    """Resolve ``--workspace`` (failing closed if missing) or detect cwd workspace gracefully."""
+    explicit_ws = getattr(args, "workspace", None)
+    ws_root = Workspace.find_root(explicit_ws)
+    if explicit_ws is not None and ws_root is None:
+        return None, emit_result(
+            command,
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=bool(getattr(args, "json", False)),
+            errors=[
+                CliMessage(
+                    code="WORKSPACE_NOT_FOUND",
+                    message=f"No workspace.json found at or above {Path(explicit_ws).resolve()}",
+                    remediation="Verify '--workspace <dir>' or omit '--workspace'.",
+                )
+            ],
+        )
+    return ws_root, None
+
+
 def handle_pack_list(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     quiet = bool(getattr(args, "quiet", False))
+    ws_root, err_code = _resolve_optional_workspace_root(args, "ri pack list")
+    if err_code is not None:
+        return err_code
     try:
-        manifests = list_packs()
+        manifests = list_packs(workspace_root=ws_root)
     except (ValidationError, ValueError, OSError) as exc:
         return emit_result(
             "ri pack list",
@@ -44,7 +71,7 @@ def handle_pack_list(args: argparse.Namespace) -> int:
             ],
         )
 
-    items = [
+    items: list[dict[str, Any]] = [
         {
             "pack_id": m.pack_id,
             "display_name": m.display_name,
@@ -65,13 +92,17 @@ def handle_pack_list(args: argparse.Namespace) -> int:
     if not as_json:
         rows = [
             [
-                item["pack_id"],
-                item["version"],
-                ",".join(item["supported_locales"]),
-                item["default_rules"],
-                ", ".join(item["workflow_stages"]) or "-",
+                m.pack_id,
+                m.version,
+                ",".join(m.supported_locales),
+                m.default_rules,
+                (
+                    ", ".join(s.id for s in m.workflow_stages.stages)
+                    if m.workflow_stages and m.workflow_stages.stages
+                    else "-"
+                ),
             ]
-            for item in items
+            for m in manifests
         ]
         human_text = "\n".join(
             [
@@ -102,6 +133,7 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
     pack_id: str | None = getattr(args, "pack_id", None)
     explicit_ws = getattr(args, "workspace", None)
     ws_id: str | None = None
+    ws_root: Path | None = None
     locale = None
 
     if not pack_id:
@@ -111,6 +143,7 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
                 return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
             pack_id = cfg.active_pack.pack_id
             ws_id = cfg.workspace_id
+            ws_root = ws.root
             locale = cfg.locale
         else:
             try:
@@ -118,12 +151,18 @@ def handle_pack_validate(args: argparse.Namespace) -> int:
                 cfg = ws.load_config()
                 pack_id = cfg.active_pack.pack_id
                 ws_id = cfg.workspace_id
+                ws_root = ws.root
                 locale = cfg.locale
             except FileNotFoundError:
                 pack_id = _DEFAULT_PACK_ID
+    else:
+        ws_root, err_code = _resolve_optional_workspace_root(args, "ri pack validate")
+        if err_code is not None:
+            return err_code
 
     report = validate_pack_manifest(
         pack_id,
+        workspace_root=ws_root,
         require_skills=bool(getattr(args, "require_skills", False)),
     )
     ok = bool(report["ok"])
@@ -171,7 +210,7 @@ def handle_pack_enable(args: argparse.Namespace) -> int:
         return err_code if err_code is not None else int(ExitCode.USAGE_ERROR)
 
     try:
-        manifest = get_pack(pack_id)
+        manifest = get_pack(pack_id, workspace_root=ws.root)
     except (FileNotFoundError, ValidationError, ValueError) as exc:
         return emit_result(
             "ri pack enable",
@@ -301,13 +340,15 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
     cache_arg = getattr(args, "cache_dir", None)
     cache_dir = Path(cache_arg).resolve() if cache_arg else None
 
-    if cache_dir is None:
-        ws_root = Workspace.find_root(getattr(args, "workspace", None))
-        if ws_root is not None:
-            cache_dir = Workspace(ws_root).cache_dir / "pack-watch" / pack_id
+    ws_root, err_code = _resolve_optional_workspace_root(args, "ri pack watch")
+    if err_code is not None:
+        return err_code
+
+    if cache_dir is None and ws_root is not None:
+        cache_dir = Workspace(ws_root).cache_dir / "pack-watch" / pack_id
 
     try:
-        get_pack(pack_id)
+        get_pack(pack_id, workspace_root=ws_root)
     except (FileNotFoundError, ValidationError, ValueError) as exc:
         return emit_result(
             "ri pack watch",
@@ -338,7 +379,11 @@ def handle_pack_watch(args: argparse.Namespace) -> int:
             ],
         )
 
-    report: dict[str, Any] = watch_call_sources(pack_id=pack_id, cache_dir=cache_dir)
+    report: dict[str, Any] = watch_call_sources(
+        pack_id=pack_id,
+        cache_dir=cache_dir,
+        workspace_root=ws_root,
+    )
     ok = bool(report["ok"]) and report.get("unreachable_count", 0) == 0
 
     warnings: list[CliMessage] = []

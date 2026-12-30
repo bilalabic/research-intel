@@ -33,8 +33,11 @@ def test_fuzz10_bibtex_and_ris_linear_time_and_total_function() -> None:
     bib_toks = [
         "@article{k,",
         "@inproceedings{c2024,",
+        "@string{j={Journal}}",
         "title={",
-        "author={A and B},",
+        'title={12" Wafer},',
+        r"title={G\"okhan \c{c}\u{g} \'e},",
+        "author={{TÜBİTAK} and A and B},",
         "}",
         '"',
         '\\"',
@@ -50,6 +53,8 @@ def test_fuzz10_bibtex_and_ris_linear_time_and_total_function() -> None:
         "TI  - Title part ",
         "continuation line\r\n",
         "AU  - Yilmaz, Ayse\n",
+        "PB  - Publisher\n",
+        "JF  - Full Journal Name\n",
         "AB  - Abstract ",
         "more abstract text\r\n",
         "PY  - 2024\n",
@@ -73,6 +78,56 @@ def test_fuzz10_bibtex_and_ris_linear_time_and_total_function() -> None:
     assert isinstance(_parse_bibtex(huge_braces), list)
     assert isinstance(_parse_bibtex(huge_ats), list)
     assert time.perf_counter() - t0 < 1.0
+
+
+def test_fuzz_asysd_dedup_hard_vetoes_and_cluster_invariants() -> None:
+    from research_intel.discovery.dedup import deduplicate_records
+    from research_intel.discovery.http_client import ProviderRecord
+    from research_intel.schemas.catalog import CslAuthor
+
+    rng = random.Random(SEED + 10)
+    topics = [
+        "Deep Learning Clinical Triage Systems",
+        "Turkish Biomedical Named Entity Recognition",
+        "Editorial",
+        "Comment on Deep Learning Clinical Triage Systems",
+        "Corrigendum",
+        "Statistical Power Analysis in Meta Reviews",
+    ]
+    surnames = ["Yılmaz", "Yilmaz", "Kaya", "Demir", "Smith", "Jones"]
+    providers = ("openalex", "crossref", "europe_pmc", "arxiv")
+
+    for _ in range(25):
+        n = rng.randint(6, 20)
+        recs: list[ProviderRecord] = []
+        for _idx in range(n):
+            doi = f"10.1000/fuzz.{rng.randint(1, 6)}" if rng.random() < 0.65 else None
+            pmid = str(30000000 + rng.randint(1, 5)) if rng.random() < 0.3 else None
+            recs.append(
+                ProviderRecord(
+                    provider=rng.choice(providers),  # type: ignore[arg-type]
+                    title=rng.choice(topics),
+                    year=rng.choice([2022, 2023, 2024, None]),
+                    authors=[CslAuthor(family=rng.choice(surnames), given="A.")],
+                    doi=doi,
+                    pmid=pmid,
+                    volume=str(rng.randint(1, 4)) if rng.random() < 0.5 else None,
+                    page=f"{rng.randint(1, 50)}-{rng.randint(51, 90)}"
+                    if rng.random() < 0.5
+                    else None,
+                )
+            )
+
+        res = deduplicate_records(recs)
+        # Partition invariant: every index 0..n-1 appears in exactly one cluster
+        seen = [idx for clu in res.clusters for idx in clu.member_indices]
+        assert sorted(seen) == list(range(n))
+        # Hard-veto invariant: no cluster may contain two distinct valid DOIs or PMIDs
+        for clu in res.clusters:
+            dois = {recs[i].doi for i in clu.member_indices if recs[i].doi}
+            pmids = {recs[i].pmid for i in clu.member_indices if recs[i].pmid}
+            assert len(dois) <= 1
+            assert len(pmids) <= 1
 
 
 def test_fuzz_agreement_stats_invariants() -> None:

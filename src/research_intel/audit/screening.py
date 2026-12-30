@@ -24,6 +24,7 @@ Every committing step appends a privacy-scrubbed ``ProvenanceEvent`` with
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import secrets
@@ -36,15 +37,25 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from research_intel.audit.entailment import wrap_untrusted_excerpt
+from research_intel.core.errors import IntegrityBlockedError, UsageOrSchemaError
 from research_intel.core.io_utils import (
-    append_jsonl,
     read_json,
     read_jsonl,
+    read_text_utf8,
     sha256_bytes,
+    workspace_file_lock,
     write_json,
+    write_text_utf8,
 )
 from research_intel.core.provenance import record_event
+from research_intel.core.review_packets import (
+    ReviewPacketBlockedError,
+    ReviewPacketError,
+    canonical_packet_digest,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import redact_secrets, resolve_safe_path
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceRecord
@@ -74,15 +85,23 @@ STATUS_RESOLVED_INCLUDE = "resolved_include"
 STATUS_RESOLVED_EXCLUDE = "resolved_exclude"
 
 _BLOCKED_LIFECYCLES: frozenset[str] = frozenset({"blocked_retracted", "blocked_unverified"})
+_BLOCKED_TIERS: frozenset[EvidenceTier] = frozenset(
+    {EvidenceTier.RETRACTED_BLOCKED, EvidenceTier.UNVERIFIED_BLOCKED}
+)
 _SCREEN_IN_OVERRIDABLE: frozenset[str] = frozenset({"candidate", "verified", "screened_out"})
 _SCREEN_OUT_OVERRIDABLE: frozenset[str] = frozenset(
     {"candidate", "verified", "screened_in", "full_text_parsed"}
 )
 _AGREEMENT_CATEGORIES: tuple[str, str] = ("include", "exclude")
+_SCREENING_3CLASS_CATEGORIES: tuple[str, str, str] = ("include", "exclude", "uncertain")
+_VALID_RANKERS: tuple[str, ...] = ("auto", "cnb", "logreg", "rubric")
+_SCREENING_DIGEST_EXCLUDE: frozenset[str] = frozenset({"batch_sha256"})
 
 
-class ScreeningError(Exception):
+class ScreeningError(UsageOrSchemaError):
     """Structured screening error (default exit code 2)."""
+
+    default_code: str = "SCREENING_ERROR"
 
     def __init__(
         self,
@@ -92,14 +111,14 @@ class ScreeningError(Exception):
         exit_code: ExitCode = ExitCode.USAGE_ERROR,
         details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = exit_code
-        self.details = dict(details or {})
+        super().__init__(message, code=code, exit_code=exit_code, details=details)
 
 
-class ScreeningBlockedError(ScreeningError):
+class ScreeningBlockedError(ScreeningError, IntegrityBlockedError):
     """Fail-closed integrity / independence violation returning ``ExitCode.GATE_BLOCKED``."""
+
+    default_code: str = "SCREENING_BLOCKED"
+    default_exit_code: ExitCode = ExitCode.GATE_BLOCKED
 
     def __init__(
         self,
@@ -143,12 +162,12 @@ def _canonical_sha256(obj: Any) -> str:
 
 def compute_rubric_sha256(rubric: ScreeningRubric) -> str:
     """Canonical SHA-256 over the rubric content (excluding ``created_at``)."""
-    return _canonical_sha256(rubric.model_dump(mode="json", exclude={"created_at"}))
+    return canonical_packet_digest(rubric, exclude_fields={"created_at"})
 
 
 def compute_screening_packet_sha256(packet: ScreeningPacket) -> str:
     """Canonical SHA-256 over every immutable packet field (excluding ``batch_sha256``)."""
-    return _canonical_sha256(packet.model_dump(mode="json", exclude={"batch_sha256"}))
+    return canonical_packet_digest(packet, exclude_fields=_SCREENING_DIGEST_EXCLUDE)
 
 
 def load_rubric(ws: Workspace) -> ScreeningRubric | None:
@@ -323,49 +342,110 @@ def summarize_screening(
 # ---------------------------------------------------------------------------
 
 
+def _is_source_blocked(rec: SourceRecord, *, stage: str = "full_text") -> bool:
+    if (
+        rec.lifecycle_status in _BLOCKED_LIFECYCLES
+        or rec.evidence_tier == EvidenceTier.RETRACTED_BLOCKED
+    ):
+        return True
+    if rec.evidence_tier in _BLOCKED_TIERS:
+        return not (stage == "title_abstract" and rec.lifecycle_status == "candidate")
+    return False
+
+
+def _effective_lifecycle_decision_with_stage(
+    states: Mapping[tuple[str, str], SourceScreeningState],
+    source_id: str,
+) -> tuple[str, str] | None:
+    """Return ``(stage, decision)`` by stage precedence (full_text > title_abstract)."""
+    ft = states.get(("full_text", source_id))
+    if ft is not None and ft.final_decision is not None:
+        return ("full_text", ft.final_decision)
+    ta = states.get(("title_abstract", source_id))
+    if ta is not None and ta.final_decision is not None:
+        return ("title_abstract", ta.final_decision)
+    return None
+
+
+def _append_screening_records_atomic(ledger: Path, new_records: Sequence[ScreeningRecord]) -> None:
+    """Commit all records in one atomic buffer write (caller must hold workspace_file_lock)."""
+    if not new_records:
+        return
+    buf = "".join(
+        json.dumps(
+            rec.model_dump(mode="json", by_alias=True),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+        for rec in new_records
+    )
+    existing = read_text_utf8(ledger) if ledger.is_file() else ""
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    write_text_utf8(ledger, existing + buf, atomic=True)
+
+
 def _sync_catalog_lifecycle(
     ws: Workspace,
     decisions: Mapping[str, str],
+    *,
+    stages: Mapping[str, str] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     if not decisions:
         return [], []
-    catalog = ws.load_catalog()
-    updated: list[str] = []
-    skipped: list[dict[str, Any]] = []
-    changed = False
-    for sid, decision in sorted(decisions.items()):
-        rec = catalog.get_by_id(sid)
-        if rec is None:
-            skipped.append(
-                {
-                    "code": "SCREENED_SOURCE_NOT_IN_CATALOG",
-                    "message": f"Screened source '{sid}' is no longer present in the catalog.",
-                    "source_id": sid,
-                }
-            )
-            continue
-        target = "screened_in" if decision == "include" else "screened_out"
-        allowed = _SCREEN_IN_OVERRIDABLE if decision == "include" else _SCREEN_OUT_OVERRIDABLE
-        if rec.lifecycle_status == target:
-            continue
-        if rec.lifecycle_status not in allowed:
-            skipped.append(
-                {
-                    "code": "LIFECYCLE_SYNC_SKIPPED",
-                    "message": (
-                        f"Source '{sid}' keeps lifecycle_status '{rec.lifecycle_status}' "
-                        f"(screening decision '{decision}' cannot override it)."
-                    ),
-                    "source_id": sid,
-                }
-            )
-            continue
-        rec.lifecycle_status = target  # type: ignore[assignment]
-        catalog.upsert(rec)
-        updated.append(sid)
-        changed = True
-    if changed:
-        ws.save_catalog(catalog)
+    with workspace_file_lock(ws.catalog_path):
+        catalog = ws.load_catalog()
+        updated: list[str] = []
+        skipped: list[dict[str, Any]] = []
+        changed = False
+        for sid, decision in sorted(decisions.items()):
+            rec = catalog.get_by_id(sid)
+            if rec is None:
+                skipped.append(
+                    {
+                        "code": "SCREENED_SOURCE_NOT_IN_CATALOG",
+                        "message": f"Screened source '{sid}' is no longer present in the catalog.",
+                        "source_id": sid,
+                    }
+                )
+                continue
+            eff_stage = stages.get(sid, "full_text") if stages is not None else "full_text"
+            if _is_source_blocked(rec, stage=eff_stage):
+                skipped.append(
+                    {
+                        "code": "LIFECYCLE_SYNC_SKIPPED",
+                        "message": (
+                            f"Source '{sid}' is blocked ({rec.lifecycle_status} / "
+                            f"{rec.evidence_tier.value}); screening decision '{decision}' cannot "
+                            "override it."
+                        ),
+                        "source_id": sid,
+                    }
+                )
+                continue
+            target = "screened_in" if decision == "include" else "screened_out"
+            allowed = _SCREEN_IN_OVERRIDABLE if decision == "include" else _SCREEN_OUT_OVERRIDABLE
+            if rec.lifecycle_status == target:
+                continue
+            if rec.lifecycle_status not in allowed:
+                skipped.append(
+                    {
+                        "code": "LIFECYCLE_SYNC_SKIPPED",
+                        "message": (
+                            f"Source '{sid}' keeps lifecycle_status '{rec.lifecycle_status}' "
+                            f"(screening decision '{decision}' cannot override it)."
+                        ),
+                        "source_id": sid,
+                    }
+                )
+                continue
+            rec.lifecycle_status = target  # type: ignore[assignment]
+            catalog.upsert(rec)
+            updated.append(sid)
+            changed = True
+        if changed:
+            ws.save_catalog(catalog)
     return updated, skipped
 
 
@@ -537,14 +617,28 @@ def prepare_screening(
     slot: str,
     batch_size: int | None = None,
     auto_advance_uncertain: bool = False,
+    prioritize: bool = False,
+    ranker: str = "auto",
 ) -> dict[str, Any]:
-    """Write an isolated, vote-free packet for one slot under ``.research/screening/``."""
+    """Write an isolated, vote-free packet for one slot under ``.research/screening/``.
+
+    When ``prioritize=True``, unscreened candidates are ranked by the deterministic bilingual
+    active-learning engine trained **strictly on consensus-finalized decisions**
+    (``final_decision in ("include", "exclude")``) over the full non-blocked stage pool.
+    Pending single-slot votes and unresolved conflicts never enter training, ensuring Slot A
+    and Slot B receive identical prioritized batches in identical order with 0% leakage.
+    """
     if stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
     if slot not in SLOT_INSTRUCTIONS:
         raise ScreeningError(f"Unknown screener slot {slot!r}.", code="INVALID_SLOT")
     if batch_size is not None and batch_size <= 0:
         raise ScreeningError("batch_size must be a positive integer.", code="INVALID_BATCH_SIZE")
+    if ranker not in _VALID_RANKERS:
+        raise ScreeningError(
+            f"Unknown screening ranker {ranker!r}; expected one of {', '.join(_VALID_RANKERS)}.",
+            code="INVALID_RANKER",
+        )
 
     rubric = load_rubric(ws)
     if rubric is None:
@@ -560,24 +654,118 @@ def prepare_screening(
     already_voted = {
         sid for (st_stage, sid), st in states.items() if st_stage == stage and slot in st.votes
     }
+    blocked_ids = {
+        rec.source_id for rec in catalog.sources if _is_source_blocked(rec, stage=stage)
+    }
     if stage == "title_abstract":
-        pool = [
-            rec.source_id
-            for rec in catalog.sources
-            if rec.lifecycle_status not in _BLOCKED_LIFECYCLES
-        ]
+        pool = [rec.source_id for rec in catalog.sources if rec.source_id not in blocked_ids]
     else:
         auto_adv = auto_advance_uncertain or rubric.auto_advance_uncertain_title_abstract
-        pool = title_abstract_advanced_ids(states, auto_advance_uncertain=auto_adv)
+        pool = [
+            sid
+            for sid in title_abstract_advanced_ids(states, auto_advance_uncertain=auto_adv)
+            if sid not in blocked_ids
+        ]
 
-    candidates = sorted(sid for sid in dict.fromkeys(pool) if sid not in already_voted)
-    if batch_size is not None:
-        candidates = candidates[:batch_size]
-    if not candidates:
+    unique_pool = list(dict.fromkeys(pool))
+    unvoted_candidates = sorted(sid for sid in unique_pool if sid not in already_voted)
+    if not unvoted_candidates:
         raise ScreeningError(
             f"No sources awaiting slot '{slot}' screening at stage '{stage}'.",
             code="NO_SCREENING_CANDIDATES",
             details={"stage": stage, "slot": slot},
+        )
+
+    prioritization_meta: dict[str, Any] | None = None
+    if prioritize:
+        from research_intel.audit.priority_screening import (
+            WeightedDocument,
+            rank_screening_candidates,
+        )
+
+        # Build TF-IDF documents over the full non-blocked stage pool (slot-invariant).
+        pool_docs: list[WeightedDocument] = []
+        missing_in_candidates: list[str] = []
+        unvoted_set = set(unvoted_candidates)
+        for sid in sorted(unique_pool):
+            rec = catalog.get_by_id(sid)
+            if rec is None:
+                if sid in unvoted_set:
+                    missing_in_candidates.append(sid)
+                continue
+            ft_excerpt = (
+                _extract_fulltext_screening_excerpt(ws, sid) or ""
+                if stage == "full_text"
+                else ""
+            )
+            pool_docs.append(
+                WeightedDocument(
+                    source_id=sid,
+                    title=rec.csl.title,
+                    abstract=rec.csl.abstract or "",
+                    venue=rec.csl.container_title or "",
+                    fulltext_excerpt=ft_excerpt,
+                )
+            )
+        if missing_in_candidates:
+            missing_sid = missing_in_candidates[0]
+            raise ScreeningBlockedError(
+                f"Screening candidate '{missing_sid}' is missing from sources/catalog.json.",
+                code="SOURCE_NOT_IN_CATALOG",
+                details={"source_id": missing_sid},
+            )
+
+        # CRITICAL SLOT A<->B ISOLATION INVARIANT:
+        # Train strictly on consensus-finalized decisions (both slots agreed or human resolved);
+        # single-slot pending votes and unresolved conflicts MUST NEVER enter training.
+        consensus_labels: dict[str, str] = {}
+        for sid in unique_pool:
+            st = states.get((stage, sid))
+            if st is not None and st.final_decision in ("include", "exclude"):
+                consensus_labels[sid] = st.final_decision
+
+        pos_fields: list[tuple[str, float]] = [(rubric.research_question, 2.0)]
+        if config.title:
+            pos_fields.append((config.title, 1.0))
+        neg_fields: list[tuple[str, float]] = []
+        for crit in rubric.criteria:
+            pos_fields.append((crit.include, 1.5))
+            pos_fields.append((crit.element, 0.5))
+            if crit.exclude:
+                neg_fields.append((crit.exclude, 1.0))
+
+        ranking = rank_screening_candidates(
+            pool_documents=pool_docs,
+            candidate_ids=unvoted_candidates,
+            consensus_labels=consensus_labels,
+            rubric_positive_fields=pos_fields,
+            rubric_negative_fields=neg_fields,
+            ranker=ranker,
+        )
+        selected_ranked = (
+            ranking.ranked[:batch_size] if batch_size is not None else ranking.ranked
+        )
+        candidates = [entry.source_id for entry in selected_ranked]
+        prioritization_meta = {
+            "enabled": True,
+            "requested_ranker": ranking.requested_ranker,
+            "effective_ranker": ranking.effective_ranker,
+            "phase": ranking.phase,
+            "fallback_reason": ranking.fallback_reason,
+            "leak_free_consensus_only": True,
+            "training_counts": {
+                "final_included": ranking.n_train_included,
+                "final_excluded": ranking.n_train_excluded,
+                "total_finalized": ranking.n_train_total,
+            },
+            "pool_size": ranking.pool_size,
+            "unscreened_candidates": len(unvoted_candidates),
+            "vocab_size": ranking.vocab_size,
+            "scores": {entry.source_id: entry.score for entry in selected_ranked},
+        }
+    else:
+        candidates = (
+            unvoted_candidates[:batch_size] if batch_size is not None else unvoted_candidates
         )
 
     items: list[ScreeningPacketItem] = []
@@ -605,14 +793,15 @@ def prepare_screening(
         slot_instructions=SLOT_INSTRUCTIONS[slot],
         items=items,
     )
-    digest = compute_screening_packet_sha256(packet)
-    packet = packet.model_copy(update={"batch_sha256": digest})
-
-    out_dir = screening_packets_dir(ws)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    packet_path = resolve_safe_path(out_dir, f"{batch_id}-{slot}.json")
-    write_json(packet_path, packet)
-    return {
+    packet_path, digest, _sealed = seal_and_write_packet(
+        screening_packets_dir(ws),
+        batch_id,
+        packet,
+        digest_field="batch_sha256",
+        filename=f"{batch_id}-{slot}.json",
+        exclude_fields=_SCREENING_DIGEST_EXCLUDE,
+    )
+    out: dict[str, Any] = {
         "batch_id": batch_id,
         "batch_sha256": digest,
         "slot": slot,
@@ -622,7 +811,11 @@ def prepare_screening(
         "source_ids": candidates,
         "rubric_id": rubric.rubric_id,
         "rubric_version": rubric.rubric_version,
+        "prioritized": prioritize,
     }
+    if prioritization_meta is not None:
+        out["prioritization"] = prioritization_meta
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -632,33 +825,33 @@ def prepare_screening(
 
 def _load_verified_packet(ws: Workspace, batch_id: str, slot: str) -> tuple[ScreeningPacket, str]:
     try:
-        packet_path = resolve_safe_path(screening_packets_dir(ws), f"{batch_id}-{slot}.json")
-    except ValueError as exc:
-        raise ScreeningBlockedError(
-            f"Unsafe screening batch_id rejected: {exc}", code="INVALID_BATCH_ID"
-        ) from exc
-    if not packet_path.is_file():
+        _packet_path, raw_packet, expected = load_and_verify_packet(
+            screening_packets_dir(ws),
+            batch_id,
+            digest_field="batch_sha256",
+            filename=f"{batch_id}-{slot}.json",
+            exclude_fields=_SCREENING_DIGEST_EXCLUDE,
+        )
+    except ReviewPacketError as exc:
         raise ScreeningBlockedError(
             f"Prepared screening packet not found for batch '{batch_id}' slot '{slot}'.",
             code="SCREENING_BATCH_NOT_FOUND",
             details={"batch_id": batch_id, "slot": slot},
-        )
+        ) from exc
+    except ReviewPacketBlockedError as exc:
+        raise ScreeningBlockedError(
+            str(exc),
+            code=exc.code,
+            details={"batch_id": batch_id, "slot": slot},
+        ) from exc
     try:
-        packet = ScreeningPacket.model_validate(read_json(packet_path))
+        packet = ScreeningPacket.model_validate(raw_packet)
     except Exception as exc:  # noqa: BLE001
         raise ScreeningBlockedError(
             f"Stored screening packet '{batch_id}-{slot}' is corrupt or tampered: {exc}",
             code="PACKET_CORRUPT",
             details={"batch_id": batch_id, "slot": slot},
         ) from exc
-    expected = compute_screening_packet_sha256(packet)
-    if packet.batch_sha256 != expected:
-        raise ScreeningBlockedError(
-            f"Stored screening packet '{batch_id}-{slot}' failed SHA-256 integrity verification "
-            "(modified after preparation).",
-            code="PACKET_TAMPERED",
-            details={"batch_id": batch_id, "slot": slot},
-        )
     if packet.batch_id != batch_id or packet.slot != slot:
         raise ScreeningBlockedError(
             "Screening packet identity does not match its file name.",
@@ -686,7 +879,7 @@ def record_screening(
             f"Packet workspace_id '{packet.workspace_id}' does not match active workspace.",
             code="WORKSPACE_MISMATCH",
         )
-    if vote_payload.batch_sha256 != expected_sha:
+    if not hmac.compare_digest(vote_payload.batch_sha256, expected_sha):
         raise ScreeningBlockedError(
             f"Screening payload batch_sha256 mismatch for '{vote_payload.batch_id}': packet may "
             "be stale, tampered, or prompt-injected.",
@@ -704,59 +897,16 @@ def record_screening(
             "No screening rubric found (sources/screening_rubric.json).",
             code="SCREENING_RUBRIC_MISSING",
         )
-    if compute_rubric_sha256(rubric) != packet.rubric_sha256:
+    if not hmac.compare_digest(compute_rubric_sha256(rubric), packet.rubric_sha256):
         raise ScreeningBlockedError(
             "The active screening rubric changed after this packet was prepared.",
             code="RUBRIC_CHANGED_SINCE_PREPARE",
             details={"batch_id": packet.batch_id},
         )
 
-    records = load_screening_records(ws)
-    other_slot = "b" if packet.slot == "a" else "a"
-    for rec in records:
-        if rec.record_type != "vote":
-            continue
-        if rec.batch_id == packet.batch_id and rec.slot == packet.slot:
-            raise ScreeningBlockedError(
-                f"Slot '{packet.slot}' already committed batch '{packet.batch_id}'.",
-                code="SLOT_ALREADY_COMMITTED",
-                details={"batch_id": packet.batch_id, "slot": packet.slot},
-            )
-        if (
-            rec.batch_id == packet.batch_id
-            and rec.slot == other_slot
-            and rec.actor_id == vote_payload.screener_id
-        ):
-            raise ScreeningBlockedError(
-                f"Screener '{vote_payload.screener_id}' already committed slot '{other_slot}' "
-                f"for batch '{packet.batch_id}'; dual screening requires two independent "
-                "screeners.",
-                code="SCREENER_SLOT_COLLISION",
-                details={"batch_id": packet.batch_id, "screener_id": vote_payload.screener_id},
-            )
-
-    states = screening_states(records)
+    ledger = screening_ledger_path(ws)
     expected_ids = [item.source_id for item in packet.items]
     expected_set = set(expected_ids)
-    for sid in expected_ids:
-        st = states.get((packet.stage, sid))
-        if st is None:
-            continue
-        if packet.slot in st.votes:
-            raise ScreeningBlockedError(
-                f"Slot '{packet.slot}' already voted on '{sid}' at stage '{packet.stage}'.",
-                code="SLOT_ALREADY_COMMITTED",
-                details={"source_id": sid, "slot": packet.slot},
-            )
-        other = st.votes.get(other_slot)
-        if other is not None and other.actor_id == vote_payload.screener_id:
-            raise ScreeningBlockedError(
-                f"Screener '{vote_payload.screener_id}' already screened '{sid}' in slot "
-                f"'{other_slot}'; the same screener cannot occupy both slots.",
-                code="SCREENER_SLOT_COLLISION",
-                details={"source_id": sid, "screener_id": vote_payload.screener_id},
-            )
-
     votes_by_id: dict[str, Any] = {}
     for vote in vote_payload.votes:
         if vote.source_id in votes_by_id:
@@ -788,43 +938,88 @@ def record_screening(
             details={"missing_source_ids": missing},
         )
 
-    now = utc_now_iso()
-    new_records: list[ScreeningRecord] = []
-    for sid in expected_ids:
-        vote = votes_by_id[sid]
-        new_records.append(
-            ScreeningRecord(
-                record_id=_record_id("vote"),
-                record_type="vote",
-                stage=packet.stage,
-                source_id=sid,
-                batch_id=packet.batch_id,
-                batch_sha256=expected_sha,
-                slot=packet.slot,
-                actor_id=vote_payload.screener_id,
-                actor_kind=vote_payload.screener_kind,
-                model_id=vote_payload.model_id,
-                decision=vote.decision,
-                exclusion_reason=vote.exclusion_reason,
-                confidence=vote.confidence,
-                rationale=redact_secrets(vote.rationale)[:1000] if vote.rationale else None,
-                recorded_at=now,
+    other_slot = "b" if packet.slot == "a" else "a"
+    with workspace_file_lock(ledger):
+        records = load_screening_records(ws)
+        for rec in records:
+            if rec.record_type != "vote":
+                continue
+            if rec.batch_id == packet.batch_id and rec.slot == packet.slot:
+                raise ScreeningBlockedError(
+                    f"Slot '{packet.slot}' already committed batch '{packet.batch_id}'.",
+                    code="SLOT_ALREADY_COMMITTED",
+                    details={"batch_id": packet.batch_id, "slot": packet.slot},
+                )
+            if (
+                rec.batch_id == packet.batch_id
+                and rec.slot == other_slot
+                and rec.actor_id == vote_payload.screener_id
+            ):
+                raise ScreeningBlockedError(
+                    f"Screener '{vote_payload.screener_id}' already committed slot '{other_slot}' "
+                    f"for batch '{packet.batch_id}'; dual screening requires two independent "
+                    "screeners.",
+                    code="SCREENER_SLOT_COLLISION",
+                    details={"batch_id": packet.batch_id, "screener_id": vote_payload.screener_id},
+                )
+
+        states = screening_states(records)
+        for sid in expected_ids:
+            st = states.get((packet.stage, sid))
+            if st is None:
+                continue
+            if packet.slot in st.votes:
+                raise ScreeningBlockedError(
+                    f"Slot '{packet.slot}' already voted on '{sid}' at stage '{packet.stage}'.",
+                    code="SLOT_ALREADY_COMMITTED",
+                    details={"source_id": sid, "slot": packet.slot},
+                )
+            other = st.votes.get(other_slot)
+            if other is not None and other.actor_id == vote_payload.screener_id:
+                raise ScreeningBlockedError(
+                    f"Screener '{vote_payload.screener_id}' already screened '{sid}' in slot "
+                    f"'{other_slot}'; the same screener cannot occupy both slots.",
+                    code="SCREENER_SLOT_COLLISION",
+                    details={"source_id": sid, "screener_id": vote_payload.screener_id},
+                )
+
+        now = utc_now_iso()
+        new_records: list[ScreeningRecord] = []
+        for sid in expected_ids:
+            vote = votes_by_id[sid]
+            new_records.append(
+                ScreeningRecord(
+                    record_id=_record_id("vote"),
+                    record_type="vote",
+                    stage=packet.stage,
+                    source_id=sid,
+                    batch_id=packet.batch_id,
+                    batch_sha256=expected_sha,
+                    slot=packet.slot,
+                    actor_id=vote_payload.screener_id,
+                    actor_kind=vote_payload.screener_kind,
+                    model_id=vote_payload.model_id,
+                    decision=vote.decision,
+                    exclusion_reason=vote.exclusion_reason,
+                    confidence=vote.confidence,
+                    rationale=redact_secrets(vote.rationale)[:1000] if vote.rationale else None,
+                    recorded_at=now,
+                )
             )
-        )
-    ledger = screening_ledger_path(ws)
-    for rec in new_records:
-        append_jsonl(ledger, rec)
+        _append_screening_records_atomic(ledger, new_records)
 
     post_states = screening_states([*records, *new_records])
     decision_counts: Counter[str] = Counter(v.decision for v in votes_by_id.values())
     status_counts: Counter[str] = Counter()
     lifecycle_decisions: dict[str, str] = {}
+    lifecycle_stages: dict[str, str] = {}
     for sid in expected_ids:
         st = post_states[(packet.stage, sid)]
         status_counts[st.status] += 1
-        if st.final_decision is not None:
-            lifecycle_decisions[sid] = st.final_decision
-    updated, skipped = _sync_catalog_lifecycle(ws, lifecycle_decisions)
+        resolved = _effective_lifecycle_decision_with_stage(post_states, sid)
+        if resolved is not None:
+            lifecycle_stages[sid], lifecycle_decisions[sid] = resolved
+    updated, skipped = _sync_catalog_lifecycle(ws, lifecycle_decisions, stages=lifecycle_stages)
 
     is_llm = vote_payload.screener_kind == "llm_model"
     prov = record_event(
@@ -883,7 +1078,8 @@ def resolve_screening(
                     raise ScreeningBlockedError(
                         "Tie-break resolutions must be made by a human resolver "
                         f"(got resolver_kind={item.get('resolver_kind')!r}); AI-only "
-                        "tie-breaks are forbidden by RAISE 2025 / PRISMA-trAIce 2025.",
+                        "tie-breaks are forbidden by PRISMA 2020, RAISE (2025/2026), and "
+                        "the Cochrane/Campbell/JBI/CEE 2025 Joint Position Statement.",
                         code="TIE_BREAK_NOT_HUMAN",
                         details={"source_id": item.get("source_id")},
                     )
@@ -892,79 +1088,103 @@ def resolve_screening(
         resolve_payload = payload
 
     rubric = load_rubric(ws)
-    records = load_screening_records(ws)
-    states = screening_states(records)
+    ledger = screening_ledger_path(ws)
     seen: set[tuple[str, str]] = set()
     warnings: list[dict[str, Any]] = []
     kinds: Counter[str] = Counter()
-    for res in resolve_payload.resolutions:
-        key = (res.stage, res.source_id)
-        if key in seen:
-            raise ScreeningBlockedError(
-                f"Duplicate tie-break for '{res.source_id}' at stage '{res.stage}'.",
-                code="DUPLICATE_RESOLUTION",
-            )
-        seen.add(key)
-        st = states.get(key)
-        if st is None or len(st.votes) < 2:
-            raise ScreeningBlockedError(
-                f"Cannot resolve '{res.source_id}' at stage '{res.stage}': both independent "
-                "slots must commit before a tie-break (single-slot screening fails closed).",
-                code="SINGLE_SLOT_TIE_BREAK",
-                details={"source_id": res.source_id, "stage": res.stage},
-            )
-        if st.resolution is not None:
-            raise ScreeningBlockedError(
-                f"'{res.source_id}' at stage '{res.stage}' was already resolved.",
-                code="ALREADY_RESOLVED",
-                details={"source_id": res.source_id, "stage": res.stage},
-            )
-        if (
-            rubric is not None
-            and res.exclusion_reason is not None
-            and res.exclusion_reason not in rubric.allowed_exclusion_reasons
-        ):
-            raise ScreeningError(
-                f"Exclusion reason '{res.exclusion_reason}' is not allowed by the rubric.",
-                code="EXCLUSION_REASON_NOT_ALLOWED",
-                details={"source_id": res.source_id},
-            )
-        voters = {v.actor_id for v in st.votes.values()}
-        if res.resolver_id in voters:
-            warnings.append(
-                {
-                    "code": "RESOLVER_WAS_SCREENER",
-                    "message": (
-                        f"Resolver '{res.resolver_id}' also screened '{res.source_id}'; an "
-                        "independent third reviewer is recommended."
-                    ),
-                    "source_id": res.source_id,
-                }
-            )
-        kinds["verification_sample" if st.was_agreed_before_resolution else "conflict"] += 1
 
-    now = utc_now_iso()
-    new_records = [
-        ScreeningRecord(
-            record_id=_record_id("res"),
-            record_type="resolution",
-            stage=res.stage,
-            source_id=res.source_id,
-            actor_id=res.resolver_id,
-            actor_kind="human",
-            decision=res.final_decision,
-            exclusion_reason=res.exclusion_reason,
-            rationale=redact_secrets(res.rationale)[:1000],
-            recorded_at=now,
-        )
-        for res in resolve_payload.resolutions
-    ]
-    ledger = screening_ledger_path(ws)
-    for rec in new_records:
-        append_jsonl(ledger, rec)
+    with workspace_file_lock(ledger):
+        records = load_screening_records(ws)
+        states = screening_states(records)
+        for res in resolve_payload.resolutions:
+            key = (res.stage, res.source_id)
+            if key in seen:
+                raise ScreeningBlockedError(
+                    f"Duplicate tie-break for '{res.source_id}' at stage '{res.stage}'.",
+                    code="DUPLICATE_RESOLUTION",
+                )
+            seen.add(key)
+            st = states.get(key)
+            if st is None or len(st.votes) < 2:
+                raise ScreeningBlockedError(
+                    f"Cannot resolve '{res.source_id}' at stage '{res.stage}': both independent "
+                    "slots must commit before a tie-break (single-slot screening fails closed).",
+                    code="SINGLE_SLOT_TIE_BREAK",
+                    details={"source_id": res.source_id, "stage": res.stage},
+                )
+            if st.resolution is not None:
+                raise ScreeningBlockedError(
+                    f"'{res.source_id}' at stage '{res.stage}' was already resolved.",
+                    code="ALREADY_RESOLVED",
+                    details={"source_id": res.source_id, "stage": res.stage},
+                )
+            if (
+                rubric is not None
+                and res.exclusion_reason is not None
+                and res.exclusion_reason not in rubric.allowed_exclusion_reasons
+            ):
+                raise ScreeningError(
+                    f"Exclusion reason '{res.exclusion_reason}' is not allowed by the rubric.",
+                    code="EXCLUSION_REASON_NOT_ALLOWED",
+                    details={"source_id": res.source_id},
+                )
+            voters = {v.actor_id for v in st.votes.values()}
+            if res.resolver_id in voters:
+                warnings.append(
+                    {
+                        "code": "RESOLVER_WAS_SCREENER",
+                        "message": (
+                            f"Resolver '{res.resolver_id}' also screened '{res.source_id}'; an "
+                            "independent third reviewer is recommended."
+                        ),
+                        "source_id": res.source_id,
+                    }
+                )
+            kinds["verification_sample" if st.was_agreed_before_resolution else "conflict"] += 1
 
+        now = utc_now_iso()
+        new_records = [
+            ScreeningRecord(
+                record_id=_record_id("res"),
+                record_type="resolution",
+                stage=res.stage,
+                source_id=res.source_id,
+                actor_id=res.resolver_id,
+                actor_kind="human",
+                decision=res.final_decision,
+                exclusion_reason=res.exclusion_reason,
+                rationale=redact_secrets(res.rationale)[:1000],
+                recorded_at=now,
+            )
+            for res in resolve_payload.resolutions
+        ]
+        _append_screening_records_atomic(ledger, new_records)
+
+    post_states = screening_states([*records, *new_records])
     decisions = {res.source_id: res.final_decision for res in resolve_payload.resolutions}
-    updated, skipped = _sync_catalog_lifecycle(ws, decisions)
+    lifecycle_decisions: dict[str, str] = {}
+    lifecycle_stages: dict[str, str] = {}
+    for res in resolve_payload.resolutions:
+        resolved = _effective_lifecycle_decision_with_stage(post_states, res.source_id)
+        if resolved is not None:
+            lifecycle_stages[res.source_id], lifecycle_decisions[res.source_id] = resolved
+        if res.stage == "title_abstract":
+            ft_st = post_states.get(("full_text", res.source_id))
+            if ft_st is not None and ft_st.final_decision is not None and (
+                ft_st.final_decision != res.final_decision
+            ):
+                warnings.append(
+                    {
+                        "code": "SUPERSEDED_BY_FULL_TEXT_DECISION",
+                        "message": (
+                            f"Title/abstract resolution '{res.final_decision}' for "
+                            f"'{res.source_id}' is superseded by finalized full-text decision "
+                            f"'{ft_st.final_decision}'; catalog lifecycle preserved."
+                        ),
+                        "source_id": res.source_id,
+                    }
+                )
+    updated, skipped = _sync_catalog_lifecycle(ws, lifecycle_decisions, stages=lifecycle_stages)
     warnings.extend(skipped)
     prov = record_event(
         ws,
@@ -1005,8 +1225,62 @@ def _binary(decision: str) -> str:
     return "exclude" if decision == "exclude" else "include"
 
 
-def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any]:
-    """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1 + SE/CI) per stage."""
+def _chronological_finalized_outcomes(
+    records: Sequence[ScreeningRecord],
+    states: Mapping[tuple[str, str], SourceScreeningState],
+    *,
+    stage: str,
+    allowed_ids: set[str] | None = None,
+) -> tuple[list[int], list[str]]:
+    """Return chronological consensus outcomes (1=include, 0=exclude) and finalized include IDs."""
+    seen_votes: dict[str, dict[str, str]] = {}
+    finalized_at: dict[str, int] = {}
+    for idx, rec in enumerate(records):
+        if rec.stage != stage:
+            continue
+        sid = rec.source_id
+        if allowed_ids is not None and sid not in allowed_ids:
+            continue
+        st = states.get((stage, sid))
+        if st is None or st.final_decision not in ("include", "exclude"):
+            continue
+        if rec.record_type == "vote" and rec.slot is not None:
+            slot_map = seen_votes.setdefault(sid, {})
+            slot_map[rec.slot] = rec.decision
+            if (
+                sid not in finalized_at
+                and len(slot_map) == 2
+                and slot_map.get("a") == slot_map.get("b")
+                and slot_map.get("a") in ("include", "exclude")
+            ):
+                finalized_at[sid] = idx
+        elif rec.record_type == "resolution" and sid not in finalized_at:
+            finalized_at[sid] = idx
+
+    ordered_sids = sorted(finalized_at, key=lambda sid: (finalized_at[sid], sid))
+    outcomes: list[int] = []
+    included_ids: list[str] = []
+    for sid in ordered_sids:
+        dec = states[(stage, sid)].final_decision
+        if dec == "include":
+            outcomes.append(1)
+            included_ids.append(sid)
+        elif dec == "exclude":
+            outcomes.append(0)
+    return outcomes, included_ids
+
+
+def screening_stats(
+    ws: Workspace,
+    *,
+    stage: str | None = None,
+    target_recall: float = 0.95,
+) -> dict[str, Any]:
+    """Agreement statistics (kappa, PABAK + PI/BI, Gwet's AC1) & SAFE stopping telemetry."""
+    from research_intel.audit.priority_screening import (
+        KEY_PAPER_TAGS,
+        compute_stopping_telemetry,
+    )
     from research_intel.export.stats_agreement import (
         KAPPA_PREVALENCE_PARADOX_WARNING,
         gwet_ac1,
@@ -1015,9 +1289,17 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
 
     if stage is not None and stage not in SCREENING_STAGES:
         raise ScreeningError(f"Unknown screening stage {stage!r}.", code="INVALID_STAGE")
+    if not math.isfinite(target_recall) or not (0.0 < target_recall < 1.0):
+        raise ScreeningError(
+            "target_recall must be finite and strictly within (0, 1).",
+            code="INVALID_TARGET_RECALL",
+        )
     rubric = load_rubric(ws)
     sample_rate = rubric.human_verification_sample_rate if rubric is not None else 0.05
-    states = screening_states(load_screening_records(ws))
+    records = load_screening_records(ws)
+    states = screening_states(records)
+    catalog = ws.load_catalog()
+    auto_adv = _auto_advance_enabled(ws, None)
     stages = [stage] if stage else list(SCREENING_STAGES)
 
     out_stages: dict[str, Any] = {}
@@ -1028,36 +1310,100 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
         status_counts: Counter[str] = Counter(st.status for st in stage_states)
         agreement: dict[str, Any] | None = None
         if paired:
-            ratings_a = [_binary(st.votes["a"].decision) for st in paired]
-            ratings_b = [_binary(st.votes["b"].decision) for st in paired]
-            pab = pabak(ratings_a=ratings_a, ratings_b=ratings_b, categories=_AGREEMENT_CATEGORIES)
-            ac1 = gwet_ac1(
-                ratings_a=ratings_a, ratings_b=ratings_b, categories=_AGREEMENT_CATEGORIES
+            raw_a = [st.votes["a"].decision for st in paired]
+            raw_b = [st.votes["b"].decision for st in paired]
+            bin_a = [_binary(d) for d in raw_a]
+            bin_b = [_binary(d) for d in raw_b]
+            has_uncertain = any(d == "uncertain" for d in raw_a) or any(
+                d == "uncertain" for d in raw_b
+            )
+            uncertain_pairs = sum(
+                1 for a, b in zip(raw_a, raw_b, strict=True) if a == "uncertain" or b == "uncertain"
+            )
+            uncertain_collapsed_pairs = sum(
+                1
+                for a, b in zip(raw_a, raw_b, strict=True)
+                if a != b and _binary(a) == _binary(b)
+            )
+
+            pab_bin = pabak(ratings_a=bin_a, ratings_b=bin_b, categories=_AGREEMENT_CATEGORIES)
+            ac1_bin = gwet_ac1(ratings_a=bin_a, ratings_b=bin_b, categories=_AGREEMENT_CATEGORIES)
+            pab_3 = pabak(
+                ratings_a=raw_a, ratings_b=raw_b, categories=_SCREENING_3CLASS_CATEGORIES
+            )
+            ac1_3 = gwet_ac1(
+                ratings_a=raw_a, ratings_b=raw_b, categories=_SCREENING_3CLASS_CATEGORIES
+            )
+
+            three_class_agreement = {
+                "n_pairs": len(paired),
+                "table": pab_3["table"],
+                "categories": list(_SCREENING_3CLASS_CATEGORIES),
+                "observed_agreement": pab_3["observed_agreement"],
+                "cohen_kappa": pab_3["cohen_kappa"],
+                "pabak": pab_3["pabak"],
+                "gwet_ac1": ac1_3["ac1"],
+                "gwet_ac1_se": ac1_3["se"],
+                "gwet_ac1_ci95": [ac1_3["ci_low"], ac1_3["ci_high"]],
+            }
+            binary_advance_agreement = {
+                "n_pairs": len(paired),
+                "table": pab_bin["table"],
+                "categories": list(_AGREEMENT_CATEGORIES),
+                "observed_agreement": pab_bin["observed_agreement"],
+                "cohen_kappa": pab_bin["cohen_kappa"],
+                "pabak": pab_bin["pabak"],
+                "prevalence_index": pab_bin["prevalence_index"],
+                "bias_index": pab_bin["bias_index"],
+                "gwet_ac1": ac1_bin["ac1"],
+                "gwet_ac1_se": ac1_bin["se"],
+                "gwet_ac1_ci95": [ac1_bin["ci_low"], ac1_bin["ci_high"]],
+                "uncertain_pairs": uncertain_pairs,
+                "uncertain_collapsed_pairs": uncertain_collapsed_pairs,
+            }
+
+            # Use true 3-class metrics as primary whenever 'uncertain' votes appear so
+            # (include, uncertain) conflicts are never hidden as perfect agreement (1.0).
+            pab_primary = pab_3 if has_uncertain else pab_bin
+            ac1_primary = ac1_3 if has_uncertain else ac1_bin
+            primary_cats = (
+                list(_SCREENING_3CLASS_CATEGORIES)
+                if has_uncertain
+                else list(_AGREEMENT_CATEGORIES)
             )
             agreement = {
                 "n_pairs": len(paired),
-                "table": pab["table"],
-                "categories": list(_AGREEMENT_CATEGORIES),
-                "observed_agreement": pab["observed_agreement"],
-                "cohen_kappa": pab["cohen_kappa"],
-                "pabak": pab["pabak"],
-                "prevalence_index": pab["prevalence_index"],
-                "bias_index": pab["bias_index"],
-                "gwet_ac1": ac1["ac1"],
-                "gwet_ac1_se": ac1["se"],
-                "gwet_ac1_ci95": [ac1["ci_low"], ac1["ci_high"]],
+                "table": pab_primary["table"],
+                "categories": primary_cats,
+                "observed_agreement": pab_primary["observed_agreement"],
+                "cohen_kappa": pab_primary["cohen_kappa"],
+                "pabak": pab_primary["pabak"],
+                "prevalence_index": pab_primary["prevalence_index"],
+                "bias_index": pab_primary["bias_index"],
+                "gwet_ac1": ac1_primary["ac1"],
+                "gwet_ac1_se": ac1_primary["se"],
+                "gwet_ac1_ci95": [ac1_primary["ci_low"], ac1_primary["ci_high"]],
+                "uncertain_collapsed_pairs": uncertain_collapsed_pairs,
+                "three_class_agreement": three_class_agreement,
+                "binary_advance_agreement": binary_advance_agreement,
             }
-            for w in ac1["warnings"]:
+            for w in ac1_primary["warnings"]:
                 warnings.append({**w, "stage": stg})
             has_paradox = any(
                 w.get("code") == KAPPA_PREVALENCE_PARADOX_WARNING and w.get("stage") == stg
                 for w in warnings
             )
-            pi_val = pab["prevalence_index"]
-            po_val = pab["observed_agreement"]
-            kappa_val = pab["cohen_kappa"]
-            ac1_val = ac1["ac1"]
-            if not has_paradox and (
+            pi_val = pab_bin["prevalence_index"]
+            po_val = pab_primary["observed_agreement"]
+            kappa_val = pab_primary["cohen_kappa"]
+            ac1_val = ac1_primary["ac1"]
+            # Require actual kappa deflation (or undefined 0/0 kappa); never flag kappa == 1.000.
+            kappa_deflated = (
+                kappa_val is None
+                or (po_val - kappa_val) >= 0.25
+                or (ac1_val - kappa_val) >= 0.25
+            )
+            if not has_paradox and kappa_deflated and (
                 (pi_val is not None and abs(pi_val) >= 0.75)
                 or (po_val >= 0.75 and (kappa_val is None or (ac1_val - kappa_val) >= 0.30))
             ):
@@ -1069,8 +1415,8 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
                         "message": (
                             f"High observed agreement (p_o = {po_val:.3f}) or skewed prevalence "
                             f"collides with low Cohen's kappa ({kappa_txt}){pi_txt}: report "
-                            f"Gwet's AC1 = {ac1_val:.3f} and PABAK = {pab['pabak']:.3f} alongside "
-                            "kappa."
+                            f"Gwet's AC1 = {ac1_val:.3f} and PABAK = {pab_primary['pabak']:.3f} "
+                            "alongside kappa."
                         ),
                         "observed_agreement": round(po_val, 6),
                         "cohen_kappa": None if kappa_val is None else round(kappa_val, 6),
@@ -1115,6 +1461,43 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
                     "stage": stg,
                 }
             )
+
+        blocked_stg = {
+            rec.source_id for rec in catalog.sources if _is_source_blocked(rec, stage=stg)
+        }
+        if stg == "title_abstract":
+            stage_pool = {
+                rec.source_id for rec in catalog.sources if rec.source_id not in blocked_stg
+            }
+        else:
+            stage_pool = {
+                sid
+                for sid in title_abstract_advanced_ids(states, auto_advance_uncertain=auto_adv)
+                if sid not in blocked_stg
+            }
+        decided_non_blocked = {
+            st.source_id
+            for st in decided
+            if st.source_id not in blocked_stg
+        }
+        effective_pool = stage_pool | decided_non_blocked
+        key_source_ids = sorted(
+            rec.source_id
+            for rec in catalog.sources
+            if rec.source_id in effective_pool
+            and any(tag.strip().lower() in KEY_PAPER_TAGS for tag in rec.tags)
+        )
+        chron_outcomes, chron_inc_ids = _chronological_finalized_outcomes(
+            records, states, stage=stg, allowed_ids=effective_pool
+        )
+        stopping_telemetry = compute_stopping_telemetry(
+            finalized_outcomes=chron_outcomes,
+            total_pool_size=len(effective_pool),
+            finalized_included_ids=chron_inc_ids,
+            key_source_ids=key_source_ids,
+            target_recall=target_recall,
+        )
+
         out_stages[stg] = {
             "sources_with_votes": len(stage_states),
             "status_counts": dict(sorted(status_counts.items())),
@@ -1130,11 +1513,13 @@ def screening_stats(ws: Workspace, *, stage: str | None = None) -> dict[str, Any
                 "verified": verified_excl,
             },
             "agreement": agreement,
+            "stopping_telemetry": stopping_telemetry,
         }
 
     blocking = out_stages.get("full_text", {}).get("conflicts_pending", 0)
     return {
         "stages": out_stages,
+        "stopping_telemetry": {stg: out_stages[stg]["stopping_telemetry"] for stg in stages},
         "warnings": warnings,
         "full_text_conflicts_pending": blocking,
         "rubric_id": rubric.rubric_id if rubric is not None else None,

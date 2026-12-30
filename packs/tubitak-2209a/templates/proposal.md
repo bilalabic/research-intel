@@ -18,7 +18,7 @@ meta: Bu belge bir araştırma önerisidir; ölçüm/deney sonucu içermez.
   ekleyin. Uydurmayın.
 - Kalite çıtası: iddialar kaynaklı; plan ile sonuç ayrı; abartı/rakipsizlik
   iddiası yok; ölçüm/gözlem ile yorum/çıkarım ayrı tutulur.
-- Her bölümün hakem bakışı için `project/writing-guide.md`'ye bakın: her bölümde
+- Her bölümün hakem bakışı için `packs/tubitak-2209a/checklists/writing-guide.md`'ye bakın: her bölümde
   hakemin aradığı, sık hata ve zayıf→güçlü cümle örneği oradadır.
 -->
 [[TOC]]

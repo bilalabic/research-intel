@@ -380,8 +380,8 @@ def test_zotero_pull_honest_tiers_dedup_and_provenance(tmp_path: Path) -> None:
 
     with respx.mock(assert_all_mocked=True) as mock_router:
         route = mock_router.get(
-            "http://localhost:23119/api/users/0/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(return_value=httpx.Response(200, json=csl_payload))
 
         res = pull_from_zotero(ws, save=True)
@@ -462,8 +462,8 @@ def test_zotero_pull_native_items_and_collection_endpoint(tmp_path: Path) -> Non
 
     with respx.mock(assert_all_mocked=True) as mock_router:
         route = mock_router.get(
-            "http://localhost:23119/api/users/0/collections/COL99/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/collections/COL99/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(return_value=httpx.Response(200, json=native_items))
 
         res = pull_from_zotero(ws, collection_key="COL99", save=False)
@@ -489,8 +489,8 @@ def test_zotero_pull_rejects_redirect_and_external_host(tmp_path: Path) -> None:
 
     with respx.mock(assert_all_mocked=True) as mock_router:
         mock_router.get(
-            "http://localhost:23119/api/users/0/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(
             return_value=httpx.Response(
                 302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
@@ -847,8 +847,8 @@ def test_zotero_and_bbt_error_handling_and_pandoc_failure(
     # Zotero 403 local API disabled & ConnectError transient error
     with respx.mock(assert_all_mocked=True) as mock_router:
         mock_router.get(
-            "http://localhost:23119/api/users/0/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(return_value=httpx.Response(403))
         res_403 = pull_from_zotero(ws)
     assert res_403.ok is False
@@ -856,8 +856,8 @@ def test_zotero_and_bbt_error_handling_and_pandoc_failure(
 
     with respx.mock(assert_all_mocked=True) as mock_router:
         mock_router.get(
-            "http://localhost:23119/api/users/0/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(side_effect=httpx.ConnectError("Connection refused"))
         res_conn = pull_from_zotero(ws)
     assert res_conn.ok is False
@@ -952,8 +952,8 @@ def test_cli_interop_round_trips(
     # 3. zotero-pull success via CLI
     with respx.mock(assert_all_mocked=True) as mock_router:
         mock_router.get(
-            "http://localhost:23119/api/users/0/items",
-            params={"format": "csljson"},
+            "http://localhost:23119/api/users/0/items/top",
+            params={"format": "csljson", "limit": "100"},
         ).mock(
             return_value=httpx.Response(
                 200,

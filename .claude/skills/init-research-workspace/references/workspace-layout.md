@@ -6,20 +6,29 @@
 | :--- | :---: | :--- |
 | `AGENTS.md` | Yes | Canonical project instructions (<= 200 lines, <= 16 KB) |
 | `CLAUDE.md` | Yes | Thin physical bridge containing `@AGENTS.md` (<= 15 lines, zero symlinks) |
-| `workspace.json` | Yes | Static project config (`schema_version: "2.0.0"`, `locale: "tr"\|"en"`, `active_pack`, `privacy_policy`) |
+| `README.md` | Yes | Day-1 localized workspace overview, folder contract, `CG1..CG5` gates, and command quickstart (seeded automatically by `ri init`) |
+| `RESEARCH_PLAN.md` | Yes | Day-1 localized study charter anchoring `RQ1`..`RQn` IDs, hypotheses, SMART criteria, if-then rules, and protocol deviations (seeded automatically by `ri init`) |
+| `workspace.json` | Yes | Static project config (`schema_version: "2.0.0"`, `locale: "tr"\|"en"`, `active_pack`, `researchers`, `institution_aliases`, `privacy_policy`) |
 | `state/workflow.json` | Yes | Dynamic Capability Gates (`CG1`..`CG5`), optional `pack_stage`, live counters |
+| `state/living_watch_snapshot.json` | Yes | PII-free baseline snapshot for 5-hop post-verification `ri check living-watch` surveillance |
 | `sources/catalog.json` | Yes | Canonical CSL-JSON bibliography + Layer A verification & Tier (`L1`/`L2`/`L3`) |
+| `sources/search_log.jsonl` | Yes | Reproducible multi-branch search provenance (`database_register` & `other_methods` for PRISMA 2020) |
+| `sources/screening_rubric.json` | Yes | Locked PICO/SPIDER eligibility rubric & 12-code exclusion taxonomy (`ri screen init-rubric`) |
+| `sources/screening.jsonl` | Yes | Append-only dual-screener votes & mandatory human tie-breaks (`ri screen record`, `ri screen resolve`) |
+| `sources/appraisal.jsonl` | Yes | Study-level critical appraisals (Cochrane RoB 2, ROBINS-I v2, QUADAS-2 via `ri appraisal record`) |
 | `sources/pdfs/` | No (`.gitignore`) | Copyrighted local full-text PDFs (never committed) |
-| `knowledge/evidence.jsonl` | Yes | Atomic `EvidenceUnit` records with `SourceSpan` anchors |
+| `knowledge/evidence.jsonl` | Yes | Atomic `EvidenceUnit` records with `SourceSpan` (`page_no`/`charspan`/`bbox`) anchors |
 | `knowledge/claims.jsonl` | Yes | Atomic `ClaimRecord` statements linked to `evidence_id` + Layer B entailment verdicts |
-| `knowledge/synthesis/` | Yes | Thematic synthesis notes and gap matrices |
-| `analysis/` | Yes | Reproducible Python analysis scripts, structured results JSON, and derived `analysis/tables/` CSVs |
+| `knowledge/synthesis_graph.json` | Yes | Fail-closed ID-verified Argument & Contradiction Graph (`ri synthesis validate` / `analyze`) |
+| `knowledge/citation_contexts.jsonl` | Yes | 4-class prose citation polarity audit log (`supporting`/`contrasting`/`method_borrowed`/`background`) |
+| `knowledge/synthesis/` | Yes | Thematic synthesis notes, contradiction matrices, and gap reports |
+| `analysis/` | Yes | Reproducible Python analysis scripts, structured results JSON, meta-analysis outputs, and `analysis/tables/` CSVs |
 | `data/raw/` | No (`.gitignore`) | Raw private/personal datasets (created on demand; never committed) |
-| `outputs/` | Yes | Drafts (`outputs/drafts/`), figures (`outputs/figures/` 4-file bundles), final exports (`outputs/final/*.docx|pdf`, `outputs/references.csl.json`, `xlsx`, AI disclosures) |
-| `logs/provenance.jsonl` | Yes | Flat PROV-O audit log (strictly privacy-scrubbed; zero secrets/PII/prompts) |
+| `outputs/` | Yes | Drafts (`outputs/drafts/`), figures (`outputs/figures/` 4-file bundles), tables (`outputs/tables/`), PRISMA flows (`outputs/prisma/`), final exports (`outputs/final/*.docx\|pdf`, `outputs/references.csl.json`, AI disclosures) |
+| `logs/provenance.jsonl` | Yes | Hash-chained W3C PROV-O audit log (strictly privacy-scrubbed; zero secrets/PII/prompts) |
 | `logs/decisions.md` | Yes | Human/researcher methodological decisions log |
 | `logs/open-questions.md` | Yes | Explicit unknowns waiting for researcher/advisor confirmation |
-| `.research/` | No (`.gitignore`) | Disposable caches (`cache/`), entailment packets (`entailment/`), traces (`traces/`), temp payloads (`tmp/`) |
+| `.research/` | No (`.gitignore`) | Disposable sandbox: `cache/` (HTTP ETag/LRU cache, `retraction_watch.csv`, optional `hijacked_journals.csv`), `index.db` (SQLite FTS5), `lsa_model.npz`, `packs/` (custom declarative packs), `screening/`, `entailment/`, `citation_context/`, `drift/`, `batch-runs/`, `traces/`, `tmp/` |
 
 ## Standard CLI Exit Codes
 
@@ -27,9 +36,9 @@
 | :---: | :--- | :--- |
 | `0` | `OK` | Command and requested checks passed |
 | `1` | `ERROR` | Unexpected runtime error |
-| `2` | `USAGE_ERROR` | Invalid arguments, schema validation error, or Domain Pack rule error |
+| `2` | `USAGE_ERROR` | Invalid arguments or schema validation error |
 | `3` | `TRANSIENT_ERROR` | Transient network/timeout/rate-limit error (never conflated with conflict) |
-| `4` | `GATE_BLOCKED` | Scientific integrity or CI gate block (`RETRACTED_BLOCKED`, `UNVERIFIED_BLOCKED`, `OVERREACH`, `SYNTHETIC_LEAK`, `CI-G*` fail) |
+| `4` | `GATE_BLOCKED` | Fail-closed scientific integrity, Domain Pack rule/check failure, or CI gate block (`RETRACTED_BLOCKED`, `UNVERIFIED_BLOCKED`, `OVERREACH`, `SYNTHETIC_LEAK`, `ri pack check`, `CI-G*` fail) |
 
 ## Five Non-Linear Core Capability Gates
 

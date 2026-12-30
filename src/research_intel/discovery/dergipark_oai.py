@@ -123,7 +123,7 @@ _LANG_MAP: dict[str, str] = {
 
 
 class OaiPacer:
-    """Polite OAI-PMH pacer enforcing ``1.0s <= min_interval_sec <= 3.0s``."""
+    """Thread-safe polite OAI-PMH pacer enforcing ``1.0s <= min_interval_sec <= 3.0s``."""
 
     def __init__(
         self,
@@ -144,18 +144,18 @@ class OaiPacer:
         self._last_request_at: float | None = None
         self.total_slept_sec: float = 0.0
 
-    def wait_if_needed(self) -> float:
+    def wait_if_needed(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         with self._lock:
-            return self._wait_unlocked()
+            return self._wait_unlocked(sleep_fn=sleep_fn)
 
-    def _wait_unlocked(self) -> float:
+    def _wait_unlocked(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         now = self._clock()
         slept = 0.0
         if self._last_request_at is not None:
             elapsed = now - self._last_request_at
             remaining = self.min_interval_sec - elapsed
             if remaining > 0:
-                (self._sleep_fn or time.sleep)(remaining)
+                (sleep_fn or self._sleep_fn or time.sleep)(remaining)
                 slept = remaining
                 self.total_slept_sec += slept
                 now = self._clock()
@@ -163,10 +163,29 @@ class OaiPacer:
         return slept
 
     @contextmanager
-    def request_slot(self) -> Generator[float, None, None]:
+    def request_slot(
+        self,
+        *,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> Generator[float, None, None]:
         with self._lock:
-            slept = self._wait_unlocked()
+            slept = self._wait_unlocked(sleep_fn=sleep_fn)
             yield slept
+
+
+_OAI_HOST_PACERS_LOCK = threading.Lock()
+_OAI_HOST_PACERS: dict[str, OaiPacer] = {}
+
+
+def _get_default_oai_pacer(base_url: str) -> OaiPacer:
+    """Return a process-scoped thread-safe ``OaiPacer`` keyed by OAI-PMH host."""
+    host = (urllib.parse.urlsplit(base_url).hostname or base_url).strip().lower()
+    with _OAI_HOST_PACERS_LOCK:
+        pacer = _OAI_HOST_PACERS.get(host)
+        if pacer is None:
+            pacer = OaiPacer()
+            _OAI_HOST_PACERS[host] = pacer
+        return pacer
 
 
 @dataclass
@@ -515,29 +534,31 @@ def parse_oai_pmh_page(
 
 
 def _save_oai_records(ws: Workspace, records: list[SourceRecord]) -> int:
-    catalog = ws.load_catalog()
-    existing_dp_ids = {
-        s.identifiers.dergipark_oai_id
-        for s in catalog.sources
-        if s.identifiers.dergipark_oai_id
-    }
-    saved = 0
-    for rec in records:
-        dup = (
-            catalog.get_by_doi(rec.identifiers.doi)
-            if rec.identifiers.doi
-            else catalog.get_by_id(rec.source_id)
-        )
-        if dup is not None:
-            continue
-        if rec.identifiers.dergipark_oai_id and rec.identifiers.dergipark_oai_id in existing_dp_ids:
-            continue
-        catalog.upsert(rec)
-        if rec.identifiers.dergipark_oai_id:
-            existing_dp_ids.add(rec.identifiers.dergipark_oai_id)
-        saved += 1
-    ws.save_catalog(catalog)
-    return saved
+    with ws.update_catalog() as catalog:
+        existing_dp_ids = {
+            s.identifiers.dergipark_oai_id
+            for s in catalog.sources
+            if s.identifiers.dergipark_oai_id
+        }
+        saved = 0
+        for rec in records:
+            dup = (
+                catalog.get_by_doi(rec.identifiers.doi)
+                if rec.identifiers.doi
+                else catalog.get_by_id(rec.source_id)
+            )
+            if dup is not None:
+                continue
+            if (
+                rec.identifiers.dergipark_oai_id
+                and rec.identifiers.dergipark_oai_id in existing_dp_ids
+            ):
+                continue
+            catalog.upsert(rec)
+            if rec.identifiers.dergipark_oai_id:
+                existing_dp_ids.add(rec.identifiers.dergipark_oai_id)
+            saved += 1
+        return saved
 
 
 def harvest_oai_pmh(
@@ -567,7 +588,7 @@ def harvest_oai_pmh(
     cache_dir = ws.cache_dir if ws is not None else None
     own_http = http is None
     client = http or AcademicHttpClient(cache_dir=cache_dir)
-    active_pacer = pacer or OaiPacer(sleep_fn=client.sleep_fn)
+    active_pacer = pacer if pacer is not None else _get_default_oai_pacer(clean_base)
 
     existing_citekeys: set[str] = set()
     if ws is not None:
@@ -604,8 +625,10 @@ def harvest_oai_pmh(
                 }
 
             composed_url = client._compose_url(clean_base, params)
-            cache_file = client._cache_file(composed_url) if client.use_cache else None
-            is_cached = cache_file is not None and cache_file.is_file()
+            is_cached = (
+                client.use_cache
+                and client._read_cache(composed_url, expect_json=False) is not None
+            )
 
             if is_cached:
                 res = client.get_text(
@@ -616,7 +639,7 @@ def harvest_oai_pmh(
                     url_validator=hop_validator,
                 )
             else:
-                with active_pacer.request_slot():
+                with active_pacer.request_slot(sleep_fn=client.sleep_fn):
                     res = client.get_text(
                         clean_base,
                         params=params,
@@ -1037,7 +1060,7 @@ def import_dergipark_export(
         ev = record_event(
             ws,
             activity_type="api_discovery",
-            tool_name="ri tr-discover dergipark-import",
+            tool_name="research_intel.discovery.dergipark_oai:import_dergipark_export",
             generated_entity_ids=[r.source_id for r in records] if save else [],
             input_sha256=sha256_bytes(raw_text.encode("utf-8")),
             llm_involved=False,

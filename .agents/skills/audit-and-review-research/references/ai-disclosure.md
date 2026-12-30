@@ -3,7 +3,7 @@
 All AI-assisted research events are logged as flat, privacy-scrubbed W3C PROV-O events in `logs/provenance.jsonl` (zero secrets, emails, TCKN, or raw prompt dumps) and exported deterministically via:
 
 ```powershell
-uv run ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
+ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --out outputs/ai-disclosure.md --json
 ```
 
 ## Supported Disclosure Standards
@@ -13,7 +13,7 @@ uv run ri export ai-disclosure --format <tubitak-uyz|ieee|elsevier|generic> --ou
 | **`tubitak-uyz`** | TÜBİTAK Üretken Yapay Zekâ Rehberi v04 (`T05 §1.2.2`, `T02 §8.4-8.5`) | Tool name & version, project stage/section, nature of significant use (drafting, code, analysis, visuals), explicit verification & sole applicant responsibility statement, non-disclosure of confidential/KVKK data. Pure spelling/grammar editing sits below threshold. Note TYBS portal field verification with advisor/BİDEB. |
 | **`ieee`** | IEEE Publication Services & Products Board AI Policy | Disclosure in Methods/Acknowledgements of AI-generated text, figures, or code; human authors retain full accountability; AI systems are never listed as co-authors. |
 | **`elsevier`** | Elsevier Generative AI & AI-Assisted Technologies Policy | Dedicated *Declaration of Generative AI and AI-Assisted Technologies in the Writing Process* statement specifying tool/service, purpose, and human review/editing oversight; prohibits AI-generated/altered primary scientific figures except when part of research method. |
-| **`generic`** | ICMJE / COPE / General Academic Standard | Transparent table of AI tools, versions, research phases, human verification steps, and data-privacy compliance. |
+| **`generic`** | **ICMJE 2026 / GAIDeT** (Generative AI Delegation Taxonomy) / COPE | Transparent role-mapped table of AI tools, exact versions, delegated research tasks (search framing, dual screening, extraction, synthesis, code/stats, language editing), human verification & tie-break sign-off (`human_verified`), and data-privacy compliance. |
 
 ## Absolute Prohibitions (Across All Standards & AYEK)
 

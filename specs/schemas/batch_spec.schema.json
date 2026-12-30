@@ -1,0 +1,95 @@
+{
+  "$defs": {
+    "BatchStepSpec": {
+      "additionalProperties": false,
+      "description": "Single deterministic Layer 1 step inside a headless ``BatchSpec``.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "verify_catalog",
+            "rebuild_index",
+            "check_gates",
+            "check_privacy",
+            "mast_scan",
+            "export_disclosure",
+            "export_bib"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "step_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$",
+          "title": "Step Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step_id",
+        "kind"
+      ],
+      "title": "BatchStepSpec",
+      "type": "object"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/batch_spec.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Declarative headless batch pipeline specification (schema v2.0.0).",
+  "properties": {
+    "batch_name": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Batch Name",
+      "type": "string"
+    },
+    "fail_fast": {
+      "default": true,
+      "title": "Fail Fast",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/BatchStepSpec"
+      },
+      "minItems": 1,
+      "title": "Steps",
+      "type": "array"
+    },
+    "workspace_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Workspace Path"
+    }
+  },
+  "required": [
+    "batch_name",
+    "steps"
+  ],
+  "title": "BatchSpec",
+  "type": "object"
+}

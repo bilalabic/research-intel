@@ -1,24 +1,23 @@
 ---
 name: analyze-and-visualize-data
-description: Run reproducible statistical analyses via `ri stats` (`wilson`, `ttest`, `mannwhitney`, `anova`, `kruskal`, `kappa`, `alpha`, `power`, `holm`, `mcnemar`) and `research_intel.export` (`wilson_ci`, `association_test`, `mcnemar_test`, `holm`, `cohen_kappa`, `pabak`, `gwet_ac1`, `prf1`), audit statistical consistency via `ri check stats-integrity` (`statcheck`, GRIM/A-GRIMMER, table sums, `df <= N-1`), and generate colorblind-safe figures (`figstyle`) with strict `SENTETİK` / `synthetic_demo` isolation.
+description: "Run reproducible stats and meta-analyses (`ri stats`, `pabak`, `gwet_ac1`), audit 15 forensic checks (`ri check stats-integrity`: statcheck, GRIM/A-GRIMMER, SPRITE, PORT), and generate Okabe-Ito 4-file figures with strict `SENTETİK` isolation. Use for data analysis or statistical auditing."
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: core
-  version: "2.2.0"
+  version: "2.3.0"
   gates: "CG4_CLAIMS_AUDITED"
 ---
 
-# Analyze Data, Audit Statistical Consistency & Create Figures
+# Analyze Data, Run Meta-Analyses, Audit Statistical Forensics & Create Figures
 
-Produce fully reproducible, script-driven statistical analyses, run clean-room MIT statistical integrity audits (`ri check stats-integrity`), and generate publication-ready visualizations while enforcing strict separation between real measured data and synthetic/demonstration data. Receives the pre-specified analytical design from **`design-research-study`** and hands verified results and figures to **`write-and-publish-manuscript`** and **`audit-and-review-research`**.
+Produce fully reproducible, script-driven statistical analyses and quantitative meta-analyses (`ri stats meta`), run clean-room MIT forensic statistical integrity audits (`ri check stats-integrity`), and generate publication-ready visualizations while enforcing strict separation between real measured data and synthetic/demonstration data. Receives the pre-specified analytical design from **`design-research-study`** (`RESEARCH_PLAN.md`) and hands verified results and figures to **`write-and-publish-manuscript`** and **`audit-and-review-research`**.
 
 ## When to Use
 
-- Cleaning datasets, computing summary statistics, confidence intervals, power analyses, or hypothesis tests via `ri stats` or `research_intel.export`.
-- Computing prevalence-robust inter-rater reliability (`pabak` and `gwet_ac1` alongside `cohen_kappa`).
-- Auditing reported Turkish decimal-comma or English APA statistics, integer-scale means/SDs (GRIM / A-GRIMMER), Markdown pipe-table sums/percentages, and `df <= N-1` via `ri check stats-integrity`.
-- Generating colorblind-safe Okabe-Ito publication figures with exact 4-file archiving (`PNG` 300 dpi + `SVG` + source `CSV` + metadata `JSON` via `research_intel.export.figstyle`).
+- Computing confidence intervals, power analyses, hypothesis tests, reliability metrics (`cohen_kappa`, `pabak`, `gwet_ac1`), or fixed/random-effects meta-analyses (`ri stats meta` + forest/funnel plots).
+- Auditing Turkish decimal-comma or English APA manuscripts and JSON/YAML forensic payloads across all 15 deterministic `ri check stats-integrity` checks (Core 6 + Forensic 9).
+- Generating colorblind-safe Okabe-Ito publication figures with exact 4-file archiving (`PNG` 300 dpi + `SVG` + source `CSV` + metadata `JSON`).
 
 ## Step-by-Step Procedure
 
@@ -27,50 +26,52 @@ Produce fully reproducible, script-driven statistical analyses, run clean-room M
    - Keep raw private/personal datasets inside `data/raw/` (create on demand; git-ignored in `.gitignore`) and never commit PII/KVKK-protected rows or log raw samples into `logs/provenance.jsonl`.
    - Record raw input file SHA-256 (`research_intel.core.io_utils.sha256_file`) in the analysis metadata JSON.
 
-2. **Run Deterministic `ri stats` CLI or Reproducible Scripts under `analysis/` (Layer 0):**
-   - For standard single-test calculations with automatic provenance logging, call `ri stats` via UTF-8 `--input <file.json>` or `--stdin` (PowerShell 5.1 safe):
+2. **Run Deterministic `ri stats` CLI (Including Meta-Analysis) or Reproducible Scripts under `analysis/` (Layer 0):**
+   - For standard calculations and quantitative meta-analyses with automatic provenance logging, pass UTF-8 JSON/YAML via `--input <file.json>` or `--stdin` (PowerShell 5.1 safe):
      ```powershell
-     uv run ri stats wilson --input .research/tmp/wilson.json --out analysis/wilson.json --json
-     uv run ri stats ttest --input .research/tmp/ttest.json --out analysis/ttest.json --json
-     uv run ri stats mannwhitney --input .research/tmp/mw.json --out analysis/mw.json --json
-     uv run ri stats anova --input .research/tmp/anova.json --out analysis/anova.json --json
-     uv run ri stats kruskal --input .research/tmp/kruskal.json --out analysis/kruskal.json --json
-     uv run ri stats kappa --input .research/tmp/kappa.json --out analysis/kappa.json --json
-     uv run ri stats alpha --input .research/tmp/alpha.json --out analysis/alpha.json --json
-     uv run ri stats power --input .research/tmp/power.json --out analysis/power.json --json
-     uv run ri stats holm --input .research/tmp/holm.json --out analysis/holm.json --json
-     uv run ri stats mcnemar --input .research/tmp/mcnemar.json --out analysis/mcnemar.json --json
+     ri stats wilson --input .research/tmp/wilson.json --out analysis/wilson.json --json
+     ri stats ttest --input .research/tmp/ttest.json --out analysis/ttest.json --json
+     ri stats mannwhitney --input .research/tmp/mw.json --out analysis/mw.json --json
+     ri stats anova --input .research/tmp/anova.json --out analysis/anova.json --json
+     ri stats kruskal --input .research/tmp/kruskal.json --out analysis/kruskal.json --json
+     ri stats kappa --input .research/tmp/kappa.json --out analysis/kappa.json --json
+     ri stats alpha --input .research/tmp/alpha.json --out analysis/alpha.json --json
+     ri stats power --input .research/tmp/power.json --out analysis/power.json --json
+     ri stats holm --input .research/tmp/holm.json --out analysis/holm.json --json
+     ri stats mcnemar --input .research/tmp/mcnemar.json --out analysis/mcnemar.json --json
+     ri stats meta --input .research/tmp/meta_studies.json --measure auto --estimator reml --ci mkh --forest-out outputs/figures/meta_forest --funnel-out outputs/figures/meta_funnel --out analysis/meta.json --json
      ```
+     *(See `references/stats-and-plots.md` for all `ri stats meta` measures, estimators, mKH/Wald CIs, heterogeneity/prediction intervals, publication-bias diagnostics, and Baujat/LOO influence metrics.)*
    - For multi-step pipelines, save a clean Python script in `analysis/<study_analysis>.py` with fixed random seeds and deterministic sorting using validated primitives from `research_intel.export` (`research_intel.export.stats` and `research_intel.export.stats_agreement`):
-     - `wilson_ci(successes, n, confidence=0.95)` for proportions and classification rates.
-     - `association_test(table)` for independent 2x2 / RxC categorical comparisons (chi-square / Fisher exact).
-     - `mcnemar_test(both_yes, only_a, only_b, both_no)` for paired binary model/condition comparisons.
-     - `holm(pvalues, alpha=0.05)` for Holm-Bonferroni multiple-testing correction.
-     - `cohen_kappa(labels_a, labels_b, confidence=0.95)`, `pabak(table, ratings_a=..., ratings_b=...)` (with `PI`/`BI`), and `gwet_ac1(table, ratings_a=..., ratings_b=..., confidence=0.95)` for inter-rater reliability — always report `pabak` / `gwet_ac1` alongside `cohen_kappa` when category prevalence is skewed (`KAPPA_PREVALENCE_PARADOX_WARNING`).
-     - `prf1(tp, fp, fn)` for precision, recall, and F1, and `worst_case_margin(n, confidence=0.95)` for conservative survey margin of error.
+     - `wilson_ci(successes, n, confidence=0.95)`, `association_test(table)`, `mcnemar_test(both_yes, only_a, only_b, both_no)`, `holm(pvalues, alpha=0.05)`, `prf1(tp, fp, fn)`, and `worst_case_margin(n, confidence=0.95)`.
+     - `cohen_kappa(labels_a, labels_b, confidence=0.95)`, `pabak(table, ratings_a=..., ratings_b=...)` (with `PI`/`BI`), and `gwet_ac1(table, ratings_a=..., ratings_b=..., confidence=0.95)` — always report `pabak` / `gwet_ac1` alongside `cohen_kappa` when `KAPPA_PREVALENCE_PARADOX_WARNING` fires.
    - Execute via `uv run python analysis/<study_analysis>.py` and save structured outputs to `analysis/results_<name>.json` and `analysis/tables/<name>.csv` (or `outputs/tables/<name>.csv`).
 
-3. **Generate Publication Figures via `research_intel.export.figstyle`:**
-   - Apply the Okabe-Ito colorblind-safe palette, clear axis titles with units, readable font sizes, locale-appropriate decimal formatting (`tr`: comma `,` where required by Turkish style; `en`: period `.`), and no chartjunk.
-   - Always save the canonical **4-file bundle** under `outputs/figures/<fig_id>.{png,svg,csv,json}` (300 dpi `.png`, vector `.svg`, underlying `.csv` plot data, and `.json` metadata including script path, source data SHA-256, and `data_origin: "real_measured"`).
-   - If plotting **synthetic/demonstration data**, you MUST pass `synthetic=True` so the figure is visibly watermarked (`SENTETİK` / `SYNTHETIC DEMO`) and tagged `data_origin: "synthetic_demo"` (save synthetic previews under `analysis/` or `.research/tmp/`, never final `outputs/`).
+3. **Generate Publication Figures via `research_intel.export.figstyle` (or `ri stats meta`):**
+   - Apply the Okabe-Ito colorblind-safe palette, clear axis titles with units, readable font sizes, locale-appropriate decimal formatting (`tr`: comma `,`; `en`: period `.`), and no chartjunk.
+   - Always save the canonical **4-file bundle** under `outputs/figures/<fig_id>.{png,svg,csv,json}` (`PNG` 300 dpi, vector `SVG`, underlying `CSV`, and `JSON` metadata with `data_origin: "real_measured"`). `ri stats meta --forest-out PATH --funnel-out PATH` writes this bundle automatically.
+   - For **synthetic/demonstration data**, pass `synthetic=True` so the figure carries a visible `SENTETİK / SYNTHETIC DEMO` watermark and `data_origin: "synthetic_demo"` (save only under `analysis/` or `.research/tmp/`, never final `outputs/`).
 
-4. **Audit Statistical Integrity, Synthetic Isolation & Cross-Document Consistency:**
+4. **Audit Forensic Statistical Integrity (15 Checks), Synthetic Isolation & Cross-Document Consistency:**
    ```powershell
-   uv run ri check stats-integrity --strict --json
-   uv run ri check stats-integrity --docs outputs/drafts/manuscript.md --items 1 --rounding up_or_down --strict --json
-   uv run ri check consistency --json
-   uv run ri check privacy --json
+   ri check stats-integrity --strict --json
+   ri check stats-integrity --docs outputs/drafts/manuscript.md --items 1 --rounding up_or_down --strict --json
+   ri check stats-integrity --docs outputs/drafts/manuscript.md --scale-min 1 --scale-max 5 --binary --strict --json
+   ri check stats-integrity --input .research/tmp/forensics.json --checks sprite carlisle_stouffer port --scale-min 1 --scale-max 5 --strict --json
+   ri check consistency --json
+   ri check privacy --json
+   ri check all --strict --json
    ```
-   - Clean-room MIT `ri check stats-integrity` deterministically recalculates p-values across 6 test families (`t`, `F`, `chi2`, `r`, `z`, `Q`) with structural TR decimal-comma (`digit,digit`) and EN APA grammar plus half-ULP `Decimal` rounding intervals, runs exact `Decimal` **GRIM** and 3-stage **A-GRIMMER** integer-granularity checks (pass `--items 1` or multi-item scale count `k` and `--rounding up_or_down|half_up|half_even|half_down`), verifies Markdown pipe-table totals and `n (%)` percentages, checks `df <= N-1`, and reconciles claim-vs-evidence numbers.
+   - `ri check stats-integrity` runs all 15 deterministic MIT checks (Core 6: `statcheck`, `grim`, `grimmer`, `sums`, `df`, `claim_numbers`; Forensic 9: `debit`, `bhatia_davis`, `group_t`, `anchor`, `tortured_phrases`, `duplicate_stats`, `sprite`, `carlisle_stouffer`, `port`; full flag and finding-code catalog in `references/stats-and-plots.md`).
+   - `ri check all --strict --json` validates the complete pre-submission floor (`gates`, `privacy`, `consistency`, `writing`, `stats-integrity`, `claim-drift`, offline `living-watch`, and SHA-256 `provenance-chain`).
    - Every number quoted in prose or tables MUST match `analysis/results_<name>.json` and `outputs/figures/<fig_id>.csv`. Hand verified tables and figures off to **`write-and-publish-manuscript`** and **`audit-and-review-research`**.
 
 ## Fail-Closed Guardrails
 
 - **Absolute Synthetic Isolation:** Synthetic/demo outputs MUST carry explicit `SENTETİK` / `synthetic_demo` markers and MUST NEVER enter real Results sections or non-draft `outputs/` (`CG4_CLAIMS_AUDITED` blocks `SYNTHETIC_LEAK` with `exit_code=4`).
-- **Zero Unchecked Statistical Contradictions:** Resolve every `IMPOSSIBLE_STAT`, `STATCHECK_DECISION_ERROR`, `GRIM_INCONSISTENT`, `GRIMMER_INCONSISTENT`, and `TABLE_TOTAL_MISMATCH` finding from `ri check stats-integrity --strict` before handoff.
-- **No P-Hacking or Unbacked Visuals:** Report excluded/missing observations (`N_total`, `N_valid`), exact p-values, effect sizes, and 95% CIs, plus the 4-file archive for every figure.
+- **Zero Unchecked Statistical or Forensic Contradictions:** Resolve every error-grade `ri check stats-integrity --strict` finding (`IMPOSSIBLE_STAT`, `STATCHECK_*`, `GRIM*`, `TABLE_*`, `FORENSICS_*` — full code table in `references/stats-and-plots.md`) before handoff; investigate advisory `FORENSICS_SPRITE_NO_SOLUTION` and `FORENSICS_CARLISLE_*` (correlated-covariate caveat) transparently.
+- **No P-Hacking or Unbacked Visuals:** Report excluded/missing observations (`N_total`, `N_valid`), exact p-values, effect sizes, heterogeneity/prediction intervals (for meta-analyses), and 95% CIs, plus the 4-file archive for every figure.
 
 ## Progressive Disclosure
 
-Read `references/stats-and-plots.md` for statistical reporting standards, `pabak`/`gwet_ac1` prevalence-paradox rules, `stats-integrity` checks, Okabe-Ito color codes, locale formatting (`tr` vs `en`), and the 4-file figure archive contract.
+Read `references/stats-and-plots.md` for `ri stats meta` specifications, all 15 `ri check stats-integrity` forensic checks and finding codes, `pabak`/`gwet_ac1` prevalence-paradox rules, Okabe-Ito color codes, locale formatting (`tr` vs `en`), and the 4-file figure archive contract.

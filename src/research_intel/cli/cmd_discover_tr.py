@@ -2,7 +2,7 @@
 
 Registers top-level ``ri tr-discover`` with subcommands:
 - ``ri tr-discover trdizin <query> [--limit N] [--save]``
-- ``ri tr-discover trdizin-import --input FILE [--save]``
+- ``ri tr-discover trdizin-import (--input FILE | --stdin) [--save]``
 - ``ri tr-discover dergipark-oai --base-url URL [--from-date YYYY-MM-DD] [--max-pages N] [--save]``
 - ``ri tr-discover yok-plan <query> [--out FILE]``
 - ``ri tr-discover yok-import (--input FILE | --stdin) [--save]``
@@ -13,8 +13,11 @@ Registers top-level ``ri tr-discover`` with subcommands:
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,7 @@ from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
 from research_intel.core.io_utils import (
     load_structured_input,
+    read_stdin_text,
     read_text_utf8,
     write_json,
     write_text_utf8,
@@ -303,8 +307,67 @@ def handle_trdizin(args: argparse.Namespace) -> int:
     )
 
 
+def _prepare_trdizin_stdin_csv(raw_text: str) -> str:
+    """Convert TR Dizin stdin text (UTF-8 CSV or JSON rows/object) into UTF-8 CSV text."""
+    stripped = raw_text.strip()
+    if not stripped:
+        raise ValueError("TR Dizin stdin payload is empty.")
+    if not stripped.startswith(("{", "[")):
+        return raw_text
+
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON input for trdizin-import: {exc}") from exc
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("csv"), str):
+        csv_text = parsed["csv"]
+        if not csv_text.strip():
+            raise ValueError("TR Dizin JSON 'csv' payload is empty.")
+        return csv_text
+
+    rows: list[dict[str, Any]]
+    if isinstance(parsed, list):
+        rows = [item for item in parsed if isinstance(item, dict)]
+    elif isinstance(parsed, dict):
+        nested = parsed.get("records") or parsed.get("rows") or parsed.get("items")
+        if isinstance(nested, list):
+            rows = [item for item in nested if isinstance(item, dict)]
+        else:
+            rows = [parsed]
+    else:
+        raise ValueError("TR Dizin JSON stdin input must be an object or list of row objects.")
+
+    if not rows:
+        raise ValueError("No TR Dizin rows found in JSON stdin payload.")
+
+    fieldnames: list[str] = []
+    for row in rows:
+        for key in row:
+            ks = str(key)
+            if ks not in fieldnames:
+                fieldnames.append(ks)
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        flat: dict[str, str] = {}
+        for k in fieldnames:
+            val = row.get(k)
+            if val is None:
+                flat[k] = ""
+            elif isinstance(val, list):
+                flat[k] = "; ".join(str(x) for x in val if x is not None)
+            else:
+                flat[k] = str(val)
+        writer.writerow(flat)
+    return buf.getvalue()
+
+
 def handle_trdizin_import(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
+    quiet = bool(getattr(args, "quiet", False))
     save = bool(args.save)
     ws, ws_id, locale, gates, ws_err = _open_optional_workspace(
         getattr(args, "workspace", None),
@@ -319,15 +382,78 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
             errors=[ws_err],
         )
 
+    stdin_flag = bool(getattr(args, "stdin", False))
+    raw_input = getattr(args, "input", None)
+    use_stdin = stdin_flag or (raw_input is not None and str(raw_input) == "-")
+
+    if raw_input is not None and stdin_flag and str(raw_input) != "-":
+        return emit_result(
+            "ri tr-discover trdizin-import",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            errors=[
+                CliMessage(
+                    code="CONFLICTING_INPUT",
+                    message="Specify either --input <file> or --stdin, not both.",
+                )
+            ],
+        )
+
+    if not raw_input and not use_stdin:
+        return emit_result(
+            "ri tr-discover trdizin-import",
+            ok=False,
+            exit_code=ExitCode.USAGE_ERROR,
+            as_json=as_json,
+            workspace_id=ws_id,
+            locale=locale,
+            errors=[
+                CliMessage(
+                    code="MISSING_INPUT",
+                    message=(
+                        "Specify --input <file.csv|file.xlsx> or --stdin for TR Dizin import."
+                    ),
+                )
+            ],
+        )
+
     pre_ids = _snapshot_catalog_ids(ws, save)
     try:
-        res = import_trdizin_export(
-            args.input,
-            ws=ws,
-            save=save,
-            attested_by=args.attested_by,
-            notes=args.notes,
-        )
+        if use_stdin:
+            csv_text = _prepare_trdizin_stdin_csv(read_stdin_text())
+            tmp_parent: Path | None = None
+            if ws is not None:
+                tmp_parent = ws.research_dir / "tmp"
+                tmp_parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                dir=tmp_parent,
+                prefix="trdizin-stdin-",
+            ) as tmp_dir:
+                staged = Path(tmp_dir) / "stdin-trdizin.csv"
+                write_text_utf8(staged, csv_text)
+                res = import_trdizin_export(
+                    staged,
+                    ws=ws,
+                    save=save,
+                    attested_by=args.attested_by,
+                    notes=args.notes,
+                )
+            reported_input_path = "stdin"
+            log_query = "stdin:trdizin-import"
+        else:
+            assert raw_input is not None
+            res = import_trdizin_export(
+                str(raw_input),
+                ws=ws,
+                save=save,
+                attested_by=args.attested_by,
+                notes=args.notes,
+            )
+            reported_input_path = res.input_path
+            log_query = Path(res.input_path).name
     except (FileNotFoundError, ValueError) as exc:
         return emit_result(
             "ri tr-discover trdizin-import",
@@ -346,7 +472,7 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
             tool_name="ri tr-discover trdizin-import",
             branch="database_register",
             source_kind="local_import",
-            query=Path(res.input_path).name,
+            query=log_query,
             providers=["tr_dizin"],
             raw_count=len(res.records),
             dedup_count=len(res.records),
@@ -367,8 +493,9 @@ def handle_trdizin_import(args: argparse.Namespace) -> int:
         capability_gates=gates,
         warnings=res.warnings,
         provenance_event_id=res.provenance_event_id,
+        quiet=quiet,
         data={
-            "input_path": res.input_path,
+            "input_path": reported_input_path,
             "format": res.detected_format,
             "imported_count": len(res.records),
             "saved_count": res.saved_count,
@@ -1055,9 +1182,18 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_trd_imp = sub.add_parser(
         "trdizin-import",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Import offline TR Dizin CSV or XLSX export into CSL-JSON catalog candidates.",
+        help="Import offline TR Dizin CSV or XLSX export (or --stdin) into catalog candidates.",
     )
-    p_trd_imp.add_argument("--input", required=True, help="Path to TR Dizin .csv or .xlsx export.")
+    p_trd_imp.add_argument(
+        "--input",
+        default=None,
+        help="Path to TR Dizin .csv or .xlsx export, or '-' to read UTF-8 CSV/JSON from stdin.",
+    )
+    p_trd_imp.add_argument(
+        "--stdin",
+        action="store_true",
+        help="Read UTF-8 CSV or JSON TR Dizin export payload from stdin (PowerShell 5.1 safe).",
+    )
     p_trd_imp.add_argument("--save", action="store_true", help="Save imported records to catalog.")
     p_trd_imp.add_argument("--attested-by", default="researcher", help="Attester role/identifier.")
     p_trd_imp.add_argument("--notes", default=None, help="Optional import note.")

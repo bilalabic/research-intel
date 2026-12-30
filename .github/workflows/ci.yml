@@ -33,13 +33,24 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies (MIT-clean core + dev)
-        run: uv sync --group dev
+        run: uv sync --frozen --group dev
 
       - name: Lint with ruff
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
+
+      - name: Static type check with mypy
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: uvx --from mypy mypy --python-version 3.11 --ignore-missing-imports --follow-imports=silent src/research_intel
 
       - name: Run pytest suite
-        run: uv run pytest
+        run: uv run --no-sync pytest
 
-      - name: Verify 3-platform adapter parity and CI-G1..CI-G8 gates
-        run: uv run ri sync-adapters --check --json
+      - name: Verify compiled 3-host role freshness (CI-G7)
+        run: uv run --no-sync ri compile-roles --check --json
+
+      - name: Verify 3-platform adapter parity and CI-G1..CI-G9 gates
+        run: uv run --no-sync ri sync-adapters --check --json
+
+      - name: Build wheel and sdist distributions
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: uv build --wheel --sdist

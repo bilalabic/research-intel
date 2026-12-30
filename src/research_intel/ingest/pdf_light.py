@@ -16,18 +16,22 @@ v2.1 Pure-Python PDF Layout Engine:
 
 from __future__ import annotations
 
+import bisect
+import ctypes
 import difflib
 import math
 import re
 import statistics
+import threading
 import unicodedata
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import pdfplumber
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 from research_intel.core.io_utils import sha256_file
 from research_intel.core.text import fold_tr
@@ -43,6 +47,13 @@ LOW_TEXT_DENSITY_CHARS_PER_PAGE = 80
 MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MiB default guardrail
 MAX_PDF_PAGES = 1500
 MAX_PDF_CHARS = 10_000_000
+PDF_HIDDEN_TEXT_WARNING_CODE = "PDF_HIDDEN_TEXT_INJECTION_DETECTED"
+
+# Stealth zero-width / directional formatting characters stripped as prompt-injection vectors.
+_STEALTH_ZERO_WIDTH_CHARS: frozenset[str] = frozenset(
+    {"\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u2060", "\ufeff"}
+)
+_STEALTH_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff]")
 
 # Selective ligature expansion ONLY — never apply blind NFKC/NFKD (protects 10^2, p<10^-4, 1/2).
 _LIGATURE_MAP: dict[str, str] = {
@@ -57,7 +68,7 @@ _LIGATURE_MAP: dict[str, str] = {
     "\u0133": "ij",
 }
 
-# Zero-space OT1 spacing-accent + base-letter pairs (LaTeX OT1 Turkish PDFs).
+# Zero-space OT1 spacing-accent + base-letter pairs (LaTeX OT1 Turkish PDFs, incl. circumflex).
 _OT1_PREFIX_MAP: dict[tuple[str, str], str] = {
     ("\u00a8", "u"): "ü",
     ("\u00a8", "U"): "Ü",
@@ -70,19 +81,172 @@ _OT1_PREFIX_MAP: dict[tuple[str, str], str] = {
     ("\u02d8", "g"): "ğ",
     ("\u02d8", "G"): "Ğ",
     ("\u02d9", "I"): "İ",
+    ("\u02c6", "a"): "â",
+    ("\u02c6", "A"): "Â",
+    ("\u02c6", "i"): "î",
+    ("\u02c6", "I"): "Î",
+    ("\u02c6", "u"): "û",
+    ("\u02c6", "U"): "Û",
 }
 _OT1_SUFFIX_MAP: dict[tuple[str, str], str] = {
     (base, accent): composed for (accent, base), composed in _OT1_PREFIX_MAP.items()
 }
-_OT1_ACCENTS: frozenset[str] = frozenset({"\u00a8", "\u00b8", "\u02d8", "\u02d9"})
+_OT1_ACCENTS: frozenset[str] = frozenset({"\u00a8", "\u00b8", "\u02d8", "\u02d9", "\u02c6"})
 _MATH_NEIGHBORS: frozenset[str] = frozenset("=+-*/<>^_~|")
 _HYPHEN_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011"})
 _ALL_HYPHEN_DASH_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011", "\u2013", "\u2014"})
 _NARROW_PUNCT_CHARS: frozenset[str] = frozenset({"-", "\u2010", "\u2011", "\u2013", "\u2014", ","})
 _SOFT_EOL_MARKERS: frozenset[str] = frozenset({"\ufffe", "\x02"})
-_TR_COMPOUND_PREFIXES: frozenset[str] = frozenset(
-    {"öz", "ön", "son", "yarı", "sosyo", "psiko", "üst", "eş", "çok", "tek"}
-)
+
+# Curated Turkish academic hyphenated compound prefixes paired with valid right-hand stems
+# so non-compound EOL breaks like "son-\nra", "ön-\nce", "tek-\nnoloji", "öz-\ngürlük" join
+# cleanly while genuine compounds ("ön-test", "yarı-deneysel", "öz-düzenleme") stay hyphenated.
+_TR_COMPOUND_RIGHT_STEMS: dict[str, tuple[str, ...]] = {
+    "ön": (
+        "test",
+        "çalışma",
+        "değerlendirme",
+        "ölçüm",
+        "koşul",
+        "bilgi",
+        "hazırlık",
+        "tarama",
+        "görüşme",
+        "yargı",
+        "izleme",
+        "kayıt",
+        "rapor",
+        "seçim",
+        "deneme",
+        "analiz",
+        "işleme",
+        "eğitim",
+    ),
+    "son": (
+        "test",
+        "ölçüm",
+        "değerlendirme",
+        "çalışma",
+        "rapor",
+        "analiz",
+        "kontrol",
+        "işleme",
+        "durum",
+        "ürün",
+    ),
+    "öz": (
+        "düzenleme",
+        "yeterlik",
+        "yeterlilik",
+        "saygı",
+        "bildirim",
+        "değerlendirme",
+        "yönetim",
+        "kontrol",
+        "denetim",
+        "farkındalık",
+        "anlayış",
+        "şefkat",
+        "güven",
+        "eleştiri",
+        "rapor",
+        "algı",
+        "bakım",
+        "öğrenme",
+    ),
+    "yarı": (
+        "deneysel",
+        "yapılandırılmış",
+        "otomatik",
+        "gözetimli",
+        "parametrik",
+        "açık",
+        "kapalı",
+        "iletken",
+        "saydam",
+        "doğrusal",
+        "sonsuz",
+        "resmi",
+        "bağımsız",
+        "sürekli",
+        "kesikli",
+        "rastgele",
+    ),
+    "üst": (
+        "biliş",
+        "düzey",
+        "sıra",
+        "yapı",
+        "veri",
+        "dil",
+        "sınıf",
+        "küme",
+        "grup",
+        "katman",
+        "sınır",
+        "ölçek",
+    ),
+    "eş": (
+        "zamanlı",
+        "değer",
+        "anlı",
+        "güdüm",
+        "merkezli",
+        "yönlü",
+        "odaklı",
+        "ölçekli",
+        "katmanlı",
+        "parçalı",
+        "düzeyli",
+    ),
+    "çok": (
+        "katmanlı",
+        "düzeyli",
+        "merkezli",
+        "değişkenli",
+        "boyutlu",
+        "etmenli",
+        "faktörlü",
+        "yönlü",
+        "amaçlı",
+        "kültürlü",
+        "dilli",
+        "modlu",
+        "aşamalı",
+        "sınıflı",
+        "gruplu",
+        "ölçekli",
+        "disiplinli",
+        "katılımcılı",
+        "bileşenli",
+        "örneklemli",
+        "kaynaklı",
+    ),
+    "tek": (
+        "gruplu",
+        "merkezli",
+        "değişkenli",
+        "boyutlu",
+        "yönlü",
+        "örneklemli",
+        "katmanlı",
+        "aşamalı",
+        "düzeyli",
+        "faktörlü",
+        "denekli",
+        "kör",
+        "taraflı",
+        "kuyruklu",
+        "sınıflı",
+        "hücreli",
+        "modlu",
+        "eksenli",
+        "ölçekli",
+        "etmenli",
+    ),
+}
+_TR_ALWAYS_COMPOUND_PREFIXES: frozenset[str] = frozenset({"sosyo", "psiko"})
+
 _FLOATING_HYPHEN_LINE_RE = re.compile(
     r"\r?\n[ \t]*[-\u2010\u2011\u2013\u2014][ \t\-\u2010\u2011\u2013\u2014]*\r?\n[ \t]*"
 )
@@ -92,9 +256,60 @@ _IN_DOC_COMPOUND_RE = re.compile(
     r"\b([A-Za-zÇĞİÖŞÜçğıöşü]{2,24})-([A-Za-zÇĞİÖŞÜçğıöşü]{2,24})\b"
 )
 
-_NUMBERED_HEADING_RE = re.compile(r"^\s*((?:\d+\.)+\d*|\d+\.)\s+([A-ZÇĞİÖŞÜ][^\n]{1,90})$")
+# Supports both dotted ("1. Introduction", "2.1 Methods") and dotless ("1 Introduction") headings.
+_NUMBERED_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+)*\.?)\s+([A-ZÇĞİÖŞÜ][^\n]{1,90})$")
 _ROMAN_HEADING_RE = re.compile(
     r"^\s*(X{0,1}(?:IX|IV|V?I{1,3}))\.\s+([A-ZÇĞİÖŞÜ][^\n]{1,90})$"
+)
+_APPENDIX_HEADING_RE = re.compile(
+    r"^\s*(appendix|ek)\s+([A-Z0-9]{1,4})(?:\s*[:.\-—–]\s*([^\n]{1,80}))?\s*$",
+    re.IGNORECASE,
+)
+_DOTLESS_COUNT_NOUNS: frozenset[str] = frozenset(
+    {
+        "patients",
+        "subjects",
+        "participants",
+        "studies",
+        "samples",
+        "trials",
+        "items",
+        "cases",
+        "days",
+        "months",
+        "years",
+        "hours",
+        "weeks",
+        "papers",
+        "records",
+        "articles",
+        "hospitals",
+        "students",
+        "katılımcı",
+        "öğrenci",
+        "hasta",
+        "çalışma",
+        "örneklem",
+        "madde",
+        "gün",
+        "ay",
+        "yıl",
+    }
+)
+_REFERENCES_HEADINGS: frozenset[str] = frozenset(
+    {"references", "bibliography", "kaynakça", "kaynaklar", "reference list", "works cited"}
+)
+_APPENDIX_HEADINGS: frozenset[str] = frozenset(
+    {
+        "appendix",
+        "appendices",
+        "ek",
+        "ekler",
+        "supplementary",
+        "supplementary material",
+        "supplementary materials",
+        "supplemental material",
+    }
 )
 _ARXIV_STAMP_RE = re.compile(
     r"^\s*arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?(?:\s*\[[^\]]+\])?",
@@ -106,6 +321,36 @@ _STANDALONE_PAGE_NO_RE = re.compile(
     re.IGNORECASE,
 )
 _DIGITS_ONLY_RE = re.compile(r"^\d{1,4}$")
+
+# Bilingual Table/Figure caption & geometric footnote patterns (R23-062).
+_CAPTION_LINE_RE = re.compile(
+    r"^\s*(?P<prefix>Table|Tablo|Çizelge|Figure|Fig\.|Fig|Şekil|Şek\.)"
+    r"\s+(?P<label>(?:[A-Z]\.?)?\d+(?:\.\d+)?[a-z]?)"
+    r"\s*(?P<sep>[:.\-—–])\s*(?P<title>.+?)\s*$",
+    re.IGNORECASE,
+)
+_CAPTION_HEADER_ONLY_RE = re.compile(
+    r"^\s*(?P<prefix>Table|Tablo|Çizelge|Figure|Fig\.|Fig|Şekil|Şek\.)"
+    r"\s+(?P<label>(?:[A-Z]\.?)?\d+(?:\.\d+)?[a-z]?)\s*(?P<sep>[:.\-—–])?\s*$",
+    re.IGNORECASE,
+)
+_TABLE_CAPTION_PREFIXES: frozenset[str] = frozenset({"table", "tablo", "çizelge"})
+_FOOTNOTE_MARKER_RE = re.compile(
+    r"^\s*(?:"
+    r"[¹²³⁴⁵⁶⁷⁸⁹⁰]+\s*\S"
+    r"|[*†‡§¶#]+\s*\S"
+    r"|\d{1,2}(?:[.)]|\s+(?=[A-ZÇĞİÖŞÜa-zçğıöşü]))"
+    r"|(?:Note|Notes|Not|Notlar|Source|Kaynak|Corresponding\s+author|Sorumlu\s+yazar)\s*[:.]"
+    r")",
+    re.IGNORECASE,
+)
+_BOOKTABS_TABLE_SETTINGS: dict[str, Any] = {
+    "vertical_strategy": "text",
+    "horizontal_strategy": "text",
+    "snap_tolerance": 3,
+    "min_words_vertical": 2,
+    "min_words_horizontal": 2,
+}
 
 # Curated TR/EN IMRaD unnumbered headings (Turkish-folded, ascii_fold=False).
 _IMRAD_UNNUMBERED_HEADINGS: frozenset[str] = frozenset(
@@ -168,7 +413,35 @@ _FUZZY_MIN_TOKENS = 5
 _FUZZY_MIN_CHAR_RATIO = 0.92
 _FUZZY_MIN_TOKEN_OVERLAP = 0.85
 _TOKEN_SPAN_RE = re.compile(r"[A-Za-z0-9ÇĞİÖŞÜçğıöşü]+(?:[.,/-][A-Za-z0-9ÇĞİÖŞÜçğıöşü]+)*")
-_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z])\d+(?:[.,]\d+)?%?")
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9)])"
+    r"(?:(?P<sign>[-\u2212])(?=\d))?"
+    r"(?P<mantissa>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
+    r"(?P<sci>(?:[eE][+\-\u2212]?\d+)|(?:\s*[×x]\s*10(?:\^?[+\-\u2212]?\d+|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)))?"
+    r"(?P<sup_exp>[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?"
+    r"(?P<pct>%)?"
+)
+_SUPERSCRIPT_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_CONTRASTIVE_CLAUSE_RE = re.compile(
+    r"[.!?;:\n]|,\s*(?:unlike|whereas|however|although|but|yet|while|"
+    r"ancak|oysa|fakat|lakin|buna\s+karşın|öte\s+yandan)\b",
+    re.IGNORECASE,
+)
+_TR_NEG_VERB_RE = re.compile(
+    r"^[a-z]{2,}(?:"
+    r"(?:ma|me)(?:mis(?:tir|ti|lar|ler)?|"
+    r"d(?:i|ik|ilar|iler|igi|igini|igindan|ikca)|"
+    r"z(?:lar|ler|sa|se|di|dir)?|"
+    r"y(?:an|en)(?:lar|ler)?|"
+    r"y(?:acak|ecek)(?:tir|ti|lar|ler)?|"
+    r"m(?:akta|ekte)(?:dir)?|"
+    r"(?:masi|mesi|mali|meli|malidir|melidir))|"
+    r"(?:mi|mu)yor(?:du|dur|lar|sa)?"
+    r")$"
+)
+_TR_NEG_VERB_ALLOWLIST: frozenset[str] = frozenset(
+    {"umuyor", "emiyor", "gomuyor", "umuyordu", "emiyordu", "gomuyordu"}
+)
 _NEGATION_TOKENS: frozenset[str] = frozenset(
     {
         # English
@@ -284,22 +557,31 @@ def _should_preserve_eol_hyphen(
     if not left_tok or not right_tok:
         return False
 
-    # 1. Uppercase / digit compounds: 2209-A, COVID-19, UTF-8, GPT-4, IL-6, F1-score
+    # 1. Digit compounds (2209-A, COVID-19, UTF-8, GPT-4, IL-6, F1-score)
     if any(ch.isdigit() for ch in left_tok) or any(ch.isdigit() for ch in right_tok):
         return True
-    if left_tok.isupper() and len(left_tok) >= 2:
+
+    # 2. Single uppercase suffix letter (Type-A, Vitamin-D) or short acronym + lowercase/mixed
+    #    word (BERT-based, DNA-binding). Wrapped ALL-CAPS words like "TÜBİ-\nTAK" or
+    #    "INTERNA-\nTIONAL" join cleanly without keeping the EOL hyphen (R23-036).
+    if len(right_tok) == 1 and right_tok.isupper():
         return True
-    if right_tok[0].isupper() and (len(right_tok) == 1 or right_tok.isupper()):
+    if left_tok.isupper() and 2 <= len(left_tok) <= 5 and not right_tok.isupper():
         return True
 
-    # 2. In-document compound lexicon (e.g. "self-attention" also seen inline)
-    if compound_lexicon:
-        candidate = f"{fold_tr(left_tok, ascii_fold=False)}-{fold_tr(right_tok, ascii_fold=False)}"
-        if candidate in compound_lexicon:
-            return True
+    left_folded = fold_tr(left_tok, ascii_fold=False)
+    right_folded = fold_tr(right_tok, ascii_fold=False)
 
-    # 3. Common Turkish academic prefix compounds (e.g. yarı-deneysel, öz-düzenleme, ön-test)
-    if fold_tr(left_tok, ascii_fold=False) in _TR_COMPOUND_PREFIXES and len(right_tok) >= 2:
+    # 3. In-document compound lexicon (e.g. "self-attention" also seen inline)
+    if compound_lexicon and f"{left_folded}-{right_folded}" in compound_lexicon:
+        return True
+
+    # 4. Curated Turkish academic prefix compounds (R23-036):
+    #    Avoids corrupting common EOL breaks ("son-ra", "ön-ce", "tek-noloji", "öz-gürlük").
+    if left_folded in _TR_ALWAYS_COMPOUND_PREFIXES and len(right_folded) >= 3:
+        return True
+    valid_stems = _TR_COMPOUND_RIGHT_STEMS.get(left_folded)
+    if valid_stems is not None and any(right_folded.startswith(stem) for stem in valid_stems):
         return True
 
     return False
@@ -314,6 +596,20 @@ def _is_zero_space_alpha_context(text: str, start: int, end: int) -> bool:
     if prev_ch.isdigit() or next_ch.isdigit():
         return False
     return bool(prev_ch.isalpha() or next_ch.isalpha())
+
+
+_NBSP_SPACES: frozenset[str] = frozenset({"\u00a0", "\u2009", "\u202f"})
+_SAFE_ASCII_CHUNK_RE = re.compile(
+    r"[A-Za-z0-9.,;:!?()\[\]{}/+=*%$&@#_~|]+"
+    r"(?: [A-Za-z0-9.,;:!?()\[\]{}/+=*%$&@#_~|]+)*"
+)
+_FOLD_PUNCT_MAP: dict[str, str] = {
+    "\u2212": "-",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2018": "'",
+    "\u2019": "'",
+}
 
 
 def normalize_pdf_text(
@@ -333,20 +629,59 @@ def normalize_pdf_text(
     """
     out_chars: list[str] = []
     span_map: list[tuple[int, int]] = []
+    out_append = out_chars.append
+    out_extend = out_chars.extend
+    map_append = span_map.append
+    map_extend = span_map.extend
+    combining_fn = unicodedata.combining
+    lig_get = _LIGATURE_MAP.get
+    safe_match = _SAFE_ASCII_CHUNK_RE.match
     n = len(text)
     i = 0
 
     def emit(s: str, raw_start: int, raw_end: int) -> None:
         if fold_case:
+            if len(s) == 1:
+                o = ord(s)
+                if o < 128:
+                    out_append(s.lower() if 65 <= o <= 90 else s)
+                    map_append((raw_start, raw_end))
+                    return
+                mapped = _FOLD_PUNCT_MAP.get(s)
+                if mapped is not None:
+                    out_append(mapped)
+                    map_append((raw_start, raw_end))
+                    return
             s = fold_tr(s, ascii_fold=True)
         for c in s:
-            out_chars.append(c)
-            span_map.append((raw_start, raw_end))
+            out_append(c)
+            map_append((raw_start, raw_end))
 
     while i < n:
+        # Fast C-level path for contiguous safe ASCII sentences (single internal spaces only).
+        m_safe = safe_match(text, i)
+        if m_safe is not None:
+            end = m_safe.end()
+            # Back off 1 char if immediately followed by non-ASCII (potential combining/OT1 accent).
+            if end < n and ord(text[end]) >= 128:
+                end -= 1
+            if end > i:
+                chunk = text[i:end]
+                if fold_case:
+                    chunk = chunk.lower()
+                out_extend(chunk)
+                map_extend(zip(range(i, end), range(i + 1, end + 1), strict=True))
+                i = end
+                continue
+
         ch = text[i]
 
-        # 0. Standalone floating hyphen/dash line ("\n-\n" / "\n- -\n" from Word/DergiPark PDFs)
+        # 0a. Strip stealth zero-width Unicode chars (R23-059)
+        if ch in _STEALTH_ZERO_WIDTH_CHARS:
+            i += 1
+            continue
+
+        # 0b. Standalone floating hyphen/dash line ("\n-\n" / "\n- -\n" from Word/DergiPark PDFs)
         if strip_floating_hyphens and ch in "\r\n":
             fm = _FLOATING_HYPHEN_LINE_RE.match(text, i)
             if fm is not None:
@@ -357,8 +692,8 @@ def normalize_pdf_text(
                     emit("-", i, fm.end())
                 else:
                     if out_chars and out_chars[-1] != " ":
-                        out_chars.append(" ")
-                        span_map.append((i, fm.end()))
+                        out_append(" ")
+                        map_append((i, fm.end()))
                 i = fm.end()
                 continue
 
@@ -381,8 +716,8 @@ def normalize_pdf_text(
             elif hyphen_mode == "space":
                 keep = False
                 if out_chars and out_chars[-1] != " ":
-                    out_chars.append(" ")
-                    span_map.append((i, j))
+                    out_append(" ")
+                    map_append((i, j))
             else:
                 keep = (
                     preserve_hyphens
@@ -409,8 +744,8 @@ def normalize_pdf_text(
                     elif hyphen_mode == "space":
                         keep = False
                         if out_chars and out_chars[-1] != " ":
-                            out_chars.append(" ")
-                            span_map.append((i, j))
+                            out_append(" ")
+                            map_append((i, j))
                     else:
                         keep = (
                             preserve_hyphens
@@ -429,13 +764,13 @@ def normalize_pdf_text(
             next_ch = text[i + 1] if i + 1 < n else ""
             if prev_ch.isalpha() and next_ch.isalpha():
                 if hyphen_mode == "space" and out_chars and out_chars[-1] != " ":
-                    out_chars.append(" ")
-                    span_map.append((i, i + 1))
+                    out_append(" ")
+                    map_append((i, i + 1))
                 i += 1
                 continue
 
         # 4. Selective ligature expansion (NO blind NFKC/NFKD)
-        lig = _LIGATURE_MAP.get(ch)
+        lig = lig_get(ch)
         if lig is not None:
             emit(lig, i, i + 1)
             i += 1
@@ -456,9 +791,9 @@ def normalize_pdf_text(
                 continue
 
         # 6. Turkish/Unicode combining-mark cluster -> NFC (exact raw span preserved)
-        if i + 1 < n and unicodedata.combining(text[i + 1]):
+        if i + 1 < n and combining_fn(text[i + 1]):
             j = i + 1
-            while j < n and unicodedata.combining(text[j]):
+            while j < n and combining_fn(text[j]):
                 j += 1
             cluster = unicodedata.normalize("NFC", text[i:j])
             cluster = cluster.replace("i\u0307", "i")
@@ -466,13 +801,22 @@ def normalize_pdf_text(
             i = j
             continue
 
-        # 7. Whitespace handling
-        if collapse_whitespace and ch.isspace():
-            if out_chars and out_chars[-1] != " ":
-                out_chars.append(" ")
-                span_map.append((i, i + 1))
-            i += 1
-            continue
+        # 7. Whitespace handling (exact run span [i, k]; normalize NBSP/thin space in storage)
+        if ch.isspace():
+            if collapse_whitespace:
+                k = i + 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if out_chars and out_chars[-1] != " ":
+                    out_append(" ")
+                    map_append((i, k))
+                i = k
+                continue
+            if ch in _NBSP_SPACES:
+                out_append(" ")
+                map_append((i, i + 1))
+                i += 1
+                continue
 
         emit(ch, i, i + 1)
         i += 1
@@ -482,24 +826,6 @@ def normalize_pdf_text(
         span_map.pop()
 
     return "".join(out_chars), span_map
-
-
-def _normalize_with_map(
-    text: str,
-    *,
-    fold_case: bool = False,
-    preserve_hyphens: bool | None = None,
-    compound_lexicon: frozenset[str] | None = None,
-) -> tuple[str, list[int]]:
-    """Backward-compatible wrapper returning ``(normalized_text, start_index_map)``."""
-    norm, span_map = normalize_pdf_text(
-        text,
-        fold_case=fold_case,
-        collapse_whitespace=True,
-        preserve_hyphens=preserve_hyphens,
-        compound_lexicon=compound_lexicon,
-    )
-    return norm, [s for s, _ in span_map]
 
 
 def _clean_page_text_for_storage(
@@ -542,25 +868,297 @@ def _dedup_overlap_text(prev: _TextBox, box: _TextBox) -> str | None:
     return box.text
 
 
+def _get_page_crop_box(
+    page: Any, width_pt: float, height_pt: float
+) -> tuple[float, float, float, float]:
+    """Return visible PDF page bounds ``(left, bottom, right, top)`` in bottom-up coords."""
+    for method_name in ("get_cropbox", "get_mediabox", "get_bbox"):
+        fn = getattr(page, method_name, None)
+        if callable(fn):
+            try:
+                box = fn()
+                if box and len(box) == 4:
+                    l_pt, b_pt, r_pt, t_pt = (
+                        float(box[0]),
+                        float(box[1]),
+                        float(box[2]),
+                        float(box[3]),
+                    )
+                    if r_pt > l_pt and t_pt > b_pt:
+                        return (l_pt, b_pt, r_pt, t_pt)
+            except Exception:  # noqa: BLE001
+                continue
+    return (0.0, 0.0, width_pt, height_pt)
+
+
+def _inspect_page_graphics(
+    page: Any,
+    height_pt: float,
+) -> tuple[
+    list[tuple[float, float, float, float, int, int, int, int]],
+    bool,
+    list[tuple[float, float, float, float]],
+]:
+    """Single-pass PDFium graphic inspection: filled paths, table fast-gate, & top-down H-rules.
+
+    Returns ``(filled_paths, has_graphical_paths, horizontal_rules_td)`` where:
+    - ``filled_paths`` holds opaque/translucent filled path boxes + RGBA for bg-match detection.
+    - ``has_graphical_paths`` is ``False`` on pure-prose pages lacking vector paths/forms (R23-050).
+    - ``horizontal_rules_td`` lists thin horizontal rules ``(x0, top, x1, bottom)`` in top-down
+      page coordinates for geometric footnote separator detection (R23-062).
+    """
+    get_objects_fn = getattr(page, "get_objects", None)
+    if not callable(get_objects_fn):
+        return [], True, []
+
+    filled: list[tuple[float, float, float, float, int, int, int, int]] = []
+    h_rules_td: list[tuple[float, float, float, float]] = []
+    has_graphical_paths = False
+    try:
+        for obj in get_objects_fn(filter=[pdfium_c.FPDF_PAGEOBJ_PATH]):
+            has_graphical_paths = True
+            fm = ctypes.c_int()
+            st = ctypes.c_int()
+            if not pdfium_c.FPDFPath_GetDrawMode(obj.raw, ctypes.byref(fm), ctypes.byref(st)):
+                continue
+            bounds = obj.get_bounds()
+            if not (bounds and len(bounds) == 4):
+                continue
+            bx0, by0, bx1, by1 = (
+                float(bounds[0]),
+                float(bounds[1]),
+                float(bounds[2]),
+                float(bounds[3]),
+            )
+            if fm.value != 0 and bx1 > bx0 and by1 > by0:
+                r, g, b, a = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+                if (
+                    pdfium_c.FPDFPageObj_GetFillColor(
+                        obj.raw, ctypes.byref(r), ctypes.byref(g), ctypes.byref(b), ctypes.byref(a)
+                    )
+                    and a.value > 8
+                ):
+                    filled.append((bx0, by0, bx1, by1, r.value, g.value, b.value, a.value))
+            if (fm.value != 0 or st.value != 0) and (bx1 - bx0) >= 15.0 and (by1 - by0) <= 6.0:
+                td_top = max(0.0, height_pt - by1)
+                td_bot = max(td_top, height_pt - by0)
+                h_rules_td.append(
+                    (round(bx0, 2), round(td_top, 2), round(bx1, 2), round(td_bot, 2))
+                )
+
+        if not has_graphical_paths:
+            for _ in get_objects_fn(filter=[pdfium_c.FPDF_PAGEOBJ_FORM]):
+                has_graphical_paths = True
+                break
+    except Exception:  # noqa: BLE001
+        return filled, True, h_rules_td
+    return filled, has_graphical_paths, h_rules_td
+
+
+def _bg_rgb_at(
+    cx: float,
+    cy: float,
+    filled_paths: list[tuple[float, float, float, float, int, int, int, int]],
+) -> tuple[int, int, int]:
+    """Return effective background RGB behind PDF bottom-up point ``(cx, cy)`` (default white)."""
+    for bx0, by0, bx1, by1, r, g, b, a in reversed(filled_paths):
+        if bx0 <= cx <= bx1 and by0 <= cy <= by1:
+            if a >= 250:
+                return (r, g, b)
+            alpha = a / 255.0
+            inv = 1.0 - alpha
+            return (
+                int(round(r * alpha + 255.0 * inv)),
+                int(round(g * alpha + 255.0 * inv)),
+                int(round(b * alpha + 255.0 * inv)),
+            )
+    return (255, 255, 255)
+
+
+def _color_hidden_reason(
+    r: int, g: int, b: int, a: int, bg_rgb: tuple[int, int, int]
+) -> str | None:
+    """Return hidden reason string if RGBA text is invisible on ``bg_rgb``, else ``None``."""
+    if a <= 8:
+        return "transparent_text"
+    alpha = a / 255.0
+    inv = 1.0 - alpha
+    eff_r = r * alpha + bg_rgb[0] * inv
+    eff_g = g * alpha + bg_rgb[1] * inv
+    eff_b = b * alpha + bg_rgb[2] * inv
+    if (
+        abs(eff_r - bg_rgb[0]) <= 10.0
+        and abs(eff_g - bg_rgb[1]) <= 10.0
+        and abs(eff_b - bg_rgb[2]) <= 10.0
+    ):
+        if bg_rgb[0] >= 245 and bg_rgb[1] >= 245 and bg_rgb[2] >= 245:
+            return "white_on_white"
+        return "background_matched_color"
+    return None
+
+
 def _extract_pdfium_char_runs(
-    textpage: Any, width_pt: float, height_pt: float
-) -> list[_TextBox] | None:
-    """Extract duplicate-free ``_TextBox`` runs via ``count_chars()`` + ``get_charbox()``."""
+    textpage: Any,
+    width_pt: float,
+    height_pt: float,
+    *,
+    raw_text: str | None = None,
+    crop_box: tuple[float, float, float, float] | None = None,
+    filled_paths: list[tuple[float, float, float, float, int, int, int, int]] | None = None,
+) -> tuple[list[_TextBox] | None, list[dict[str, Any]], str]:
+    """Extract duplicate-free visible ``_TextBox`` runs and strip hidden prompt-injection spans."""
     count_chars_fn = getattr(textpage, "count_chars", None)
     get_charbox_fn = getattr(textpage, "get_charbox", None)
     get_text_range_fn = getattr(textpage, "get_text_range", None)
-    if not (callable(count_chars_fn) and callable(get_charbox_fn) and callable(get_text_range_fn)):
-        return None
+    if not (callable(count_chars_fn) and callable(get_charbox_fn)):
+        fallback_raw = raw_text or ""
+        return None, [], _STEALTH_ZERO_WIDTH_RE.sub("", fallback_raw)
 
     n_chars = int(count_chars_fn())
     if n_chars <= 0:
-        return []
-    full_text = str(get_text_range_fn() or "")
+        return [], [], ""
+    if raw_text is not None:
+        full_text = raw_text
+    elif callable(get_text_range_fn):
+        full_text = str(get_text_range_fn() or "")
+    else:
+        return None, [], ""
     if len(full_text) != n_chars:
+        return None, [], _STEALTH_ZERO_WIDTH_RE.sub("", full_text)
+
+    clip_l, clip_b, clip_r, clip_t = crop_box or (0.0, 0.0, width_pt, height_pt)
+    bg_paths = filled_paths or []
+    tp_raw = getattr(textpage, "raw", None)
+
+    # Cache per-TextObject (render_mode, fill_rgba, stroke_rgba) to keep C lookups O(objects).
+    obj_style_cache: dict[
+        int, tuple[int, tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]
+    ] = {}
+
+    def _char_hidden_reason(
+        ci: int, left: float, bottom: float, right: float, top: float
+    ) -> str | None:
+        # 1. Off-page / outside cropbox/mediabox (zero overlap with visible page bounds)
+        if right <= clip_l or left >= clip_r or top <= clip_b or bottom >= clip_t:
+            return "outside_cropbox"
+        if tp_raw is None:
+            return None
+        try:
+            # 2. Micro-font / zero-size hidden text (font_size < 1.0 pt)
+            fs = float(pdfium_c.FPDFText_GetFontSize(tp_raw, ci))
+            if fs < 1.0:
+                return "tiny_font"
+
+            tobj = pdfium_c.FPDFText_GetTextObject(tp_raw, ci)
+            oid = int(ctypes.cast(tobj, ctypes.c_void_p).value or 0) if tobj else 0
+            style = obj_style_cache.get(oid) if oid else None
+            if style is None:
+                rm = (
+                    int(pdfium_c.FPDFTextObj_GetTextRenderMode(tobj))
+                    if tobj
+                    else int(pdfium_c.FPDF_TEXTRENDERMODE_UNKNOWN)
+                )
+                fr, fg, fb, fa = (
+                    ctypes.c_uint(),
+                    ctypes.c_uint(),
+                    ctypes.c_uint(),
+                    ctypes.c_uint(),
+                )
+                ok_fill = bool(
+                    pdfium_c.FPDFText_GetFillColor(
+                        tp_raw,
+                        ci,
+                        ctypes.byref(fr),
+                        ctypes.byref(fg),
+                        ctypes.byref(fb),
+                        ctypes.byref(fa),
+                    )
+                )
+                fill_rgba = (fr.value, fg.value, fb.value, fa.value) if ok_fill else None
+                stroke_rgba: tuple[int, int, int, int] | None = None
+                if rm in (
+                    int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE),
+                    int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE),
+                    int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP),
+                    int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP),
+                ):
+                    sr, sg, sb, sa = (
+                        ctypes.c_uint(),
+                        ctypes.c_uint(),
+                        ctypes.c_uint(),
+                        ctypes.c_uint(),
+                    )
+                    if pdfium_c.FPDFText_GetStrokeColor(
+                        tp_raw,
+                        ci,
+                        ctypes.byref(sr),
+                        ctypes.byref(sg),
+                        ctypes.byref(sb),
+                        ctypes.byref(sa),
+                    ):
+                        stroke_rgba = (sr.value, sg.value, sb.value, sa.value)
+                style = (rm, fill_rgba, stroke_rgba)
+                if oid:
+                    obj_style_cache[oid] = style
+
+            rm, fill_rgba, stroke_rgba = style
+            # 3. PDF Tr=3 (INVISIBLE) or Tr=7 (CLIP-only) render modes
+            if rm in (
+                int(pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE),
+                int(pdfium_c.FPDF_TEXTRENDERMODE_CLIP),
+            ):
+                return "invisible_render_mode"
+
+            # 4. White-on-white / background-matched color check (respecting dark banners)
+            char_cx_pdf = (left + right) / 2.0
+            char_cy_pdf = (bottom + top) / 2.0
+            bg_rgb = _bg_rgb_at(char_cx_pdf, char_cy_pdf, bg_paths) if bg_paths else (255, 255, 255)
+            if rm in (
+                int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE),
+                int(pdfium_c.FPDF_TEXTRENDERMODE_STROKE_CLIP),
+            ):
+                if stroke_rgba is not None:
+                    return _color_hidden_reason(*stroke_rgba, bg_rgb)
+                return None
+            if rm in (
+                int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE),
+                int(pdfium_c.FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP),
+            ):
+                if fill_rgba is not None and stroke_rgba is not None:
+                    f_hid = _color_hidden_reason(*fill_rgba, bg_rgb)
+                    s_hid = _color_hidden_reason(*stroke_rgba, bg_rgb)
+                    if f_hid is not None and s_hid is not None:
+                        return f_hid
+                return None
+            if fill_rgba is not None:
+                return _color_hidden_reason(*fill_rgba, bg_rgb)
+        except Exception:  # noqa: BLE001
+            return None
         return None
 
     col_gap_thresh = max(10.0, 0.02 * width_pt)
     runs: list[_TextBox] = []
+    hidden_audit: list[dict[str, Any]] = []
+    visible_raw_chars: list[str] = []
+    zw_stripped_count = 0
+
+    cur_hidden_reason: str | None = None
+    cur_hidden_chars: list[str] = []
+
+    def flush_hidden() -> None:
+        nonlocal cur_hidden_reason, cur_hidden_chars
+        if cur_hidden_reason and cur_hidden_chars:
+            raw_excerpt = "".join(cur_hidden_chars).strip()
+            if raw_excerpt:
+                hidden_audit.append(
+                    {
+                        "reason": cur_hidden_reason,
+                        "char_count": len(re.sub(r"\s+", "", raw_excerpt)),
+                        "excerpt": raw_excerpt[:160],
+                    }
+                )
+        cur_hidden_reason = None
+        cur_hidden_chars = []
 
     run_chars: list[str] = []
     run_x0 = 0.0
@@ -606,24 +1204,47 @@ def _extract_pdfium_char_runs(
         pending_space = False
 
     for ci, ch in enumerate(full_text):
+        # 5. Stealth zero-width Unicode chars (stripped silently without fracturing visible words)
+        if ch in _STEALTH_ZERO_WIDTH_CHARS:
+            zw_stripped_count += 1
+            continue
         if ch in "\r\n":
+            flush_hidden()
             flush_run()
+            visible_raw_chars.append(ch)
             continue
         if ch in _SOFT_EOL_MARKERS:
+            flush_hidden()
             if run_chars:
                 run_chars.append(ch)
                 flush_run()
+            visible_raw_chars.append(ch)
             continue
         if ch.isspace():
-            if run_chars:
+            if cur_hidden_reason is not None:
+                cur_hidden_chars.append(" ")
+            elif run_chars:
                 pending_space = True
+            visible_raw_chars.append(ch)
             continue
 
         left, bottom, right, top = get_charbox_fn(ci)
-        cx0 = float(left)
-        cx1 = float(right)
-        ctop = max(0.0, height_pt - float(top))
-        cbot = max(ctop, height_pt - float(bottom))
+        left_f, bottom_f, right_f, top_f = float(left), float(bottom), float(right), float(top)
+        hidden_reason = _char_hidden_reason(ci, left_f, bottom_f, right_f, top_f)
+        if hidden_reason is not None:
+            if cur_hidden_reason != hidden_reason:
+                flush_hidden()
+                cur_hidden_reason = hidden_reason
+            cur_hidden_chars.append(ch)
+            continue
+
+        flush_hidden()
+        visible_raw_chars.append(ch)
+
+        cx0 = left_f
+        cx1 = right_f
+        ctop = max(0.0, height_pt - top_f)
+        cbot = max(ctop, height_pt - bottom_f)
         ch_h = max(0.0, cbot - ctop)
         ch_cy = (ctop + cbot) / 2.0
         ch_cx = (cx0 + cx1) / 2.0
@@ -706,21 +1327,61 @@ def _extract_pdfium_char_runs(
         flush_run()
         start_run(ch, cx0, ctop, cx1, cbot)
 
+    flush_hidden()
     flush_run()
-    return runs
+    if zw_stripped_count > 0:
+        hidden_audit.append(
+            {
+                "reason": "stealth_zero_width_chars",
+                "char_count": zw_stripped_count,
+                "excerpt": f"{zw_stripped_count} stealth zero-width Unicode char(s) stripped",
+            }
+        )
+    return runs, hidden_audit, "".join(visible_raw_chars)
 
 
 def _extract_pdfium_boxes(
-    textpage: Any, width_pt: float, height_pt: float
-) -> tuple[list[_TextBox], list[dict[str, Any]]]:
-    """Extract top-down ``_TextBox`` items from a ``pypdfium2`` textpage."""
-    raw_boxes = _extract_pdfium_char_runs(textpage, width_pt, height_pt)
+    textpage: Any,
+    width_pt: float,
+    height_pt: float,
+    *,
+    raw_text: str | None = None,
+    crop_box: tuple[float, float, float, float] | None = None,
+    filled_paths: list[tuple[float, float, float, float, int, int, int, int]] | None = None,
+) -> tuple[list[_TextBox], list[dict[str, Any]], list[dict[str, Any]], str]:
+    """Extract top-down visible ``_TextBox`` items, margin audit, hidden audit, and visible text."""
+    raw_boxes, hidden_audit, visible_raw = _extract_pdfium_char_runs(
+        textpage,
+        width_pt,
+        height_pt,
+        raw_text=raw_text,
+        crop_box=crop_box,
+        filled_paths=filled_paths,
+    )
     if raw_boxes is None:
         raw_boxes = []
+        clip_l, clip_b, clip_r, clip_t = crop_box or (0.0, 0.0, width_pt, height_pt)
         n_rects = textpage.count_rects()
         for idx in range(n_rects):
             left, bottom, right, top = textpage.get_rect(idx)
+            if (
+                float(right) <= clip_l
+                or float(left) >= clip_r
+                or float(top) <= clip_b
+                or float(bottom) >= clip_t
+            ):
+                continue
             raw = textpage.get_text_bounded(left, bottom, right, top) or ""
+            zw_found = len(_STEALTH_ZERO_WIDTH_RE.findall(raw))
+            if zw_found:
+                raw = _STEALTH_ZERO_WIDTH_RE.sub("", raw)
+                hidden_audit.append(
+                    {
+                        "reason": "stealth_zero_width_chars",
+                        "char_count": zw_found,
+                        "excerpt": f"{zw_found} stealth zero-width Unicode char(s) stripped",
+                    }
+                )
             text = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
             if not text:
                 continue
@@ -769,13 +1430,23 @@ def _extract_pdfium_boxes(
     if boxes:
         boxes = _merge_inline_boxes(boxes, max_gap=7.0)
 
-    return boxes, stripped_margin
+    return boxes, stripped_margin, hidden_audit, visible_raw
+
+
+def _inline_merge_max_gap(boxes: list[_TextBox], page_width: float) -> float:
+    """Compute font-scaled horizontal merge cap preventing accidental cross-gutter column fusion."""
+    heights = [b.height for b in boxes if b.height >= 3.0]
+    median_h = statistics.median(heights) if heights else 10.0
+    scaled = max(1.5 * median_h, 12.0)
+    if page_width > 0.0:
+        return min(scaled, max(12.0, 0.03 * page_width))
+    return scaled
 
 
 def _merge_inline_boxes(
     boxes: list[_TextBox], *, max_gap: float | None = None
 ) -> list[_TextBox]:
-    """Cluster boxes into horizontal Y-bands FIRST, then sort strictly by ``x0`` and merge.
+    """O(N log B) Y-sweep band clustering, left-to-right x0 sort, overlap dedup, and merge.
 
     Prevents TrueType Turkish diacritics (``ğ, ı, ş, İ``) and shifted Word/DergiPark hyphens
     (``-``, ``–``, ``—``, ``,``) from tearing onto standalone lines, deduplicates overlapping
@@ -784,7 +1455,7 @@ def _merge_inline_boxes(
     if not boxes:
         return []
 
-    # 1. Cluster into horizontal line bands FIRST using vertical overlap / center tolerance.
+    # 1. Cluster into horizontal line bands via sorted Y-sweep window (bisect on band_cys).
     #    Process taller body boxes before narrow punctuation so band_cy/band_h reflect real text.
     by_cy = sorted(
         boxes,
@@ -796,16 +1467,26 @@ def _merge_inline_boxes(
     )
 
     bands: list[list[_TextBox]] = []
-    # Track representative (top, bottom, cy, height) per band using non-tiny boxes where available
-    band_stats: list[list[float]] = []
+    band_cys: list[float] = []
+    # Each entry: [top, bottom, cy, height, has_non_narrow]
+    band_stats: list[list[Any]] = []
+    max_band_h = 8.0
 
     for box in by_cy:
         b_cy = (box.top + box.bottom) / 2.0
         is_narrow = _is_narrow_punct_box(box) or box.height < 3.0
+        search_rad = max(max_band_h, box.height, 8.0) * 1.5
+        lo = bisect.bisect_left(band_cys, b_cy - search_rad)
+        hi = bisect.bisect_right(band_cys, b_cy + search_rad)
+
         best_idx: int | None = None
         best_dist = float("inf")
-
-        for idx, (b_top, b_bot, band_cy, band_h) in enumerate(band_stats):
+        for idx in range(lo, hi):
+            st = band_stats[idx]
+            b_top: float = st[0]
+            b_bot: float = st[1]
+            band_cy: float = st[2]
+            band_h: float = st[3]
             eff_band_h = max(band_h, 4.0)
             min_h = max(min(band_h, box.height), 4.0)
             y_overlap = min(b_bot, box.bottom) - max(b_top, box.top)
@@ -816,27 +1497,54 @@ def _merge_inline_boxes(
                     or (y_overlap > 0.0 and y_overlap >= 0.45 * max(min(band_h, box.height), 0.5))
                 )
             else:
-                in_band = (
-                    y_overlap >= 0.45 * min_h
-                    or cy_dist <= 0.40 * eff_band_h
-                )
+                in_band = y_overlap >= 0.45 * min_h or cy_dist <= 0.40 * eff_band_h
             if in_band and cy_dist < best_dist:
                 best_dist = cy_dist
                 best_idx = idx
 
         if best_idx is None:
-            bands.append([box])
-            band_stats.append([box.top, box.bottom, b_cy, max(box.height, 1.0)])
+            ins = bisect.bisect_left(band_cys, b_cy)
+            bh = max(box.height, 1.0)
+            band_cys.insert(ins, b_cy)
+            bands.insert(ins, [box])
+            band_stats.insert(ins, [box.top, box.bottom, b_cy, bh, not is_narrow])
+            if bh > max_band_h:
+                max_band_h = bh
         else:
             bands[best_idx].append(box)
             if not is_narrow:
-                non_narrow = [
-                    x for x in bands[best_idx] if not (_is_narrow_punct_box(x) or x.height < 3.0)
-                ]
-                ref = non_narrow or bands[best_idx]
-                ntop = min(x.top for x in ref)
-                nbot = max(x.bottom for x in ref)
-                band_stats[best_idx] = [ntop, nbot, (ntop + nbot) / 2.0, max(nbot - ntop, 1.0)]
+                st = band_stats[best_idx]
+                if not st[4]:
+                    st[0], st[1], st[4] = box.top, box.bottom, True
+                else:
+                    if box.top < st[0]:
+                        st[0] = box.top
+                    if box.bottom > st[1]:
+                        st[1] = box.bottom
+                new_cy = (st[0] + st[1]) / 2.0
+                new_h = max(st[1] - st[0], 1.0)
+                st[2], st[3] = new_cy, new_h
+                band_cys[best_idx] = new_cy
+                # Maintain strict sorted invariant on band_cys via O(1) local bubble if cy shifted.
+                cur_i = best_idx
+                while cur_i > 0 and band_cys[cur_i] < band_cys[cur_i - 1]:
+                    band_cys[cur_i], band_cys[cur_i - 1] = band_cys[cur_i - 1], band_cys[cur_i]
+                    bands[cur_i], bands[cur_i - 1] = bands[cur_i - 1], bands[cur_i]
+                    band_stats[cur_i], band_stats[cur_i - 1] = (
+                        band_stats[cur_i - 1],
+                        band_stats[cur_i],
+                    )
+                    cur_i -= 1
+                while cur_i + 1 < len(band_cys) and band_cys[cur_i] > band_cys[cur_i + 1]:
+                    band_cys[cur_i], band_cys[cur_i + 1] = band_cys[cur_i + 1], band_cys[cur_i]
+                    bands[cur_i], bands[cur_i + 1] = bands[cur_i + 1], bands[cur_i]
+                    band_stats[cur_i], band_stats[cur_i + 1] = (
+                        band_stats[cur_i + 1],
+                        band_stats[cur_i],
+                    )
+                    cur_i += 1
+                if new_h > max_band_h:
+                    max_band_h = new_h
 
     # 2. Within each Y-band, sort strictly by x0, deduplicate overlaps, and merge left-to-right.
     merged: list[_TextBox] = []
@@ -1004,22 +1712,81 @@ def _find_x_gutters(
     return _scan_valleys(1)
 
 
+def _split_centered_heading_ycut(
+    boxes: list[_TextBox],
+    page_width: float,
+) -> tuple[list[_TextBox], list[_TextBox]] | None:
+    """Detect a horizontal Y-cut separating top narrow centered headings from a multi-column body.
+
+    Triggers strictly when:
+    1. A clean vertical gap separates a top prefix band from a lower body band (>= 4 boxes).
+    2. Every box in the top prefix band is horizontally centered near ``page_width / 2``
+       (``|cx - page_width / 2| <= 0.10 * page_width``) with no side-by-side column pairs.
+    3. The lower body band exposes valid vertical X-gutters via ``_find_x_gutters()``.
+    """
+    if len(boxes) < 6 or page_width <= 0:
+        return None
+    sorted_y = sorted(boxes, key=lambda b: (b.top, b.x0))
+    heights = [b.height for b in sorted_y if b.height >= 3.0]
+    median_h = statistics.median(heights) if heights else 10.0
+    min_y_gap = max(0.8 * median_h, 4.0)
+    page_cx = page_width / 2.0
+
+    # Build horizontal Y-bands (boxes overlapping vertically belong to one band)
+    y_bands: list[tuple[float, float, list[_TextBox]]] = []
+    for box in sorted_y:
+        if not y_bands:
+            y_bands.append((box.top, box.bottom, [box]))
+            continue
+        prev_top, prev_bot, prev_items = y_bands[-1]
+        if box.top < prev_bot + 1.0:
+            y_bands[-1] = (min(prev_top, box.top), max(prev_bot, box.bottom), [*prev_items, box])
+        else:
+            y_bands.append((box.top, box.bottom, [box]))
+
+    if len(y_bands) < 3:
+        return None
+
+    prefix_boxes: list[_TextBox] = []
+    for b_idx in range(len(y_bands) - 1):
+        _, cur_bot, cur_items = y_bands[b_idx]
+        # Every band in the top centered-heading prefix must be a single centered narrow line
+        if len(cur_items) != 1:
+            break
+        only = cur_items[0]
+        box_cx = (only.x0 + only.x1) / 2.0
+        if abs(box_cx - page_cx) > 0.10 * page_width:
+            break
+        prefix_boxes.append(only)
+        next_top = y_bands[b_idx + 1][0]
+        if next_top - cur_bot >= min_y_gap:
+            lower_boxes = [item for _, _, items in y_bands[b_idx + 1 :] for item in items]
+            if len(lower_boxes) >= 4:
+                l_left = min(b.x0 for b in lower_boxes)
+                l_right = max(b.x1 for b in lower_boxes)
+                if _find_x_gutters(lower_boxes, l_left, l_right, page_width):
+                    return prefix_boxes, lower_boxes
+    return None
+
+
 def _xycut_order_with_status(
     boxes: list[_TextBox],
     page_width: float,
     *,
     depth: int = 0,
 ) -> tuple[list[_TextBox], bool]:
-    """Geometric XY-Cut++ ordering returning ``(ordered_boxes, did_xcut)``."""
+    """Geometric XY-Cut++ ordering with guaranteed box conservation and font-scaled inline cap."""
+    inline_gap = _inline_merge_max_gap(boxes, page_width)
     if len(boxes) <= 1 or depth >= 6:
-        return _merge_inline_boxes(boxes), False
+        return _merge_inline_boxes(boxes, max_gap=inline_gap), False
 
     band_left = min(b.x0 for b in boxes)
     band_right = max(b.x1 for b in boxes)
     band_width = max(band_right - band_left, 1.0)
 
     # Pre-masking: separate full-width spanning elements (titles, abstracts, wide tables/eqs)
-    # that would otherwise bridge the column gutters.
+    # that would otherwise bridge the column gutters, while STRICTLY conserving every non-spanning
+    # box (above, beside [sp.top <= y_c < sp.bottom], and below — zero silent drops, R23-008).
     span_thresh = 0.58 * page_width
     spanning = [b for b in boxes if b.width >= span_thresh]
     non_spanning = [b for b in boxes if b.width < span_thresh]
@@ -1028,24 +1795,54 @@ def _xycut_order_with_status(
         spanning_sorted = sorted(spanning, key=lambda b: (b.top, b.x0))
         ordered_out: list[_TextBox] = []
         any_xcut = False
-        y_cursor = -1.0
+        assigned: set[int] = set()
         for sp in spanning_sorted:
-            above = [b for b in non_spanning if y_cursor < (b.top + b.bottom) / 2.0 < sp.top]
+            above: list[_TextBox] = []
+            beside: list[_TextBox] = []
+            for bi, b in enumerate(non_spanning):
+                if bi in assigned:
+                    continue
+                b_cy = (b.top + b.bottom) / 2.0
+                if b_cy < sp.top:
+                    above.append(b)
+                    assigned.add(bi)
+                elif b_cy < sp.bottom:
+                    beside.append(b)
+                    assigned.add(bi)
             if above:
                 sub_ord, sub_cut = _xycut_order_with_status(above, page_width, depth=depth + 1)
                 ordered_out.extend(sub_ord)
                 any_xcut = any_xcut or sub_cut
-            ordered_out.append(sp)
-            y_cursor = max(y_cursor, sp.bottom)
-        below = [b for b in non_spanning if (b.top + b.bottom) / 2.0 >= y_cursor]
+            if beside:
+                left_beside = [b for b in beside if (b.x0 + b.x1) / 2.0 < sp.x0]
+                right_beside = [b for b in beside if (b.x0 + b.x1) / 2.0 >= sp.x0]
+                if left_beside:
+                    ordered_out.extend(_merge_inline_boxes(left_beside, max_gap=inline_gap))
+                ordered_out.append(sp)
+                if right_beside:
+                    ordered_out.extend(_merge_inline_boxes(right_beside, max_gap=inline_gap))
+            else:
+                ordered_out.append(sp)
+        below = [b for bi, b in enumerate(non_spanning) if bi not in assigned]
         if below:
             sub_ord, sub_cut = _xycut_order_with_status(below, page_width, depth=depth + 1)
             ordered_out.extend(sub_ord)
             any_xcut = any_xcut or sub_cut
         return ordered_out, any_xcut
 
-    # Try X-cuts (central 20%-80% gutter window)
+    # Try narrow centered heading horizontal Y-cut BEFORE X-cuts so a narrow centered
+    # title/author block above a 2-column body is never split as a middle column (R23-008).
     if band_width >= 0.40 * page_width:
+        y_split = _split_centered_heading_ycut(boxes, page_width)
+        if y_split is not None:
+            top_headings, lower_body = y_split
+            top_ord = _merge_inline_boxes(top_headings, max_gap=inline_gap)
+            body_ord, body_cut = _xycut_order_with_status(
+                lower_body, page_width, depth=depth + 1
+            )
+            return [*top_ord, *body_ord], body_cut
+
+        # Try X-cuts (central 20%-80% gutter window)
         x_cuts = _find_x_gutters(boxes, band_left, band_right, page_width)
         if x_cuts:
             bounds = [band_left - 1.0, *x_cuts, band_right + 1.0]
@@ -1061,18 +1858,7 @@ def _xycut_order_with_status(
                     out.extend(sub_ord)
                 return out, True
 
-    return _merge_inline_boxes(boxes), False
-
-
-def _xycut_order(
-    boxes: list[_TextBox],
-    page_width: float,
-    *,
-    depth: int = 0,
-) -> list[_TextBox]:
-    """Geometric XY-Cut++ pre-masked multi-column reading order (supports 2 & 3 columns)."""
-    ordered, _ = _xycut_order_with_status(boxes, page_width, depth=depth)
-    return ordered
+    return _merge_inline_boxes(boxes, max_gap=inline_gap), False
 
 
 def _normalize_boilerplate_template(text: str) -> str:
@@ -1085,9 +1871,13 @@ def _normalize_boilerplate_template(text: str) -> str:
 def _is_heading_like(text: str) -> bool:
     """Return True if a line looks like a real section heading (never strip as boilerplate)."""
     stripped = text.strip()
-    if _NUMBERED_HEADING_RE.match(stripped) or _ROMAN_HEADING_RE.match(stripped):
+    if (
+        _NUMBERED_HEADING_RE.match(stripped)
+        or _ROMAN_HEADING_RE.match(stripped)
+        or _APPENDIX_HEADING_RE.match(stripped)
+    ):
         return True
-    if fold_tr(stripped, ascii_fold=False) in _IMRAD_UNNUMBERED_HEADINGS:
+    if fold_tr(stripped.rstrip(":"), ascii_fold=False) in _IMRAD_UNNUMBERED_HEADINGS:
         return True
     return False
 
@@ -1271,21 +2061,22 @@ def _join_boxes_with_line_spans_meta(
     return "".join(out_parts), spans, single_line_heights, eol_merged_offsets
 
 
-def _join_boxes_with_line_spans(
-    boxes: list[_TextBox],
-    *,
-    compound_lexicon: frozenset[str] | None = None,
-) -> tuple[str, list[list[float | int]]]:
-    """Build cleaned page text and compact ``page_line_spans`` from ordered ``_TextBox`` items."""
-    text, spans, _, _ = _join_boxes_with_line_spans_meta(
-        boxes, compound_lexicon=compound_lexicon
-    )
-    return text, spans
-
-
 # ---------------------------------------------------------------------------
 # Hybrid Section Detection (Numbered + TR/EN IMRaD + Typographic)
 # ---------------------------------------------------------------------------
+
+
+def _extract_heading_core_folded(stripped: str) -> str:
+    """Strip optional leading numeric/roman prefix and trailing colon, returning TR-folded text."""
+    s = stripped.strip().rstrip(":").strip()
+    m = _NUMBERED_HEADING_RE.match(s)
+    if m:
+        s = m.group(2).strip()
+    else:
+        rm = _ROMAN_HEADING_RE.match(s)
+        if rm:
+            s = rm.group(2).strip()
+    return fold_tr(s, ascii_fold=False)
 
 
 def _detect_page_sections(
@@ -1297,9 +2088,16 @@ def _detect_page_sections(
     median_line_height: float | None = None,
     single_line_heights: dict[int, float] | None = None,
     eol_merged_offsets: set[int] | None = None,
+    in_references_state: list[bool] | None = None,
 ) -> list[DocumentSection]:
-    """Detect numbered, TR/EN IMRaD, and typographic headings on a single page."""
+    """Detect numbered (dotted & dotless), TR/EN IMRaD, Appendix, and typographic headings.
+
+    Stops creating fake sections inside ``References`` / ``Kaynakça`` blocks until an explicit
+    ``Appendix`` / ``Ekler`` heading is encountered (R23-036).
+    """
     sections: list[DocumentSection] = []
+    ref_state = in_references_state if in_references_state is not None else [False]
+
     # Map line start offsets to single-line glyph heights (never multi-line EOL union heights)
     height_by_offset: dict[int, float] = {}
     if single_line_heights is not None:
@@ -1317,64 +2115,120 @@ def _detect_page_sections(
             pos not in merged_offsets
             and stripped
             and len(stripped) <= 95
-            and not stripped.endswith((".", ",", ";", ":"))
             and "http" not in stripped.lower()
         ):
-            words = stripped.split()
-            matched_id: str | None = None
-            matched_level: int | None = None
+            folded_no_colon = fold_tr(stripped.rstrip(":").strip(), ascii_fold=False)
+            ends_with_colon = stripped.endswith(":")
+            allow_colon = ends_with_colon and (
+                folded_no_colon in _IMRAD_UNNUMBERED_HEADINGS
+                or bool(_APPENDIX_HEADING_RE.match(stripped.rstrip(":").strip()))
+            )
+            bad_trailing = stripped.endswith((".", ",", ";")) or (
+                ends_with_colon and not allow_colon
+            )
 
-            # 1. Numbered heading (Arabic): "1. Introduction", "2.1. Methods"
-            m = _NUMBERED_HEADING_RE.match(stripped)
-            if m:
-                prefix = m.group(1).rstrip(".")
-                first_num = int(prefix.split(".")[0])
-                if first_num <= 25 and len(m.group(2).split()) <= 12:
-                    matched_id = f"sec-{prefix}"
-                    matched_level = min(prefix.count(".") + 1, 6)
+            if not bad_trailing:
+                words = stripped.split()
+                matched_id: str | None = None
+                matched_level: int | None = None
 
-            # 2. Roman-numeral heading: "I. Introduction", "II. Related Work"
-            if matched_level is None:
-                rm = _ROMAN_HEADING_RE.match(stripped)
-                if rm and len(rm.group(2).split()) <= 12:
-                    matched_id = f"sec-{rm.group(1).lower()}"
-                    matched_level = 1
+                # Inside References/Kaynakça: ONLY explicit Appendix / Ekler headings may reopen
+                # sectioning — never promote numbered bibliography entries ("1. Smith et al. ...").
+                if ref_state[0]:
+                    am = _APPENDIX_HEADING_RE.match(stripped.rstrip(":").strip())
+                    if am:
+                        slug = re.sub(
+                            r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                        ).strip("-")
+                        matched_id = f"sec-{slug[:32] or 'appendix'}"
+                        matched_level = 1
+                        ref_state[0] = False
+                    elif len(words) <= 4 and folded_no_colon in _APPENDIX_HEADINGS:
+                        slug = re.sub(
+                            r"[^a-z0-9]+", "-", fold_tr(folded_no_colon, ascii_fold=True)
+                        ).strip("-")
+                        matched_id = f"sec-{slug or 'appendix'}"
+                        matched_level = 1
+                        ref_state[0] = False
+                else:
+                    # 1. Numbered heading (Arabic, dotted OR dotless): "1. Intro", "1 Introduction"
+                    m = _NUMBERED_HEADING_RE.match(stripped)
+                    if m:
+                        raw_prefix = m.group(1)
+                        prefix = raw_prefix.rstrip(".")
+                        first_num = int(prefix.split(".")[0])
+                        body_words = m.group(2).split()
+                        is_dotless_single = "." not in raw_prefix
+                        valid_num = 1 <= first_num <= 25 and len(body_words) <= 12
+                        if valid_num and is_dotless_single:
+                            first_body_word = fold_tr(
+                                re.sub(r"[^A-Za-zÇĞİÖŞÜçğıöşü]", "", body_words[0]),
+                                ascii_fold=False,
+                            )
+                            if len(body_words) > 8 or first_body_word in _DOTLESS_COUNT_NOUNS:
+                                valid_num = False
+                        if valid_num:
+                            matched_id = f"sec-{prefix}"
+                            matched_level = min(prefix.count(".") + 1, 6)
 
-            # 3. Unnumbered TR/EN IMRaD heading
-            if matched_level is None and len(words) <= 6:
-                folded = fold_tr(stripped, ascii_fold=False)
-                if folded in _IMRAD_UNNUMBERED_HEADINGS:
-                    slug = re.sub(r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)).strip("-")
-                    matched_id = f"sec-{slug or 'imrad'}"
-                    matched_level = 1
+                    # 2. Roman-numeral heading: "I. Introduction", "II. Related Work"
+                    if matched_level is None:
+                        rm = _ROMAN_HEADING_RE.match(stripped)
+                        if rm and len(rm.group(2).split()) <= 12:
+                            matched_id = f"sec-{rm.group(1).lower()}"
+                            matched_level = 1
 
-            # 4. Typographic heading (noticeably taller font than body median)
-            if (
-                matched_level is None
-                and median_line_height is not None
-                and median_line_height > 0
-                and 1 <= len(words) <= 10
-                and "@" not in stripped
-                and stripped[0].isupper()
-            ):
-                line_h = height_by_offset.get(pos)
-                if line_h is not None and line_h >= max(median_line_height * 1.22, 10.5):
-                    slug = re.sub(r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)).strip("-")
-                    matched_id = f"sec-typo-{slug[:24] or page_no}"
-                    matched_level = 1
+                    # 3. Explicit Appendix heading ("APPENDIX A", "Appendix B: Proofs", "Ek 1")
+                    if matched_level is None:
+                        am = _APPENDIX_HEADING_RE.match(stripped.rstrip(":").strip())
+                        if am and len(words) <= 10:
+                            slug = re.sub(
+                                r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                            ).strip("-")
+                            matched_id = f"sec-{slug[:32] or 'appendix'}"
+                            matched_level = 1
 
-            if matched_level is not None:
-                sections.append(
-                    DocumentSection(
-                        section_id=matched_id,
-                        title=stripped,
-                        level=matched_level,
-                        text="",
-                        page_no=page_no,
-                        char_start=page_offset + pos,
-                        char_end=page_offset + pos + len(raw_line),
+                    # 4. Unnumbered TR/EN IMRaD heading
+                    if matched_level is None and len(words) <= 6:
+                        if folded_no_colon in _IMRAD_UNNUMBERED_HEADINGS:
+                            slug = re.sub(
+                                r"[^a-z0-9]+", "-", fold_tr(folded_no_colon, ascii_fold=True)
+                            ).strip("-")
+                            matched_id = f"sec-{slug or 'imrad'}"
+                            matched_level = 1
+
+                    # 5. Typographic heading (noticeably taller font than body median)
+                    if (
+                        matched_level is None
+                        and median_line_height is not None
+                        and median_line_height > 0
+                        and 1 <= len(words) <= 10
+                        and "@" not in stripped
+                        and stripped[0].isupper()
+                    ):
+                        line_h = height_by_offset.get(pos)
+                        if line_h is not None and line_h >= max(median_line_height * 1.22, 10.5):
+                            slug = re.sub(
+                                r"[^a-z0-9]+", "-", fold_tr(stripped, ascii_fold=True)
+                            ).strip("-")
+                            matched_id = f"sec-typo-{slug[:24] or page_no}"
+                            matched_level = 1
+
+                if matched_level is not None:
+                    sections.append(
+                        DocumentSection(
+                            section_id=matched_id,
+                            title=stripped,
+                            level=matched_level,
+                            text="",
+                            page_no=page_no,
+                            char_start=page_offset + pos,
+                            char_end=page_offset + pos + len(raw_line),
+                        )
                     )
-                )
+                    core_folded = _extract_heading_core_folded(stripped)
+                    if core_folded in _REFERENCES_HEADINGS:
+                        ref_state[0] = True
         pos += len(raw_line)
     return sections
 
@@ -1411,6 +2265,828 @@ def _validate_pdf_guardrails(target: Path, *, max_bytes: int) -> None:
         raise ValueError(f"File {target.name!r} does not have a valid %PDF- header.")
 
 
+# ---------------------------------------------------------------------------
+# Geometric Footnote Detachment, Bilingual Captions & Two-Pass Booktabs Tables
+# ---------------------------------------------------------------------------
+
+
+def _dedup_horizontal_rules(
+    rules: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """Merge duplicate/near-coincident horizontal rules (e.g. top/bottom edges of thin rects)."""
+    if not rules:
+        return []
+    ordered = sorted(rules, key=lambda r: (r[1], r[0]))
+    merged: list[tuple[float, float, float, float]] = [ordered[0]]
+    for x0, top, x1, bot in ordered[1:]:
+        px0, ptop, px1, pbot = merged[-1]
+        if abs(top - ptop) <= 2.5 and abs(x0 - px0) <= 8.0 and abs(x1 - px1) <= 8.0:
+            merged[-1] = (min(px0, x0), min(ptop, top), max(px1, x1), max(pbot, bot))
+        else:
+            merged.append((x0, top, x1, bot))
+    return merged
+
+
+def _select_footnote_separator_rules(
+    h_rules_td: list[tuple[float, float, float, float]],
+    width_pt: float,
+    height_pt: float,
+) -> list[tuple[float, float, float, float]]:
+    """Return lower-page horizontal rules that act as footnote separators (not table rules)."""
+    if not h_rules_td or width_pt <= 0.0 or height_pt <= 0.0:
+        return []
+    deduped = _dedup_horizontal_rules(h_rules_td)
+    separators: list[tuple[float, float, float, float]] = []
+    for idx, (rx0, rtop, rx1, rbot) in enumerate(deduped):
+        rw = rx1 - rx0
+        if rtop < 0.70 * height_pt or rbot > 0.96 * height_pt:
+            continue
+        if rw < max(18.0, 0.05 * width_pt):
+            continue
+        # Exclude wide rules paired with another matching wide rule (booktabs table envelope).
+        has_table_partner = False
+        if rw >= 0.35 * width_pt:
+            for jdx, (ox0, otop, ox1, _obot) in enumerate(deduped):
+                if jdx == idx:
+                    continue
+                if (
+                    abs(ox0 - rx0) <= max(18.0, 0.05 * width_pt)
+                    and abs(ox1 - rx1) <= max(18.0, 0.05 * width_pt)
+                    and abs(otop - rtop) >= 8.0
+                ):
+                    has_table_partner = True
+                    break
+        if has_table_partner:
+            continue
+        # Either a short/column separator rule (<= 60% width) or a lone rule in bottom 22%.
+        if rw <= 0.60 * width_pt or rtop >= 0.78 * height_pt:
+            separators.append((rx0, rtop, rx1, rbot))
+    return separators
+
+
+def _extract_page_footnotes(
+    boxes: list[_TextBox],
+    width_pt: float,
+    height_pt: float,
+    *,
+    h_rules_td: list[tuple[float, float, float, float]],
+    doc_median_h: float | None = None,
+    compound_lexicon: frozenset[str] | None = None,
+) -> tuple[list[_TextBox], list[str], int]:
+    """Detach bottom-band geometric footnotes before XY-Cut++ to protect body reading order.
+
+    A box is classified as a footnote when either:
+    1. It sits directly below a detected lower-page footnote separator rule, OR
+    2. It sits in the bottom 20% band (``top >= 0.80 * height_pt``) with strictly smaller font
+       height (``<= 0.88 * body_median_h``) and carries a footnote marker (or continues a
+       detected footnote line immediately above it).
+    """
+    if not boxes or height_pt <= 0.0 or width_pt <= 0.0:
+        return boxes, [], 0
+
+    body_heights = [
+        b.height
+        for b in boxes
+        if 0.08 * height_pt <= b.top < 0.80 * height_pt and b.height >= 3.0
+    ]
+    if body_heights:
+        body_median_h = statistics.median(body_heights)
+    elif doc_median_h is not None and doc_median_h > 0.0:
+        body_median_h = doc_median_h
+    else:
+        all_h = [b.height for b in boxes if b.height >= 3.0]
+        body_median_h = statistics.median(all_h) if all_h else 0.0
+
+    sep_rules = _select_footnote_separator_rules(h_rules_td, width_pt, height_pt)
+    bottom_band_y = 0.80 * height_pt
+    mid_x = width_pt / 2.0
+
+    # Evaluate boxes top-to-bottom so continuation lines below a footnote attach deterministically.
+    indexed = sorted(enumerate(boxes), key=lambda pair: (pair[1].top, pair[1].x0))
+    footnote_indices: set[int] = set()
+    # Track last footnote box per column half (0=left/full, 1=right) for continuation lines.
+    last_fn_by_col: dict[int, _TextBox] = {}
+
+    for orig_idx, box in indexed:
+        text = box.text.strip()
+        if not text:
+            continue
+        if _CAPTION_LINE_RE.match(text) or _CAPTION_HEADER_ONLY_RE.match(text):
+            continue
+        is_imrad_heading = fold_tr(text.rstrip(":").strip(), ascii_fold=False) in (
+            _IMRAD_UNNUMBERED_HEADINGS
+        )
+
+        # 1. Footnote separator rule check
+        below_rule = False
+        for rx0, _rtop, rx1, rbot in sep_rules:
+            rw = rx1 - rx0
+            if box.top < rbot - 1.5:
+                continue
+            if body_median_h > 0.0 and box.height > 1.05 * body_median_h:
+                continue
+            full_width_rule = rw >= 0.55 * width_pt
+            same_col_rule = (
+                box.x0 >= rx0 - 15.0
+                and (
+                    box.x0 <= rx1 + 25.0
+                    or ((rx0 < mid_x and box.x0 < mid_x) or (rx0 >= mid_x and box.x0 >= mid_x))
+                )
+            )
+            if full_width_rule or same_col_rule:
+                below_rule = True
+                break
+
+        if is_imrad_heading and not below_rule:
+            continue
+
+        # 2. Bottom-band smaller-font check (top >= 0.80 * page.height)
+        is_small_bottom = (
+            box.top >= bottom_band_y
+            and body_median_h > 0.0
+            and box.height <= 0.88 * body_median_h
+        )
+        col_key = 1 if (box.x0 >= mid_x - 10.0 and box.width < 0.55 * width_pt) else 0
+        prev_fn = last_fn_by_col.get(col_key)
+        continues_fn = (
+            is_small_bottom
+            and prev_fn is not None
+            and 0.0 <= (box.top - prev_fn.bottom) <= max(1.6 * max(box.height, prev_fn.height), 8.0)
+            and abs(box.x0 - prev_fn.x0) <= 35.0
+        )
+
+        if below_rule or (is_small_bottom and (_FOOTNOTE_MARKER_RE.match(text) or continues_fn)):
+            footnote_indices.add(orig_idx)
+            last_fn_by_col[col_key] = box
+
+    if not footnote_indices:
+        return boxes, [], 0
+
+    kept_boxes = [b for i, b in enumerate(boxes) if i not in footnote_indices]
+    raw_fn_boxes = [b for i, b in enumerate(boxes) if i in footnote_indices]
+    footnote_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in raw_fn_boxes)
+
+    # Merge inline fragments within footnote lines (e.g. superscript number + footnote text).
+    merged_fn = _merge_inline_boxes(raw_fn_boxes, max_gap=12.0)
+
+    # Order footnotes left column then right column if 2-column footnotes exist, else top-down.
+    left_fns = [b for b in merged_fn if (b.x0 + b.x1) / 2.0 < mid_x or b.width >= 0.55 * width_pt]
+    right_fns = [b for b in merged_fn if b not in left_fns]
+    if left_fns and right_fns and all(b.width < 0.55 * width_pt for b in left_fns):
+        ordered_fn = sorted(left_fns, key=lambda b: (b.top, b.x0)) + sorted(
+            right_fns, key=lambda b: (b.top, b.x0)
+        )
+    else:
+        ordered_fn = sorted(merged_fn, key=lambda b: (b.top, b.x0))
+
+    # Group multi-line footnotes into clean logical strings.
+    grouped_lines: list[list[_TextBox]] = []
+    for box in ordered_fn:
+        if not grouped_lines:
+            grouped_lines.append([box])
+            continue
+        prev = grouped_lines[-1][-1]
+        same_col = abs(box.x0 - grouped_lines[-1][0].x0) <= 35.0
+        v_gap = box.top - prev.bottom
+        starts_new = (
+            bool(_FOOTNOTE_MARKER_RE.match(box.text))
+            or not same_col
+            or v_gap < -2.0
+            or v_gap > max(1.25 * max(prev.height, box.height), 7.0)
+        )
+        if starts_new:
+            grouped_lines.append([box])
+        else:
+            grouped_lines[-1].append(box)
+
+    footnotes: list[str] = []
+    for group in grouped_lines:
+        raw_joined = "\n".join(b.text.strip() for b in group if b.text.strip())
+        cleaned, _ = normalize_pdf_text(
+            raw_joined,
+            fold_case=False,
+            collapse_whitespace=True,
+            preserve_hyphens=None,
+            compound_lexicon=compound_lexicon,
+        )
+        if cleaned:
+            footnotes.append(cleaned)
+
+    return kept_boxes, footnotes, footnote_non_ws
+
+
+def _classify_caption_kind(prefix: str) -> Literal["table", "figure"]:
+    norm = fold_tr(prefix.rstrip("."), ascii_fold=False)
+    return "table" if norm in _TABLE_CAPTION_PREFIXES else "figure"
+
+
+def _extract_page_captions(
+    boxes: list[_TextBox],
+    *,
+    page_no: int,
+    page_text: str = "",
+    compound_lexicon: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured bilingual Table/Figure captions without modifying body reading order."""
+    captions: list[dict[str, Any]] = []
+    if boxes:
+        n = len(boxes)
+        i = 0
+        while i < n:
+            box = boxes[i]
+            cleaned_line = _clean_page_text_for_storage(
+                box.text, compound_lexicon=compound_lexicon
+            ).strip()
+            m = _CAPTION_LINE_RE.match(cleaned_line)
+            header_only = None if m else _CAPTION_HEADER_ONLY_RE.match(cleaned_line)
+
+            if m is None and header_only is None:
+                i += 1
+                continue
+
+            cap_boxes = [box]
+            if m is not None:
+                prefix = m.group("prefix")
+                number = m.group("label")
+                sep = m.group("sep")
+                title_parts = [m.group("title").strip()]
+            else:
+                assert header_only is not None
+                # Standalone "Table 1" header requires an immediately following caption title line.
+                if i + 1 >= n:
+                    i += 1
+                    continue
+                nxt = boxes[i + 1]
+                nxt_txt = _clean_page_text_for_storage(
+                    nxt.text, compound_lexicon=compound_lexicon
+                ).strip()
+                v_gap = nxt.top - box.bottom
+                if (
+                    not nxt_txt
+                    or _is_heading_like(nxt_txt)
+                    or _CAPTION_LINE_RE.match(nxt_txt)
+                    or _CAPTION_HEADER_ONLY_RE.match(nxt_txt)
+                    or v_gap < -1.0
+                    or v_gap > max(1.4 * max(box.height, nxt.height), 9.0)
+                    or abs(nxt.x0 - box.x0) > 45.0
+                ):
+                    i += 1
+                    continue
+                prefix = header_only.group("prefix")
+                number = header_only.group("label")
+                sep = header_only.group("sep") or "."
+                title_parts = [nxt_txt]
+                cap_boxes.append(nxt)
+                i += 1
+
+            # Attach up to 2 tightly spaced wrapped continuation lines (avoiding prose/table bleed).
+            cont_count = 0
+            while i + 1 < n and cont_count < 2:
+                prev_b = cap_boxes[-1]
+                nxt_b = boxes[i + 1]
+                nxt_clean = _clean_page_text_for_storage(
+                    nxt_b.text, compound_lexicon=compound_lexicon
+                ).strip()
+                v_gap = nxt_b.top - prev_b.bottom
+                if (
+                    not nxt_clean
+                    or _is_heading_like(nxt_clean)
+                    or _CAPTION_LINE_RE.match(nxt_clean)
+                    or _CAPTION_HEADER_ONLY_RE.match(nxt_clean)
+                    or v_gap < -1.0
+                    or v_gap > max(0.85 * max(prev_b.height, nxt_b.height), 5.5)
+                    or abs(nxt_b.x0 - box.x0) > 45.0
+                    or nxt_b.height > 1.15 * max(box.height, 4.0)
+                ):
+                    break
+                # Stop if previous line already finished with sentence-ending period and gap grew.
+                if title_parts[-1].endswith(".") and v_gap > max(0.55 * prev_b.height, 3.5):
+                    break
+                title_parts.append(nxt_clean)
+                cap_boxes.append(nxt_b)
+                cont_count += 1
+                i += 1
+
+            raw_title = "\n".join(title_parts)
+            norm_title, _ = normalize_pdf_text(
+                raw_title,
+                fold_case=False,
+                collapse_whitespace=True,
+                preserve_hyphens=None,
+                compound_lexicon=compound_lexicon,
+            )
+            label = f"{prefix} {number}"
+            full_caption = f"{label}{sep} {norm_title}" if norm_title else label
+            bbox = [
+                round(min(b.x0 for b in cap_boxes), 2),
+                round(min(b.top for b in cap_boxes), 2),
+                round(max(b.x1 for b in cap_boxes), 2),
+                round(max(b.bottom for b in cap_boxes), 2),
+            ]
+            captions.append(
+                {
+                    "kind": _classify_caption_kind(prefix),
+                    "label": label,
+                    "number": number,
+                    "title": norm_title,
+                    "text": full_caption,
+                    "page_no": page_no,
+                    "bbox": bbox,
+                }
+            )
+            i += 1
+        return captions
+
+    # Fallback line-based caption extraction when geometric boxes were unavailable.
+    for raw_line in page_text.splitlines():
+        stripped = raw_line.strip()
+        m = _CAPTION_LINE_RE.match(stripped)
+        if m is None:
+            continue
+        prefix = m.group("prefix")
+        number = m.group("label")
+        sep = m.group("sep")
+        title = re.sub(r"\s+", " ", m.group("title")).strip()
+        label = f"{prefix} {number}"
+        captions.append(
+            {
+                "kind": _classify_caption_kind(prefix),
+                "label": label,
+                "number": number,
+                "title": title,
+                "text": f"{label}{sep} {title}",
+                "page_no": page_no,
+                "bbox": None,
+            }
+        )
+    return captions
+
+
+def _attach_table_captions(
+    page_tables: list[ExtractedTable],
+    page_captions: list[dict[str, Any]],
+) -> None:
+    """Associate extracted table captions with their closest ``ExtractedTable`` on the page."""
+    if not page_tables or not page_captions:
+        return
+    table_caps = [cap for cap in page_captions if cap.get("kind") == "table"]
+    if not table_caps:
+        return
+
+    used_cap_indices: set[int] = set()
+    for tbl in page_tables:
+        if tbl.caption:
+            continue
+        best_idx: int | None = None
+        best_dist = float("inf")
+        if tbl.bbox is not None:
+            tx0, ttop, tx1, tbot = tbl.bbox
+            for c_idx, cap in enumerate(table_caps):
+                if c_idx in used_cap_indices:
+                    continue
+                cb = cap.get("bbox")
+                if not (isinstance(cb, list) and len(cb) == 4):
+                    continue
+                cx0, ctop, cx1, cbot = (float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3]))
+                # Require horizontal overlap (or spanning caption above table).
+                h_overlap = min(tx1, cx1) - max(tx0, cx0)
+                if h_overlap < -20.0:
+                    continue
+                if cbot <= ttop + 8.0:
+                    dist = max(0.0, ttop - cbot)
+                    if dist <= 65.0 and dist < best_dist:
+                        best_dist = dist
+                        best_idx = c_idx
+                elif ctop >= tbot - 8.0:
+                    # Slightly prefer above-table captions when equidistant.
+                    dist = max(0.0, ctop - tbot) + 12.0
+                    if dist <= 62.0 and dist < best_dist:
+                        best_dist = dist
+                        best_idx = c_idx
+        else:
+            for c_idx in range(len(table_caps)):
+                if c_idx not in used_cap_indices:
+                    best_idx = c_idx
+                    break
+
+        if best_idx is not None:
+            used_cap_indices.add(best_idx)
+            tbl.caption = str(table_caps[best_idx]["text"])
+            table_caps[best_idx]["table_index"] = tbl.table_index
+
+
+def _safe_geom_seq(obj: Any, attr: str) -> list[dict[str, Any]] | None:
+    """Return a list of geometry dicts from a pdfplumber page attribute, or ``None`` if absent."""
+    val = getattr(obj, attr, None)
+    if isinstance(val, (list, tuple)):
+        return [item for item in val if isinstance(item, dict)]
+    return None
+
+
+def _page_has_table_geometry(p_page: Any, page_width: float) -> bool:
+    """Graphical-rule fast gate (R23-050): skip slow table extraction on pure-prose pages."""
+    min_h_rule = max(20.0, 0.10 * page_width) if page_width > 0.0 else 20.0
+    lines = _safe_geom_seq(p_page, "lines")
+    rects = _safe_geom_seq(p_page, "rects")
+    edges = _safe_geom_seq(p_page, "edges")
+
+    if lines is None and rects is None and edges is None:
+        return False
+
+    for ln in lines or ():
+        try:
+            x0, x1 = float(ln["x0"]), float(ln["x1"])
+            top, bot = float(ln["top"]), float(ln["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 4.0 and (x1 - x0) >= min_h_rule:
+            return True
+        if abs(x1 - x0) <= 4.0 and (bot - top) >= 12.0:
+            return True
+
+    for rc in rects or ():
+        try:
+            x0, x1 = float(rc["x0"]), float(rc["x1"])
+            top, bot = float(rc["top"]), float(rc["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        w, h = x1 - x0, bot - top
+        if (0.0 <= h <= 4.0 and w >= min_h_rule) or (0.0 <= w <= 4.0 and h >= 12.0):
+            return True
+        if w >= 20.0 and h >= 8.0:
+            return True
+
+    for ed in edges or ():
+        try:
+            x0, x1 = float(ed["x0"]), float(ed["x1"])
+            top, bot = float(ed["top"]), float(ed["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 4.0 and (x1 - x0) >= min_h_rule:
+            return True
+        if abs(x1 - x0) <= 4.0 and (bot - top) >= 12.0:
+            return True
+
+    return False
+
+
+def _collect_wide_horizontal_rules(
+    p_page: Any,
+    page_width: float,
+    *,
+    min_width_ratio: float = 0.35,
+) -> list[tuple[float, float, float, float]]:
+    """Collect deduplicated wide horizontal rules (lines + thin rects) for booktabs detection."""
+    if page_width <= 0.0:
+        return []
+    min_w = min_width_ratio * page_width
+    rules: list[tuple[float, float, float, float]] = []
+
+    lines = _safe_geom_seq(p_page, "lines") or []
+    for ln in lines:
+        try:
+            x0, x1 = float(ln["x0"]), float(ln["x1"])
+            top, bot = float(ln["top"]), float(ln["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if abs(bot - top) <= 2.5 and (x1 - x0) >= min_w:
+            rules.append((x0, min(top, bot), x1, max(top, bot)))
+
+    # LaTeX \toprule/\midrule/\bottomrule are frequently emitted as thin filled rectangles.
+    rects = _safe_geom_seq(p_page, "rects") or []
+    for rc in rects:
+        try:
+            x0, x1 = float(rc["x0"]), float(rc["x1"])
+            top, bot = float(rc["top"]), float(rc["bottom"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0.0 <= (bot - top) <= 4.0 and (x1 - x0) >= min_w:
+            rules.append((x0, top, x1, bot))
+
+    if not rules:
+        edges = _safe_geom_seq(p_page, "edges") or []
+        for ed in edges:
+            if ed.get("object_type") == "rect":
+                continue
+            try:
+                x0, x1 = float(ed["x0"]), float(ed["x1"])
+                top, bot = float(ed["top"]), float(ed["bottom"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if abs(bot - top) <= 2.5 and (x1 - x0) >= min_w:
+                rules.append((x0, min(top, bot), x1, max(top, bot)))
+
+    return _dedup_horizontal_rules(rules)
+
+
+def _cluster_booktabs_envelopes(
+    h_rules: list[tuple[float, float, float, float]],
+    page_width: float,
+    caption_ys: list[float] | None = None,
+) -> list[list[tuple[float, float, float, float]]]:
+    """Cluster aligned horizontal rules into per-table booktabs envelopes."""
+    if len(h_rules) < 2:
+        return []
+    x_tol = max(18.0, 0.05 * page_width)
+    cap_ys = sorted(caption_ys or [])
+
+    # First partition by compatible horizontal span [x0, x1] (e.g., left-col vs right-col vs full).
+    span_groups: list[list[tuple[float, float, float, float]]] = []
+    for rule in sorted(h_rules, key=lambda r: (r[1], r[0])):
+        rx0, _rtop, rx1, _rbot = rule
+        placed = False
+        for grp in span_groups:
+            gx0 = min(r[0] for r in grp)
+            gx1 = max(r[2] for r in grp)
+            if abs(rx0 - gx0) <= x_tol and abs(rx1 - gx1) <= x_tol:
+                grp.append(rule)
+                placed = True
+                break
+        if not placed:
+            span_groups.append([rule])
+
+    envelopes: list[list[tuple[float, float, float, float]]] = []
+    for grp in span_groups:
+        if len(grp) < 2:
+            continue
+        grp.sort(key=lambda r: r[1])
+        cur: list[tuple[float, float, float, float]] = [grp[0]]
+        for idx in range(1, len(grp)):
+            prev_bot = cur[-1][3]
+            nxt = grp[idx]
+            nxt_top = nxt[1]
+            remaining = len(grp) - idx
+            gap = nxt_top - prev_bot
+            has_caption_between = any(prev_bot + 2.0 < cy < nxt_top - 2.0 for cy in cap_ys)
+            should_split = (
+                len(cur) >= 2
+                and remaining >= 2
+                and gap >= 30.0
+                and (has_caption_between or (len(cur) >= 3 and gap >= 80.0))
+            )
+            if should_split:
+                if (cur[-1][3] - cur[0][1]) >= 12.0:
+                    envelopes.append(cur)
+                cur = [nxt]
+            else:
+                cur.append(nxt)
+        if len(cur) >= 2 and (cur[-1][3] - cur[0][1]) >= 12.0:
+            envelopes.append(cur)
+    return envelopes
+
+
+def _clean_table_matrix(raw_rows: list[list[Any]]) -> list[list[str]]:
+    """Clean cell whitespace, drop empty spacer rows, and drop all-empty spacer columns."""
+    cleaned = [
+        [_clean_cell(c) for c in row]
+        for row in raw_rows
+        if row and any(_clean_cell(c) for c in row)
+    ]
+    if not cleaned:
+        return []
+    max_cols = max(len(r) for r in cleaned)
+    padded = [r + [""] * (max_cols - len(r)) for r in cleaned]
+    keep_cols = [c for c in range(max_cols) if any(row[c] for row in padded)]
+    if not keep_cols:
+        return []
+    return [[row[c] for c in keep_cols] for row in padded]
+
+
+def _extract_booktabs_table_rows_lossless(
+    cropped: Any,
+    tbl_obj: Any,
+    env_x0: float,
+    env_x1: float,
+) -> list[tuple[float, list[str]]]:
+    """Extract rows from a Pass-2 booktabs Table, repairing clipped outer-column headers/cells.
+
+    Returns ``[(row_center_y, cleaned_cells), ...]`` for non-empty rows.
+    """
+    raw_rows = tbl_obj.extract() or []
+    tbl_rows = getattr(tbl_obj, "rows", None) or []
+    tbl_bbox = getattr(tbl_obj, "bbox", None)
+    tbl_cells = getattr(tbl_obj, "cells", None) or []
+
+    # Check if text-strategy column edges clipped any leftmost/rightmost word (e.g. wide header
+    # above narrower numeric data columns like "F1 Score" -> "F1 Sc").
+    repaired_rows: list[tuple[float, list[str]]] | None = None
+    extract_words_fn = getattr(cropped, "extract_words", None)
+    if (
+        callable(extract_words_fn)
+        and tbl_bbox is not None
+        and len(tbl_bbox) == 4
+        and tbl_rows
+        and tbl_cells
+    ):
+        words = extract_words_fn() or []
+        bx0, _btop, bx1, _bbot = (
+            float(tbl_bbox[0]),
+            float(tbl_bbox[1]),
+            float(tbl_bbox[2]),
+            float(tbl_bbox[3]),
+        )
+        has_edge_clip = any(
+            float(w["x0"]) < bx0 - 0.5 or float(w["x1"]) > bx1 + 0.5 for w in words
+        )
+        col_lefts = sorted({round(float(c[0]), 1) for c in tbl_cells if c is not None})
+        if has_edge_clip and len(col_lefts) >= 2 and words:
+            col_bounds = [
+                min(env_x0, col_lefts[0] - 2.0),
+                *[x - 1.5 for x in col_lefts[1:]],
+                max(env_x1, bx1 + 2.0),
+            ]
+            n_cols = len(col_bounds) - 1
+            rebuilt: list[tuple[float, list[str]]] = []
+            for row_obj in tbl_rows:
+                rb = getattr(row_obj, "bbox", None)
+                if not (rb and len(rb) == 4):
+                    continue
+                rtop, rbot = float(rb[1]), float(rb[3])
+                row_cy = (rtop + rbot) / 2.0
+                buckets: list[list[tuple[float, str]]] = [[] for _ in range(n_cols)]
+                for w in words:
+                    w_cy = (float(w["top"]) + float(w["bottom"])) / 2.0
+                    if not (rtop - 1.5 <= w_cy <= rbot + 1.5):
+                        continue
+                    w_x0 = float(w["x0"])
+                    col_i = bisect.bisect_right(col_bounds, w_x0) - 1
+                    col_i = max(0, min(col_i, n_cols - 1))
+                    buckets[col_i].append((w_x0, str(w["text"])))
+                cells = [
+                    _clean_cell(" ".join(txt for _, txt in sorted(bkt, key=lambda p: p[0])))
+                    for bkt in buckets
+                ]
+                if any(cells):
+                    rebuilt.append((row_cy, cells))
+            if rebuilt:
+                repaired_rows = rebuilt
+
+    if repaired_rows is not None:
+        return repaired_rows
+
+    out: list[tuple[float, list[str]]] = []
+    for idx, row in enumerate(raw_rows):
+        cells = [_clean_cell(c) for c in row] if row else []
+        if not any(cells):
+            continue
+        if idx < len(tbl_rows) and getattr(tbl_rows[idx], "bbox", None):
+            rb = tbl_rows[idx].bbox
+            row_cy = (float(rb[1]) + float(rb[3])) / 2.0
+        else:
+            row_cy = float(idx)
+        out.append((row_cy, cells))
+    return out
+
+
+def _extract_page_tables_two_pass(
+    p_page: Any,
+    *,
+    page_no: int,
+    start_table_index: int,
+    page_width: float,
+    page_height: float,
+    caption_ys: list[float] | None = None,
+) -> tuple[list[ExtractedTable], int, int]:
+    """Two-pass academic table extraction: Pass 1 gridded (`lines/lines`), Pass 2 booktabs.
+
+    Returns ``(tables, gridded_count, booktabs_count)``.
+    """
+    page_tbls: list[ExtractedTable] = []
+    table_idx = start_table_index
+    gridded_count = 0
+    booktabs_count = 0
+
+    # Pass 1: Standard gridded tables (horizontal + vertical lines).
+    find_tables_fn = getattr(p_page, "find_tables", None)
+    found_gridded = find_tables_fn() if callable(find_tables_fn) else None
+    if isinstance(found_gridded, list) and found_gridded:
+        for tbl_obj in found_gridded:
+            raw = tbl_obj.extract() or []
+            cleaned = _clean_table_matrix(raw)
+            if not cleaned:
+                continue
+            tb = getattr(tbl_obj, "bbox", None)
+            bbox_tuple: tuple[float, float, float, float] | None = None
+            if tb is not None and len(tb) == 4:
+                bbox_tuple = (
+                    round(float(tb[0]), 2),
+                    round(float(tb[1]), 2),
+                    round(float(tb[2]), 2),
+                    round(float(tb[3]), 2),
+                )
+            page_tbls.append(
+                ExtractedTable(
+                    page_no=page_no,
+                    table_index=table_idx,
+                    headers=cleaned[0],
+                    rows=cleaned[1:] if len(cleaned) > 1 else [],
+                    bbox=bbox_tuple,
+                    strategy="gridded",
+                )
+            )
+            table_idx += 1
+            gridded_count += 1
+        return page_tbls, gridded_count, booktabs_count
+
+    if found_gridded is None:
+        raw_tables = p_page.extract_tables() or []
+        if isinstance(raw_tables, list) and raw_tables:
+            for tbl in raw_tables:
+                cleaned = _clean_table_matrix(tbl)
+                if not cleaned:
+                    continue
+                page_tbls.append(
+                    ExtractedTable(
+                        page_no=page_no,
+                        table_index=table_idx,
+                        headers=cleaned[0],
+                        rows=cleaned[1:] if len(cleaned) > 1 else [],
+                        strategy="gridded",
+                    )
+                )
+                table_idx += 1
+                gridded_count += 1
+            return page_tbls, gridded_count, booktabs_count
+
+    # Pass 2: Academic 3-line / booktabs tables (>= 2 wide horizontal rules >= 35% page width).
+    wide_h_rules = _collect_wide_horizontal_rules(p_page, page_width, min_width_ratio=0.35)
+    if len(wide_h_rules) < 2:
+        return page_tbls, gridded_count, booktabs_count
+
+    within_bbox_fn = getattr(p_page, "within_bbox", None)
+    if not callable(within_bbox_fn):
+        return page_tbls, gridded_count, booktabs_count
+
+    clusters = _cluster_booktabs_envelopes(wide_h_rules, page_width, caption_ys=caption_ys)
+    for cluster in clusters:
+        env_x0 = max(0.0, min(r[0] for r in cluster) - 4.0)
+        env_top = max(0.0, min(r[1] for r in cluster) - 2.0)
+        env_x1 = min(page_width, max(r[2] for r in cluster) + 4.0)
+        env_bot = min(page_height, max(r[3] for r in cluster) + 2.0)
+        if env_x1 <= env_x0 + 10.0 or env_bot <= env_top + 10.0:
+            continue
+        cropped = within_bbox_fn((env_x0, env_top, env_x1, env_bot))
+        env_bbox = (round(env_x0, 2), round(env_top, 2), round(env_x1, 2), round(env_bot, 2))
+
+        c_find = getattr(cropped, "find_tables", None)
+        found_bt = c_find(table_settings=_BOOKTABS_TABLE_SETTINGS) if callable(c_find) else None
+
+        extracted_batches: list[list[tuple[float, list[str]]]] = []
+        if isinstance(found_bt, list) and found_bt:
+            for bt_obj in found_bt:
+                rows_y = _extract_booktabs_table_rows_lossless(cropped, bt_obj, env_x0, env_x1)
+                if rows_y:
+                    extracted_batches.append(rows_y)
+        else:
+            raw_bt = cropped.extract_tables(table_settings=_BOOKTABS_TABLE_SETTINGS) or []
+            for raw_tbl in raw_bt:
+                cleaned_m = _clean_table_matrix(raw_tbl)
+                if cleaned_m:
+                    extracted_batches.append([(float(i), r) for i, r in enumerate(cleaned_m)])
+
+        for rows_with_y in extracted_batches:
+            matrix = _clean_table_matrix([r for _, r in rows_with_y])
+            if len(matrix) < 2 or max(len(r) for r in matrix) < 2:
+                continue
+
+            # If a 3-rule booktabs table has 2-3 header lines between toprule & midrule, merge them.
+            headers = matrix[0]
+            data_rows = matrix[1:]
+            if len(cluster) >= 3 and len(rows_with_y) == len(matrix):
+                top_r_top = cluster[0][1]
+                mid_r_bot = cluster[1][3]
+                hdr_indices = [
+                    i
+                    for i, (ry, _) in enumerate(rows_with_y)
+                    if top_r_top - 1.0 <= ry <= mid_r_bot + 1.0
+                ]
+                if 2 <= len(hdr_indices) <= 3 and len(hdr_indices) < len(matrix):
+                    last_h = max(hdr_indices)
+                    merged_hdr = [
+                        _clean_cell(" ".join(matrix[hi][ci] for hi in range(last_h + 1)))
+                        for ci in range(len(matrix[0]))
+                    ]
+                    headers = merged_hdr
+                    data_rows = matrix[last_h + 1 :]
+
+            if not data_rows:
+                continue
+            page_tbls.append(
+                ExtractedTable(
+                    page_no=page_no,
+                    table_index=table_idx,
+                    headers=headers,
+                    rows=data_rows,
+                    bbox=env_bbox,
+                    strategy="booktabs",
+                )
+            )
+            table_idx += 1
+            booktabs_count += 1
+
+    return page_tbls, gridded_count, booktabs_count
+
+
 def parse_pdf(
     path: Path | str,
     *,
@@ -1429,14 +3105,19 @@ def parse_pdf(
     pages: list[DocumentPage] = []
     all_tables: list[ExtractedTable] = []
     all_sections: list[DocumentSection] = []
+    all_captions: list[dict[str, Any]] = []
+    all_footnotes: list[str] = []
     warnings: list[str] = []
     stripped_boilerplate: list[dict[str, Any]] = []
+    hidden_text_stripped: list[dict[str, Any]] = []
     layout_modes: dict[str, str] = {}
 
     raw_pdfium_texts: list[str] = []
     page_sizes: list[tuple[float, float]] = []
     raw_boxes_per_page: list[list[_TextBox]] = []
     margin_stripped_per_page: list[list[dict[str, Any]]] = []
+    page_has_graphics: list[bool] = []
+    page_h_rules_td: list[list[tuple[float, float, float, float]]] = []
 
     try:
         pdf_doc = pdfium.PdfDocument(str(target))
@@ -1455,17 +3136,30 @@ def parse_pdf(
                 width_pt, height_pt = page.get_size()
                 width_f, height_f = float(width_pt), float(height_pt)
                 page_sizes.append((width_f, height_f))
+                crop_box = _get_page_crop_box(page, width_f, height_f)
+                filled_paths, has_graphics, h_rules_td = _inspect_page_graphics(page, height_f)
+                page_has_graphics.append(has_graphics)
+                page_h_rules_td.append(h_rules_td)
                 textpage = page.get_textpage()
                 try:
                     raw_text = textpage.get_text_range() or ""
-                    boxes, margin_stripped = _extract_pdfium_boxes(textpage, width_f, height_f)
+                    boxes, margin_stripped, page_hidden, visible_raw = _extract_pdfium_boxes(
+                        textpage,
+                        width_f,
+                        height_f,
+                        raw_text=raw_text,
+                        crop_box=crop_box,
+                        filled_paths=filled_paths,
+                    )
                 finally:
                     textpage.close()
 
                 for item in margin_stripped:
                     stripped_boilerplate.append({"page_no": idx + 1, **item})
+                for h_item in page_hidden:
+                    hidden_text_stripped.append({"page_no": idx + 1, **h_item})
 
-                norm_raw = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+                norm_raw = visible_raw.replace("\r\n", "\n").replace("\r", "\n")
                 raw_pdfium_texts.append(norm_raw)
                 raw_boxes_per_page.append(boxes)
                 margin_stripped_per_page.append(margin_stripped)
@@ -1474,15 +3168,15 @@ def parse_pdf(
     finally:
         pdf_doc.close()
 
-    # Build in-document compound lexicon from raw text before line joining
+    # Build in-document compound lexicon from visible text before line joining
     compound_lexicon = _extract_compound_lexicon("\n".join(raw_pdfium_texts))
 
     # Strip cross-page boilerplate (headers, footers, verso-recto, page numbers) BEFORE
-    # _is_multicolumn_page() and _xycut_order() so centered footers / narrow headers
-    # never bridge the central column gutter (PDF-05).
+    # footnote detachment, _is_multicolumn_page(), and _xycut_order_with_status() (PDF-05).
     deboilerplate_boxes_per_page, cross_page_stripped = _strip_cross_page_boilerplate(
         raw_boxes_per_page, page_sizes
     )
+    raw_boxes_per_page.clear()
     stripped_boilerplate.extend(cross_page_stripped)
 
     cross_stripped_by_page: dict[int, int] = {}
@@ -1492,35 +3186,68 @@ def parse_pdf(
             re.sub(r"\s+", "", str(entry.get("text", "")))
         )
 
+    # Precompute document-wide median body line height for geometric footnote discrimination.
+    prelim_body_heights = [
+        b.height
+        for page_boxes, (_, hp) in zip(deboilerplate_boxes_per_page, page_sizes, strict=True)
+        for b in page_boxes
+        if 0.08 * hp <= b.top < 0.80 * hp and b.height >= 3.0
+    ]
+    prelim_doc_median_h = statistics.median(prelim_body_heights) if prelim_body_heights else None
+
     cleaned_boxes_per_page: list[list[_TextBox]] = []
-    for idx, (boxes, (width_f, _), norm_raw, margin_stripped) in enumerate(
+    footnotes_by_page: dict[int, list[str]] = {}
+    for idx, (boxes, (width_f, height_f), norm_raw, margin_stripped, h_rules_td) in enumerate(
         zip(
             deboilerplate_boxes_per_page,
             page_sizes,
             raw_pdfium_texts,
             margin_stripped_per_page,
+            page_h_rules_td,
             strict=True,
         ),
         start=1,
     ):
         if boxes:
-            if _is_multicolumn_page(boxes, width_f):
-                ordered, did_xcut = _xycut_order_with_status(boxes, width_f)
-                layout_modes[str(idx)] = (
-                    "xycut_multicolumn" if did_xcut else "xycut_fallback_1col"
-                )
+            # Detach bottom-band geometric footnotes BEFORE XY-Cut++ so body reading order
+            # never breaks across columns or pages (R23-062).
+            body_boxes, page_fns, fn_non_ws = _extract_page_footnotes(
+                boxes,
+                width_f,
+                height_f,
+                h_rules_td=h_rules_td,
+                doc_median_h=prelim_doc_median_h,
+                compound_lexicon=compound_lexicon,
+            )
+            if page_fns:
+                footnotes_by_page[idx] = page_fns
+            if body_boxes:
+                if _is_multicolumn_page(body_boxes, width_f):
+                    ordered, did_xcut = _xycut_order_with_status(body_boxes, width_f)
+                    layout_modes[str(idx)] = (
+                        "xycut_multicolumn" if did_xcut else "xycut_fallback_1col"
+                    )
+                else:
+                    ordered = _merge_inline_boxes(
+                        body_boxes, max_gap=_inline_merge_max_gap(body_boxes, width_f)
+                    )
+                    layout_modes[str(idx)] = "fast_1col"
             else:
-                ordered = _merge_inline_boxes(boxes)
+                ordered = []
                 layout_modes[str(idx)] = "fast_1col"
-            # Page-level pypdfium2 fallback if extraction dropped >25% of text
+            # Page-level pypdfium2 fallback if extraction dropped >25% of visible text
             raw_non_ws = len(re.sub(r"\s+", "", norm_raw))
             box_non_ws = sum(len(re.sub(r"\s+", "", b.text)) for b in ordered)
             margin_non_ws = sum(
                 len(re.sub(r"\s+", "", str(m["text"]))) for m in margin_stripped
             )
             cross_non_ws = cross_stripped_by_page.get(idx, 0)
-            if raw_non_ws > 20 and (box_non_ws + margin_non_ws + cross_non_ws) < 0.75 * raw_non_ws:
+            if (
+                raw_non_ws > 20
+                and (box_non_ws + margin_non_ws + cross_non_ws + fn_non_ws) < 0.75 * raw_non_ws
+            ):
                 cleaned_boxes_per_page.append([])
+                footnotes_by_page.pop(idx, None)
                 layout_modes[str(idx)] = "pypdfium2_raw_fallback"
             else:
                 cleaned_boxes_per_page.append(ordered)
@@ -1528,11 +3255,30 @@ def parse_pdf(
             cleaned_boxes_per_page.append([])
             layout_modes[str(idx)] = "pypdfium2_raw_fallback"
 
-    # Open pdfplumber ONLY when tables are requested OR a page had empty pypdfium2 text
+    deboilerplate_boxes_per_page.clear()
+    margin_stripped_per_page.clear()
+    page_h_rules_td.clear()
+
+    # Extract structured bilingual captions from ordered boxes before pdfplumber table linking.
+    captions_by_page: dict[int, list[dict[str, Any]]] = {}
+    for idx, ordered_boxes in enumerate(cleaned_boxes_per_page, start=1):
+        if ordered_boxes:
+            caps = _extract_page_captions(
+                ordered_boxes,
+                page_no=idx,
+                compound_lexicon=compound_lexicon,
+            )
+            if caps:
+                captions_by_page[idx] = caps
+
+    # Open pdfplumber ONLY when tables are requested OR a page had empty pypdfium2 text.
     empty_pages = {i + 1 for i, t in enumerate(raw_pdfium_texts) if not t.strip()}
     plumber_tables_by_page: dict[int, list[ExtractedTable]] = {}
     plumber_fallback_texts: dict[int, str] = {}
     used_plumber_text = False
+    fast_gate_skipped_pages = 0
+    gridded_tables_count = 0
+    booktabs_tables_count = 0
 
     if extract_tables or empty_pages:
         try:
@@ -1544,32 +3290,65 @@ def parse_pdf(
                             fb = (p_page.extract_text() or "").replace("\r\n", "\n").replace(
                                 "\r", "\n"
                             )
+                            zw_fb = len(_STEALTH_ZERO_WIDTH_RE.findall(fb))
+                            if zw_fb:
+                                fb = _STEALTH_ZERO_WIDTH_RE.sub("", fb)
+                                hidden_text_stripped.append(
+                                    {
+                                        "page_no": idx,
+                                        "reason": "stealth_zero_width_chars",
+                                        "char_count": zw_fb,
+                                        "excerpt": (
+                                            f"{zw_fb} stealth zero-width Unicode char(s) stripped"
+                                        ),
+                                    }
+                                )
                             if fb.strip():
                                 plumber_fallback_texts[idx] = fb
                                 used_plumber_text = True
                         if extract_tables:
-                            raw_tables = p_page.extract_tables() or []
-                            page_tbls: list[ExtractedTable] = []
-                            for tbl in raw_tables:
-                                cleaned_rows = [
-                                    [_clean_cell(c) for c in row]
-                                    for row in tbl
-                                    if row and any(_clean_cell(c) for c in row)
-                                ]
-                                if not cleaned_rows:
-                                    continue
-                                headers = cleaned_rows[0]
-                                data_rows = cleaned_rows[1:] if len(cleaned_rows) > 1 else []
-                                ext = ExtractedTable(
-                                    page_no=idx,
-                                    table_index=table_idx,
-                                    headers=headers,
-                                    rows=data_rows,
+                            pw, ph = (
+                                page_sizes[idx - 1]
+                                if idx - 1 < len(page_sizes)
+                                else (
+                                    float(getattr(p_page, "width", 0.0) or 0.0),
+                                    float(getattr(p_page, "height", 0.0) or 0.0),
                                 )
-                                page_tbls.append(ext)
-                                all_tables.append(ext)
-                                table_idx += 1
-                            plumber_tables_by_page[idx] = page_tbls
+                            )
+                            is_real_plumber = isinstance(p_page, pdfplumber.page.Page)
+                            has_pdfium_gfx = (
+                                page_has_graphics[idx - 1]
+                                if idx - 1 < len(page_has_graphics)
+                                else True
+                            )
+                            # Graphical-Rule Fast Gate (R23-050): skip pure-prose pages cleanly.
+                            if is_real_plumber and not has_pdfium_gfx:
+                                fast_gate_skipped_pages += 1
+                                plumber_tables_by_page[idx] = []
+                            elif not _page_has_table_geometry(p_page, pw):
+                                fast_gate_skipped_pages += 1
+                                plumber_tables_by_page[idx] = []
+                            else:
+                                cap_ys = [
+                                    float(c["bbox"][1])
+                                    for c in captions_by_page.get(idx, [])
+                                    if c.get("kind") == "table"
+                                    and isinstance(c.get("bbox"), list)
+                                    and len(c["bbox"]) == 4
+                                ]
+                                page_tbls, n_grid, n_bt = _extract_page_tables_two_pass(
+                                    p_page,
+                                    page_no=idx,
+                                    start_table_index=table_idx,
+                                    page_width=pw,
+                                    page_height=ph,
+                                    caption_ys=cap_ys,
+                                )
+                                table_idx += len(page_tbls)
+                                gridded_tables_count += n_grid
+                                booktabs_tables_count += n_bt
+                                all_tables.extend(page_tbls)
+                                plumber_tables_by_page[idx] = page_tbls
                     finally:
                         p_page.flush_cache()
         except Exception as exc:  # noqa: BLE001
@@ -1586,11 +3365,14 @@ def parse_pdf(
     non_ws_total = 0
     page_line_spans: dict[str, list[list[float | int]]] = {}
     cid_count = 0
+    in_references_state = [False]
+    had_pdfium_text = any(t.strip() for t in raw_pdfium_texts)
 
     for idx, (raw_text, (width_pt, height_pt)) in enumerate(
         zip(raw_pdfium_texts, page_sizes, strict=True), start=1
     ):
         boxes = cleaned_boxes_per_page[idx - 1]
+        cleaned_boxes_per_page[idx - 1] = []
         single_line_heights: dict[int, float] | None = None
         eol_merged_offsets: set[int] = set()
         if idx in plumber_fallback_texts:
@@ -1619,6 +3401,19 @@ def parse_pdf(
         cursor += len(page_text)
         non_ws_total += len(re.sub(r"\s+", "", page_text))
         page_tables = plumber_tables_by_page.get(idx, [])
+        page_captions = captions_by_page.get(idx)
+        if page_captions is None:
+            page_captions = _extract_page_captions(
+                [],
+                page_no=idx,
+                page_text=page_text,
+                compound_lexicon=compound_lexicon,
+            )
+        _attach_table_captions(page_tables, page_captions)
+        page_footnotes = footnotes_by_page.get(idx, [])
+        all_captions.extend(page_captions)
+        all_footnotes.extend(page_footnotes)
+
         if spans:
             page_line_spans[str(idx)] = spans
 
@@ -1632,6 +3427,8 @@ def parse_pdf(
                 width_pt=round(width_pt, 2),
                 height_pt=round(height_pt, 2),
                 tables=page_tables,
+                captions=page_captions,
+                footnotes=page_footnotes,
             )
         )
         all_sections.extend(
@@ -1643,9 +3440,12 @@ def parse_pdf(
                 median_line_height=median_line_height,
                 single_line_heights=single_line_heights,
                 eol_merged_offsets=eol_merged_offsets,
+                in_references_state=in_references_state,
             )
         )
 
+    raw_pdfium_texts.clear()
+    cleaned_boxes_per_page.clear()
     full_text = "\n\n".join(full_chunks)
     _extend_section_spans(all_sections, len(full_text))
 
@@ -1662,11 +3462,18 @@ def parse_pdf(
             f"Detected {cid_count} unresolved (cid:N) glyph artifact(s); "
             "font ToUnicode CMap may be incomplete."
         )
+    if hidden_text_stripped:
+        total_hidden_chars = sum(int(e.get("char_count", 0)) for e in hidden_text_stripped)
+        reasons = sorted({str(e.get("reason", "unknown")) for e in hidden_text_stripped})
+        affected_pages = sorted({int(e.get("page_no", 0)) for e in hidden_text_stripped})
+        warnings.append(
+            f"{PDF_HIDDEN_TEXT_WARNING_CODE}: Stripped {len(hidden_text_stripped)} "
+            f"hidden/invisible span(s) ({total_hidden_chars} chars; reasons={reasons}) "
+            f"across page(s) {affected_pages}."
+        )
 
     backend: ParserEngine = (
-        "pdfplumber"
-        if (used_plumber_text and not any(t.strip() for t in raw_pdfium_texts))
-        else "pypdfium2"
+        "pdfplumber" if (used_plumber_text and not had_pdfium_text) else "pypdfium2"
     )
     resolved_doc_id = doc_id or f"doc-pdf-{digest[:12]}"
 
@@ -1677,8 +3484,18 @@ def parse_pdf(
         "stripped_boilerplate": stripped_boilerplate,
         "page_line_spans": page_line_spans,
     }
+    if extract_tables:
+        metadata["table_extraction"] = {
+            "fast_gate_skipped_pages": fast_gate_skipped_pages,
+            "gridded_tables": gridded_tables_count,
+            "booktabs_tables": booktabs_tables_count,
+        }
     if cid_count > 0:
         metadata["cid_artifact_count"] = cid_count
+    if hidden_text_stripped:
+        metadata["hidden_text_warning_code"] = PDF_HIDDEN_TEXT_WARNING_CODE
+        metadata["hidden_text_count"] = len(hidden_text_stripped)
+        metadata["hidden_text_stripped"] = hidden_text_stripped
 
     return CanonicalDocument(
         doc_id=resolved_doc_id,
@@ -1691,13 +3508,15 @@ def parse_pdf(
         full_text=full_text,
         low_text_density_warning=low_density,
         tables=all_tables,
+        captions=all_captions,
+        footnotes=all_footnotes,
         metadata=metadata,
         warnings=warnings,
     )
 
 
 # ---------------------------------------------------------------------------
-# Section Lookup, Bounding Box Lookup & 4-Stage Quote Anchoring
+# Section Lookup, Bounding Box Lookup & 4-Stage Cached Quote Anchoring
 # ---------------------------------------------------------------------------
 
 
@@ -1756,186 +3575,402 @@ def _lookup_span_bbox(
     return (round(min(xs0), 2), round(min(tops), 2), round(max(xs1), 2), round(max(bottoms), 2))
 
 
-def _locate_page_for_offset(doc: CanonicalDocument, full_offset: int) -> DocumentPage:
-    """Return the ``DocumentPage`` containing ``full_offset`` in ``doc.full_text``."""
-    for page in doc.pages:
-        if page.char_start <= full_offset <= page.char_end:
-            return page
-    return doc.pages[-1] if full_offset > doc.pages[0].char_end else doc.pages[0]
+def _canonicalize_number_match(m: re.Match[str]) -> str:
+    """Canonicalize sign, thousands vs decimal comma, scientific notation, and superscripts."""
+    sign = "-" if m.group("sign") else ""
+    mantissa = m.group("mantissa")
+    # Distinguish thousands separators (1,000 / 1,250.45) from Turkish decimal commas (0,86 / 12,5).
+    if "," in mantissa:
+        if "." in mantissa or re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", mantissa):
+            mantissa = mantissa.replace(",", "")
+        else:
+            mantissa = mantissa.replace(",", ".")
+
+    sci = m.group("sci") or ""
+    sup_exp = m.group("sup_exp") or ""
+    pct = m.group("pct") or ""
+
+    exp_str = ""
+    if sci:
+        sci_norm = sci.translate(_SUPERSCRIPT_TRANS).replace("\u2212", "-").replace(" ", "")
+        sci_m = re.search(r"(?:[eE]|10\^?)([+-]?\d+)$", sci_norm)
+        if sci_m:
+            exp_int = int(sci_m.group(1))
+            exp_str = f"e{exp_int}"
+    elif sup_exp:
+        sup_norm = sup_exp.translate(_SUPERSCRIPT_TRANS)
+        try:
+            exp_str = f"^{int(sup_norm)}"
+        except ValueError:
+            exp_str = f"^{sup_norm}"
+
+    return f"{sign}{mantissa}{exp_str}{pct}"
 
 
 def _extract_numeric_multiset(text: str) -> Counter[str]:
-    """Extract normalized numeric tokens for 100% numeric parity checks."""
-    nums: list[str] = []
-    for m in _NUMBER_TOKEN_RE.finditer(text):
-        tok = m.group(0).replace(",", ".")
-        nums.append(tok)
-    return Counter(nums)
+    """Extract normalized numeric tokens (incl. negative signs & sci notation) for parity checks."""
+    return Counter(_canonicalize_number_match(m) for m in _NUMBER_TOKEN_RE.finditer(text))
 
 
 def _extract_negation_multiset(text: str) -> Counter[str]:
-    """Extract Turkish/English negation tokens for 100% negation parity checks."""
+    """Extract Turkish/English negation tokens + Turkish negative-verb inflections (R23-036)."""
     folded = fold_tr(text, ascii_fold=True)
-    # Strip apostrophes so "don't" -> "dont", "isn't" -> "isnt"
     cleaned = folded.replace("'", "").replace("\u2019", "")
     tokens = re.findall(r"[a-z]+", cleaned)
-    return Counter(tok for tok in tokens if tok in _NEGATION_TOKENS)
+    negs: list[str] = []
+    for tok in tokens:
+        if tok in _NEGATION_TOKENS:
+            negs.append(tok)
+        elif (
+            len(tok) >= 5
+            and tok not in _TR_NEG_VERB_ALLOWLIST
+            and _TR_NEG_VERB_RE.match(tok) is not None
+        ):
+            negs.append(tok)
+    return Counter(negs)
 
 
-def _stage4_fuzzy_anchor(
-    doc: CanonicalDocument,
-    needle: str,
-    *,
-    compound_lexicon: frozenset[str],
-) -> SourceSpan | None:
-    """Stage-4 bounded token-window fuzzy fallback (STRICTLY ``anchor_verified=False``).
+_AnchorNormKey = tuple[bool, bool | None, bool, Literal["default", "space", "remove"]]
+_ANCHOR_INDEX_MAX_ENTRIES = 16
+_ANCHOR_INDEX_LOCK = threading.Lock()
+_ANCHOR_INDEX_CACHE: OrderedDict[tuple[str, int, int], DocumentAnchorIndex] = OrderedDict()
 
-    Guardrails:
-    - ``len(norm_needle) >= 25`` and ``>= 5`` tokens
-    - ``char_ratio >= 0.92`` and ``token_overlap >= 0.85``
-    - 100% numeric parity and 100% negation parity
-    - ALWAYS returns ``anchor_status='fuzzy_match'`` (never verified!)
+
+class DocumentAnchorIndex:
+    """Reusable per-document anchor cache eliminating 25x re-normalization & O(T*W^2) Stage-4 sets.
+
+    Uses full-text-first matching with ``bisect`` page lookup, at most 4 deduplicated
+    normalization modes, and a sliding ``Counter`` window with ``quick_ratio()`` prefilter
+    for Stage-4 fail-closed ``fuzzy_match`` (R23-042).
     """
-    norm_needle, _ = normalize_pdf_text(
-        needle, fold_case=True, compound_lexicon=compound_lexicon
-    )
-    if len(norm_needle) < _FUZZY_MIN_CHARS:
-        return None
-    needle_tokens = _TOKEN_SPAN_RE.findall(norm_needle)
-    n_tok = len(needle_tokens)
-    if n_tok < _FUZZY_MIN_TOKENS:
-        return None
 
-    needle_tok_set = set(needle_tokens)
-    needle_nums = _extract_numeric_multiset(needle)
-    needle_negs = _extract_negation_multiset(needle)
+    def __init__(self, doc: CanonicalDocument) -> None:
+        self.doc_sha256: str = doc.doc_sha256
+        self.full_text: str = doc.full_text
+        self.page_starts: list[int] = [p.char_start for p in doc.pages]
+        self.compound_lexicon: frozenset[str] = _extract_compound_lexicon(doc.full_text)
+        self._has_floating_hyphen: bool = bool(_FLOATING_HYPHEN_LINE_RE.search(doc.full_text))
+        self._has_hyphen: bool = (
+            any(ch in doc.full_text for ch in _ALL_HYPHEN_DASH_CHARS)
+            or "\u00ad" in doc.full_text
+            or "\ufffe" in doc.full_text
+            or "\x02" in doc.full_text
+        )
+        self._norm_cache: dict[_AnchorNormKey, tuple[str, list[tuple[int, int]]]] = {}
+        self._doc_tokens_folded: list[tuple[str, int, int]] | None = None
 
-    norm_full, span_map = normalize_pdf_text(
-        doc.full_text, fold_case=True, compound_lexicon=compound_lexicon
-    )
-    if not norm_full or not span_map:
-        return None
+    def matches_doc(self, doc: CanonicalDocument) -> bool:
+        if self.doc_sha256 != doc.doc_sha256 or len(self.page_starts) != len(doc.pages):
+            return False
+        if self.full_text is not doc.full_text and self.full_text != doc.full_text:
+            return False
+        return all(
+            s == p.char_start for s, p in zip(self.page_starts, doc.pages, strict=True)
+        )
 
-    doc_tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN_SPAN_RE.finditer(norm_full)]
-    if len(doc_tokens) < _FUZZY_MIN_TOKENS:
-        return None
+    def _locate_page(self, doc: CanonicalDocument, full_offset: int) -> DocumentPage:
+        idx = bisect.bisect_right(self.page_starts, full_offset) - 1
+        idx = max(0, min(idx, len(doc.pages) - 1))
+        return doc.pages[idx]
 
-    best_score = 0.0
-    best_overlap = 0.0
-    best_span: tuple[int, int] | None = None
-    best_excerpt = ""
+    def _get_norm_full(
+        self,
+        fold_case: bool,
+        preserve_hyphens: bool | None,
+        strip_floating: bool,
+        h_mode: Literal["default", "space", "remove"],
+    ) -> tuple[str, list[tuple[int, int]]]:
+        key: _AnchorNormKey = (fold_case, preserve_hyphens, strip_floating, h_mode)
+        cached = self._norm_cache.get(key)
+        if cached is not None:
+            return cached
+        val = normalize_pdf_text(
+            self.full_text,
+            fold_case=fold_case,
+            preserve_hyphens=preserve_hyphens,
+            compound_lexicon=self.compound_lexicon,
+            strip_floating_hyphens=strip_floating,
+            hyphen_mode=h_mode,
+        )
+        self._norm_cache[key] = val
+        return val
 
-    min_w = max(_FUZZY_MIN_TOKENS, n_tok - 2)
-    max_w = n_tok + 2
+    def _get_doc_tokens_folded(
+        self,
+    ) -> tuple[str, list[tuple[int, int]], list[tuple[str, int, int]]]:
+        norm_full, span_map = self._get_norm_full(True, None, self._has_floating_hyphen, "default")
+        if self._doc_tokens_folded is None:
+            self._doc_tokens_folded = [
+                (m.group(0), m.start(), m.end()) for m in _TOKEN_SPAN_RE.finditer(norm_full)
+            ]
+        return norm_full, span_map, self._doc_tokens_folded
 
-    # Pre-filter candidate start positions where token belongs to needle_tok_set
-    total_doc_toks = len(doc_tokens)
-    for start_idx in range(total_doc_toks):
-        if doc_tokens[start_idx][0] not in needle_tok_set:
-            continue
-        # Quick upper-bound check on maximum window
-        hi_end = min(total_doc_toks, start_idx + max_w)
-        if hi_end - start_idx < min_w:
-            break
-        max_window_set = {doc_tokens[k][0] for k in range(start_idx, hi_end)}
-        if len(needle_tok_set & max_window_set) / len(needle_tok_set) < 0.75:
-            continue
+    def _stage4_fuzzy(self, doc: CanonicalDocument, needle: str) -> SourceSpan | None:
+        """Stage-4 sliding-Counter fuzzy fallback (STRICTLY ``anchor_verified=False``)."""
+        norm_needle, _ = normalize_pdf_text(
+            needle,
+            fold_case=True,
+            compound_lexicon=self.compound_lexicon,
+            strip_floating_hyphens=self._has_floating_hyphen,
+            hyphen_mode="default",
+        )
+        if len(norm_needle) < _FUZZY_MIN_CHARS:
+            return None
+        needle_tokens = _TOKEN_SPAN_RE.findall(norm_needle)
+        n_tok = len(needle_tokens)
+        if n_tok < _FUZZY_MIN_TOKENS:
+            return None
 
-        for w_len in range(min_w, max_w + 1):
-            end_idx = start_idx + w_len
-            if end_idx > total_doc_toks:
-                break
-            win_tok_set = {doc_tokens[k][0] for k in range(start_idx, end_idx)}
-            overlap = len(needle_tok_set & win_tok_set) / max(len(needle_tok_set), len(win_tok_set))
-            if overlap < _FUZZY_MIN_TOKEN_OVERLAP:
+        needle_tok_set = set(needle_tokens)
+        needle_set_len = len(needle_tok_set)
+        needle_nums = _extract_numeric_multiset(needle)
+        needle_negs = _extract_negation_multiset(needle)
+
+        norm_full, span_map, doc_tokens = self._get_doc_tokens_folded()
+        total_doc_toks = len(doc_tokens)
+        if not norm_full or not span_map or total_doc_toks < _FUZZY_MIN_TOKENS:
+            return None
+
+        min_w = max(_FUZZY_MIN_TOKENS, n_tok - 2)
+        max_w = n_tok + 2
+
+        # O(T) sliding Counter window of width max_w to find candidate starts with >= 0.75 overlap.
+        win_counts: Counter[str] = Counter()
+        overlap = 0
+        init_end = min(total_doc_toks, max_w)
+        for k in range(init_end):
+            tok = doc_tokens[k][0]
+            if tok in needle_tok_set and win_counts[tok] == 0:
+                overlap += 1
+            win_counts[tok] += 1
+
+        candidate_starts: list[tuple[float, int]] = []
+        max_start = total_doc_toks - min_w
+        for start_idx in range(max_start + 1):
+            if start_idx > 0:
+                out_tok = doc_tokens[start_idx - 1][0]
+                win_counts[out_tok] -= 1
+                if out_tok in needle_tok_set and win_counts[out_tok] == 0:
+                    overlap -= 1
+                in_idx = start_idx + max_w - 1
+                if in_idx < total_doc_toks:
+                    in_tok = doc_tokens[in_idx][0]
+                    if in_tok in needle_tok_set and win_counts[in_tok] == 0:
+                        overlap += 1
+                    win_counts[in_tok] += 1
+
+            if doc_tokens[start_idx][0] not in needle_tok_set:
                 continue
+            cov = overlap / needle_set_len
+            if cov >= 0.75:
+                candidate_starts.append((cov, start_idx))
 
-            norm_start = doc_tokens[start_idx][1]
-            norm_end = doc_tokens[end_idx - 1][2]
-            win_norm = norm_full[norm_start:norm_end]
-            ratio = difflib.SequenceMatcher(None, norm_needle, win_norm).ratio()
-            if ratio < _FUZZY_MIN_CHAR_RATIO:
-                continue
+        if not candidate_starts:
+            return None
 
-            raw_start = span_map[norm_start][0]
-            raw_end = span_map[norm_end - 1][1]
-            raw_candidate = doc.full_text[raw_start:raw_end]
+        best_score = 0.0
+        best_overlap = 0.0
+        best_span: tuple[int, int] | None = None
+        best_excerpt = ""
 
-            # 100% numeric parity & 100% negation parity (including trailing same-sentence
-            # Turkish/English negation token such as "... kararlı değil.")
-            if _extract_numeric_multiset(raw_candidate) != needle_nums:
-                continue
-            if _extract_negation_multiset(raw_candidate) != needle_negs:
-                continue
-            trailing_clause = doc.full_text[raw_end : raw_end + 32]
-            clause_stop = re.split(r"[.!?;:\n]", trailing_clause, maxsplit=1)[0]
-            if _extract_negation_multiset(clause_stop):
-                continue
+        # Evaluate strongest overlap peaks first (cap scan only after top peaks to guarantee speed)
+        candidate_starts.sort(key=lambda item: (-item[0], item[1]))
+        for _, start_idx in candidate_starts[:64]:
+            win_set: set[str] = set()
+            win_match = 0
+            limit_end = min(total_doc_toks, start_idx + max_w)
+            for end_idx in range(start_idx + 1, limit_end + 1):
+                tok = doc_tokens[end_idx - 1][0]
+                if tok not in win_set:
+                    win_set.add(tok)
+                    if tok in needle_tok_set:
+                        win_match += 1
+                w_len = end_idx - start_idx
+                if w_len < min_w:
+                    continue
+                tok_overlap = win_match / max(needle_set_len, len(win_set))
+                if tok_overlap < _FUZZY_MIN_TOKEN_OVERLAP:
+                    continue
 
-            if ratio > best_score:
+                norm_start = doc_tokens[start_idx][1]
+                norm_end = doc_tokens[end_idx - 1][2]
+                win_norm = norm_full[norm_start:norm_end]
+                sm = difflib.SequenceMatcher(None, norm_needle, win_norm)
+                if sm.real_quick_ratio() < _FUZZY_MIN_CHAR_RATIO:
+                    continue
+                if sm.quick_ratio() < _FUZZY_MIN_CHAR_RATIO:
+                    continue
+                ratio = sm.ratio()
+                if ratio < _FUZZY_MIN_CHAR_RATIO or ratio <= best_score:
+                    continue
+
+                raw_start = span_map[norm_start][0]
+                raw_end = span_map[norm_end - 1][1]
+                raw_candidate = doc.full_text[raw_start:raw_end]
+
+                # 100% numeric parity & 100% negation parity (including trailing same-clause
+                # Turkish/English negation, stopping at punctuation or contrastive conjunctions).
+                if _extract_numeric_multiset(raw_candidate) != needle_nums:
+                    continue
+                if _extract_negation_multiset(raw_candidate) != needle_negs:
+                    continue
+                trailing_clause = doc.full_text[raw_end : raw_end + 32]
+                clause_stop = _CONTRASTIVE_CLAUSE_RE.split(trailing_clause, maxsplit=1)[0]
+                if _extract_negation_multiset(clause_stop):
+                    continue
+
                 best_score = ratio
-                best_overlap = overlap
+                best_overlap = tok_overlap
                 best_span = (raw_start, raw_end)
                 best_excerpt = raw_candidate[:200]
 
-    if best_span is None:
-        return None
+        if best_span is None:
+            return None
 
-    full_start, full_end = best_span
-    start_page = _locate_page_for_offset(doc, full_start)
-    end_page = _locate_page_for_offset(doc, max(full_start, full_end - 1))
-    rel_start = max(0, full_start - start_page.char_start)
-    rel_end = min(len(start_page.text), max(rel_start, full_end - start_page.char_start))
-    sec = _find_enclosing_section(doc, page_no=start_page.page_no, full_offset=full_start)
-    bbox = _lookup_span_bbox(
-        doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
-    )
+        full_start, full_end = best_span
+        start_page = self._locate_page(doc, full_start)
+        end_page = self._locate_page(doc, max(full_start, full_end - 1))
+        rel_start = max(0, full_start - start_page.char_start)
+        rel_end = min(len(start_page.text), max(rel_start, full_end - start_page.char_start))
+        sec = _find_enclosing_section(doc, page_no=start_page.page_no, full_offset=full_start)
+        bbox = _lookup_span_bbox(
+            doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
+        )
 
-    page_end: int | None = None
-    page_end_char: int | None = None
-    if end_page.page_no > start_page.page_no:
-        page_end = end_page.page_no
-        page_end_char = min(len(end_page.text), max(0, full_end - end_page.char_start))
+        page_end: int | None = None
+        page_end_char: int | None = None
+        if end_page.page_no > start_page.page_no:
+            page_end = end_page.page_no
+            page_end_char = min(len(end_page.text), max(0, full_end - end_page.char_start))
 
-    return SourceSpan(
-        parser_engine=doc.parser_backend,
-        doc_sha256=doc.doc_sha256,
-        page_no=start_page.page_no,
-        bbox=bbox,
-        char_start=rel_start,
-        char_end=rel_end,
-        section_path=sec.title if sec else None,
-        xpath=sec.xpath if sec else None,
-        anchor_status="fuzzy_match",
-        page_end=page_end,
-        page_end_char=page_end_char,
-        match_score=round(best_score, 4),
-        match_diagnostics={
-            "stage": "stage4_fuzzy",
-            "char_ratio": round(best_score, 4),
-            "token_overlap": round(best_overlap, 4),
-            "numeric_parity": True,
-            "negation_parity": True,
-            "candidate_excerpt": best_excerpt,
-        },
-    )
+        return SourceSpan(
+            parser_engine=doc.parser_backend,
+            doc_sha256=doc.doc_sha256,
+            page_no=start_page.page_no,
+            bbox=bbox,
+            char_start=rel_start,
+            char_end=rel_end,
+            section_path=sec.title if sec else None,
+            xpath=sec.xpath if sec else None,
+            anchor_status="fuzzy_match",
+            page_end=page_end,
+            page_end_char=page_end_char,
+            match_score=round(best_score, 4),
+            match_diagnostics={
+                "stage": "stage4_fuzzy",
+                "char_ratio": round(best_score, 4),
+                "token_overlap": round(best_overlap, 4),
+                "numeric_parity": True,
+                "negation_parity": True,
+                "candidate_excerpt": best_excerpt,
+            },
+        )
 
+    def anchor_quote(self, doc: CanonicalDocument, quote: str) -> SourceSpan:
+        """Locate ``quote`` inside ``doc`` using cached full-text-first matching + Stage 4."""
+        needle = quote.strip()
+        if not needle or not doc.pages:
+            return SourceSpan(
+                parser_engine=doc.parser_backend,
+                doc_sha256=doc.doc_sha256,
+                page_no=None,
+                char_start=None,
+                char_end=None,
+                anchor_status="mismatch",
+            )
 
-def anchor_quote(doc: CanonicalDocument, quote: str) -> SourceSpan:
-    """Deterministically locate ``quote`` inside ``doc`` and return a ``SourceSpan``.
+        # Stage 1: Exact substring match directly on full_text + O(log P) bisect page lookup
+        pos = self.full_text.find(needle)
+        if pos != -1:
+            end_pos = pos + len(needle)
+            sp = self._locate_page(doc, pos)
+            ep = self._locate_page(doc, max(pos, end_pos - 1))
+            if sp.page_no == ep.page_no:
+                rel_s = max(0, pos - sp.char_start)
+                rel_e = min(len(sp.text), max(rel_s, end_pos - sp.char_start))
+                if sp.text[rel_s:rel_e] == needle:
+                    sec = _find_enclosing_section(doc, page_no=sp.page_no, full_offset=pos)
+                    bbox = _lookup_span_bbox(
+                        doc, page_no=sp.page_no, char_start=rel_s, char_end=rel_e
+                    )
+                    return SourceSpan(
+                        parser_engine=doc.parser_backend,
+                        doc_sha256=doc.doc_sha256,
+                        page_no=sp.page_no,
+                        bbox=bbox,
+                        char_start=rel_s,
+                        char_end=rel_e,
+                        section_path=sec.title if sec else None,
+                        xpath=sec.xpath if sec else None,
+                        anchor_status="exact_match",
+                    )
 
-    Stages:
-    1. Exact substring match per page -> ``exact_match`` (``anchor_verified=True``)
-    2. Per-page normalized match (ligatures, Turkish NFC/OT1, soft/EOL hyphens) ->
-       ``normalized_match`` (``anchor_verified=True``)
-    3. Cross-page normalized match on ``full_text`` (reports ``page_end`` / ``page_end_char``) ->
-       ``normalized_match`` (``anchor_verified=True``)
-    4. Bounded token-window fuzzy fallback with 100% numeric & negation parity ->
-       ``fuzzy_match`` (**STRICTLY ``anchor_verified=False``**, fail-closed!)
-    5. Otherwise -> ``mismatch`` (``anchor_verified=False``).
-    """
-    needle = quote.strip()
-    if not needle or not doc.pages:
+        # Stage 2+3 unified: at most 4 deduplicated full-text normalization modes (skip no-ops)
+        needle_has_hyphen = any(ch in needle for ch in _ALL_HYPHEN_DASH_CHARS)
+        modes: list[_AnchorNormKey] = [
+            (False, None, self._has_floating_hyphen, "default"),
+            (True, None, self._has_floating_hyphen, "default"),
+        ]
+        if self._has_hyphen or needle_has_hyphen or self._has_floating_hyphen:
+            modes.append((True, False, self._has_floating_hyphen, "remove"))
+            modes.append((True, True, self._has_floating_hyphen, "space"))
+
+        for fold_case, preserve_hyphens, strip_floating, h_mode in modes:
+            norm_needle, _ = normalize_pdf_text(
+                needle,
+                fold_case=fold_case,
+                preserve_hyphens=preserve_hyphens,
+                compound_lexicon=self.compound_lexicon,
+                strip_floating_hyphens=strip_floating,
+                hyphen_mode=h_mode,
+            )
+            if not norm_needle:
+                continue
+            norm_full, span_map = self._get_norm_full(
+                fold_case, preserve_hyphens, strip_floating, h_mode
+            )
+            pos = norm_full.find(norm_needle)
+            if pos != -1:
+                full_start = span_map[pos][0]
+                full_end = span_map[pos + len(norm_needle) - 1][1]
+                start_page = self._locate_page(doc, full_start)
+                end_page = self._locate_page(doc, max(full_start, full_end - 1))
+                rel_start = max(0, full_start - start_page.char_start)
+                rel_end = min(
+                    len(start_page.text), max(rel_start, full_end - start_page.char_start)
+                )
+                sec = _find_enclosing_section(
+                    doc, page_no=start_page.page_no, full_offset=full_start
+                )
+                bbox = _lookup_span_bbox(
+                    doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
+                )
+                page_end: int | None = None
+                page_end_char: int | None = None
+                if end_page.page_no > start_page.page_no:
+                    page_end = end_page.page_no
+                    page_end_char = min(
+                        len(end_page.text), max(0, full_end - end_page.char_start)
+                    )
+                return SourceSpan(
+                    parser_engine=doc.parser_backend,
+                    doc_sha256=doc.doc_sha256,
+                    page_no=start_page.page_no,
+                    bbox=bbox,
+                    char_start=rel_start,
+                    char_end=rel_end,
+                    section_path=sec.title if sec else None,
+                    xpath=sec.xpath if sec else None,
+                    anchor_status="normalized_match",
+                    page_end=page_end,
+                    page_end_char=page_end_char,
+                )
+
+        # Stage 4: Bounded sliding-Counter fuzzy fallback (STRICTLY anchor_verified=False)
+        fuzzy = self._stage4_fuzzy(doc, needle)
+        if fuzzy is not None:
+            return fuzzy
+
         return SourceSpan(
             parser_engine=doc.parser_backend,
             doc_sha256=doc.doc_sha256,
@@ -1945,154 +3980,44 @@ def anchor_quote(doc: CanonicalDocument, quote: str) -> SourceSpan:
             anchor_status="mismatch",
         )
 
-    # 1. Exact substring match per page
-    for page in doc.pages:
-        idx = page.text.find(needle)
-        if idx != -1:
-            end_idx = idx + len(needle)
-            sec = _find_enclosing_section(
-                doc, page_no=page.page_no, full_offset=page.char_start + idx
-            )
-            bbox = _lookup_span_bbox(
-                doc, page_no=page.page_no, char_start=idx, char_end=end_idx
-            )
-            return SourceSpan(
-                parser_engine=doc.parser_backend,
-                doc_sha256=doc.doc_sha256,
-                page_no=page.page_no,
-                bbox=bbox,
-                char_start=idx,
-                char_end=end_idx,
-                section_path=sec.title if sec else None,
-                xpath=sec.xpath if sec else None,
-                anchor_status="exact_match",
-            )
 
-    compound_lexicon = _extract_compound_lexicon(doc.full_text)
+def _get_anchor_index(doc: CanonicalDocument) -> DocumentAnchorIndex:
+    """Return a cached ``DocumentAnchorIndex`` for ``doc`` from a bounded thread-safe LRU."""
+    key = (doc.doc_sha256, len(doc.full_text), len(doc.pages))
+    with _ANCHOR_INDEX_LOCK:
+        cached = _ANCHOR_INDEX_CACHE.get(key)
+        if cached is not None and cached.matches_doc(doc):
+            _ANCHOR_INDEX_CACHE.move_to_end(key)
+            return cached
+    index = DocumentAnchorIndex(doc)
+    with _ANCHOR_INDEX_LOCK:
+        _ANCHOR_INDEX_CACHE[key] = index
+        _ANCHOR_INDEX_CACHE.move_to_end(key)
+        while len(_ANCHOR_INDEX_CACHE) > _ANCHOR_INDEX_MAX_ENTRIES:
+            _ANCHOR_INDEX_CACHE.popitem(last=False)
+    return index
 
-    # 2. Normalized match per page: context-aware -> hyphen-preserved -> hyphen-joined,
-    #    followed by v2.2 floating-hyphen and alphabetic compound-hyphen tolerance.
-    stage_configs: list[tuple[bool, bool | None, bool, Literal["default", "space", "remove"]]] = [
-        (fold_case, preserve_hyphens, False, "default")
-        for fold_case in (False, True)
-        for preserve_hyphens in (None, True, False)
-    ] + [
-        (fold_case, None, True, h_mode)
-        for fold_case in (False, True)
-        for h_mode in ("default", "space", "remove")
-    ]
 
-    for fold_case, preserve_hyphens, strip_floating, h_mode in stage_configs:
-        norm_needle, _ = normalize_pdf_text(
-            needle,
-            fold_case=fold_case,
-            preserve_hyphens=preserve_hyphens,
-            compound_lexicon=compound_lexicon,
-            strip_floating_hyphens=strip_floating,
-            hyphen_mode=h_mode,
+def anchor_quote(doc: CanonicalDocument, quote: str) -> SourceSpan:
+    """Deterministically locate ``quote`` inside ``doc`` and return a ``SourceSpan``.
+
+    Stages:
+    1. Exact substring match via cached ``DocumentAnchorIndex`` + bisect page lookup ->
+       ``exact_match`` (``anchor_verified=True``)
+    2. Unified single-page / cross-page normalized match (<=4 cached modes: ligatures,
+       Turkish NFC/OT1, soft/EOL/floating hyphens) -> ``normalized_match``
+       (``anchor_verified=True``; sets ``page_end`` / ``page_end_char`` when cross-page)
+    3. Bounded sliding-Counter token-window fuzzy fallback with 100% numeric & negation
+       parity -> ``fuzzy_match`` (**STRICTLY ``anchor_verified=False``**, fail-closed!)
+    4. Otherwise -> ``mismatch`` (``anchor_verified=False``).
+    """
+    if not quote.strip() or not doc.pages:
+        return SourceSpan(
+            parser_engine=doc.parser_backend,
+            doc_sha256=doc.doc_sha256,
+            page_no=None,
+            char_start=None,
+            char_end=None,
+            anchor_status="mismatch",
         )
-        if not norm_needle:
-            continue
-        for page in doc.pages:
-            norm_page, span_map = normalize_pdf_text(
-                page.text,
-                fold_case=fold_case,
-                preserve_hyphens=preserve_hyphens,
-                compound_lexicon=compound_lexicon,
-                strip_floating_hyphens=strip_floating,
-                hyphen_mode=h_mode,
-            )
-            pos = norm_page.find(norm_needle)
-            if pos != -1:
-                orig_start = span_map[pos][0]
-                orig_end = span_map[pos + len(norm_needle) - 1][1]
-                sec = _find_enclosing_section(
-                    doc,
-                    page_no=page.page_no,
-                    full_offset=page.char_start + orig_start,
-                )
-                bbox = _lookup_span_bbox(
-                    doc, page_no=page.page_no, char_start=orig_start, char_end=orig_end
-                )
-                return SourceSpan(
-                    parser_engine=doc.parser_backend,
-                    doc_sha256=doc.doc_sha256,
-                    page_no=page.page_no,
-                    bbox=bbox,
-                    char_start=orig_start,
-                    char_end=orig_end,
-                    section_path=sec.title if sec else None,
-                    xpath=sec.xpath if sec else None,
-                    anchor_status="normalized_match",
-                )
-
-    # 3. Cross-page match on full_text (quote straddling a page break)
-    for fold_case, preserve_hyphens, strip_floating, h_mode in stage_configs:
-        norm_needle, _ = normalize_pdf_text(
-            needle,
-            fold_case=fold_case,
-            preserve_hyphens=preserve_hyphens,
-            compound_lexicon=compound_lexicon,
-            strip_floating_hyphens=strip_floating,
-            hyphen_mode=h_mode,
-        )
-        if not norm_needle:
-            continue
-        norm_full, span_map = normalize_pdf_text(
-            doc.full_text,
-            fold_case=fold_case,
-            preserve_hyphens=preserve_hyphens,
-            compound_lexicon=compound_lexicon,
-            strip_floating_hyphens=strip_floating,
-            hyphen_mode=h_mode,
-        )
-        pos = norm_full.find(norm_needle)
-        if pos != -1:
-            full_start = span_map[pos][0]
-            full_end = span_map[pos + len(norm_needle) - 1][1]
-            start_page = _locate_page_for_offset(doc, full_start)
-            end_page = _locate_page_for_offset(doc, max(full_start, full_end - 1))
-            rel_start = max(0, full_start - start_page.char_start)
-            rel_end = min(
-                len(start_page.text), max(rel_start, full_end - start_page.char_start)
-            )
-            sec = _find_enclosing_section(
-                doc, page_no=start_page.page_no, full_offset=full_start
-            )
-            bbox = _lookup_span_bbox(
-                doc, page_no=start_page.page_no, char_start=rel_start, char_end=rel_end
-            )
-            page_end: int | None = None
-            page_end_char: int | None = None
-            if end_page.page_no > start_page.page_no:
-                page_end = end_page.page_no
-                page_end_char = min(
-                    len(end_page.text), max(0, full_end - end_page.char_start)
-                )
-            return SourceSpan(
-                parser_engine=doc.parser_backend,
-                doc_sha256=doc.doc_sha256,
-                page_no=start_page.page_no,
-                bbox=bbox,
-                char_start=rel_start,
-                char_end=rel_end,
-                section_path=sec.title if sec else None,
-                xpath=sec.xpath if sec else None,
-                anchor_status="normalized_match",
-                page_end=page_end,
-                page_end_char=page_end_char,
-            )
-
-    # 4. Stage-4 bounded token-window fuzzy fallback (STRICTLY anchor_verified=False)
-    fuzzy = _stage4_fuzzy_anchor(doc, needle, compound_lexicon=compound_lexicon)
-    if fuzzy is not None:
-        return fuzzy
-
-    return SourceSpan(
-        parser_engine=doc.parser_backend,
-        doc_sha256=doc.doc_sha256,
-        page_no=None,
-        char_start=None,
-        char_end=None,
-        anchor_status="mismatch",
-    )
+    return _get_anchor_index(doc).anchor_quote(doc, quote)

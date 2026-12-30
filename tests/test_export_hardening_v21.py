@@ -572,7 +572,7 @@ def test_v21_019_ps1_security_and_pdf_render_word_com_and_soffice_atomic(
         convert_with_soffice(docx_file, target_pdf, timeout=5, soffice="soffice")
 
     # 5. render_docx_to_pdf fallback from failed Word -> soffice + missing both engines error
-    monkeypatch.setattr("research_intel.export.pdf_render.os.name", "nt")
+    monkeypatch.setattr("research_intel.export.pdf_render._is_windows", lambda: True)
     monkeypatch.setattr("research_intel.export.pdf_render.find_powershell", lambda: "powershell")
     monkeypatch.setattr("research_intel.export.pdf_render.find_soffice", lambda: "soffice")
 

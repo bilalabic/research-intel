@@ -294,8 +294,8 @@ def test_v21_002_pack_entry_point_allowlist_and_official_packs(
             fail_closed=True,
         )
 
-    # All 6 built-in allowlisted entry points resolve and are callable
-    assert len(ALLOWED_VALIDATOR_ENTRY_POINTS) == 6
+    # All 7 built-in allowlisted entry points resolve and are callable
+    assert len(ALLOWED_VALIDATOR_ENTRY_POINTS) == 7
     for ep in sorted(ALLOWED_VALIDATOR_ENTRY_POINTS):
         assert callable(resolve_entry_point(ep))
 
@@ -1173,11 +1173,15 @@ def test_v21_024_atomic_replace_utf8_stdin_yaml_limits_and_sqlite_concurrency(
     attempts = {"n": 0}
     real_replace = os.replace
 
+    class _WinPermissionError(PermissionError):
+        def __init__(self, msg: str, winerror: int) -> None:
+            super().__init__(13, msg)
+            self.winerror = winerror
+
     def _flaky_replace(a: Any, b: Any) -> None:
         attempts["n"] += 1
         if attempts["n"] <= 2:
-            err = PermissionError(13, "Access is denied", None, 5)
-            raise err
+            raise _WinPermissionError("Access is denied", 5)
         real_replace(a, b)
 
     monkeypatch.setattr(os, "replace", _flaky_replace)
@@ -1187,7 +1191,7 @@ def test_v21_024_atomic_replace_utf8_stdin_yaml_limits_and_sqlite_concurrency(
 
     # write_text_utf8 cleans up temp file when replace fails permanently
     def _always_fail(_a: Any, _b: Any) -> None:
-        raise PermissionError(13, "Locked", None, 32)
+        raise _WinPermissionError("Locked", 32)
 
     monkeypatch.setattr(os, "replace", _always_fail)
     with pytest.raises(PermissionError):

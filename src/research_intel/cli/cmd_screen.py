@@ -165,6 +165,8 @@ def handle_screen_prepare(args: argparse.Namespace) -> int:
             slot=args.slot,
             batch_size=getattr(args, "batch_size", None),
             auto_advance_uncertain=bool(getattr(args, "auto_advance_uncertain", False)),
+            prioritize=bool(getattr(args, "prioritize", False)),
+            ranker=str(getattr(args, "ranker", "auto")),
         )
     except ScreeningError as exc:
         return emit_result(
@@ -318,7 +320,11 @@ def handle_screen_stats(args: argparse.Namespace) -> int:
         return err or int(ExitCode.USAGE_ERROR)
 
     try:
-        res = screening_stats(ws, stage=getattr(args, "stage", None))
+        res = screening_stats(
+            ws,
+            stage=getattr(args, "stage", None),
+            target_recall=float(getattr(args, "target_recall", 0.95)),
+        )
     except ScreeningError as exc:
         return emit_result(
             cmd,
@@ -396,6 +402,17 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         action="store_true",
         help="Advance unresolved title_abstract conflicts/uncertain records into full_text.",
     )
+    p_prep.add_argument(
+        "--prioritize",
+        action="store_true",
+        help="Rank candidates with leak-free active learning trained only on finalized consensus.",
+    )
+    p_prep.add_argument(
+        "--ranker",
+        choices=["auto", "cnb", "logreg", "rubric"],
+        default="auto",
+        help="Active-learning ranker used with --prioritize (default: auto SAFE Phase 1->2->3).",
+    )
     p_prep.set_defaults(handler=handle_screen_prepare)
 
     p_rec = sub.add_parser(
@@ -419,13 +436,19 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_stats = sub.add_parser(
         "stats",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Compute screening progress, Cohen's kappa, PABAK (PI/BI), and Gwet's AC1.",
+        help="Compute screening progress, kappa/PABAK/Gwet's AC1, and SAFE stopping telemetry.",
     )
     p_stats.add_argument(
         "--stage",
         choices=["title_abstract", "full_text"],
         default=None,
         help="Optional single stage filter (defaults to both stages).",
+    )
+    p_stats.add_argument(
+        "--target-recall",
+        type=float,
+        default=0.95,
+        help="Target recall in (0, 1) for hypergeometric stopping telemetry (default: 0.95).",
     )
     p_stats.set_defaults(handler=handle_screen_stats)
 

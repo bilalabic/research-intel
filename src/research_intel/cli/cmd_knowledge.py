@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from research_intel.cli.app import GLOBAL_PARENT_PARSER
 from research_intel.core.cli_envelope import emit_result
-from research_intel.core.io_utils import load_structured_input
+from research_intel.core.io_utils import load_structured_input, read_json
 from research_intel.core.workspace import Workspace
 from research_intel.knowledge.search_mem import (
     InMemorySearchIndex,
@@ -21,6 +21,8 @@ from research_intel.knowledge.store import (
     KnowledgeStoreError,
     list_claims,
     list_evidence,
+    load_claims,
+    load_evidence,
     record_claims_batch,
     record_evidence_batch,
 )
@@ -378,17 +380,71 @@ def handle_claim_list(args: argparse.Namespace) -> int:
     )
 
 
+def _estimate_source_count_fast(ws: Workspace) -> int:
+    if not ws.catalog_path.is_file():
+        return 0
+    try:
+        raw = read_json(ws.catalog_path)
+        if isinstance(raw, dict) and isinstance(raw.get("sources"), list):
+            return len(raw["sources"])
+    except (ValueError, OSError):
+        pass
+    return len(ws.load_catalog().sources)
+
+
 def handle_search(args: argparse.Namespace) -> int:
+    from research_intel.index.sqlite_fts import (
+        FTS5_AUTO_THRESHOLD,
+        is_index_fresh_fast,
+        query_fts,
+        sync_index,
+    )
+
     as_json = bool(getattr(args, "json", False))
     ws, cfg, err_code = _open_ws_and_config(args, "ri search")
     if ws is None or cfg is None:
         return err_code or int(ExitCode.USAGE_ERROR)
-    index = InMemorySearchIndex.from_workspace(ws)
+
     kinds: set[SearchKind] | None = set(args.kind) if args.kind else None
 
-    t0 = time.perf_counter()
-    hits = index.search(args.query, kinds=kinds, limit=args.limit)
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    fresh, indexed_docs = is_index_fresh_fast(ws)
+    if fresh:
+        t0 = time.perf_counter()
+        hits = query_fts(ws, args.query, kinds=kinds, limit=args.limit, auto_rebuild=False)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        backend = "sqlite_fts5"
+    else:
+        ev_count = ws.count_evidence()
+        clm_count = ws.count_claims()
+        loaded_catalog: Any = None
+        if ev_count + clm_count > FTS5_AUTO_THRESHOLD:
+            use_fts = True
+        elif ws.catalog_path.is_file() and ws.catalog_path.stat().st_size > 200_000:
+            src_count = _estimate_source_count_fast(ws)
+            use_fts = (src_count + ev_count + clm_count) > FTS5_AUTO_THRESHOLD
+        else:
+            loaded_catalog = ws.load_catalog()
+            use_fts = (len(loaded_catalog.sources) + ev_count + clm_count) > FTS5_AUTO_THRESHOLD
+
+        if use_fts:
+            t0 = time.perf_counter()
+            build_stats = sync_index(ws)
+            hits = query_fts(ws, args.query, kinds=kinds, limit=args.limit, auto_rebuild=False)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            indexed_docs = build_stats.total_docs
+            backend = "sqlite_fts5"
+        else:
+            catalog = loaded_catalog if loaded_catalog is not None else ws.load_catalog()
+            index = InMemorySearchIndex(
+                sources=catalog.sources,
+                evidence=load_evidence(ws),
+                claims=load_claims(ws),
+            )
+            t0 = time.perf_counter()
+            hits = index.search(args.query, kinds=kinds, limit=args.limit)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            indexed_docs = index.document_count
+            backend = "in_memory"
 
     return emit_result(
         "ri search",
@@ -397,7 +453,11 @@ def handle_search(args: argparse.Namespace) -> int:
         as_json=as_json,
         workspace_id=cfg.workspace_id,
         locale=cfg.locale,
-        telemetry={"elapsed_ms": elapsed_ms, "indexed_docs": index.document_count},
+        telemetry={
+            "elapsed_ms": elapsed_ms,
+            "indexed_docs": indexed_docs,
+            "backend": backend,
+        },
         data={
             "query": args.query,
             "count": len(hits),

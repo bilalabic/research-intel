@@ -51,7 +51,7 @@ import bisect
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import (
     ROUND_HALF_DOWN,
@@ -64,6 +64,32 @@ from decimal import (
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from research_intel.audit.forensics_extra import (
+    CARLISLE_CORRELATION_CAVEAT,
+    FORENSICS_CHECKS,
+    FORENSICS_REMEDIATION,
+    CarlisleStoufferResult,
+    PortMatrixResult,
+    SpriteResult,
+    anchor_variance_check,
+    audit_forensics_payload,
+    bhatia_davis_check,
+    carlisle_stouffer_check,
+    debit_check,
+    group_t_recalc_check,
+    port_matrix_check,
+    scan_anchor_tables,
+    scan_bhatia_davis_text,
+    scan_carlisle_stouffer_tables,
+    scan_debit_text,
+    scan_duplicate_summary_tuples,
+    scan_group_t_text,
+    scan_port_tables,
+    scan_sprite_text,
+    scan_tortured_phrases,
+    sprite_check,
+)
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from research_intel.core.workspace import Workspace
 
@@ -75,7 +101,15 @@ SEVERITY_ERROR: Severity = "ERROR"
 SEVERITY_WARNING: Severity = "WARNING"
 SEVERITY_INFO: Severity = "INFO"
 
-VALID_CHECKS: tuple[str, ...] = ("statcheck", "grim", "grimmer", "sums", "df", "claim_numbers")
+VALID_CHECKS: tuple[str, ...] = (
+    "statcheck",
+    "grim",
+    "grimmer",
+    "sums",
+    "df",
+    "claim_numbers",
+    *FORENSICS_CHECKS,
+)
 VALID_ROUNDING: tuple[str, ...] = ("up_or_down", "half_up", "half_even", "half_down")
 VALID_LANGS: tuple[str, ...] = ("tr", "en", "auto")
 STAT_FAMILIES: tuple[str, ...] = ("t", "F", "chi2", "r", "z", "Q")
@@ -155,6 +189,7 @@ REMEDIATION: dict[str, str] = {
         "evidence that reports it or remove the number."
     ),
     "DOC_TOO_LARGE": "Split the document; files above 10 MiB are skipped.",
+    **FORENSICS_REMEDIATION,
 }
 
 
@@ -177,10 +212,19 @@ class ParsedNumber:
         return Decimal(5).scaleb(-(self.decimals + 1))
 
 
-_NUM = r"(?:[0-9]{1,15}(?:[.,][0-9]{1,12})?|[.,][0-9]{1,12})"
+_NUM = (
+    r"(?:"
+    r"[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]{1,12})?"
+    r"|[1-9][0-9]{0,2}(?:\.[0-9]{3})+(?:,[0-9]{1,12})?"
+    r"|[0-9]{1,15}(?:[.,][0-9]{1,12})?"
+    r"|[.,][0-9]{1,12}"
+    r")"
+)
 _LB = r"(?<![A-Za-z0-9_])"
 _OPS = r"<=|>=|=|<|>|≤|≥"
 _BODY_RE = re.compile(r"[0-9]{1,30}(?:\.[0-9]{1,30})?")
+_EN_THOUSANDS_RE = re.compile(r"[1-9][0-9]{0,2}(?:,[0-9]{3})+")
+_TR_THOUSANDS_RE = re.compile(r"[1-9][0-9]{0,2}(?:\.[0-9]{3})+")
 
 
 def parse_number(
@@ -191,9 +235,11 @@ def parse_number(
 ) -> ParsedNumber | None:
     """Parse a reported numeric token structurally (TR decimal comma vs EN decimal point).
 
-    * Two different separators: the last one is the decimal mark, the other is thousands.
-    * One separator kind in an integer context (df, N, counts): ``1,234`` is thousands in EN
-      and ``1.234`` is thousands in TR; otherwise the separator is a decimal mark.
+    * Two different separators: the last one is the decimal mark, the other is thousands
+      (validated for 3-digit grouping).
+    * One separator kind: multi-group thousands (``1,234,567`` / ``1.234.567``), English comma
+      thousands (``1,250``), and Turkish integer-context dot thousands (``1.234``) are parsed as
+      thousands; otherwise the separator is a decimal mark.
     * Returns ``None`` for anything that is not a finite plain decimal (NaN/inf/unicode digits).
     """
     if not isinstance(token, str):
@@ -213,14 +259,19 @@ def parse_number(
         th_ch = "," if dec_ch == "." else "."
         if body.count(dec_ch) != 1:
             return None
-        body = body.replace(th_ch, "").replace(dec_ch, ".")
+        int_part, frac_part = body.split(dec_ch, 1)
+        th_re = _EN_THOUSANDS_RE if th_ch == "," else _TR_THOUSANDS_RE
+        if th_ch in int_part and not th_re.fullmatch(int_part):
+            return None
+        body = int_part.replace(th_ch, "") + "." + frac_part
     elif has_c or has_d:
         ch = "," if has_c else "."
+        th_re = _EN_THOUSANDS_RE if ch == "," else _TR_THOUSANDS_RE
+        is_grouped = bool(th_re.fullmatch(body))
+        multi_grouped = is_grouped and body.count(ch) >= 2
         thousands_ok = (ch == "," and lang == "en") or (ch == "." and lang == "tr")
-        if (
-            integer_context
-            and thousands_ok
-            and re.fullmatch(rf"[0-9]{{1,3}}(?:{re.escape(ch)}[0-9]{{3}})+", body)
+        if multi_grouped or (ch == "," and lang == "en" and is_grouped) or (
+            integer_context and thousands_ok and is_grouped
         ):
             body = body.replace(ch, "")
         else:
@@ -257,7 +308,12 @@ def _to_decimal(value: Any) -> Decimal:
             raise ValueError("Float value must be finite.")
         return Decimal(repr(value))
     if isinstance(value, str):
-        parsed = parse_number(value.replace(" ", ""), lang="tr" if "," in value else "en")
+        cleaned = value.replace(" ", "")
+        if "," in cleaned and "." in cleaned:
+            inferred_lang = "en" if cleaned.rfind(".") > cleaned.rfind(",") else "tr"
+        else:
+            inferred_lang = "tr" if "," in cleaned else "en"
+        parsed = parse_number(cleaned, lang=inferred_lang)
         if parsed is None:
             raise ValueError(f"Cannot parse numeric value {value!r}.")
         return parsed.value
@@ -273,13 +329,35 @@ def _decimals_of(value: Decimal) -> int:
 # Text normalization & language detection
 # ---------------------------------------------------------------------------
 
-_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _DASH_MINUS_RE = re.compile(r"[\u2212\u2013\u2014](?=[ ]?[0-9.,])")
 
 
 def _blank(segment: str) -> str:
     return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def _blank_html_comments(text: str) -> str:
+    """Linear O(N) length-preserving HTML comment blanker (ReDoS-free)."""
+    if "<!--" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = text.find("<!--", pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end == -1:
+            parts.append(text[start:])
+            break
+        close_end = end + 3
+        parts.append(_blank(text[start:close_end]))
+        pos = close_end
+    return "".join(parts)
 
 
 def normalize_text(text: str) -> str:
@@ -291,33 +369,51 @@ def normalize_text(text: str) -> str:
     norm = unicodedata.normalize("NFKC", text.replace("\r\n", "\n").replace("\r", "\n"))
     norm = norm.replace("\u00a0", " ").replace("\u2009", " ").replace("\u202f", " ")
     norm = norm.replace("\t", " ").replace("\x00", " ")
-    norm = _DASH_MINUS_RE.sub("-", norm)
-    norm = norm.replace("&lt;", "<   ").replace("&gt;", ">   ")
-    norm = norm.replace("*", " ").replace("`", " ")
-    norm = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", " ", norm)
-    norm = _HTML_COMMENT_RE.sub(lambda m: _blank(m.group(0)), norm)
 
+    # Blank multi-line CommonMark fenced code blocks first (before stripping inline backticks)
+    # so single-line inline backtick spans like ```t(48) = 2.45``` are not misclassified as fences.
     out_lines: list[str] = []
     in_fence = False
-    fence_tok = ""
+    fence_char = ""
+    fence_len = 0
     for line in norm.split("\n"):
         m = _FENCE_RE.match(line)
-        if m and (not in_fence or m.group(1)[0] == fence_tok[:1]):
-            if not in_fence:
-                in_fence = True
-                fence_tok = m.group(1)
-            else:
+        if not in_fence:
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if marker[0] != "`" or "`" not in info:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    out_lines.append(" " * len(line))
+                    continue
+            out_lines.append(line)
+        else:
+            if (
+                m
+                and m.group(1)[0] == fence_char
+                and len(m.group(1)) >= fence_len
+                and not m.group(2).strip()
+            ):
                 in_fence = False
             out_lines.append(" " * len(line))
-            continue
-        out_lines.append(" " * len(line) if in_fence else line)
-    return "\n".join(out_lines)
+    norm = "\n".join(out_lines)
+
+    norm = _blank_html_comments(norm)
+    norm = _DASH_MINUS_RE.sub("-", norm)
+    # Length-preserving HTML entity normalization (keeps offsets & spacing inside regex bounds)
+    norm = norm.replace("&lt;", " <  ").replace("&gt;", " >  ")
+    norm = norm.replace("&le;", " ≤  ").replace("&ge;", " ≥  ")
+    norm = norm.replace("&minus;", "      -").replace("&plusmn;", "   ±    ")
+    norm = norm.replace("*", " ").replace("`", " ")
+    norm = re.sub(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])", " ", norm)
+    return norm
 
 
-_TR_P_RE = re.compile(r"(?<![A-Za-z])p ?(?:=|<|>|≤|≥) ?0?,[0-9]{1,6}")
-_EN_P_RE = re.compile(r"(?<![A-Za-z])p ?(?:=|<|>|≤|≥) ?0?\.[0-9]{1,6}")
-_TR_DEC_RE = re.compile(r"(?:=|<|>) ?-?[0-9]{1,6},[0-9]{1,2}(?![0-9])")
-_EN_DEC_RE = re.compile(r"(?:=|<|>) ?-?[0-9]{1,6}\.[0-9]{1,2}(?![0-9])")
+_TR_P_RE = re.compile(r"(?<![A-Za-z])p[ ]{0,6}(?:=|<|>|≤|≥)[ ]{0,6}0?,[0-9]{1,6}")
+_EN_P_RE = re.compile(r"(?<![A-Za-z])p[ ]{0,6}(?:=|<|>|≤|≥)[ ]{0,6}0?\.[0-9]{1,6}")
+_TR_DEC_RE = re.compile(r"(?:=|<|>)[ ]{0,6}-?[0-9]{1,6},[0-9]{1,2}(?![0-9])")
+_EN_DEC_RE = re.compile(r"(?:=|<|>)[ ]{0,6}-?[0-9]{1,6}\.[0-9]{1,2}(?![0-9])")
 _TR_WORD_RE = re.compile(
     r"(?<![a-zçğıöşü])(?:ve|ile|için|bir|bu|anlamlı|arasında|olarak|göre|grup|katılımcı)"
     r"(?![a-zçğıöşü])"
@@ -421,13 +517,35 @@ class StatResult:
 
 
 _P_TAIL = (
-    rf"(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})p[ ]{{0,3}}(?P<pop>{_OPS})"
-    rf"[ ]{{0,3}}(?P<p>{_NUM})(?![0-9])"
+    rf"(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})p[ ]{{0,6}}(?P<pop>{_OPS})"
+    rf"[ ]{{0,6}}(?P<p>{_NUM})(?![0-9])"
 )
-_STAT_TAIL = rf"[ ]{{0,3}}(?P<op>{_OPS})[ ]{{0,3}}(?P<stat>-?{_NUM})"
-_DF_SIMPLE = r"\([ ]{0,2}(?P<df>[0-9][0-9.,]{0,20})[ ]{0,2}\)"
+_STAT_TAIL = rf"[ ]{{0,6}}(?P<op>{_OPS})[ ]{{0,8}}(?P<stat>-?{_NUM})"
+_CI_CLAUSE = (
+    r"(?:(?:9[059] ?%|% ?9[059]) ?(?:CI|GA)|(?:CI|GA))[ ]{0,2}"
+    r"(?:=[ ]{0,2})?\[[^\[\]\n]{1,40}\]"
+)
+_EFFECT_CLAUSE = (
+    r"(?:MSE|SE|SD|SS|BF10|BF01|ηp2|η2|ω2|R2|OR|RR|HR|d|g|ηp|η|ω|β|r2)"
+    rf"[ ]{{0,2}}=[ ]{{0,8}}-?{_NUM}"
+)
+_INTERVENING = rf"(?:[ ]{{0,2}}[,;][ ]{{0,2}}(?:{_CI_CLAUSE}|{_EFFECT_CLAUSE})){{0,2}}"
+_DF_SIMPLE = r"\([ ]{0,2}(?:df[ ]{0,2}=[ ]{0,2})?(?P<df>[0-9][0-9.,]{0,20})[ ]{0,2}\)"
 _NON_PEARSON_R_RE = re.compile(
-    r"spearman|kendall|rank[- ]?biserial|mann[- ]?whitney|wilcoxon|sıra[- ]?çift|point[- ]?biserial"
+    r"spearman|kendall|rank[- ]?biserial|mann[- ]?whitney|wilcoxon|sıra[- ]?çift|"
+    r"point[- ]?biserial|semi[- ]?partial|\bpartial\b|yarı[- ]?kısmi|kısmi|"
+    r"adjusted\s+(?:r|correl|korel)|intraclass|\bicc\b|polychoric|tetrachoric|"
+    r"polyserial|biserial|\bphi\b|cram[eé]r|\brho\b|\btau\b"
+)
+_NON_STAT_Z_BEFORE_RE = re.compile(
+    r"(?:\b(?:depth|height|altitude|axis|coord(?:inate)?|position|layer|plane|slice|level|"
+    r"atomic|proton|impedance|redshift|derinlik|yükseklik|koordinat|eksen|katman)[ ]{1,3}$|"
+    r"[xy][ ]{0,2}=[ ]{0,2}-?[0-9.,]{1,12}[ ]{0,2}[,;][ ]{0,3}$)"
+)
+_STAT_Z_CONTEXT_RE = re.compile(
+    r"\b(?:z[- ]?(?:test|score|stat|value|değer|testi|puan)|wilcoxon|mann[- ]?whitney|"
+    r"wald|mantel|haenszel|sobel|jonckheere|mcnemar|cochran|proportion|oran|sign test|"
+    r"meta[- ]?analy|pooled|overall effect|significance|anlamlı|two[- ]?tailed|one[- ]?tailed)\b"
 )
 _R_NO_DF_PATTERNS: tuple[re.Pattern[str], ...] = (
     # N = 90, r = 0.38, p = 0.002  /  N = 90 katılımcıda r = 0,38, p = 0,002
@@ -436,41 +554,41 @@ _R_NO_DF_PATTERNS: tuple[re.Pattern[str], ...] = (
         rf"(?:[ ]{{1,2}}(?:kat[ıi]l[ıi]mc[ıi][A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|"
         rf"öğrenci[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|kişi[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|"
         rf"örneklem[A-Za-zÇĞİÖŞÜçğıöşü]{{0,8}}|participants?|students?|subjects?))?"
-        rf"(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})r{_STAT_TAIL}{_P_TAIL}"
+        rf"(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})r{_STAT_TAIL}{_INTERVENING}{_P_TAIL}"
     ),
     # r = 0.38, N = 90, p = 0.002  /  r = 0.38 (N = 90, p = 0.002)
     re.compile(
         rf"{_LB}r{_STAT_TAIL}(?:[ ]{{0,3}}[,;(][ ]{{0,3}}|[ ]{{1,3}})"
-        rf"N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})[ ]{{0,2}}\)?{_P_TAIL}"
+        rf"N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})[ ]{{0,2}}\)?{_INTERVENING}{_P_TAIL}"
     ),
     # r = 0.38, p = 0.002 (N = 90)  /  r = 0.38, p = 0.002, N = 90
     re.compile(
-        rf"{_LB}r{_STAT_TAIL}{_P_TAIL}[ ]{{0,3}}[,;(][ ]{{0,3}}"
+        rf"{_LB}r{_STAT_TAIL}{_INTERVENING}{_P_TAIL}[ ]{{0,3}}[,;(][ ]{{0,3}}"
         rf"N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})"
     ),
 )
 
 _STAT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("t", re.compile(rf"{_LB}t[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_P_TAIL}")),
-    ("r", re.compile(rf"{_LB}r[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_P_TAIL}")),
-    ("Q", re.compile(rf"{_LB}Q[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_P_TAIL}")),
+    ("t", re.compile(rf"{_LB}t[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_INTERVENING}{_P_TAIL}")),
+    ("r", re.compile(rf"{_LB}r[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_INTERVENING}{_P_TAIL}")),
+    ("Q", re.compile(rf"{_LB}Q[ ]{{0,2}}{_DF_SIMPLE}{_STAT_TAIL}{_INTERVENING}{_P_TAIL}")),
     (
         "F",
         re.compile(
             rf"{_LB}F[ ]{{0,2}}\([ ]{{0,2}}(?P<df>[0-9][0-9.,; ]{{0,40}})\)"
-            rf"{_STAT_TAIL}{_P_TAIL}"
+            rf"{_STAT_TAIL}{_INTERVENING}{_P_TAIL}"
         ),
     ),
     (
         "chi2",
         re.compile(
             rf"{_LB}(?:χ ?2|χ\^2|[Cc]hi[- ]?(?:2|\^2|squared?|kare)|X2|[Kk]i[- ]?kare)"
-            rf"[ ]{{0,2}}\([ ]{{0,2}}(?P<df>[0-9][0-9.,]{{0,12}})"
-            rf"(?:[ ]{{0,2}}[,;][ ]{{0,2}}N[ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,15}}))?"
-            rf"[ ]{{0,2}}\){_STAT_TAIL}{_P_TAIL}"
+            rf"[ ]{{0,2}}\([ ]{{0,2}}(?:df[ ]{{0,2}}=[ ]{{0,2}})?(?P<df>[0-9][0-9.,]{{0,12}})"
+            rf"(?:[ ]{{0,2}}[,;][ ]{{0,2}}[nN][ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,15}}))?"
+            rf"[ ]{{0,2}}\){_STAT_TAIL}{_INTERVENING}{_P_TAIL}"
         ),
     ),
-    ("z", re.compile(rf"{_LB}[zZ]{_STAT_TAIL}{_P_TAIL}")),
+    ("z", re.compile(rf"{_LB}[zZ]{_STAT_TAIL}{_INTERVENING}{_P_TAIL}")),
 )
 
 
@@ -527,6 +645,15 @@ def extract_stat_results(text: str, *, lang: str = "auto") -> list[StatResult]:
             pval = parse_number(gd["p"], lang=resolved)
             if stat is None or pval is None:
                 continue
+            if test == "z":
+                pre_z = nt[max(0, m.start() - 40) : m.start()].casefold()
+                around_z = nt[max(0, m.start() - 80) : min(len(nt), m.end() + 80)].casefold()
+                has_stat_ctx = bool(_STAT_Z_CONTEXT_RE.search(around_z))
+                if not has_stat_ctx and (
+                    _NON_STAT_Z_BEFORE_RE.search(pre_z)
+                    or (stat.decimals == 0 and abs(stat.value) >= 4)
+                ):
+                    continue
             n_total: int | None = None
             if gd.get("n"):
                 n_parsed = parse_number(gd["n"].rstrip(".,"), lang=resolved, integer_context=True)
@@ -554,8 +681,9 @@ def extract_stat_results(text: str, *, lang: str = "auto") -> list[StatResult]:
             span = (m.start(), m.end())
             if any(not (span[1] <= r.start or span[0] >= r.end) for r in results):
                 continue
-            pre_ctx = nt[max(0, m.start() - 50) : m.start()].casefold()
-            if _NON_PEARSON_R_RE.search(pre_ctx):
+            p_lo, p_hi = _enclosing_paragraph_bounds(nt, m.start(), m.end())
+            r_ctx = nt[max(p_lo, m.start() - 80) : min(p_hi, m.end() + 80)].casefold()
+            if _NON_PEARSON_R_RE.search(r_ctx):
                 continue
             gd = m.groupdict()
             n_parsed = parse_number(
@@ -648,10 +776,22 @@ def _one_tailed_allowed(res: StatResult) -> bool:
 def _impossible_reason(res: StatResult) -> str | None:
     if res.p.value < 0 or res.p.value > 1:
         return "p-value outside [0, 1]"
-    if res.test in {"F", "chi2", "Q"} and res.stat.value < 0:
-        return f"negative {res.test} statistic"
-    if res.test == "r" and abs(res.stat.value) > 1:
-        return "|r| > 1"
+    if res.p_op == "<" and res.p.value <= 0:
+        return "impossible strict inequality p < 0"
+    if res.p_op == ">" and res.p.value >= 1:
+        return "impossible strict inequality p > 1"
+    if res.test in {"F", "chi2", "Q"}:
+        if res.stat.value < 0:
+            return f"negative {res.test} statistic"
+        if res.stat_op == "<" and res.stat.value <= 0:
+            return f"impossible strict inequality {res.test} < 0"
+    if res.test == "r":
+        if abs(res.stat.value) > 1:
+            return "|r| > 1"
+        if (res.stat_op == ">" and res.stat.value >= 1) or (
+            res.stat_op == "<" and res.stat.value <= -1
+        ):
+            return "impossible strict inequality |r| > 1"
     for dfv in (res.df1, res.df2):
         if dfv is not None and dfv.value <= 0:
             return "degrees of freedom <= 0"
@@ -660,21 +800,69 @@ def _impossible_reason(res: StatResult) -> str | None:
     return None
 
 
-def _p_range(res: StatResult) -> tuple[float, float, float]:
-    """Return (p_min, p_max, p_point) over the half-ULP interval of the reported statistic."""
-    x = abs(res.stat.value)
-    eps = res.stat.half_ulp
-    lo = max(Decimal(0), x - eps)
-    hi = x + eps
-    if res.test == "r":
-        hi = min(hi, Decimal(1))
-        lo = min(lo, Decimal(1))
+def _p_range_for_eps(res: StatResult, eps: Decimal) -> tuple[float, float, float]:
+    """Return ``(p_min, p_max, p_point)`` consistent with ``res.stat_op``, sign, and ``eps``."""
+    s = res.stat.value
+    x = abs(s)
     d1 = float(res.df1.value) if res.df1 is not None else None
     d2 = float(res.df2.value) if res.df2 is not None else None
-    p_at_lo = compute_p_value(res.test, float(lo), d1, d2)
-    p_at_hi = compute_p_value(res.test, float(hi), d1, d2)
     p_point = compute_p_value(res.test, float(x), d1, d2)
-    return min(p_at_lo, p_at_hi), max(p_at_lo, p_at_hi), p_point
+
+    op = res.stat_op
+    if op == "=":
+        lo = max(Decimal(0), x - eps)
+        hi = x + eps
+        if res.test == "r":
+            hi = min(hi, Decimal(1))
+            lo = min(lo, Decimal(1))
+        p_at_lo = compute_p_value(res.test, float(lo), d1, d2)
+        p_at_hi = compute_p_value(res.test, float(hi), d1, d2)
+        return min(p_at_lo, p_at_hi), max(p_at_lo, p_at_hi), p_point
+
+    if res.test in {"F", "chi2", "Q"}:
+        if op in {">", ">=", "≥"}:
+            lo = max(Decimal(0), s - eps)
+            p_hi = compute_p_value(res.test, float(lo), d1, d2)
+            return 0.0, p_hi, p_point
+        if op in {"<", "<=", "≤"}:
+            hi = max(Decimal(0), s + eps)
+            p_lo = compute_p_value(res.test, float(hi), d1, d2)
+            return p_lo, 1.0, p_point
+
+    # Symmetric signed two-tailed families (t, z, r): p(|u|) decreases monotonically with |u|.
+    if op in {">", ">=", "≥"}:
+        if s >= 0:
+            mag_lo = max(Decimal(0), s - eps)
+            if res.test == "r":
+                mag_lo = min(mag_lo, Decimal(1))
+            p_hi = compute_p_value(res.test, float(mag_lo), d1, d2)
+            return 0.0, p_hi, p_point
+        # Signed u >= s - eps with s < 0 contains 0 and arbitrarily large positive values (or 1).
+        return 0.0, 1.0, p_point
+
+    if op in {"<", "<=", "≤"}:
+        if s <= 0:
+            # Signed lower tail: u <= s + eps; when s + eps < 0, |u| >= |s + eps|.
+            if s + eps < 0:
+                mag_lo = abs(s + eps)
+                if res.test == "r":
+                    mag_lo = min(mag_lo, Decimal(1))
+                p_hi = compute_p_value(res.test, float(mag_lo), d1, d2)
+                return 0.0, p_hi, p_point
+            return 0.0, 1.0, p_point
+        # APA magnitude shorthand for positive threshold (e.g. t(48) < 1.50 -> |t| <= 1.50 + eps).
+        mag_hi = s + eps
+        if res.test == "r":
+            mag_hi = min(mag_hi, Decimal(1))
+        p_lo = compute_p_value(res.test, float(mag_hi), d1, d2)
+        return p_lo, 1.0, p_point
+
+    return p_point, p_point, p_point
+
+
+def _p_range(res: StatResult) -> tuple[float, float, float]:
+    """Return (p_min, p_max, p_point) over the half-ULP interval of the reported statistic."""
+    return _p_range_for_eps(res, res.stat.half_ulp)
 
 
 def _consistent(op: str, p_rep: ParsedNumber, p_min: float, p_max: float) -> bool:
@@ -778,6 +966,7 @@ def evaluate_stat_result(
         "test": res.test,
         "df1": _dec_str(res.df1.value) if res.df1 else None,
         "df2": _dec_str(res.df2.value) if res.df2 else None,
+        "stat_operator": res.stat_op,
         "statistic": _dec_str(res.stat.value),
         "p_operator": res.p_op,
         "p_reported": _dec_str(res.p.value),
@@ -833,19 +1022,21 @@ def evaluate_stat_result(
                     details=details,
                 )
             )
-        elif not _consistent(res.p_op, res.p, p_point, p_point):
-            findings.append(
-                make_finding(
-                    "STATCHECK_ROUNDING_TOLERANCE",
-                    SEVERITY_INFO,
-                    "statcheck",
-                    f"Consistent only within the half-ULP rounding interval: {excerpt}",
-                    doc=doc,
-                    line=line,
-                    excerpt=excerpt,
-                    details=details,
+        else:
+            p_ex_min, p_ex_max, _ = _p_range_for_eps(res, Decimal(0))
+            if not _consistent(res.p_op, res.p, p_ex_min, p_ex_max):
+                findings.append(
+                    make_finding(
+                        "STATCHECK_ROUNDING_TOLERANCE",
+                        SEVERITY_INFO,
+                        "statcheck",
+                        f"Consistent only within the half-ULP rounding interval: {excerpt}",
+                        doc=doc,
+                        line=line,
+                        excerpt=excerpt,
+                        details=details,
+                    )
                 )
-            )
         return record, findings
 
     alpha_dec = Decimal(repr(alpha))
@@ -859,6 +1050,8 @@ def evaluate_stat_result(
     if _one_tailed_allowed(res) and _consistent(res.p_op, res.p, p_min / 2.0, p_max / 2.0):
         one_cues = _cues(_ONE_TAILED_CUES_RE, text, res.start, res.end) if text else []
         if one_cues:
+            record["consistent"] = True
+            record["decision_error"] = False
             findings.append(
                 make_finding(
                     "STATCHECK_ONE_TAILED_MATCHED",
@@ -891,7 +1084,7 @@ def evaluate_stat_result(
         has_mt_inflating = any(_MT_INFLATING_CUES_RE.search(c) for c in corr_cues)
         has_non_monotonic = any(_NON_MONOTONIC_CUES_RE.search(c) for c in corr_cues)
         allow_downgrade = bool(corr_cues)
-        if has_mt_inflating and not has_non_monotonic and float(res.p.value) < p_point - 1e-4:
+        if has_mt_inflating and not has_non_monotonic and float(res.p.value) < p_min - 1e-4:
             # Familywise/FDR corrections (Holm, Bonferroni, FDR, Sidak) can only inflate p-values.
             allow_downgrade = False
         if allow_downgrade:
@@ -1014,11 +1207,12 @@ def grim_check(
         return out
     m_int = int(abs(m).scaleb(d))
     base = (m_int * g) // p_scale
-    candidates = [
+    pos_candidates = [
         s
         for s in (base - 1, base, base + 1, base + 2)
         if s >= 0 and _tie_ok(2 * (s * p_scale - m_int * g), g, m_int, rounding)
     ]
+    candidates = [-s for s in reversed(pos_candidates)] if m < 0 else pos_candidates
     out["sum_candidates"] = candidates
     out["consistent"] = bool(candidates)
     out["status"] = "consistent" if candidates else "inconsistent"
@@ -1030,6 +1224,112 @@ def _quantize_sd(value: Decimal, decimals: int, rounding: str) -> Decimal:
         rounding
     ]
     return value.quantize(Decimal(1).scaleb(-decimals), rounding=mode)
+
+
+def _is_eisenstein_norm(k: int) -> bool:
+    """Return True iff ``k`` is representable as ``u^2 + u*v + v^2`` (integers ``u, v``).
+
+    For ``n = 3``, integers ``y1, y2, y3`` with sum ``S`` and sum of squares ``C`` exist iff
+    ``3*C - S^2 = 2*(u^2 + u*v + v^2)`` (with ``u = y1 - y2, v = y2 - y3``), i.e. ``k = (3*C -
+    S^2) // 2`` has every prime factor ``p == 2 (mod 3)`` occurring with an even exponent.
+    """
+    if k < 0:
+        return False
+    if k == 0:
+        return True
+    rem = k
+    e2 = 0
+    while rem % 2 == 0:
+        rem //= 2
+        e2 += 1
+    if e2 % 2 != 0:
+        return False
+    while rem % 3 == 0:
+        rem //= 3
+    limit = min(math.isqrt(rem), 100_000)
+    p = 5
+    while p <= limit and rem > 1:
+        if rem % p == 0:
+            exp = 0
+            while rem % p == 0:
+                rem //= p
+                exp += 1
+            if p % 3 == 2 and exp % 2 != 0:
+                return False
+            limit = min(math.isqrt(rem), 100_000)
+        q = p + 2
+        if q <= limit and rem % q == 0:
+            exp = 0
+            while rem % q == 0:
+                rem //= q
+                exp += 1
+            if q % 3 == 2 and exp % 2 != 0:
+                return False
+            limit = min(math.isqrt(rem), 100_000)
+        p += 6
+    if rem > 1 and rem % 3 == 2:
+        # Exact when rem <= 10^10 (prime), and still exact for any unfactored composite
+        # because a product of primes == 1 (mod 3) and even powers of primes == 2 (mod 3)
+        # must be == 1 (mod 3).
+        return False
+    return True
+
+
+def _grimmer_sum_bounds(m: Decimal, d: int, g: int, rounding: str) -> tuple[int, int]:
+    """Return exact feasible integer grand-sum interval ``(s_min, s_max)`` for any ``g``."""
+    p_scale = 10**d
+    m_abs_int = int(abs(m).scaleb(d))
+    den = 2 * p_scale
+    num_lo = g * (2 * m_abs_int - 1)
+    num_hi = g * (2 * m_abs_int + 1)
+    pos_lo = max(0, -((-num_lo) // den))
+    pos_hi = num_hi // den
+    if rounding != "up_or_down":
+        while pos_lo <= pos_hi and not _tie_ok(
+            2 * (pos_lo * p_scale - m_abs_int * g), g, m_abs_int, rounding
+        ):
+            pos_lo += 1
+        while pos_hi >= pos_lo and not _tie_ok(
+            2 * (pos_hi * p_scale - m_abs_int * g), g, m_abs_int, rounding
+        ):
+            pos_hi -= 1
+    if m < 0:
+        return -pos_hi, -pos_lo
+    return pos_lo, pos_hi
+
+
+def _grimmer_min_var_possible(
+    s_min: int,
+    s_max: int,
+    sd: Decimal,
+    sd_decimals: int,
+    n: int,
+    items: int,
+    ddof: int,
+    rounding: str,
+) -> bool:
+    """O(1) exact minimum-variance bound over ``S in [s_min, s_max]`` for large ``N``."""
+    if s_min > s_max:
+        return False
+    # If [s_min, s_max] contains any multiple of n, fractional part f = 0 -> min_var = 0.
+    if (s_min - 1) // n < s_max // n:
+        return True
+    r_lo = s_min % n
+    r_hi = s_max % n
+    min_num = min(r_lo * (n - r_lo), r_hi * (n - r_hi))
+    with localcontext() as ctx:
+        ctx.prec = 50
+        min_var = Decimal(min_num) / Decimal(n * (n - ddof) * items * items)
+        min_sd = min_var.sqrt()
+        eps = Decimal(5).scaleb(-(sd_decimals + 1))
+        sd_hi = sd + eps
+        if rounding == "up_or_down":
+            return min_sd <= sd_hi + _DEC_TOL
+        if min_sd < sd_hi - _DEC_TOL:
+            return True
+        if min_sd > sd_hi + _DEC_TOL:
+            return False
+        return _quantize_sd(min_sd, sd_decimals, rounding) <= sd
 
 
 def _grimmer_for_sum(
@@ -1059,7 +1359,7 @@ def _grimmer_for_sum(
             return False
         # Test 2 (O(1) interior shortcut): >= 2 strictly interior integers exist, one of which
         # matches the parity of S (Test 3), and interior points round correctly by construction.
-        if c_hi - c_lo >= 3 and n != 2:
+        if c_hi - c_lo >= 3 and n not in (2, 3):
             return True
         if c_hi - c_lo > _GRIMMER_SCAN_CAP:
             return True  # conservative: never flag what we cannot scan exhaustively
@@ -1070,6 +1370,10 @@ def _grimmer_for_sum(
             if n == 2:
                 v = 2 * c - s_sum * s_sum
                 if v < 0 or math.isqrt(v) ** 2 != v:
+                    continue
+            elif n == 3:
+                v3 = 3 * c - s_sum * s_sum
+                if v3 < 0 or v3 % 2 != 0 or not _is_eisenstein_norm(v3 // 2):
                     continue
             var = (Decimal(c) - base) / Decimal(n - ddof)
             if var < 0:
@@ -1083,6 +1387,9 @@ def _grimmer_for_sum(
     return False
 
 
+_GRIMMER_EXACT_SUM_SPAN = 200
+
+
 def grimmer_check(
     mean: Any,
     sd: Any,
@@ -1093,12 +1400,14 @@ def grimmer_check(
     ddof: int = 1,
     probe_population: bool = True,
 ) -> dict[str, Any]:
-    """Three-stage O(1) A-GRIMMER test (Allard 2018) with automatic ``ddof=0`` probe."""
+    """Three-stage O(1) A-GRIMMER test (Allard 2018) for arbitrary ``N``, with ``ddof=0`` probe."""
     _validate_rounding(rounding)
     if ddof not in (0, 1):
         raise ValueError("ddof must be 0 or 1.")
     sd_dec = _to_decimal(sd)
     sd_decimals = _decimals_of(sd_dec)
+    m_dec = _to_decimal(mean)
+    m_decimals = _decimals_of(m_dec)
     grim = grim_check(mean, n, items=items, rounding=rounding)
     out: dict[str, Any] = {
         "test": "grimmer",
@@ -1113,18 +1422,35 @@ def grimmer_check(
     if sd_dec < 0:
         out.update(status="impossible", consistent=False)
         return out
-    if n - ddof <= 0 or grim["status"] == "not_applicable" or sd_decimals == 0:
+    if n - ddof <= 0 or m_decimals == 0 or sd_decimals == 0:
         out.update(status="not_applicable", consistent=None)
         return out
     if grim["status"] == "inconsistent":
         out.update(status="grim_inconsistent", consistent=False)
         return out
 
+    if grim["status"] == "consistent":
+        sum_candidates: list[int] | None = list(grim["sum_candidates"])
+        s_min = s_max = 0
+    else:
+        # Decoupled from GRIM's g < 10^d cutoff: compute exact integer grand-sum interval
+        # [s_min, s_max] for arbitrary N (e.g. N >= 100 or N >= 20 on 5-item Likert scales).
+        s_min, s_max = _grimmer_sum_bounds(m_dec, m_decimals, n * items, rounding)
+        if s_min > s_max:
+            out.update(status="grim_inconsistent", consistent=False)
+            return out
+        if s_max - s_min <= _GRIMMER_EXACT_SUM_SPAN:
+            sum_candidates = list(range(s_min, s_max + 1))
+        else:
+            sum_candidates = None
+
     def _passes(dd: int) -> bool:
-        return any(
-            _grimmer_for_sum(s, sd_dec, sd_decimals, n, items, dd, rounding)
-            for s in grim["sum_candidates"]
-        )
+        if sum_candidates is not None:
+            return any(
+                _grimmer_for_sum(s, sd_dec, sd_decimals, n, items, dd, rounding)
+                for s in sum_candidates
+            )
+        return _grimmer_min_var_possible(s_min, s_max, sd_dec, sd_decimals, n, items, dd, rounding)
 
     if _passes(ddof):
         out.update(status="consistent", consistent=True)
@@ -1138,10 +1464,10 @@ def grimmer_check(
 
 _MEAN_RE = re.compile(
     rf"{_LB}(?:M|Mean|mean|Ort\.?|ort\.?|Ortalama|ortalama|X\u0304|x\u0304)[ ]{{0,2}}[=:]"
-    rf"[ ]{{0,2}}(?P<m>-?{_NUM})(?![0-9])"
+    rf"[ ]{{0,8}}(?P<m>-?{_NUM})(?![0-9])"
 )
 _SD_RE = re.compile(
-    rf"{_LB}(?P<k>SD|sd|S\.D\.|Std\.?|std\.?|SS|ss|S\.S\.)[ ]{{0,2}}[=:][ ]{{0,2}}"
+    rf"{_LB}(?P<k>SD|sd|S\.D\.|Std\.?|std\.?|SS|ss|S\.S\.)[ ]{{0,2}}[=:][ ]{{0,8}}"
     rf"(?P<sd>-?{_NUM})(?![0-9])"
 )
 _SMALL_N_RE = re.compile(rf"{_LB}[nN][ ]{{0,2}}=[ ]{{0,2}}(?P<n>[0-9][0-9.,]{{0,12}})")
@@ -1156,37 +1482,36 @@ _CONTINUOUS_BEFORE_RE = re.compile(
     rf"(?<!{_UL})(?:age|yaş|yaşı|reaction time|tepki süresi|weight|height|"
     rf"boy(?:\s+uzunluğu)?|kilo|bmi|income|gelir|time)(?!{_UL})"
 )
-_PAIRED_T_CUES_RE = re.compile(
-    r"paired[- ]?(?:samples? )?t|dependent[- ]?(?:samples? )?t|within[- ]?subjects?|"
-    r"pre[- ]?(?:and|to|vs\.?|[-–—])?[- ]?post|pretest|posttest|"
-    r"bağımlı\s+(?:örneklem|grup)|eşleştirilmiş|ön[- ]?test|son[- ]?test|"
-    r"öncesi\s+ve\s+sonrası|tekrarlı\s+ölçüm"
-)
 _STRICT_PAIRED_CUES_RE = re.compile(
     r"paired[- ]?(?:samples? )?t|dependent[- ]?(?:samples? )?t|within[- ]?subjects?|"
-    r"bağımlı\s+(?:örneklem|grup)|eşleştirilmiş|ön[- ]?test\s*[-–—/]\s*son[- ]?test|"
-    r"pre[- ]?post"
+    r"pre[- ]?(?:and|to|vs\.?|[-–—/])[- ]?post|pre[- ]?post|"
+    r"bağımlı\s+(?:örneklem|grup)|eşleştirilmiş|"
+    r"ön[- ]?test\s*(?:[-–—/]|ve|ile)\s*son[- ]?test|öncesi\s+ve\s+sonrası"
 )
-_INDEP_T_CUES_RE = re.compile(
+_PAIRED_EXCLUDE_CUES_RE = re.compile(
     r"independent[- ]?(?:samples? )?t|welch|bağımsız\s+(?:örneklem|grup)|"
-    r"control\s+group|kontrol\s+grubu"
+    r"between[- ]?groups?|gruplar\s+arası|control\s+group|kontrol\s+grubu|"
+    r"experimental\s+group|deney\s+grubu|treatment\s+group|intervention\s+group|"
+    r"\bgroup\s+[ab12]\b|\bgrup\s+[ab12]\b|ancova|manova|"
+    r"mixed[- ]?(?:effects?|model|linear)|linear\s+mixed|\blmm\b|\bglmm\b|"
+    r"covariat|adjusted\s+mean|düzeltilmiş\s+ortalama|follow[- ]?up|izlem"
 )
 _PAIRED_MEAN_RE = re.compile(
-    rf"{_LB}(?:M|Mean|mean|Ort\.?|ort\.?|Ortalama|ortalama)(?:_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
-    rf"[ ]{{0,2}}[=:][ ]{{0,2}}(?P<m>-?{_NUM})(?![0-9])"
+    rf"{_LB}(?:M|Mean|mean|Ort\.?|ort\.?|Ortalama|ortalama)(?P<sub>_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
+    rf"[ ]{{0,2}}[=:][ ]{{0,8}}(?P<m>-?{_NUM})(?![0-9])"
 )
 _PAIRED_SD_RE = re.compile(
-    rf"{_LB}(?P<k>SD|sd|S\.D\.|Std\.?|std\.?|SS|ss|S\.S\.)(?:_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
-    rf"[ ]{{0,2}}[=:][ ]{{0,2}}(?P<sd>-?{_NUM})(?![0-9])"
+    rf"{_LB}(?P<k>SD|sd|S\.D\.|Std\.?|std\.?|SS|ss|S\.S\.)(?P<sub>_[A-Za-zÇĞİÖŞÜçğıöşü0-9]+)?"
+    rf"[ ]{{0,2}}[=:][ ]{{0,8}}(?P<sd>-?{_NUM})(?![0-9])"
 )
-_PM_PAIR_RE = re.compile(rf"(?P<m>-?{_NUM})[ ]{{0,2}}±[ ]{{0,2}}(?P<sd>{_NUM})(?![0-9])")
+_PM_PAIR_RE = re.compile(rf"(?P<m>-?{_NUM})[ ]{{0,6}}±[ ]{{0,6}}(?P<sd>{_NUM})(?![0-9])")
 _ARROW_MEAN_RE = re.compile(
-    rf"{_LB}(?:M|Mean|Ort\.?|Ortalama)[ ]{{0,2}}[=:][ ]{{0,2}}(?P<m1>-?{_NUM})"
-    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,2}}(?P<m2>-?{_NUM})(?![0-9])"
+    rf"{_LB}(?:M|Mean|Ort\.?|Ortalama)[ ]{{0,2}}[=:][ ]{{0,8}}(?P<m1>-?{_NUM})"
+    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,8}}(?P<m2>-?{_NUM})(?![0-9])"
 )
 _ARROW_SD_RE = re.compile(
-    rf"{_LB}(?:SD|SS|Std\.?)[ ]{{0,2}}[=:][ ]{{0,2}}(?P<sd1>{_NUM})"
-    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,2}}(?P<sd2>{_NUM})(?![0-9])"
+    rf"{_LB}(?:SD|SS|Std\.?)[ ]{{0,2}}[=:][ ]{{0,8}}(?P<sd1>{_NUM})"
+    rf"[ ]{{0,2}}(?:->|→|to)[ ]{{0,8}}(?P<sd2>{_NUM})(?![0-9])"
 )
 
 
@@ -1284,8 +1609,7 @@ def _scan_grim(
                             details=g,
                         )
                     )
-                    continue
-                if g["status"] == "inconsistent":
+                elif g["status"] == "inconsistent":
                     findings.append(
                         make_finding(
                             "GRIM_INCONSISTENT",
@@ -1371,6 +1695,8 @@ class PipeTable:
     headers: list[str]
     rows: list[list[str]]
     context: str
+    context_before: str = ""
+    context_after: str = ""
 
 
 def _is_separator_row(line: str) -> bool:
@@ -1411,6 +1737,8 @@ def parse_pipe_tables(text: str) -> list[PipeTable]:
                     headers=headers,
                     rows=rows,
                     context="\n".join(before + after),
+                    context_before="\n".join(before),
+                    context_after="\n".join(after),
                 )
             )
             i = j
@@ -1443,7 +1771,10 @@ _NONADDITIVE_COL_RE = re.compile(
     r"\bmean\b|\bm\b|\bort|average|\bsd\b|\bss\b|std|median|medyan|\bmin\b|\bmax\b|range|"
     r"aralık|\bage\b|yaş|\byear\b|\byıl|\bp\b|\bt\b|\br\b|χ|chi|\bci\b|\bga\b|\bor\b|\brr\b|"
     r"\bhr\b|β|beta|\bse\b|\bdf\b|score|puan|\brate\b|oran|ratio|weight|ağırlık|\bid\b|rank|"
-    r"sıra|\bno\b|item|madde|^#$"
+    r"sıra|\bno\b|item|madde|^#$|\bdays?\b|\bgün\b|\bweeks?\b|\bhafta\b|\bmonths?\b|\bay\b|"
+    r"\bhours?\b|\bsaat\b|\bminutes?\b|\bdakika\b|\bsessions?\b|\boturum\b|\btrials?\b|"
+    r"\bdeneme\b|\bduration\b|\bsüre\b|\blength\b|\buzunluk\b|\bwaves?\b|\bdalga\b|"
+    r"\bgrade\b|\bsınıf\b|\blevel\b|\bdüzey\b"
 )
 _HEADER_N_RE = re.compile(r"(?<![A-Za-z0-9_])[nN] ?= ?(?P<n>[0-9][0-9.,]{0,12})")
 _NPCT_CELL_RE = re.compile(
@@ -1461,6 +1792,7 @@ def _clean_cell(cell: str) -> str:
 class _ColInfo:
     kind: str  # "label" | "metric" | "count" | "pct" | "npct" | "other"
     header: str
+    explicit_count: bool = False
 
 
 def _classify_columns(table: PipeTable, data_rows: list[list[str]], lang: str) -> list[_ColInfo]:
@@ -1476,13 +1808,14 @@ def _classify_columns(table: PipeTable, data_rows: list[list[str]], lang: str) -
             infos.append(_ColInfo("metric", h))
             continue
         if cells and sum(1 for c in cells if _NPCT_CELL_RE.match(c)) >= max(1, len(cells) // 2 + 1):
-            infos.append(_ColInfo("npct", h))
+            infos.append(_ColInfo("npct", h, explicit_count=True))
             continue
         if _PCT_COL_RE.search(hf):
             infos.append(_ColInfo("pct", h))
             continue
         h_wo_n = _HEADER_N_RE.sub("", h).strip(" ()").casefold()
         is_count_header = bool(_COUNT_COL_RE.search(hf)) or h.strip() in {"n", "N", "f"}
+        has_header_n = bool(_HEADER_N_RE.search(h))
         nonadd = bool(_NONADDITIVE_COL_RE.search(h_wo_n)) or h.strip() == "F"
         all_int = bool(cells) and all(
             _INT_CELL_RE.match(c)
@@ -1490,10 +1823,12 @@ def _classify_columns(table: PipeTable, data_rows: list[list[str]], lang: str) -
             and p.decimals == 0
             for c in cells
         )
-        if is_count_header or (all_int and not nonadd and h_wo_n != ""):
-            infos.append(_ColInfo("count", h))
-        elif all_int and not nonadd and _HEADER_N_RE.search(h):
-            infos.append(_ColInfo("count", h))
+        if is_count_header:
+            infos.append(_ColInfo("count", h, explicit_count=True))
+        elif all_int and not nonadd and has_header_n:
+            infos.append(_ColInfo("count", h, explicit_count=True))
+        elif all_int and not nonadd and h_wo_n != "":
+            infos.append(_ColInfo("count", h, explicit_count=False))
         else:
             infos.append(_ColInfo("other", h))
     return infos
@@ -1577,17 +1912,24 @@ def check_table(
             col_totals[j] = tot
             s = sum(v for v in vals if v is not None)
             if s != tot:
+                col_sev: Severity = SEVERITY_ERROR if info.explicit_count else SEVERITY_WARNING
                 findings.append(
                     make_finding(
                         "TABLE_TOTAL_MISMATCH",
-                        SEVERITY_ERROR,
+                        col_sev,
                         "sums",
                         f"Column '{info.header}' sums to {s} but the total row reports {tot} "
                         f"(table at line {line}).",
                         doc=doc,
                         line=line,
                         excerpt=excerpt_hdr,
-                        details={"axis": "column", "column": info.header, "sum": s, "total": tot},
+                        details={
+                            "axis": "column",
+                            "column": info.header,
+                            "sum": s,
+                            "total": tot,
+                            "inferred_column": not info.explicit_count,
+                        },
                     )
                 )
     elif total_row is not None:
@@ -1609,6 +1951,10 @@ def check_table(
         part_cols = [j for j in range(1, last) if cols[j].kind in {"count", "npct"}]
         if len(part_cols) >= 2:
             last_kind = "npct" if cols[last].kind == "npct" else "count"
+            row_explicit = cols[last].explicit_count or all(
+                cols[j].explicit_count for j in part_cols
+            )
+            row_sev: Severity = SEVERITY_ERROR if row_explicit else SEVERITY_WARNING
             for ridx, row in enumerate(data_rows):
                 tot = _cell_count(row[last], last_kind, lang)
                 vals = [_cell_count(row[j], cols[j].kind, lang) for j in part_cols]
@@ -1621,14 +1967,20 @@ def check_table(
                     findings.append(
                         make_finding(
                             "TABLE_TOTAL_MISMATCH",
-                            SEVERITY_ERROR,
+                            row_sev,
                             "sums",
                             f"Row '{label}' sums to {s} but its total column reports {tot} "
                             f"(table at line {line}).",
                             doc=doc,
                             line=line,
                             excerpt=excerpt_hdr,
-                            details={"axis": "row", "row": label, "sum": s, "total": tot},
+                            details={
+                                "axis": "row",
+                                "row": label,
+                                "sum": s,
+                                "total": tot,
+                                "inferred_column": not row_explicit,
+                            },
                         )
                     )
 
@@ -1683,13 +2035,15 @@ def check_table(
                             {"row": label, "column": header, "n": n_val, "N": rt,
                              "pct": _dec_str(pct.value)}
                         )
-        candidates = []
+        candidates: list[tuple[str, list[dict[str, Any]], int]] = []
         if col_checked:
-            candidates.append(("column", col_mismatch))
+            candidates.append(("column", col_mismatch, col_checked))
         if row_checked:
-            candidates.append(("row", row_mismatch))
+            candidates.append(("row", row_mismatch, row_checked))
         if candidates:
-            basis, mism = min(candidates, key=lambda c: len(c[1]))
+            basis, mism, _checked = min(
+                candidates, key=lambda c: (len(c[1]) / c[2], len(c[1]))
+            )
             row_basis_used = basis == "row"
             for mm in mism:
                 findings.append(
@@ -1714,25 +2068,25 @@ def check_table(
             pcts = [_cell_pct(r[j], info.kind, lang) for r in data_rows]
             if len(pcts) < 2 or any(p is None for p in pcts):
                 continue
-            vals = [p for p in pcts if p is not None]
+            pct_vals = [p for p in pcts if p is not None]
             with localcontext() as ctx:
                 ctx.prec = 50
-                s = sum((p.value for p in vals), Decimal(0))
-                tol = sum((p.half_ulp for p in vals), Decimal(0)) + _DEC_TOL
-            if total_row is None and not (Decimal(95) <= s <= Decimal(105)):
+                pct_sum = sum((p.value for p in pct_vals), Decimal(0))
+                tol = sum((p.half_ulp for p in pct_vals), Decimal(0)) + _DEC_TOL
+            if total_row is None and not (Decimal(95) <= pct_sum <= Decimal(105)):
                 continue
-            if abs(s - Decimal(100)) > tol:
+            if abs(pct_sum - Decimal(100)) > tol:
                 findings.append(
                     make_finding(
                         "PCT_SUM_OUT_OF_TOLERANCE",
                         SEVERITY_WARNING,
                         "sums",
-                        f"Percentages in column '{info.header}' sum to {_dec_str(s)} "
+                        f"Percentages in column '{info.header}' sum to {_dec_str(pct_sum)} "
                         f"(100 +/- {_dec_str(tol.normalize())}) (table at line {line}).",
                         doc=doc,
                         line=line,
                         excerpt=excerpt_hdr,
-                        details={"column": info.header, "sum": _dec_str(s),
+                        details={"column": info.header, "sum": _dec_str(pct_sum),
                                  "tolerance": _dec_str(tol)},
                     )
                 )
@@ -1896,8 +2250,8 @@ def _extract_paired_mean_sd_pairs(
     para: str,
     *,
     lang: str,
-) -> list[tuple[int, ParsedNumber, ParsedNumber]]:
-    """Extract ordered ``(pos, mean, sd)`` pairs from a paired/pre-post paragraph."""
+) -> tuple[list[tuple[int, ParsedNumber, ParsedNumber]], bool]:
+    """Extract ordered ``(pos, mean, sd)`` pairs and whether paired syntax was explicit."""
     am = _ARROW_MEAN_RE.search(para)
     asd = _ARROW_SD_RE.search(para)
     if am and asd:
@@ -1906,7 +2260,7 @@ def _extract_paired_mean_sd_pairs(
         s1 = parse_number(asd.group("sd1"), lang=lang)
         s2 = parse_number(asd.group("sd2"), lang=lang)
         if m1 and m2 and s1 and s2 and s1.value > 0 and s2.value > 0:
-            return [(am.start(), m1, s1), (am.end(), m2, s2)]
+            return [(am.start(), m1, s1), (am.end(), m2, s2)], True
 
     pm_pairs: list[tuple[int, ParsedNumber, ParsedNumber]] = []
     for m in _PM_PAIR_RE.finditer(para):
@@ -1915,7 +2269,7 @@ def _extract_paired_mean_sd_pairs(
         if mv and sv and sv.value > 0:
             pm_pairs.append((m.start(), mv, sv))
     if len(pm_pairs) >= 2:
-        return pm_pairs
+        return pm_pairs, False
 
     means = list(_PAIRED_MEAN_RE.finditer(para))
     sds = [
@@ -1926,6 +2280,7 @@ def _extract_paired_mean_sd_pairs(
     ]
     used_sds: set[int] = set()
     pairs: list[tuple[int, ParsedNumber, ParsedNumber]] = []
+    all_subscripted = True
     for mm in means:
         mv = parse_number(mm.group("m"), lang=lang)
         if mv is None:
@@ -1940,12 +2295,16 @@ def _extract_paired_mean_sd_pairs(
                 best_idx, best_dist = idx, dist
         if best_idx is None:
             continue
-        sv = parse_number(sds[best_idx].group("sd"), lang=lang)
+        sm_match = sds[best_idx]
+        sv = parse_number(sm_match.group("sd"), lang=lang)
         if sv is None or sv.value <= 0:
             continue
         used_sds.add(best_idx)
+        if not (mm.group("sub") and sm_match.group("sub")):
+            all_subscripted = False
         pairs.append((mm.start(), mv, sv))
-    return pairs
+    is_explicit = len(pairs) == 2 and all_subscripted
+    return pairs, is_explicit
 
 
 def _scan_paired_t_triangle(
@@ -1956,37 +2315,42 @@ def _scan_paired_t_triangle(
     doc: str | None,
     lines: _LineIndex,
 ) -> list[dict[str, Any]]:
-    """Check Cauchy-Schwarz triangle inequality for paired/pre-post t-tests."""
+    """Check Cauchy-Schwarz triangle inequality for strict paired/pre-post t-tests."""
     findings: list[dict[str, Any]] = []
     for p_start, p_end in _paragraph_spans(nt):
         para = nt[p_start:p_end]
         para_low = para.casefold()
-        if not _PAIRED_T_CUES_RE.search(para_low):
+        if not _STRICT_PAIRED_CUES_RE.search(para_low):
             continue
-        if _INDEP_T_CUES_RE.search(para_low) and not _STRICT_PAIRED_CUES_RE.search(para_low):
+        if _PAIRED_EXCLUDE_CUES_RE.search(para_low):
             continue
         if len(list(_LITTLE_N_RE.finditer(para))) >= 2:
             continue
         t_results = [
             r
             for r in results
-            if p_start <= r.start < p_end and r.test == "t" and r.stat.value != 0
+            if p_start <= r.start < p_end
+            and r.test == "t"
+            and r.stat_op == "="
+            and r.stat.value != 0
         ]
         if not t_results:
             continue
-        pairs = _extract_paired_mean_sd_pairs(para, lang=lang)
+        pairs, is_explicit = _extract_paired_mean_sd_pairs(para, lang=lang)
         if len(pairs) < 2:
             continue
         big_ns = {_parse_int(m.group("n"), lang) for m in _BIG_N_RE.finditer(para)} - {None}
+        unambiguous = is_explicit and len(pairs) == 2 and len(t_results) == 1
+        sev: Severity = SEVERITY_ERROR if unambiguous else SEVERITY_WARNING
         for res in t_results:
-            if len(big_ns) == 1:
+            # Always prefer exact paired-t pair count df1 + 1 over paragraph total N (attrition!).
+            if res.df1 is not None and res.df1.decimals == 0 and int(res.df1.value) >= 1:
+                n_val: int | None = int(res.df1.value) + 1
+            elif len(big_ns) == 1:
                 n_val = next(iter(big_ns))
-            elif res.df1 is not None and res.df1.decimals == 0 and int(res.df1.value) >= 2:
-                n_val = int(res.df1.value) + 1
             else:
                 continue
-            assert n_val is not None
-            if n_val < 2:
+            if n_val is None or n_val < 2:
                 continue
             rel_pos = res.start - p_start
             before_pairs = [p for p in pairs if p[0] < rel_pos]
@@ -2020,7 +2384,7 @@ def _scan_paired_t_triangle(
                 findings.append(
                     make_finding(
                         "PAIRED_T_IMPOSSIBLE_CORRELATION",
-                        SEVERITY_ERROR,
+                        sev,
                         "statcheck",
                         f"Paired t-test implies impossible pre-post correlation r={r_implied:.3f} "
                         f"(SD_diff = {sd_diff_point:.3f} outside "
@@ -2038,10 +2402,26 @@ def _scan_paired_t_triangle(
                             "sd_diff_implied": _safe_float(sd_diff_point),
                             "sd_pre_plus_post": _safe_float(sd1 + sd2),
                             "r_implied": _safe_float(r_implied),
+                            "extraction_mode": "explicit" if unambiguous else "heuristic",
                         },
                     )
                 )
     return findings
+
+
+def _validate_scale_bounds(
+    scale_min: float | Decimal | None,
+    scale_max: float | Decimal | None,
+) -> tuple[Decimal | None, Decimal | None]:
+    if (scale_min is None) != (scale_max is None):
+        raise ValueError("Both scale_min and scale_max must be provided together.")
+    if scale_min is None or scale_max is None:
+        return None, None
+    lo = _to_decimal(scale_min)
+    hi = _to_decimal(scale_max)
+    if lo >= hi:
+        raise ValueError("scale_min must be strictly less than scale_max.")
+    return lo, hi
 
 
 def audit_text(
@@ -2054,6 +2434,10 @@ def audit_text(
     items: int = 1,
     items_asserted: bool = False,
     checks: Iterable[str] | None = None,
+    scale_min: float | Decimal | None = None,
+    scale_max: float | Decimal | None = None,
+    binary_asserted: bool = False,
+    allow_inferred_sprite: bool | None = None,
 ) -> dict[str, Any]:
     """Audit one document's text; returns findings, per-result records and counters."""
     if not isinstance(text, str):
@@ -2065,6 +2449,7 @@ def audit_text(
     _validate_rounding(rounding)
     if isinstance(items, bool) or not isinstance(items, int) or items < 1:
         raise ValueError("items must be an integer >= 1.")
+    lo_bound, hi_bound = _validate_scale_bounds(scale_min, scale_max)
     active = _resolve_checks(checks)
 
     nt = normalize_text(text)
@@ -2075,7 +2460,7 @@ def audit_text(
 
     results = (
         extract_stat_results(nt, lang=resolved_lang)
-        if ("statcheck" in active or "df" in active or "sums" in active)
+        if ("statcheck" in active or "df" in active or "sums" in active or "group_t" in active)
         else []
     )
     if "statcheck" in active:
@@ -2104,8 +2489,15 @@ def audit_text(
         findings.extend(g_f)
 
     tables: list[PipeTable] = []
-    if "sums" in active:
+    if (
+        "sums" in active
+        or "anchor" in active
+        or "duplicate_stats" in active
+        or "port" in active
+        or "carlisle_stouffer" in active
+    ):
         tables = parse_pipe_tables(nt)
+    if "sums" in active:
         for tbl in tables:
             findings.extend(check_table(tbl, lang=resolved_lang, doc=doc))
     if "sums" in active or "df" in active:
@@ -2121,6 +2513,65 @@ def audit_text(
             )
         )
 
+    debit_n = bd_n = group_t_n = anchor_n = tortured_n = dup_n = 0
+    sprite_n = cs_n = port_n = 0
+    if "debit" in active:
+        d_f, debit_n = scan_debit_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            binary_asserted=binary_asserted,
+            doc=doc,
+        )
+        findings.extend(d_f)
+    if "bhatia_davis" in active:
+        bd_f, bd_n = scan_bhatia_davis_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            doc=doc,
+        )
+        findings.extend(bd_f)
+    if "group_t" in active:
+        gt_f, group_t_n = scan_group_t_text(nt, results, lang=resolved_lang, doc=doc)
+        findings.extend(gt_f)
+    if "anchor" in active and tables:
+        anc_f, anchor_n = scan_anchor_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(anc_f)
+    if "tortured_phrases" in active:
+        tp_f = scan_tortured_phrases(nt, doc=doc, already_normalized=True)
+        tortured_n = len(tp_f)
+        findings.extend(tp_f)
+    if "duplicate_stats" in active and tables:
+        dup_f = scan_duplicate_summary_tuples(nt, lang=resolved_lang, doc=doc, tables=tables)
+        dup_n = len(dup_f)
+        findings.extend(dup_f)
+    if "sprite" in active:
+        infer_sprite = (
+            bool(allow_inferred_sprite)
+            if allow_inferred_sprite is not None
+            else (checks is not None and "sprite" in active)
+        )
+        sp_f, sprite_n = scan_sprite_text(
+            nt,
+            lang=resolved_lang,
+            rounding=rounding,
+            items=items,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            allow_inferred_bounds=infer_sprite,
+            doc=doc,
+        )
+        findings.extend(sp_f)
+    if "carlisle_stouffer" in active and tables:
+        cs_f, cs_n = scan_carlisle_stouffer_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(cs_f)
+    if "port" in active and tables:
+        port_f, port_n = scan_port_tables(tables, lang=resolved_lang, doc=doc)
+        findings.extend(port_f)
+
     findings.sort(key=lambda f: (f.get("line") or 0, f["code"]))
     return {
         "doc": doc,
@@ -2134,6 +2585,15 @@ def audit_text(
             "grim_checked": grim_n,
             "grimmer_checked": grimmer_n,
             "tables_checked": len(tables),
+            "debit_checked": debit_n,
+            "bhatia_davis_checked": bd_n,
+            "group_t_checked": group_t_n,
+            "anchor_checked": anchor_n,
+            "tortured_phrases_found": tortured_n,
+            "duplicate_stat_tuples_found": dup_n,
+            "sprite_checked": sprite_n,
+            "carlisle_stouffer_checked": cs_n,
+            "port_checked": port_n,
         },
     }
 
@@ -2144,17 +2604,20 @@ def audit_text(
 
 _CLAIM_KEY_RE = re.compile(
     rf"{_LB}(?P<key>p|t|F|r|z|Q|N|n|M|SD|SS|d|g|OR|RR|HR|R2|β|κ|kappa|η2|ηp2|ω2|χ2|chi2|Ort)"
-    rf"(?:[ ]{{0,2}}\([^()\n]{{0,30}}\))?[ ]{{0,3}}(?P<op>{_OPS})[ ]{{0,3}}(?P<val>-?{_NUM})"
+    rf"(?:[ ]{{0,2}}\([^()\n]{{0,30}}\))?[ ]{{0,6}}(?P<op>{_OPS})[ ]{{0,8}}(?P<val>-?{_NUM})"
     rf"(?![0-9])"
 )
 _PCT_RE = re.compile(rf"(?:(?<![0-9.,])(?P<a>{_NUM}) ?%|%[ ]?(?P<b>{_NUM})(?![0-9]))")
 _ANY_NUM_RE = re.compile(rf"(?<![0-9.,])-?{_NUM}(?![0-9])")
-_ABS_KEYS = frozenset({"t", "z", "r", "d", "g", "β"})
+_ABS_KEYS = frozenset({"t", "z", "d", "g"})
+_SIGNED_STRICT_KEYS = frozenset({"r", "β"})
+_PROP_100X_KEYS = frozenset({"R2", "η2", "ηp2", "ω2", "prop"})
 _STRUCT_KEY_MAP: dict[str, str] = {
     "n": "N", "N": "N", "sample_size": "N", "p": "p", "p_value": "p", "pvalue": "p",
     "mean": "M", "m": "M", "sd": "SD", "std": "SD", "r": "r", "percent": "%", "pct": "%",
     "percentage": "%", "t": "t", "f": "F", "chi2": "chi2", "z": "z", "d": "d",
     "cohens_d": "d", "kappa": "kappa", "r2": "R2", "R2": "R2", "r_squared": "R2",
+    "eta2": "η2", "eta_squared": "η2", "eta_p2": "ηp2", "omega2": "ω2", "proportion": "prop",
 }
 _PCT_PROP_CTX_RE = re.compile(r"%|yüzde|percent|varyans|variance|\br\s*2\b|r²", re.IGNORECASE)
 GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
@@ -2177,8 +2640,8 @@ class KeyedValue:
         if self.op == "=":
             return v - eps, v + eps
         if self.op in {"<", "≤", "<="}:
-            return None, v + eps
-        return v - eps, None
+            return None, v
+        return v, None
 
 
 def _norm_key(key: str, lang: str) -> str:
@@ -2216,17 +2679,47 @@ def extract_keyed_values(text: str, *, lang: str = "auto") -> list[KeyedValue]:
 def _overlap(a: KeyedValue, b: KeyedValue) -> bool:
     a_lo, a_hi = a.interval()
     b_lo, b_hi = b.interval()
-    lo = max(x for x in (a_lo, b_lo) if x is not None) if (a_lo or b_lo) is not None else None
+    a_lo_strict = a.op == ">"
+    a_hi_strict = a.op == "<"
+    b_lo_strict = b.op == ">"
+    b_hi_strict = b.op == "<"
+
+    lo: Decimal | None
+    lo_strict = False
     if a_lo is not None and b_lo is not None:
-        lo = max(a_lo, b_lo)
+        if a_lo > b_lo:
+            lo, lo_strict = a_lo, a_lo_strict
+        elif b_lo > a_lo:
+            lo, lo_strict = b_lo, b_lo_strict
+        else:
+            lo, lo_strict = a_lo, (a_lo_strict or b_lo_strict)
+    elif a_lo is not None:
+        lo, lo_strict = a_lo, a_lo_strict
+    elif b_lo is not None:
+        lo, lo_strict = b_lo, b_lo_strict
     else:
-        lo = a_lo if a_lo is not None else b_lo
+        lo = None
+
+    hi: Decimal | None
+    hi_strict = False
     if a_hi is not None and b_hi is not None:
-        hi = min(a_hi, b_hi)
+        if a_hi < b_hi:
+            hi, hi_strict = a_hi, a_hi_strict
+        elif b_hi < a_hi:
+            hi, hi_strict = b_hi, b_hi_strict
+        else:
+            hi, hi_strict = a_hi, (a_hi_strict or b_hi_strict)
+    elif a_hi is not None:
+        hi, hi_strict = a_hi, a_hi_strict
+    elif b_hi is not None:
+        hi, hi_strict = b_hi, b_hi_strict
     else:
-        hi = a_hi if a_hi is not None else b_hi
+        hi = None
+
     if lo is None or hi is None:
         return True
+    if lo_strict or hi_strict:
+        return lo < hi
     return lo <= hi + _DEC_TOL
 
 
@@ -2255,16 +2748,16 @@ def compare_claim_numbers(
                 num = None
             if num is not None:
                 ev_vals.append(KeyedValue(key=key, op="=", num=num))
-    ev_parsed_nums: list[ParsedNumber] = []
-    ev_numbers = set()
+    ev_numbers: set[Decimal] = set()
+    ev_signed_numbers: set[Decimal] = set()
     for m in _ANY_NUM_RE.finditer(normalize_text(joined)):
         num = parse_number(m.group(0), lang=resolved)
         if num is not None:
             ev_numbers.add(abs(num.value).normalize())
-            ev_parsed_nums.append(num)
+            ev_signed_numbers.add(num.value.normalize())
     for kv in ev_vals:
         ev_numbers.add(abs(kv.num.value).normalize())
-        ev_parsed_nums.append(kv.num)
+        ev_signed_numbers.add(kv.num.value.normalize())
 
     has_pct_prop_ctx = bool(_PCT_PROP_CTX_RE.search(claim_text + "\n" + joined))
 
@@ -2275,19 +2768,20 @@ def compare_claim_numbers(
         if cv.key == "%" and Decimal(0) <= val <= Decimal(100):
             prop = val / Decimal(100)
             eps_c = cv.num.half_ulp / Decimal(100)
-            for ev_num in ev_parsed_nums:
-                if Decimal(0) <= ev_num.value <= Decimal(1) and ev_num.decimals > 0:
-                    if abs(prop - ev_num.value) <= max(eps_c, ev_num.half_ulp) + _DEC_TOL:
+            for ev in ev_vals:
+                if ev.key not in _PROP_100X_KEYS:
+                    continue
+                if Decimal(0) <= ev.num.value <= Decimal(1):
+                    if abs(prop - ev.num.value) <= max(eps_c, ev.num.half_ulp) + _DEC_TOL:
                         return True
-        elif (
-            (cv.key in {"R2", "η2", "ηp2", "ω2"} or (cv.num.decimals > 0))
-            and Decimal(0) <= val <= Decimal(1)
-        ):
+        elif cv.key in _PROP_100X_KEYS and Decimal(0) <= val <= Decimal(1):
             pct = val * Decimal(100)
             eps_c = cv.num.half_ulp * Decimal(100)
-            for ev_num in ev_parsed_nums:
-                if Decimal(0) <= ev_num.value <= Decimal(100):
-                    if abs(pct - ev_num.value) <= max(eps_c, ev_num.half_ulp) + _DEC_TOL:
+            for ev in ev_vals:
+                if ev.key != "%":
+                    continue
+                if Decimal(0) <= ev.num.value <= Decimal(100):
+                    if abs(pct - ev.num.value) <= max(eps_c, ev.num.half_ulp) + _DEC_TOL:
                         return True
         return False
 
@@ -2300,8 +2794,14 @@ def compare_claim_numbers(
             if not any(_overlap(cv, ev) for ev in same_key) and not _matches_100x_equiv(cv):
                 ev_vals_str = sorted({_dec_str(e.num.value) or "" for e in same_key})
                 contradictions.append({**entry, "evidence_values": ev_vals_str})
-        elif abs(cv.num.value).normalize() not in ev_numbers and not _matches_100x_equiv(cv):
-            ungrounded.append(entry)
+        else:
+            in_ev = (
+                cv.num.value.normalize() in ev_signed_numbers
+                if cv.key in _SIGNED_STRICT_KEYS
+                else abs(cv.num.value).normalize() in ev_numbers
+            )
+            if not in_ev and not _matches_100x_equiv(cv):
+                ungrounded.append(entry)
     return {"contradictions": contradictions, "ungrounded": ungrounded}
 
 
@@ -2315,12 +2815,17 @@ def audit_claims(
     """Audit claims in ``knowledge/claims.jsonl`` against linked evidence numbers.
 
     With ``update=True`` contradicting claims get ``entailment.deterministic_numbers_ok=False``
-    (atomic rewrite of ``claims.jsonl``) and a ``stats_integrity_audit`` provenance event is
+    (locked atomic rewrite of ``claims.jsonl``) and a ``stats_integrity_audit`` provenance event is
     appended, which makes ``CG4_CLAIMS_AUDITED`` fail closed. Never flips a flag back to True.
     """
     import json
 
-    from research_intel.core.io_utils import read_jsonl, sha256_bytes, write_jsonl
+    from research_intel.core.io_utils import (
+        read_jsonl,
+        sha256_bytes,
+        workspace_file_lock,
+        write_jsonl,
+    )
     from research_intel.schemas.claims import ClaimRecord
     from research_intel.schemas.common import utc_now_iso
     from research_intel.schemas.evidence import EvidenceUnit
@@ -2397,19 +2902,27 @@ def audit_claims(
     updated: list[str] = []
     prov_id: str | None = None
     if update and claims:
-        before_sha = sha256_bytes(ws.claims_path.read_bytes()) if ws.claims_path.exists() else None
-        now = utc_now_iso()
-        flagged = set(contradicted)
-        new_claims = []
-        for claim in claims:
-            if claim.claim_id in flagged and claim.entailment.deterministic_numbers_ok:
-                new_ent = claim.entailment.model_copy(update={"deterministic_numbers_ok": False})
-                claim = claim.model_copy(update={"entailment": new_ent, "updated_at": now})
-                updated.append(claim.claim_id)
-            new_claims.append(claim)
-        if updated:
-            write_jsonl(ws.claims_path, new_claims)
-        after_sha = sha256_bytes(ws.claims_path.read_bytes()) if ws.claims_path.exists() else None
+        with workspace_file_lock(ws.claims_path):
+            before_sha = (
+                sha256_bytes(ws.claims_path.read_bytes()) if ws.claims_path.exists() else None
+            )
+            now = utc_now_iso()
+            flagged = set(contradicted)
+            locked_claims = [ClaimRecord.model_validate(row) for row in read_jsonl(ws.claims_path)]
+            new_claims = []
+            for claim in locked_claims:
+                if claim.claim_id in flagged and claim.entailment.deterministic_numbers_ok:
+                    new_ent = claim.entailment.model_copy(
+                        update={"deterministic_numbers_ok": False}
+                    )
+                    claim = claim.model_copy(update={"entailment": new_ent, "updated_at": now})
+                    updated.append(claim.claim_id)
+                new_claims.append(claim)
+            if updated:
+                write_jsonl(ws.claims_path, new_claims)
+            after_sha = (
+                sha256_bytes(ws.claims_path.read_bytes()) if ws.claims_path.exists() else None
+            )
 
         from research_intel.core.provenance import record_event
 
@@ -2506,12 +3019,17 @@ def run_stats_integrity(
     rounding: str = "up_or_down",
     items: int | None = None,
     strict: bool = False,
+    scale_min: float | Decimal | None = None,
+    scale_max: float | Decimal | None = None,
+    binary_asserted: bool = False,
+    forensics_input: Mapping[str, Any] | Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run the full stats-integrity audit over documents and (optionally) claims."""
-    from research_intel.core.io_utils import read_text_utf8
+    """Run the full stats-integrity audit over documents, payloads, and (optionally) claims."""
+    from research_intel.core.io_utils import load_structured_input, read_text_utf8
     from research_intel.schemas.common import ExitCode
 
     active = _resolve_checks(checks)
+    explicit_sprite = checks is not None and "sprite" in active
     if lang not in VALID_LANGS:
         raise ValueError(f"lang must be one of {VALID_LANGS}")
     if not (isinstance(alpha, (int, float)) and math.isfinite(alpha) and 0.0 < alpha < 1.0):
@@ -2519,6 +3037,7 @@ def run_stats_integrity(
     _validate_rounding(rounding)
     if items is not None and (isinstance(items, bool) or not isinstance(items, int) or items < 1):
         raise ValueError("items must be an integer >= 1.")
+    lo_bound, hi_bound = _validate_scale_bounds(scale_min, scale_max)
     if update_claims:
         if claims is False:
             raise ValueError("--update-claims cannot be combined with --no-claims.")
@@ -2532,8 +3051,11 @@ def run_stats_integrity(
     run_claims = bool(claims) if claims is not None else (
         workspace is not None and workspace.claims_path.is_file() and "claim_numbers" in active
     )
-    if not doc_paths and not run_claims and workspace is None:
-        raise ValueError("No documents to audit; pass '--docs FILE ...' or '--workspace DIR'.")
+    if not doc_paths and not run_claims and forensics_input is None and workspace is None:
+        raise ValueError(
+            "No documents or structured payload to audit; pass '--docs FILE ...', "
+            "'--input FILE'/'--stdin', or '--workspace DIR'."
+        )
 
     findings: list[dict[str, Any]] = []
     docs_out: list[dict[str, Any]] = []
@@ -2544,6 +3066,15 @@ def run_stats_integrity(
         "grim_checked": 0,
         "grimmer_checked": 0,
         "tables_checked": 0,
+        "debit_checked": 0,
+        "bhatia_davis_checked": 0,
+        "group_t_checked": 0,
+        "anchor_checked": 0,
+        "tortured_phrases_found": 0,
+        "duplicate_stat_tuples_found": 0,
+        "sprite_checked": 0,
+        "carlisle_stouffer_checked": 0,
+        "port_checked": 0,
     }
     text_checks = [c for c in active if c != "claim_numbers"]
     for path in doc_paths:
@@ -2570,6 +3101,10 @@ def run_stats_integrity(
             items=items or 1,
             items_asserted=items is not None,
             checks=text_checks,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            binary_asserted=binary_asserted,
+            allow_inferred_sprite=explicit_sprite,
         )
         findings.extend(rep["findings"])
         for rec in rep["stat_results"]:
@@ -2577,6 +3112,33 @@ def run_stats_integrity(
         for k in counters:
             counters[k] += int(rep["counters"].get(k, 0))
         docs_out.append({"doc": label, "lang": rep["lang"], **rep["counters"]})
+
+    forensics_results: dict[str, list[dict[str, Any]]] = {}
+    if forensics_input is not None:
+        if isinstance(forensics_input, Mapping):
+            payload_obj: Any = forensics_input
+            payload_doc = "<input>"
+        else:
+            p_in = Path(forensics_input)
+            if not p_in.is_absolute() and workspace is not None:
+                cand = workspace.root / p_in
+                p_in = cand if cand.exists() else p_in
+            payload_obj = load_structured_input(p_in)
+            payload_doc = _doc_label(workspace, p_in)
+        f_rep = audit_forensics_payload(
+            payload_obj,
+            checks=active,
+            rounding=rounding,
+            items=items or 1,
+            scale_min=lo_bound,
+            scale_max=hi_bound,
+            doc=payload_doc,
+        )
+        findings.extend(f_rep["findings"])
+        forensics_results = f_rep["results"]
+        for k, val in f_rep["counters"].items():
+            if k in counters:
+                counters[k] += int(val)
 
     claims_rep: dict[str, Any] = {
         "claims_checked": 0,
@@ -2616,6 +3178,7 @@ def run_stats_integrity(
         },
         "findings": findings,
         "stat_results": stat_records,
+        "forensics_results": forensics_results,
         "claims_contradicted": claims_rep["claims_contradicted"],
         "claims_updated": claims_rep["claims_updated"],
         "provenance_event_id": claims_rep["provenance_event_id"],
@@ -2623,30 +3186,47 @@ def run_stats_integrity(
 
 
 __all__ = [
+    "CARLISLE_CORRELATION_CAVEAT",
     "REMEDIATION",
     "STAT_FAMILIES",
     "VALID_CHECKS",
     "VALID_LANGS",
     "VALID_ROUNDING",
+    "CarlisleStoufferResult",
     "KeyedValue",
     "ParsedNumber",
     "PipeTable",
+    "PortMatrixResult",
+    "SpriteResult",
     "StatResult",
+    "anchor_variance_check",
     "audit_claims",
+    "audit_forensics_payload",
     "audit_text",
+    "bhatia_davis_check",
+    "carlisle_stouffer_check",
     "check_table",
     "compare_claim_numbers",
     "compute_p_value",
+    "debit_check",
     "detect_lang",
     "evaluate_stat_result",
     "extract_keyed_values",
     "extract_stat_results",
     "grim_check",
     "grimmer_check",
+    "group_t_recalc_check",
     "make_finding",
     "normalize_text",
     "parse_number",
     "parse_pipe_tables",
+    "port_matrix_check",
     "run_stats_integrity",
+    "scan_carlisle_stouffer_tables",
+    "scan_duplicate_summary_tuples",
+    "scan_port_tables",
+    "scan_sprite_text",
+    "scan_tortured_phrases",
     "split_f_df",
+    "sprite_check",
 ]

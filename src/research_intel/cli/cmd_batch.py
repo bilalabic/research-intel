@@ -363,7 +363,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_batch = subparsers.add_parser(
         "batch",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Validate, run, resume, and inspect headless Layer 1 batch pipelines.",
+        help="Validate, run, resume, and inspect headless Layer 0 batch pipelines.",
     )
     p_batch.set_defaults(handler=_missing_subcommand)
     sub = p_batch.add_subparsers(
@@ -382,7 +382,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_run = sub.add_parser(
         "run",
         parents=[GLOBAL_PARENT_PARSER],
-        help="Execute or resume a deterministic Layer 1 headless batch pipeline.",
+        help="Execute or resume a deterministic Layer 0 headless batch pipeline.",
     )
     p_run.add_argument("--spec", required=True, metavar="FILE", help="Batch spec YAML/JSON file.")
     p_run.add_argument("--run-id", default=None, metavar="ID", help="Explicit batch run ID.")

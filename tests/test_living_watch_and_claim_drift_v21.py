@@ -653,3 +653,495 @@ def test_claim_drift_strict_mode_blocks_warnings_only(
     )
     assert code_strict == 4
     assert payload_strict["ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# R23 Living-Watch, Claim-Drift & Citation-Context Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r23_014_046_052_living_watch_online_transient_sticky_pool_and_hops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from research_intel.audit.living_watch import (
+        REINSTATED,
+        RETRACTED_NEW,
+        RETRACTED_UNRESOLVED,
+        atomic_write_text,
+    )
+    from research_intel.core.io_utils import write_text_utf8 as core_write_text_utf8
+    from research_intel.schemas.common import ExitCode, VerificationStatus
+    from research_intel.verify import service as verify_service
+
+    # R23-052: atomic_write_text is aliased to write_text_utf8
+    assert atomic_write_text is core_write_text_utf8
+
+    ws = _init_living_workspace(tmp_path)
+
+    # First online run observes retraction + VoR on src-alpha-2023 and clean on src-beta-2024
+    seen_http_ids: set[int] = set()
+
+    def _fake_verify_run1(
+        _ws: Any, *, doi: str | None = None, http: Any = None, **_kw: Any
+    ) -> Any:
+        if http is not None:
+            seen_http_ids.add(id(http))
+        if doi == "10.1000/alpha.2023":
+            ver = SimpleNamespace(
+                status=VerificationStatus.RETRACTED_BLOCKED,
+                retraction_status="retracted",
+                retraction_doi="10.1000/retract-online",
+                retraction_date="2026-06-01",
+                retraction_source="crossref_update_to",
+                vor_status="superseded_by_vor",
+                superseded_by_doi="10.1000/alpha-vor",
+            )
+            return SimpleNamespace(
+                exit_code=ExitCode.GATE_BLOCKED,
+                record=SimpleNamespace(verification=ver),
+            )
+        ver = SimpleNamespace(
+            status=VerificationStatus.VERIFIED,
+            retraction_status="clean",
+            retraction_doi=None,
+            retraction_date=None,
+            retraction_source=None,
+            vor_status="vor",
+            superseded_by_doi=None,
+        )
+        return SimpleNamespace(exit_code=ExitCode.OK, record=SimpleNamespace(verification=ver))
+
+    monkeypatch.setattr(verify_service, "verify_source", _fake_verify_run1)
+    r1 = run_living_watch(ws, online=True)
+    # R23-046: ONE pooled AcademicHttpClient reused across all sources
+    assert len(seen_http_ids) == 1
+    assert r1["exit_code"] == int(ExitCode.GATE_BLOCKED)
+    assert any(d["code"] == RETRACTED_NEW for d in r1["deltas"])
+
+    # Second online run hits 429 TRANSIENT_ERROR on src-alpha-2023 -> preserves sticky retraction,
+    # NEVER emits REINSTATED, and does NOT poison the snapshot!
+    def _fake_verify_transient(
+        _ws: Any, *, doi: str | None = None, **_kw: Any
+    ) -> Any:
+        if doi == "10.1000/alpha.2023":
+            ver = SimpleNamespace(
+                status=VerificationStatus.TRANSIENT_ERROR,
+                retraction_status="unchecked",
+                retraction_doi=None,
+                retraction_date=None,
+                retraction_source=None,
+                vor_status="unknown",
+                superseded_by_doi=None,
+            )
+            return SimpleNamespace(
+                exit_code=ExitCode.TRANSIENT_ERROR,
+                record=SimpleNamespace(verification=ver),
+            )
+        ver = SimpleNamespace(
+            status=VerificationStatus.VERIFIED,
+            retraction_status="clean",
+            retraction_doi=None,
+            retraction_date=None,
+            retraction_source=None,
+            vor_status="vor",
+            superseded_by_doi=None,
+        )
+        return SimpleNamespace(exit_code=ExitCode.OK, record=SimpleNamespace(verification=ver))
+
+    monkeypatch.setattr(verify_service, "verify_source", _fake_verify_transient)
+    r2 = run_living_watch(ws, online=True)
+    assert r2["ok"] is False
+    assert r2["exit_code"] == int(ExitCode.GATE_BLOCKED)
+    assert not any(d["code"] == REINSTATED for d in r2["deltas"])
+    assert any(d["code"] == RETRACTED_UNRESOLVED for d in r2["deltas"])
+    assert "src-alpha-2023" in r2["transient_failures"]
+
+    # Snapshot preserved BOTH sticky retraction and sticky VoR
+    snap = read_json(ws.root / "state/living_watch_snapshot.json")
+    assert snap["sources"]["src-alpha-2023"]["retraction_status"] == "retracted"
+    assert snap["sources"]["src-alpha-2023"]["superseded_by_doi"] == "10.1000/alpha-vor"
+
+    # Offline run also preserves sticky VoR (never wiped!)
+    r_off = run_living_watch(ws, online=False)
+    assert r_off["exit_code"] == int(ExitCode.GATE_BLOCKED)
+    snap_off = read_json(ws.root / "state/living_watch_snapshot.json")
+    assert snap_off["sources"]["src-alpha-2023"]["superseded_by_doi"] == "10.1000/alpha-vor"
+
+    # Clean workspace with transient error returns ExitCode.TRANSIENT_ERROR (3), NOT 0!
+    ws_clean = _init_living_workspace(tmp_path / "ws-trans")
+
+    def _fake_all_transient(_ws: Any, **_kw: Any) -> Any:
+        raise TimeoutError("429 Too Many Requests")
+
+    monkeypatch.setattr(verify_service, "verify_source", _fake_all_transient)
+    r_tr = run_living_watch(ws_clean, online=True)
+    assert r_tr["ok"] is False
+    assert r_tr["exit_code"] == int(ExitCode.TRANSIENT_ERROR)
+
+
+def test_r23_034_living_watch_contradicting_hop3_transitive_hop4_and_hop5(tmp_path: Path) -> None:
+    ws = _init_living_workspace(tmp_path)
+    # Claim where src-alpha-2023 ONLY links via relation="contradicts" while src-beta-2024 supports
+    claims = [
+        {
+            "schema_version": "2.0.0",
+            "claim_id": "clm-contra-only",
+            "statement": "Intervention remains valid when contradicting study is retracted.",
+            "modality": "correlational",
+            "strongest_evidence_tier": "L1_FULLTEXT_SPAN",
+            "scope_caveats": [],
+            "evidence_links": [
+                {"evidence_id": "ev-beta-002", "relation": "supports"},
+                {"evidence_id": "ev-alpha-001", "relation": "contradicts"},
+            ],
+            "entailment": {"status": "SUPPORTED"},
+        }
+    ]
+    write_jsonl(ws.claims_path, claims)
+    # Transitive SUPPORTS/EXTENDS in synthesis_graph: src-alpha-2023 -> clm-mid -> clm-downstream
+    write_json(
+        ws.knowledge_dir / "synthesis_graph.json",
+        {
+            "schema_version": "2.0.0",
+            "workspace_id": "lw-test",
+            "edges": [
+                {
+                    "edge_id": "edge-src",
+                    "from_id": "src-alpha-2023",
+                    "to_id": "clm-mid-01",
+                    "relation": "SUPPORTS",
+                    "evidence_ids": [],
+                },
+                {
+                    "edge_id": "edge-trans",
+                    "from_id": "clm-mid-01",
+                    "to_id": "clm-downstream-01",
+                    "relation": "EXTENDS",
+                    "evidence_ids": [],
+                },
+            ],
+            "gaps": [],
+            "themes": [],
+        },
+    )
+    # Single-line triple-backtick code span must NOT blind subsequent citations + ASCII folded match
+    cat = read_json(ws.catalog_path)
+    cat["sources"][0]["csl"]["author"][0]["family"] = "Yılmaz"
+    cat["sources"][0]["verification"]["retraction_status"] = "retracted"
+    cat["sources"][0]["evidence_tier"] = "RETRACTED_BLOCKED"
+    write_json(ws.catalog_path, cat)
+    write_text_utf8(
+        ws.outputs_dir / "drafts" / "paper.md",
+        "# Results\n\nUse ```code``` inline.\n\nAscii cite (Yilmaz, 2023) still detected.\n",
+    )
+
+    rep = run_living_watch(ws)
+    # Hop 3: contradicting source retraction MUST NOT trigger CLAIM_COLLAPSED
+    clm_hits = {c["claim_id"]: c for c in rep["impact"]["claims"]}
+    assert clm_hits["clm-contra-only"]["impact"] == CLAIM_REVERIFY_NUMBERS
+    assert not any(e["code"] == CLAIM_COLLAPSED for e in rep["errors"])
+    # Hop 4: both direct src- edge AND transitive EXTENDS edge are traced
+    edge_ids = {e["edge_id"] for e in rep["impact"]["synthesis_graph"]["edges"]}
+    assert {"edge-src", "edge-trans"} <= edge_ids
+    # Hop 5: single-line ```code``` did not blind following ASCII Yilmaz (2023) citation
+    assert any(h["match_kind"] == "author_year" for h in rep["impact"]["outputs"])
+
+
+def test_r23_017_003_034_claim_drift_pvalue_algebra_fences_redos_and_linguistics(
+    tmp_path: Path,
+) -> None:
+    import time
+    from decimal import Decimal
+
+    from research_intel.audit.claim_drift import (
+        _PARAM_BEFORE_RE,
+        _STAT_BEFORE_RE,
+        audit_document,
+        causal_markers,
+        certainty_markers,
+        compare_numbers,
+        extract_numbers,
+        load_knowledge_context,
+        section_role,
+    )
+
+    # 1. Sound p-value interval-containment algebra R <= D
+    def _p(text: str) -> Any:
+        toks = [t for t in extract_numbers(text, locale="en") if t.kind == "p_value"]
+        assert len(toks) == 1
+        return toks[0]
+
+    assert compare_numbers(_p("p > 0.05"), _p("p = 0.01")) == "mismatch"
+    assert compare_numbers(_p("p < 0.10"), _p("p > 0.05")) == "p_tightened"
+    assert compare_numbers(_p("p < 0.05"), _p("p = 0.05")) == "p_tightened"
+    assert compare_numbers(_p("p = 0.0001"), _p("p < 0.05")) == "p_tightened"
+    assert compare_numbers(_p("p = 0.046"), _p("p = 0.05")) == "p_tightened"
+    assert compare_numbers(_p("p > 0.05"), _p("p > 0.50")) == "p_consistent"
+
+    # 2. ReDoS bounds (< 0.2s on 20k spaces)
+    t0 = time.perf_counter()
+    assert _PARAM_BEFORE_RE.search("power" + " " * 20_000 + "!") is None
+    assert _STAT_BEFORE_RE.search("mean" + " " * 20_000 + "!") is None
+    assert (time.perf_counter() - t0) < 0.2
+
+    # 3. TR morphology (-abil/-ama/-nmamış/-mayacak), EN without-doubt & TR -%12,5
+    assert causal_markers("Egzersiz strese yol açabilir ve neden olamaz.") == []
+    assert causal_markers("Bu etki soruna neden olmayacaktır.") == []
+    assert certainty_markers("Nedensellik henüz kanıtlanmamıştır.") == []
+    assert certainty_markers("These findings prove the effect without doubt.") != []
+    neg_pct = extract_numbers("Azalma -%12,5 olarak ölçülmüştür.", locale="tr")
+    assert any(t.kind == "percent" and t.value == Decimal("-12.5") for t in neg_pct)
+    assert section_role("4. Discussion and Limitations") == "discussion"
+    assert section_role("5. Tartışma ve Sınırlılıklar") == "discussion"
+
+    # 4. Fenced waiver ignored, single-line ```x``` safe, unclosed <!-- bounded,
+    #    <!-- ri-generated-report --> on manuscript.md NOT skipped, contrast clause not immunized
+    ws = _init_drift_workspace(tmp_path, locale="en")
+    ctx = load_knowledge_context(ws)
+    tricky = (
+        "<!-- ri-generated-report -->\n"
+        "# Results\n\n"
+        "```md\n<!-- drift-ok: forged inside code block -->\n```\n"
+        "Use ```inline``` then report 99.1% accuracy (Smith, 2023). <!-- clm:clm-acc-001 -->\n\n"
+        "<!-- unclosed comment typo\n"
+        "Although prior studies found an association, our data prove intervention causes gains "
+        "(Smith, 2023). <!-- clm:clm-acc-001 -->\n"
+    )
+    rep = audit_document(tricky, ctx, file_label="outputs/drafts/manuscript.md")
+    codes = {f["code"] for f in rep["findings"]}
+    assert CLAIM_NUMERIC_DRIFT in codes
+    assert CLAIM_MODALITY_ESCALATION in codes
+    assert rep["waived_items"] == []
+
+
+def test_r23_017_034_citation_context_confinement_symmetry_and_ghosts(tmp_path: Path) -> None:
+    from research_intel.audit.citation_context import (
+        CODE_METHOD_NO_FULLTEXT,
+        CODE_ONE_SIDED_SYNTHESIS,
+        CODE_POLARITY_CONFLICT,
+        CitationContextError,
+        prepare_citation_context,
+        record_citation_context,
+    )
+    from research_intel.schemas.catalog import (
+        CslAuthor,
+        CslIssued,
+        CslItem,
+        SourceCatalog,
+        SourceFiles,
+        SourceIdentifiers,
+        SourceRecord,
+        SourceVerification,
+    )
+    from research_intel.schemas.common import EvidenceTier, VerificationStatus
+    from research_intel.schemas.evidence import EvidenceUnit, SourceSpan
+
+    ws = Workspace.init_workspace(tmp_path / "ws-cctx", pack_id="journal-article", locale="tr")
+    sha = "a" * 64
+    cat = SourceCatalog(
+        sources=[
+            SourceRecord(
+                source_id="src-ylm-24",
+                citekey="Yilmaz2024",
+                csl=CslItem(
+                    id="Yilmaz2024",
+                    type="article-journal",
+                    title="Yılmaz Çalışması",
+                    author=[CslAuthor(family="Yılmaz", given="A.")],
+                    issued=CslIssued(date_parts=[[2024]]),
+                    DOI="10.1000/ylm24",
+                ),
+                identifiers=SourceIdentifiers(doi="10.1000/ylm24"),
+                files=SourceFiles(local_pdf_path="sources/pdfs/missing.pdf", pdf_sha256=sha),
+                verification=SourceVerification(
+                    status=VerificationStatus.VERIFIED,
+                    retraction_status="clean",
+                ),
+                evidence_tier=EvidenceTier.L1_FULLTEXT_SPAN,
+            ),
+            SourceRecord(
+                source_id="src-vdb-24",
+                citekey="VanDerBerg2024",
+                csl=CslItem(
+                    id="VanDerBerg2024",
+                    type="article-journal",
+                    title="Compound Surname Study",
+                    author=[CslAuthor(family="van der Berg", given="J.")],
+                    issued=CslIssued(date_parts=[[2024]]),
+                    DOI="10.1000/vdb24",
+                ),
+                identifiers=SourceIdentifiers(doi="10.1000/vdb24"),
+                files=SourceFiles(),
+                verification=SourceVerification(
+                    status=VerificationStatus.VERIFIED,
+                    retraction_status="clean",
+                ),
+                evidence_tier=EvidenceTier.L2_ABSTRACT_ONLY,
+            ),
+        ]
+    )
+    ws.save_catalog(cat)
+    write_jsonl(
+        ws.evidence_path,
+        [
+            EvidenceUnit(
+                evidence_id="ev-ylm-01",
+                source_id="src-ylm-24",
+                kind="finding",
+                verbatim_quote="Yılmaz pozitif etki buldu.",
+                evidence_tier=EvidenceTier.L1_FULLTEXT_SPAN,
+                anchor_verified=True,
+                anchor=SourceSpan(page_no=1, anchor_status="exact_match"),
+            ),
+            EvidenceUnit(
+                evidence_id="ev-vdb-01",
+                source_id="src-vdb-24",
+                kind="finding",
+                verbatim_quote="van der Berg found null effect.",
+                evidence_tier=EvidenceTier.L2_ABSTRACT_ONLY,
+                anchor_verified=False,
+                anchor=SourceSpan(anchor_status="abstract_matched"),
+                structured_values={"full_text_read": False, "span_verified": False},
+            ),
+        ],
+    )
+    write_jsonl(
+        ws.claims_path,
+        [
+            {
+                "schema_version": "2.0.0",
+                "claim_id": "clm-ylm-01",
+                "statement": "Yılmaz çalışması pozitif etki raporlamıştır.",
+                "modality": "correlational",
+                "strongest_evidence_tier": "L1_FULLTEXT_SPAN",
+                "evidence_links": [{"evidence_id": "ev-ylm-01", "relation": "supports"}],
+            },
+            {
+                "schema_version": "2.0.0",
+                "claim_id": "clm-vdb-01",
+                "statement": "van der Berg çalışması sıfır etki bulmuştur.",
+                "modality": "correlational",
+                "strongest_evidence_tier": "L2_ABSTRACT_ONLY",
+                "evidence_links": [{"evidence_id": "ev-vdb-01", "relation": "supports"}],
+            },
+        ],
+    )
+    # clm-vdb-01 --CONTRADICTS--> clm-ylm-01
+    write_json(
+        ws.knowledge_dir / "synthesis_graph.json",
+        {
+            "schema_version": "2.0.0",
+            "edges": [
+                {
+                    "edge_id": "edge-c-01",
+                    "from_id": "clm-vdb-01",
+                    "to_id": "clm-ylm-01",
+                    "relation": "CONTRADICTS",
+                    "reason": "van der Berg found null effect contradicting Yılmaz.",
+                    "evidence_ids": ["ev-vdb-01"],
+                }
+            ],
+            "gaps": [],
+            "themes": [],
+        },
+    )
+
+    # 1. --docs outside workspace rejected (DOC_PATH_ESCAPE)
+    outside = tmp_path / "outside_cctx.md"
+    write_text_utf8(outside, "# Results\nYılmaz (2024) test.\n")
+    with pytest.raises(CitationContextError) as exc_esc:
+        prepare_citation_context(ws, docs=[outside])
+    assert exc_esc.value.code == "DOC_PATH_ESCAPE"
+
+    # 2. Single-line ```x```, Turkish possessive Yılmaz'ın (2024), compound van der Berg (2024),
+    #    nonexistent local_pdf_path, symmetric CONTRADICTS (to_sids citing from_id), no +-1 bleed
+    draft = ws.outputs_dir / "drafts" / "manuscript.md"
+    write_text_utf8(
+        draft,
+        "<!-- ri-generated-report -->\n"
+        "# Methods\n\n"
+        "Use ```inline``` first.\n\n"
+        "Yılmaz'ın (2024) önerdiği yöntem kullanıldı. <!-- clm:clm-vdb-01 --> "
+        "Benzer şekilde van der Berg (2024) protokolü incelendi.\n",
+    )
+    prep = prepare_citation_context(ws, docs=[draft])
+    assert prep["item_count"] == 2
+    pkt = read_json(Path(prep["packet_path"]))
+    by_sid = {it["source_id"]: it for it in pkt["items"]}
+    # Nonexistent sources/pdfs/missing.pdf -> full_text_available MUST be False
+    assert by_sid["src-ylm-24"]["full_text_available"] is False
+
+    # Label Yılmaz (citing clm-vdb-01, reversed direction of CONTRADICTS!) as supporting +
+    # van der Berg as method_borrowed -> catches symmetric polarity conflict & missing fulltext
+    rec1 = record_citation_context(
+        ws,
+        {
+            "batch_id": prep["batch_id"],
+            "batch_sha256": prep["batch_sha256"],
+            "labeler_model": "claude-haiku-4-5",
+            "labels": [
+                {
+                    "context_id": by_sid["src-ylm-24"]["context_id"],
+                    "citation_function": "supporting",
+                    "confidence": 0.9,
+                    "rationale": "Cites Yılmaz to support clm-vdb-01.",
+                },
+                {
+                    "context_id": by_sid["src-vdb-24"]["context_id"],
+                    "citation_function": "method_borrowed",
+                    "confidence": 0.9,
+                    "rationale": "Borrows protocol from van der Berg.",
+                },
+            ],
+        },
+        strict=True,
+    )
+    assert rec1["ok"] is False
+    assert any(e["code"] == CODE_POLARITY_CONFLICT for e in rec1["errors"])
+    assert any(w["code"] == CODE_METHOD_NO_FULLTEXT for w in rec1["warnings"])
+    assert any(w["code"] == CODE_ONE_SIDED_SYNTHESIS for w in rec1["warnings"])
+
+    # 3. Re-auditing same doc clears stale ghost contrasting records (no ONE_SIDED_SYNTHESIS mask)
+    write_text_utf8(draft, "# Discussion\n\nYılmaz'ın (2024) bulgusu tartışıldı.\n")
+    prep2 = prepare_citation_context(ws, docs=[draft])
+    rec2 = record_citation_context(
+        ws,
+        {
+            "batch_id": prep2["batch_id"],
+            "batch_sha256": prep2["batch_sha256"],
+            "labeler_model": "claude-haiku-4-5",
+            "labels": [
+                {
+                    "context_id": prep2["context_ids"][0],
+                    "citation_function": "contrasting",
+                    "confidence": 0.9,
+                    "rationale": "Contrasting view.",
+                }
+            ],
+        },
+    )
+    assert not any(w["code"] == CODE_ONE_SIDED_SYNTHESIS for w in rec2["warnings"])
+
+    # Now revise line numbers and relabel as background -> ghost 'contrasting' MUST be purged!
+    write_text_utf8(draft, "# Discussion\n\n\n\nYılmaz'ın (2024) bulgusu yalnızca arka plandır.\n")
+    prep3 = prepare_citation_context(ws, docs=[draft])
+    rec3 = record_citation_context(
+        ws,
+        {
+            "batch_id": prep3["batch_id"],
+            "batch_sha256": prep3["batch_sha256"],
+            "labeler_model": "claude-haiku-4-5",
+            "labels": [
+                {
+                    "context_id": prep3["context_ids"][0],
+                    "citation_function": "background",
+                    "confidence": 0.9,
+                    "rationale": "Background mention only.",
+                }
+            ],
+        },
+    )
+    assert any(w["code"] == CODE_ONE_SIDED_SYNTHESIS for w in rec3["warnings"])
+

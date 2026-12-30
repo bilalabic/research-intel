@@ -1,0 +1,820 @@
+{
+  "$defs": {
+    "CslAuthor": {
+      "additionalProperties": true,
+      "description": "CSL-JSON author name entry.",
+      "properties": {
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Family"
+        },
+        "given": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Given"
+        },
+        "literal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Literal"
+        }
+      },
+      "title": "CslAuthor",
+      "type": "object"
+    },
+    "CslIssued": {
+      "additionalProperties": true,
+      "description": "CSL-JSON issued date structure.",
+      "properties": {
+        "date-parts": {
+          "items": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "title": "Date-Parts",
+          "type": "array"
+        }
+      },
+      "title": "CslIssued",
+      "type": "object"
+    },
+    "CslItem": {
+      "additionalProperties": true,
+      "description": "CSL-JSON (``csl-data.json``) bibliographic item embedded in ``SourceRecord``.",
+      "properties": {
+        "DOI": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doi"
+        },
+        "ISBN": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Isbn"
+        },
+        "URL": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Url"
+        },
+        "abstract": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Abstract"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/CslAuthor"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Author"
+        },
+        "container-title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Container-Title"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Issue"
+        },
+        "issued": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CslIssued"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        },
+        "title": {
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "article-journal",
+            "paper-conference",
+            "article",
+            "book",
+            "chapter",
+            "thesis",
+            "report",
+            "dataset",
+            "software",
+            "legislation",
+            "standard",
+            "webpage"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "volume": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Volume"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "title"
+      ],
+      "title": "CslItem",
+      "type": "object"
+    },
+    "EvidenceTier": {
+      "description": "Tiered evidence levels (ADR-009): L1/L2/L3 verified + two fail-closed blocks.",
+      "enum": [
+        "L1_FULLTEXT_SPAN",
+        "L2_ABSTRACT_ONLY",
+        "L3_METADATA_CITED",
+        "UNVERIFIED_BLOCKED",
+        "RETRACTED_BLOCKED"
+      ],
+      "title": "EvidenceTier",
+      "type": "string"
+    },
+    "SourceFiles": {
+      "additionalProperties": false,
+      "description": "Local ingested files and hashes associated with a source.",
+      "properties": {
+        "content_license": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Content License"
+        },
+        "ingest_method": {
+          "default": "metadata_only",
+          "enum": [
+            "oa_api",
+            "jats_xml",
+            "manual_hitl_upload",
+            "zotero_sync",
+            "abstract_only",
+            "metadata_only"
+          ],
+          "title": "Ingest Method",
+          "type": "string"
+        },
+        "jats_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Jats Sha256"
+        },
+        "jats_xml_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Jats Xml Path"
+        },
+        "local_pdf_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Local Pdf Path"
+        },
+        "oa_pdf_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Oa Pdf Url"
+        },
+        "pdf_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pdf Sha256"
+        }
+      },
+      "title": "SourceFiles",
+      "type": "object"
+    },
+    "SourceIdentifiers": {
+      "additionalProperties": false,
+      "description": "Normalized external academic identifiers for a source.",
+      "properties": {
+        "arxiv_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Arxiv Id"
+        },
+        "dergipark_oai_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dergipark Oai Id"
+        },
+        "doi": {
+          "anyOf": [
+            {
+              "pattern": "^10\\.[0-9]{4,9}/\\S+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doi"
+        },
+        "isbn": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Isbn"
+        },
+        "openalex_id": {
+          "anyOf": [
+            {
+              "pattern": "^W[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Openalex Id"
+        },
+        "pmcid": {
+          "anyOf": [
+            {
+              "pattern": "^PMC[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pmcid"
+        },
+        "pmid": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pmid"
+        },
+        "s2_paper_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "S2 Paper Id"
+        },
+        "trdizin_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Trdizin Id"
+        },
+        "yok_thesis_no": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9]{4,10}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Yok Thesis No"
+        },
+        "zotero_item_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Zotero Item Key"
+        }
+      },
+      "title": "SourceIdentifiers",
+      "type": "object"
+    },
+    "SourceRecord": {
+      "additionalProperties": false,
+      "description": "Single source entry inside ``sources/catalog.json``.",
+      "properties": {
+        "citekey": {
+          "pattern": "^[A-Za-z][A-Za-z0-9_:-]{2,64}$",
+          "title": "Citekey",
+          "type": "string"
+        },
+        "csl": {
+          "$ref": "#/$defs/CslItem"
+        },
+        "evidence_tier": {
+          "$ref": "#/$defs/EvidenceTier",
+          "default": "UNVERIFIED_BLOCKED"
+        },
+        "files": {
+          "$ref": "#/$defs/SourceFiles"
+        },
+        "identifiers": {
+          "$ref": "#/$defs/SourceIdentifiers"
+        },
+        "lifecycle_status": {
+          "default": "candidate",
+          "enum": [
+            "candidate",
+            "screened_in",
+            "screened_out",
+            "verified",
+            "full_text_parsed",
+            "synthesized",
+            "cited",
+            "blocked_unverified",
+            "blocked_retracted"
+          ],
+          "title": "Lifecycle Status",
+          "type": "string"
+        },
+        "source_id": {
+          "pattern": "^src-[a-z0-9_-]{4,64}$",
+          "title": "Source Id",
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Tags",
+          "type": "array"
+        },
+        "user_attestation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UserAttestation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "verification": {
+          "$ref": "#/$defs/SourceVerification"
+        }
+      },
+      "required": [
+        "source_id",
+        "citekey",
+        "csl"
+      ],
+      "title": "SourceRecord",
+      "type": "object"
+    },
+    "SourceVerification": {
+      "additionalProperties": false,
+      "description": "Layer A reconciliation, retraction, and preprint-to-VoR verification state.",
+      "properties": {
+        "allow_retracted_as_subject": {
+          "default": false,
+          "title": "Allow Retracted As Subject",
+          "type": "boolean"
+        },
+        "checked_at": {
+          "title": "Checked At",
+          "type": "string"
+        },
+        "issues": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Issues",
+          "type": "array"
+        },
+        "peer_reviewed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Peer Reviewed"
+        },
+        "reconciliation_score": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reconciliation Score"
+        },
+        "retraction_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retraction Date"
+        },
+        "retraction_doi": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retraction Doi"
+        },
+        "retraction_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retraction Reason"
+        },
+        "retraction_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retraction Source"
+        },
+        "retraction_status": {
+          "default": "unchecked",
+          "enum": [
+            "clean",
+            "retracted",
+            "expression_of_concern",
+            "corrected_notice",
+            "unchecked"
+          ],
+          "title": "Retraction Status",
+          "type": "string"
+        },
+        "sources_consulted": {
+          "items": {
+            "enum": [
+              "crossref",
+              "openalex",
+              "semantic_scholar",
+              "europe_pmc",
+              "pubmed",
+              "arxiv",
+              "unpaywall",
+              "datacite",
+              "core",
+              "orcid",
+              "retraction_watch_offline",
+              "tr_dizin",
+              "dergipark_oai",
+              "harman_oai",
+              "manual_hitl"
+            ],
+            "type": "string"
+          },
+          "title": "Sources Consulted",
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/VerificationStatus",
+          "default": "unverified"
+        },
+        "superseded_by_doi": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Superseded By Doi"
+        },
+        "vor_status": {
+          "default": "unknown",
+          "enum": [
+            "vor",
+            "preprint_only",
+            "superseded_by_vor",
+            "not_applicable",
+            "unknown"
+          ],
+          "title": "Vor Status",
+          "type": "string"
+        }
+      },
+      "title": "SourceVerification",
+      "type": "object"
+    },
+    "UserAttestation": {
+      "additionalProperties": false,
+      "description": "Explicit human attestation required for ``L3_METADATA_CITED`` sources.",
+      "properties": {
+        "attested_at": {
+          "title": "Attested At",
+          "type": "string"
+        },
+        "attested_by": {
+          "minLength": 1,
+          "title": "Attested By",
+          "type": "string"
+        },
+        "notes": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Notes"
+        },
+        "reason": {
+          "enum": [
+            "paywalled_paper",
+            "printed_book",
+            "legal_or_technical_standard",
+            "yok_thesis_awaiting_pdf",
+            "institutional_report"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attested_by",
+        "reason"
+      ],
+      "title": "UserAttestation",
+      "type": "object"
+    },
+    "VerificationStatus": {
+      "description": "Layer A multi-source verification outcomes.",
+      "enum": [
+        "verified",
+        "partial",
+        "conflict",
+        "unverified",
+        "not_found",
+        "network_unavailable",
+        "transient_error",
+        "retracted_blocked",
+        "manual_hitl_verified"
+      ],
+      "title": "VerificationStatus",
+      "type": "string"
+    }
+  },
+  "$id": "https://research-intel.local/specs/schemas/catalog.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Canonical ``sources/catalog.json`` container matching ``catalog.schema.json`` v2.0.0.",
+  "properties": {
+    "schema_version": {
+      "const": "2.0.0",
+      "default": "2.0.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/SourceRecord"
+      },
+      "title": "Sources",
+      "type": "array"
+    },
+    "updated_at": {
+      "title": "Updated At",
+      "type": "string"
+    }
+  },
+  "title": "SourceCatalog",
+  "type": "object"
+}

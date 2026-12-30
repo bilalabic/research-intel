@@ -61,6 +61,63 @@ def _extract_section_body_text(sec_elem: etree._Element) -> str:
     return "\n".join(blocks)
 
 
+_MAX_TABLE_SPAN = 50
+_YEAR_RE = re.compile(r"\b((?:18|19|20)\d{2})\b")
+
+
+def _safe_span_attr(elem: etree._Element, name: str) -> int:
+    raw = (elem.get(name) or "").strip()
+    if raw.isdigit():
+        return min(max(int(raw), 1), _MAX_TABLE_SPAN)
+    return 1
+
+
+def _expand_jats_table_rows(tr_list: list[etree._Element]) -> list[list[str]]:
+    """Expand JATS ``<tr>`` rows honoring ``colspan`` and ``rowspan`` attributes safely."""
+    grid: list[list[str]] = []
+    # active_rowspans[col_idx] = (remaining_rows, cell_text)
+    active_rowspans: dict[int, tuple[int, str]] = {}
+
+    def _flush_pending(target_row: list[str], start_col: int) -> int:
+        c = start_col
+        while c in active_rowspans:
+            rem, txt = active_rowspans[c]
+            target_row.append(txt)
+            if rem <= 1:
+                del active_rowspans[c]
+            else:
+                active_rowspans[c] = (rem - 1, txt)
+            c += 1
+        return c
+
+    for tr in tr_list:
+        cell_els = [c for c in tr if _local_name(c.tag) in {"td", "th"}]
+        if not cell_els and not active_rowspans:
+            continue
+        row: list[str] = []
+        col = 0
+
+        for cell in cell_els:
+            col = _flush_pending(row, col)
+            text = _elem_text(cell)
+            colspan = _safe_span_attr(cell, "colspan")
+            rowspan = _safe_span_attr(cell, "rowspan")
+            for c_off in range(colspan):
+                row.append(text if c_off == 0 else "")
+                if rowspan > 1:
+                    active_rowspans[col + c_off] = (rowspan - 1, text if c_off == 0 else "")
+            col += colspan
+
+        col = _flush_pending(row, col)
+        if any(row):
+            grid.append(row)
+
+    if not grid:
+        return []
+    width = max(len(r) for r in grid)
+    return [r + [""] * (width - len(r)) for r in grid]
+
+
 def _extract_tables(root: etree._Element, tree: etree._ElementTree) -> list[ExtractedTable]:
     tables: list[ExtractedTable] = []
     idx = 0
@@ -86,37 +143,45 @@ def _extract_tables(root: etree._Element, tree: etree._ElementTree) -> list[Extr
         rows: list[list[str]] = []
         if table_el is not None:
             thead = _find_first_by_local(table_el, "thead")
+            thead_trs: set[etree._Element] = set(thead.iter()) if thead is not None else set()
             if thead is not None:
                 tr_list = [e for e in thead.iter() if _local_name(e.tag) == "tr"]
                 if tr_list:
-                    headers = [
-                        _elem_text(cell)
-                        for cell in tr_list[-1]
-                        if _local_name(cell.tag) in {"th", "td"}
-                    ]
+                    expanded_hdrs = _expand_jats_table_rows(tr_list)
+                    if len(expanded_hdrs) == 1:
+                        headers = expanded_hdrs[0]
+                    elif expanded_hdrs:
+                        # Combine multi-row parent/child header labels cleanly
+                        width = len(expanded_hdrs[0])
+                        combined: list[str] = []
+                        for col_i in range(width):
+                            parts: list[str] = []
+                            for r in expanded_hdrs:
+                                val = r[col_i].strip()
+                                if val and (not parts or parts[-1] != val):
+                                    parts.append(val)
+                            combined.append(" / ".join(parts))
+                        headers = combined
+
             tbody = _find_first_by_local(table_el, "tbody")
             row_container = tbody if tbody is not None else table_el
+            body_trs: list[etree._Element] = []
             for tr in row_container.iter():
                 if _local_name(tr.tag) != "tr":
                     continue
-                if thead is not None and tr in thead.iter():
+                if tr in thead_trs:
                     continue
-                cells = [
-                    _elem_text(cell)
-                    for cell in tr
-                    if _local_name(cell.tag) in {"td", "th"}
-                ]
-                if not cells:
-                    continue
-                is_header_row = all(
-                    _local_name(c.tag) == "th"
-                    for c in tr
-                    if _local_name(c.tag) in {"td", "th"}
-                )
-                if not headers and is_header_row:
-                    headers = cells
-                else:
-                    rows.append(cells)
+                body_trs.append(tr)
+
+            if not headers and body_trs:
+                first_cells = [c for c in body_trs[0] if _local_name(c.tag) in {"td", "th"}]
+                if first_cells and all(_local_name(c.tag) == "th" for c in first_cells):
+                    hdr_expanded = _expand_jats_table_rows([body_trs[0]])
+                    if hdr_expanded:
+                        headers = hdr_expanded[0]
+                    body_trs = body_trs[1:]
+
+            rows = _expand_jats_table_rows(body_trs)
 
         tables.append(
             ExtractedTable(
@@ -132,24 +197,175 @@ def _extract_tables(root: etree._Element, tree: etree._ElementTree) -> list[Extr
     return tables
 
 
-def _extract_metadata(root: etree._Element) -> dict[str, Any]:
+def _extract_figure_captions(
+    root: etree._Element, tree: etree._ElementTree
+) -> list[dict[str, Any]]:
+    """Extract structured ``<fig>`` captions (id, label, caption, xpath)."""
+    figs: list[dict[str, Any]] = []
+    for elem in root.iter():
+        if _local_name(elem.tag) != "fig":
+            continue
+        label_el = _find_first_by_local(elem, "label")
+        cap_el = _find_first_by_local(elem, "caption")
+        label_txt = _elem_text(label_el) if label_el is not None else ""
+        cap_txt = _elem_text(cap_el) if cap_el is not None else ""
+        combined = " — ".join(p for p in (label_txt, cap_txt) if p)
+        if not combined:
+            continue
+        figs.append(
+            {
+                "fig_id": elem.get("id"),
+                "label": label_txt or None,
+                "caption": cap_txt or None,
+                "text": combined,
+                "xpath": tree.getpath(elem),
+            }
+        )
+    return figs
+
+
+def _extract_ref_list(root: etree._Element) -> list[dict[str, Any]]:
+    """Extract structured bibliography entries from ``<back><ref-list>``."""
+    refs: list[dict[str, Any]] = []
+    back = next((ch for ch in root if _local_name(ch.tag) == "back"), None)
+    search_root = back if back is not None else root
+    for ref_list in search_root.iter():
+        if _local_name(ref_list.tag) != "ref-list":
+            continue
+        for ref in _direct_children_by_local(ref_list, "ref"):
+            raw = _elem_text(ref)
+            if not raw:
+                continue
+            label_el = _find_first_by_local(ref, "label")
+            title_el = _find_first_by_local(ref, "article-title")
+            if title_el is None:
+                title_el = _find_first_by_local(ref, "source")
+            year_el = _find_first_by_local(ref, "year")
+            year_val: int | None = None
+            if year_el is not None:
+                ym = _YEAR_RE.search(_elem_text(year_el))
+                if ym:
+                    year_val = int(ym.group(1))
+            if year_val is None:
+                ym = _YEAR_RE.search(raw)
+                if ym:
+                    year_val = int(ym.group(1))
+
+            doi: str | None = None
+            pmid: str | None = None
+            for pid in ref.iter():
+                if _local_name(pid.tag) != "pub-id":
+                    continue
+                ptype = (pid.get("pub-id-type") or "").strip().lower()
+                pval = _elem_text(pid)
+                if ptype == "doi" and pval and doi is None:
+                    doi = pval
+                elif ptype == "pmid" and pval and pmid is None:
+                    pmid = pval
+
+            surname_el = _find_first_by_local(ref, "surname")
+            first_author = _elem_text(surname_el) if surname_el is not None else None
+            refs.append(
+                {
+                    "ref_id": ref.get("id"),
+                    "label": _elem_text(label_el) if label_el is not None else None,
+                    "title": _elem_text(title_el) if title_el is not None else None,
+                    "year": year_val,
+                    "doi": doi,
+                    "pmid": pmid,
+                    "first_author": first_author or None,
+                    "raw": raw,
+                }
+            )
+    return refs
+
+
+def _find_front_and_article_meta(
+    root: etree._Element,
+) -> tuple[etree._Element | None, etree._Element | None]:
+    front = next((ch for ch in root if _local_name(ch.tag) == "front"), None)
+    if front is None:
+        front = _find_first_by_local(root, "front")
+    if front is not None:
+        article_meta = next((ch for ch in front if _local_name(ch.tag) == "article-meta"), None)
+        if article_meta is None:
+            article_meta = _find_first_by_local(front, "article-meta")
+        return front, article_meta
+    return None, _find_first_by_local(root, "article-meta")
+
+
+def _extract_metadata(root: etree._Element, tree: etree._ElementTree) -> dict[str, Any]:
     meta: dict[str, Any] = {}
-    for aid in root.iter():
+    front, article_meta = _find_front_and_article_meta(root)
+    meta_scope = (
+        article_meta if article_meta is not None else (front if front is not None else root)
+    )
+
+    for aid in meta_scope.iter():
         if _local_name(aid.tag) == "article-id":
             id_type = (aid.get("pub-id-type") or "").strip().lower()
             val = _elem_text(aid)
-            if id_type and val:
+            if id_type and val and id_type not in meta:
                 meta[id_type] = val
-    journal = _find_first_by_local(root, "journal-title")
+
+    journal_scope = front if front is not None else root
+    journal_meta = _find_first_by_local(journal_scope, "journal-meta")
+    journal = _find_first_by_local(
+        journal_meta if journal_meta is not None else journal_scope,
+        "journal-title",
+    )
     if journal is not None:
         jtext = _elem_text(journal)
         if jtext:
             meta["journal_title"] = jtext
-    pub_date = _find_first_by_local(root, "pub-date")
-    if pub_date is not None:
+
+    for pub_date in meta_scope.iter():
+        if _local_name(pub_date.tag) != "pub-date":
+            continue
         year_el = _find_first_by_local(pub_date, "year")
-        if year_el is not None and _elem_text(year_el).isdigit():
-            meta["year"] = int(_elem_text(year_el))
+        if year_el is not None:
+            ytext = _elem_text(year_el)
+            if ytext.isdigit():
+                meta["year"] = int(ytext)
+                break
+
+    if article_meta is not None:
+        authors: list[str] = []
+        for contrib in article_meta.iter():
+            if _local_name(contrib.tag) != "contrib":
+                continue
+            ctype = (contrib.get("contrib-type") or "author").strip().lower()
+            if ctype != "author":
+                continue
+            surname_el = _find_first_by_local(contrib, "surname")
+            given_el = _find_first_by_local(contrib, "given-names")
+            collab_el = _find_first_by_local(contrib, "collab")
+            if surname_el is not None or given_el is not None:
+                full = " ".join(
+                    p
+                    for p in (
+                        _elem_text(given_el) if given_el is not None else "",
+                        _elem_text(surname_el) if surname_el is not None else "",
+                    )
+                    if p
+                )
+                if full:
+                    authors.append(full)
+            elif collab_el is not None:
+                cname = _elem_text(collab_el)
+                if cname:
+                    authors.append(cname)
+        if authors:
+            meta["authors"] = authors
+
+    fig_captions = _extract_figure_captions(root, tree)
+    if fig_captions:
+        meta["figure_captions"] = fig_captions
+
+    parsed_refs = _extract_ref_list(root)
+    if parsed_refs:
+        meta["parsed_references"] = parsed_refs
+
     return meta
 
 
@@ -178,12 +394,18 @@ def parse_jats_bytes(
         raise ValueError(f"Invalid JATS XML: {exc}") from exc
 
     tree = etree.ElementTree(root)
-    metadata = _extract_metadata(root)
+    metadata = _extract_metadata(root, tree)
+    _front, article_meta = _find_front_and_article_meta(root)
+    meta_scope = article_meta if article_meta is not None else root
 
-    title_el = _find_first_by_local(root, "article-title")
+    title_el = _find_first_by_local(meta_scope, "article-title")
+    if title_el is None:
+        title_el = _find_first_by_local(root, "article-title")
     title = _elem_text(title_el) if title_el is not None else None
 
-    abstract_el = _find_first_by_local(root, "abstract")
+    abstract_el = _find_first_by_local(meta_scope, "abstract")
+    if abstract_el is None:
+        abstract_el = _find_first_by_local(root, "abstract")
     abstract_text = _elem_text(abstract_el) if abstract_el is not None else None
 
     tables = _extract_tables(root, tree)

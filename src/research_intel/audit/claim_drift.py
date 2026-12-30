@@ -40,17 +40,32 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from research_intel.core.errors import UsageOrSchemaError
 from research_intel.core.io_utils import read_json, read_jsonl, read_text_utf8
+from research_intel.core.review_packets import (
+    generate_batch_id,
+    load_and_verify_packet,
+    seal_and_write_packet,
+    wrap_untrusted_excerpt,
+)
 from research_intel.core.security import PathEscapeError, redact_secrets, resolve_safe_path
-from research_intel.core.text import extract_citations, fold_tr
+from research_intel.core.text import (
+    GENERATED_REPORT_MARKER as GENERATED_REPORT_MARKER,
+)
+from research_intel.core.text import (
+    extract_citations,
+    fold_tr,
+    strip_fenced_blocks,
+)
+from research_intel.core.text import (
+    is_generated_report as _core_is_generated_report,
+)
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.common import SCHEMA_VERSION, ExitCode, utc_now_iso
 
@@ -67,11 +82,6 @@ CLAIM_ANCHOR_UNKNOWN = "CLAIM_ANCHOR_UNKNOWN"
 DRIFT_WAIVER_MISSING_REASON = "DRIFT_WAIVER_MISSING_REASON"
 DRIFT_WAIVER_FORBIDDEN_ON_ERROR = "DRIFT_WAIVER_FORBIDDEN_ON_ERROR"
 
-GENERATED_REPORT_MARKER = "<!-- ri-generated-report -->"
-_GENERATED_REPORT_FILENAMES: frozenset[str] = frozenset(
-    {"ai-disclosure.md", "living-watch.md"}
-)
-
 _MAX_DOC_BYTES = 5 * 1024 * 1024
 _MAX_SENTENCE_CHARS = 1500
 _MAX_PARAGRAPH_CHARS = 60_000
@@ -84,6 +94,20 @@ _SKIP_ROLES: frozenset[str] = frozenset(
 _EMPIRICAL_ROLES: frozenset[str] = frozenset({"results", "discussion"})
 _RESTRICTED_ROLES: frozenset[str] = frozenset({"methods", "limitations"})
 
+_DISCUSSION_KEYWORDS: tuple[str, ...] = (
+    "discussion",
+    "tartisma",
+    "conclusion",
+    "yorum",
+    "implication",
+)
+_LIMITATION_KEYWORDS: tuple[str, ...] = (
+    "limitation",
+    "sinirlilik",
+    "kisitlilik",
+    "kisitlar",
+)
+
 # Ordered (role, folded keyword prefixes/substrings) for heading classification.
 _ROLE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("references", ("references", "reference list", "kaynakca", "kaynaklar", "bibliography",
@@ -95,13 +119,13 @@ _ROLE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("budget", ("budget", "butce", "maliyet")),
     ("facilities", ("facilities", "olanak", "altyapi")),
     ("objectives", ("objective", "aims", "amac", "hedef")),
-    ("limitations", ("limitation", "sinirlilik", "kisitlilik", "kisitlar")),
+    ("limitations", _LIMITATION_KEYWORDS),
     ("methods", ("method", "yontem", "materials", "gerec", "procedure", "prosedur",
                  "research design", "arastirma deseni", "veri toplama", "data collection",
                  "analysis plan", "analiz plani", "statistical analys", "istatistiksel analiz")),
     ("abstract", ("abstract", "ozet", "summary")),
     ("results", ("result", "finding", "bulgu", "sonuc", "outcome")),
-    ("discussion", ("discussion", "tartisma", "conclusion", "yorum", "implication")),
+    ("discussion", _DISCUSSION_KEYWORDS),
 )
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -126,11 +150,9 @@ _MONTHS: frozenset[str] = frozenset(
 _SENT_END_RE = re.compile(r"(?<![.!?…])[.!?…]++[\"'”’)\]]*+\s++")
 _NUM_RE = re.compile(r"(?<![\w.,/])(?:\d++(?:[.,]\d++)*+|\.\d++)")
 _WORD_RE = re.compile(r"[a-z0-9]++")
-_RAW_WORD_RE = re.compile(r"[^\W\d_][\w'-]*+", re.UNICODE)
 _CITEKEY_RE = re.compile(r"(?<![\w.@])@([A-Za-z][A-Za-z0-9_:-]{2,64})")
 _CLAIM_ID_RE = re.compile(r"^clm-[a-z0-9_-]{6,64}$")
-_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]{0,1000}+`")
+_INLINE_CODE_RE = re.compile(r"(`++)[^`\n]{0,1000}?\1")
 _LIST_MARKER_RE = re.compile(r"^\s{0,6}(?:[-*+]|\d{1,3}[.)])\s+")
 
 _LABEL_BEFORE_RE = re.compile(
@@ -141,28 +163,30 @@ _LABEL_BEFORE_RE = re.compile(
     r"cohort|kohort|rq|grant|proje|project|iso|isbn|issn|tubitak|kanun|law|article|"
     r"version|surum|level|duzey|round|tur|session|oturum|week|hafta|day|gun|module|modul|"
     r"theme|tema|boyut)"
-    r"\.?\s*$"
+    r"\.?\s*+$"
 )
 _PARAM_BEFORE_RE = re.compile(
     r"(?:alpha|α|power|guc|significance level|significance|anlamlilik duzeyi|anlamlilik|"
-    r"confidence level|guven duzeyi|1\s*-\s*β|1\s*-\s*beta)\s*(?:level|duzeyi)?\s*"
-    r"(?:=|:|of|was|is|set to|olarak|esik)?\s*$"
+    r"confidence level|guven duzeyi|1\s*+-\s*+β|1\s*+-\s*+beta)"
+    r"(?:\s++(?:level|duzeyi))?"
+    r"(?:\s++(?:of|was|is|set to|olarak|esik)|\s*+[=:])?"
+    r"\s*+$"
 )
 _CI_AFTER_RE = re.compile(
-    r"^\s*%?\s*(?:ci\b|ga\b|confidence|guven|credible|bayesian ci|prediction interval)"
+    r"^\s*+%?\s*+(?:ci\b|ga\b|confidence|guven|credible|bayesian ci|prediction interval)"
 )
 _STATUTE_AFTER_RE = re.compile(
-    r"^\s*(?:sayili|projesi|project|programme|program|kodlu|numarali|nolu)"
+    r"^\s*+(?:sayili|projesi|project|programme|program|kodlu|numarali|nolu)"
 )
-_P_BEFORE_RE = re.compile(r"(?:^|[^\w])p\s*(=|<|>|≤|≥|<=|>=)\s*$", re.IGNORECASE)
+_P_BEFORE_RE = re.compile(r"(?:^|[^\w])p\s*+(=|<|>|≤|≥|<=|>=)\s*+$", re.IGNORECASE)
 _STAT_BEFORE_RE = re.compile(
     r"(?:^|[^\w])(?:n|r|r2|r²|β|b|or|rr|hr|d|g|t|f|z|u|w|χ2|χ²|chi2|df|m|sd|se|ci|ort|ss|"
-    r"mean|median|ortalama|medyan|kappa|κ|auc|f1|accuracy|dogruluk)\s*(?:\([^)]{0,20}\))?"
-    r"\s*[=:]\s*$",
+    r"mean|median|ortalama|medyan|kappa|κ|auc|f1|accuracy|dogruluk)"
+    r"(?:\s*+\([^)]{0,20}\))?\s*+[=:]\s*+$",
     re.IGNORECASE,
 )
-_PERCENT_WORD_BEFORE_RE = re.compile(r"(?:yuzde|percent|per cent)\s*$")
-_PERCENT_WORD_AFTER_RE = re.compile(r"^\s*(?:percent|per cent|pct)\b")
+_PERCENT_WORD_BEFORE_RE = re.compile(r"(?:yuzde|percent|per cent)\s*+$")
+_PERCENT_WORD_AFTER_RE = re.compile(r"^\s*+(?:percent|per cent|pct)\b")
 
 _CAUSAL_EN_RE = re.compile(
     r"\b(?:caus(?:e|es|ed|ing)|causal(?:ly)?|leads?\s+to|led\s+to|results?\s+in|resulted\s+in|"
@@ -177,12 +201,28 @@ _CERTAINTY_EN_RE = re.compile(
     r"beyond\s+doubt|without\s+doubt)\b",
     re.IGNORECASE,
 )
-_HEDGE_EN_RE = re.compile(
+_EPISTEMIC_HEDGE_EN_PATTERN = (
     r"\b(?:may|might|could|possibly|perhaps|suggests?|suggested|suggesting|appears?\s+to|"
-    r"seems?\s+to|associated|association|correlat\w*|linked\s+to|likely|unlikely|"
-    r"potential(?:ly)?|hypothes\w*|not|no|never|neither|nor|cannot|can't|doesn't|didn't|"
-    r"isn't|aren't|wasn't|weren't|without|whether|if|unclear|uncertain|preliminary|"
-    r"tentative(?:ly)?|indicates?\s+a\s+possible)\b",
+    r"seems?\s+to|likely|unlikely|potential(?:ly)?|hypothes\w*|not|no|never|neither|nor|"
+    r"cannot|can't|doesn't|didn't|isn't|aren't|wasn't|weren't|"
+    r"without(?!\s+(?:a\s+)?(?:doubt|question|exception))|"
+    r"whether|if|unclear|uncertain|preliminary|"
+    r"tentative(?:ly)?|indicates?\s+a\s+possible)\b"
+)
+_ASSOCIATIONAL_EN_PATTERN = r"\b(?:associated|association|correlat\w*|linked\s+to)\b"
+_EPISTEMIC_HEDGE_EN_RE = re.compile(_EPISTEMIC_HEDGE_EN_PATTERN, re.IGNORECASE)
+_HEDGE_EN_RE = re.compile(
+    f"(?:{_EPISTEMIC_HEDGE_EN_PATTERN}|{_ASSOCIATIONAL_EN_PATTERN})",
+    re.IGNORECASE,
+)
+_CONTRAST_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:(?:,\s*+(?:but|yet|however|nevertheless|nonetheless)\b|;\s*+(?:however|yet|but)?\b)|"
+    r"(?<=,)\s++)",
+    re.IGNORECASE,
+)
+_SUBORDINATE_LEAD_RE = re.compile(
+    r"^\s*(?:although|though|even\s+though|while|whereas|despite|in\s+spite\s+of|"
+    r"her\s+ne\s+kadar|rağmen|ragmen)\b",
     re.IGNORECASE,
 )
 # Turkish forms are matched on Turkish-lowercased (non-ASCII-folded) text.
@@ -195,13 +235,20 @@ _CERTAINTY_TR_RE = re.compile(
     r"(kanıtla|ispatla|açıkça\s+göster|kesin\s+olarak|kesinlikle|şüphesiz|"
     r"doğrulamakta|doğrulamış|doğrular|doğruladı|doğruluyor|tartışmasız)(\w*+)"
 )
-_HEDGE_TR_RE = re.compile(
+_EPISTEMIC_HEDGE_TR_PATTERN = (
     r"(?:olabilir|olabileceğ|önerir|önermekte|önerilmekte|işaret\s+etmekte|düşündürmekte|"
-    r"ilişkili|ilişkisi|ilişkilendiril|bağlantılı|muhtemel|olası|belki|değil|yoktur|"
+    r"muhtemel|olası|olasılıkla|belki|değil|yoktur|"
     r"bulunmamakta|bulunmamış\w*|oluşturmamış\w*|göstermemekte|göstermemiş\w*|"
     r"saptanmamış\w*|gözlenmemiş\w*|gibi\s+görünmekte|varsayım|hipotez|sınırlı\s+kanıt|"
-    r"eğilim|öngörül)"
+    r"ön\s+bulgu\w*|eğilim|öngörül|"
+    r"(?:kanıtla|ispatla|doğrula|göster)(?:n|l|y)?(?:maz|mez|madı|medi|mamış|memiş|"
+    r"mıyor|miyor|mamakta|memekte|mayacak|meyecek|amaz|emez)\w*|"
+    r"(?:yol\s+aç|neden\s+ol|sebep\s+ol)(?:abil|ebil|amaz|emez|maz|mez|madı|medi|"
+    r"mamış|memiş|mayacak|meyecek)\w*)"
 )
+_ASSOCIATIONAL_TR_PATTERN = r"(?:ilişkili|ilişkisi|ilişkilendiril|bağlantılı)"
+_EPISTEMIC_HEDGE_TR_RE = re.compile(_EPISTEMIC_HEDGE_TR_PATTERN)
+_HEDGE_TR_RE = re.compile(f"(?:{_EPISTEMIC_HEDGE_TR_PATTERN}|{_ASSOCIATIONAL_TR_PATTERN})")
 _BRACKET_CITE_SPAN_RE = re.compile(r"^\[[0-9,\s–-]{1,30}\]$")
 _INTERVAL_BEFORE_BRACKET_RE = re.compile(
     r"(?:(?<![a-z])(?:ci|ga|iqr|aralik|range)(?![a-z])|=)",
@@ -213,9 +260,24 @@ _TABLE_CAPTION_LINE_RE = re.compile(
     r"(?:\*{1,2}|_{1,2})?(?:\s*[:.–—-]|$)",
     re.IGNORECASE,
 )
-_TR_NEG_SUFFIXES: tuple[str, ...] = (
+_TR_NEG_OR_POTENTIAL_PREFIXES: tuple[str, ...] = (
+    # Direct negation
     "maz", "mez", "madı", "medi", "mamış", "memiş", "mamak", "memek", "mayan", "meyen",
-    "mıyor", "miyor", "muyor", "müyor", "mamakta", "memekte",
+    "mıyor", "miyor", "muyor", "müyor", "mamakta", "memekte", "mayacak", "meyecek",
+    "mayabilir", "meyebilir",
+    # Inability (-ama / -eme)
+    "amaz", "emez", "amadı", "emedi", "amamış", "ememiş", "amıyor", "emiyor",
+    "amayacak", "emeyecek", "amamak", "ememek",
+    # Potential / epistemic hedge (-abil / -ebil)
+    "abil", "ebil",
+)
+_TR_VOICE_PREFIXES: tuple[str, ...] = (
+    "ın", "in", "un", "ün", "ıl", "il", "ul", "ül", "n", "l", "t", "y",
+)
+_P_SIGNIFICANCE_THRESHOLDS: tuple[Decimal, ...] = (
+    Decimal("0.05"),
+    Decimal("0.01"),
+    Decimal("0.001"),
 )
 _OWN_DATA_RE = re.compile(
     r"(?:\b(?:table|tablo|figure|fig|sekil|grafik|chart)\s*\.?\s*\d|"
@@ -231,13 +293,13 @@ _ANAPHORA_RE = re.compile(
 _ENTITY_RE = re.compile(r"\b[A-ZÇĞİÖŞÜ][A-Za-z0-9çğıöşüÇĞİÖŞÜ-]{1,40}\b")
 
 
-class ClaimDriftError(ValueError):
+class ClaimDriftError(UsageOrSchemaError):
     """Usage-level claim-drift failure (missing docs, path escape, oversized input)."""
 
+    default_code: str = "CLAIM_DRIFT_INPUT_ERROR"
+
     def __init__(self, message: str, *, code: str = "CLAIM_DRIFT_INPUT_ERROR") -> None:
-        super().__init__(message)
-        self.code = code
-        self.exit_code = ExitCode.USAGE_ERROR
+        super().__init__(message, code=code, exit_code=ExitCode.USAGE_ERROR)
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +426,11 @@ def section_role(title: str) -> str:
     folded = re.sub(r"^[\divx]+(?:\.[\d]+)*\.?\s+", "", folded)
     if folded in {"ek", "ekler"} or folded.startswith(("ek ", "ek-", "ek:")):
         return "appendix"
+    # Combined 'Discussion and Limitations' / 'Tartışma ve Sınırlılıklar' stays 'discussion'
+    if any(kw in folded for kw in _DISCUSSION_KEYWORDS) and any(
+        kw in folded for kw in _LIMITATION_KEYWORDS
+    ):
+        return "discussion"
     for role, keywords in _ROLE_KEYWORDS:
         for kw in keywords:
             if kw in folded:
@@ -383,14 +450,25 @@ def _heading_title(line: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: directives (anchors / waivers) BEFORE stripping noise
+# Step 1: blank fenced code FIRST, then directives, then inline code
 # ---------------------------------------------------------------------------
+
+
+def _blank_fenced_code(text: str) -> str:
+    """Blank CommonMark fenced code blocks preserving exact byte/char offsets and newlines."""
+    return strip_fenced_blocks(text, preserve_offsets=True)
+
+
+def _blank_inline_code(text: str) -> str:
+    """Blank inline backtick spans (incl. single-line ```` ```x``` ````) preserving offsets."""
+    return _INLINE_CODE_RE.sub(lambda mm: " " * len(mm.group(0)), text)
 
 
 def extract_directives(text: str) -> tuple[list[Directive], str]:
     """Extract anchors/waivers from HTML comments and return text with comments blanked.
 
-    Linear-time scanner (``str.find``); unterminated comments blank to end-of-text.
+    Linear-time scanner (``str.find``); unterminated ``<!--`` blanks only to end-of-line so a
+    single typo cannot silence the remainder of the document.
     """
     starts = _line_starts(text)
     directives: list[Directive] = []
@@ -403,11 +481,22 @@ def extract_directives(text: str) -> tuple[list[Directive], str]:
             pieces.append(text[pos:])
             break
         end = text.find("-->", idx + 4)
-        stop = n if end == -1 else end + 3
-        body = text[idx + 4 : (n if end == -1 else end)][:_MAX_DIRECTIVE_BODY].strip()
+        next_open = text.find("<!--", idx + 4)
+        line_no = _line_of(starts, idx)
+        if end == -1 or (next_open != -1 and next_open < end):
+            # Unterminated comment: bound to current line (or next <!--) so prose isn't blinded
+            nl = text.find("\n", idx + 4)
+            stop = n if nl == -1 else nl
+            if next_open != -1 and next_open < stop:
+                stop = next_open
+            pieces.append(text[pos:idx])
+            pieces.append(_blank(text[idx:stop]))
+            pos = stop
+            continue
+        stop = end + 3
+        body = text[idx + 4 : end][:_MAX_DIRECTIVE_BODY].strip()
         pieces.append(text[pos:idx])
         pieces.append(_blank(text[idx:stop]))
-        line_no = _line_of(starts, idx)
         line_start = starts[line_no - 1]
         line_end = text.find("\n", stop)
         line_end = n if line_end == -1 else line_end
@@ -445,36 +534,6 @@ def extract_directives(text: str) -> tuple[list[Directive], str]:
     return directives, "".join(pieces)
 
 
-def _blank_code(text: str) -> str:
-    """Blank fenced code blocks (line-based CommonMark fences) and inline code spans."""
-    lines = text.split("\n")
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    out: list[str] = []
-    for line in lines:
-        m = _FENCE_RE.match(line)
-        if not in_fence and m:
-            in_fence = True
-            fence_char, fence_len = m.group(1)[0], len(m.group(1))
-            out.append(" " * len(line))
-            continue
-        if in_fence:
-            stripped = line.strip()
-            if (
-                m
-                and m.group(1)[0] == fence_char
-                and len(m.group(1)) >= fence_len
-                and stripped == m.group(1)
-            ):
-                in_fence = False
-            out.append(" " * len(line))
-            continue
-        out.append(line)
-    blanked = "\n".join(out)
-    return _INLINE_CODE_RE.sub(lambda mm: " " * len(mm.group(0)), blanked)
-
-
 # ---------------------------------------------------------------------------
 # Step 2: sections, paragraphs, sentences
 # ---------------------------------------------------------------------------
@@ -509,8 +568,9 @@ def _split_sentences(ptext: str) -> list[tuple[int, int]]:
 def parse_document(text: str) -> DocModel:
     """Parse Markdown into sentences with section roles, anchors, and waivers."""
     normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    directives, no_comments = extract_directives(normalized)
-    blanked = _blank_code(no_comments)
+    no_fences = _blank_fenced_code(normalized)
+    directives, no_comments = extract_directives(no_fences)
+    blanked = _blank_inline_code(no_comments)
     starts = _line_starts(blanked)
     lines = blanked.split("\n")
 
@@ -633,7 +693,7 @@ def parse_document(text: str) -> DocModel:
 # ---------------------------------------------------------------------------
 
 
-def _parse_number(raw: str, locale: str) -> tuple[Decimal, int] | None:
+def _parse_number(raw: str, locale: str, *, is_stat: bool = False) -> tuple[Decimal, int] | None:
     s = raw
     if s.startswith("."):
         s = "0" + s
@@ -656,24 +716,20 @@ def _parse_number(raw: str, locale: str) -> tuple[Decimal, int] | None:
         return None  # version-like "2.0.1"
     int_part, frac = parts
     thousands_sep = "." if locale == "tr" else ","
-    if sep == thousands_sep and len(frac) == 3 and 1 <= len(int_part) <= 3 and int_part != "0":
+    if (
+        not is_stat
+        and sep == thousands_sep
+        and len(frac) == 3
+        and 1 <= len(int_part) <= 3
+        and int_part != "0"
+    ):
         return Decimal(int_part + frac), 0
     return Decimal(int_part + "." + frac), len(frac)
 
 
-def _is_generated_report(path: Path, text: str | None = None) -> bool:
-    """Return True for machine-generated system reports excluded from drift audits."""
-    if path.name.lower() in _GENERATED_REPORT_FILENAMES:
-        return True
-    if text is None:
-        try:
-            with path.open("rb") as fh:
-                head = fh.read(256).decode("utf-8-sig", errors="ignore")
-        except OSError:
-            return False
-    else:
-        head = text.lstrip("\ufeff")[:256]
-    return head.lstrip().startswith(GENERATED_REPORT_MARKER)
+def _is_generated_report(path: Path | str, text: str | None = None) -> bool:
+    """Return True strictly for allowlisted machine-generated system report filenames."""
+    return _core_is_generated_report(path, text, allow_marker=False)
 
 
 def _declared_table_numbers(blanked_text: str) -> set[str]:
@@ -702,6 +758,20 @@ def _declared_table_numbers(blanked_text: str) -> set[str]:
     return declared
 
 
+def _detect_sign_before(text: str, start: int) -> int:
+    """Detect unary minus immediately before a number or Turkish prefix ``-%12,5``."""
+    pos = start - 1
+    while pos >= 0 and text[pos] in " \t":
+        pos -= 1
+    if pos >= 0 and text[pos] == "%":
+        pos -= 1
+        while pos >= 0 and text[pos] in " \t":
+            pos -= 1
+    if pos >= 0 and text[pos] in "-−–" and (pos == 0 or not text[pos - 1].isalnum()):
+        return -1
+    return 1
+
+
 def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
     """Extract numeric tokens and classify non-empirical ones (guardrail 3)."""
     out: list[NumberToken] = []
@@ -721,10 +791,6 @@ def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
     for m in _NUM_RE.finditer(text):
         raw = m.group(0)
         start, end = m.start(), m.end()
-        try:
-            parsed = _parse_number(raw, locale)
-        except (InvalidOperation, ValueError):
-            parsed = None
         before = text[max(0, start - 3) : start]
         after = text[end : end + 3]
         # Hyphenated identifiers: COVID-19, 2209-A, GPT-4, ISO-9001.
@@ -732,24 +798,27 @@ def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
             continue
         if after[:1].isalpha() or (after[:1] in "-–" and after[1:2].isalpha()):
             continue
-        sign = 1
-        if start >= 1 and text[start - 1] in "-−–" and (start < 2 or not text[start - 2].isalnum()):
-            sign = -1
-        if parsed is None:
-            continue
-        value, decimals = parsed
-        value = value * sign
+        sign = _detect_sign_before(text, start)
         win_start = max(0, start - 28)
         pre_fold = folded[win_start:start] if same_len else _fold(text[win_start:start])
         post_fold = folded[end : end + 28] if same_len else _fold(text[end : end + 28])
         pre_raw = text[max(0, start - 12) : start]
+        p_match = _P_BEFORE_RE.search(pre_raw.replace("−", "-"))
+        stat_ctx = bool(_STAT_BEFORE_RE.search(pre_raw))
+        try:
+            parsed = _parse_number(raw, locale, is_stat=bool(p_match or stat_ctx))
+        except (InvalidOperation, ValueError):
+            parsed = None
+        if parsed is None:
+            continue
+        value, decimals = parsed
+        value = value * sign
         is_percent = (
             after.lstrip()[:1] == "%"
             or before.rstrip().endswith("%")
             or bool(_PERCENT_WORD_BEFORE_RE.search(pre_fold))
             or bool(_PERCENT_WORD_AFTER_RE.match(post_fold))
         )
-        p_match = _P_BEFORE_RE.search(pre_raw.replace("−", "-"))
         kind = "p_value" if p_match else ("percent" if is_percent else "plain")
         tok = NumberToken(
             value=value,
@@ -760,7 +829,7 @@ def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
             end=end,
             p_op=p_match.group(1) if p_match else None,
         )
-        tok.stat_context = bool(_STAT_BEFORE_RE.search(pre_raw))
+        tok.stat_context = stat_ctx
         reason: str | None = None
         bspan = bracket_span_at[start]
         is_bracket_ref = False
@@ -777,7 +846,7 @@ def extract_numbers(text: str, *, locale: str = "en") -> list[NumberToken]:
             reason = "method_parameter"
         elif kind == "percent" and _CI_AFTER_RE.match(post_fold.lstrip("%").lstrip()):
             reason = "confidence_level"
-        elif _LABEL_BEFORE_RE.search(pre_fold):
+        elif kind == "plain" and decimals == 0 and _LABEL_BEFORE_RE.search(pre_fold):
             reason = "label"
         elif _STATUTE_AFTER_RE.match(post_fold):
             reason = "statute_or_grant_id"
@@ -820,11 +889,82 @@ def _comparable(n: NumberToken, r: NumberToken) -> tuple[bool, Decimal, int]:
         return (n.kind == r.kind, r.value, r.decimals)
     if n.kind == r.kind:
         return True, r.value, r.decimals
-    if n.kind == "percent" and r.kind == "plain" and r.decimals > 0 and abs(r.value) <= 1:
+    if (
+        n.kind == "percent"
+        and r.kind == "plain"
+        and r.decimals > 0
+        and 0 <= r.value <= 1
+        and n.value >= 0
+    ):
         return True, r.value * 100, max(r.decimals - 2, 0)
-    if n.kind == "plain" and r.kind == "percent" and n.decimals > 0 and abs(n.value) <= 1:
+    if (
+        n.kind == "plain"
+        and r.kind == "percent"
+        and n.decimals > 0
+        and 0 <= n.value <= 1
+        and r.value >= 0
+    ):
         return True, r.value / 100, r.decimals + 2
     return False, r.value, r.decimals
+
+
+def _norm_p_op(op: str | None) -> str:
+    if not op:
+        return "="
+    return {"≤": "<=", "≥": ">="}.get(op, op)
+
+
+def _crosses_significance_threshold(rv: Decimal, nv: Decimal) -> bool:
+    for alpha in _P_SIGNIFICANCE_THRESHOLDS:
+        if (rv >= alpha and nv < alpha) or (rv < alpha and nv >= alpha):
+            return True
+    return False
+
+
+def _compare_p_values(
+    n_op: str, nv: Decimal, ndec: int, r_op: str, rv: Decimal, rdec: int
+) -> str:
+    """Sound interval-containment p-value algebra: prose ``D`` must satisfy ``R ⊆ D``."""
+    if n_op == "=" and r_op == "=":
+        if nv == rv:
+            return "exact"
+        if _crosses_significance_threshold(rv, nv):
+            return "p_tightened" if nv < rv else "mismatch"
+        if rdec > ndec and abs(nv - rv) <= _tol(ndec):
+            return "rounded"
+        if ndec > rdec and abs(nv - rv) <= _tol(rdec):
+            return "more_precise"
+        return "p_tightened" if nv < rv else "mismatch"
+
+    # Draft asserts exact '=' when reference only gives a bound (fabricated precision)
+    if n_op == "=":
+        return "p_tightened" if (r_op in {"<", "<="} and nv < rv) else "mismatch"
+
+    # Draft asserts upper bound D = (0, nv) or (0, nv]
+    if n_op in {"<", "<="}:
+        if r_op == "=":
+            ok = (rv < nv) if n_op == "<" else (rv <= nv)
+            return "p_consistent" if ok else "p_tightened"
+        if r_op in {"<", "<="}:
+            # R=(0, rv) or (0, rv] ⊆ D=(0, nv) or (0, nv]
+            ok = (rv < nv) if (r_op == "<=" and n_op == "<") else (rv <= nv)
+            return "p_consistent" if ok else "p_tightened"
+        # Reference has lower bound ('>' / '>='), never contained in upper bound
+        return "p_tightened"
+
+    # Draft asserts lower bound D = (nv, 1] or [nv, 1]
+    if n_op in {">", ">="}:
+        if r_op == "=":
+            ok = (rv > nv) if n_op == ">" else (rv >= nv)
+            return "p_consistent" if ok else "mismatch"
+        if r_op in {">", ">="}:
+            # R=(rv, 1] or [rv, 1] ⊆ D=(nv, 1] or [nv, 1]
+            ok = (nv < rv) if (r_op == ">=" and n_op == ">") else (nv <= rv)
+            return "p_consistent" if ok else "mismatch"
+        # Reference has upper bound ('<' / '<='), never contained in lower bound
+        return "mismatch"
+
+    return "mismatch"
 
 
 def compare_numbers(n: NumberToken, r: NumberToken) -> str | None:
@@ -837,22 +977,9 @@ def compare_numbers(n: NumberToken, r: NumberToken) -> str | None:
     if not ok:
         return None
     if n.kind == "p_value":
-        n_op = n.p_op or "="
-        r_op = r.p_op or "="
-        if n_op in {"=",} and r_op == "=":
-            if n.value == rv:
-                return "exact"
-            if abs(n.value - rv) <= _tol(min(n.decimals, rdec)):
-                return "rounded"
-            return "p_tightened" if n.value < rv else "mismatch"
-        if n_op in {"<", "<=", "≤"}:
-            bound_ok = rv < n.value or (r_op == "=" and rv <= n.value)
-            if r_op in {"<", "<=", "≤"}:
-                bound_ok = rv <= n.value
-            return "p_consistent" if bound_ok else "p_tightened"
-        if n_op == "=" and r_op in {"<", "<=", "≤"}:
-            return "p_consistent" if n.value < rv else "mismatch"
-        return "p_consistent" if n.value >= rv else "mismatch"
+        return _compare_p_values(
+            _norm_p_op(n.p_op), n.value, n.decimals, _norm_p_op(r.p_op), rv, rdec
+        )
     if n.value == rv:
         return "exact"
     diff = abs(n.value - rv)
@@ -874,21 +1001,78 @@ def compare_numbers(n: NumberToken, r: NumberToken) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _is_tr_negated_or_potential_suffix(suffix: str) -> bool:
+    if not suffix:
+        return False
+    if suffix.startswith(_TR_NEG_OR_POTENTIAL_PREFIXES):
+        return True
+    for voice in _TR_VOICE_PREFIXES:
+        if suffix.startswith(voice):
+            rest = suffix[len(voice) :]
+            if rest.startswith(_TR_NEG_OR_POTENTIAL_PREFIXES):
+                return True
+    return False
+
+
 def _tr_hits(regex: re.Pattern[str], low_tr: str) -> list[str]:
     hits: list[str] = []
     for m in regex.finditer(low_tr):
         suffix = m.group(2) or ""
-        if suffix.startswith(_TR_NEG_SUFFIXES):
-            continue  # Turkish negation morpheme: "neden olmaz", "kanıtlamamaktadır"
+        if _is_tr_negated_or_potential_suffix(suffix):
+            continue  # Negated/potential: "neden olmaz", "yol açabilir", "kanıtlanmamıştır"
         hits.append(m.group(0))
     return hits
 
 
 def is_hedged(text: str) -> bool:
-    """True when TR/EN hedging or negation markers soften the sentence."""
+    """True when TR/EN hedging, negation, or associational markers soften the sentence."""
     if _HEDGE_EN_RE.search(text):
         return True
     return bool(_HEDGE_TR_RE.search(_fold_tr_lower(text)))
+
+
+def is_epistemically_hedged(text: str) -> bool:
+    """True when TR/EN epistemic-uncertainty or negation hedges soften the sentence.
+
+    Unlike :func:`is_hedged`, pure associational verbs (``associated``, ``correlated``,
+    ``linked to``, ``ilişkili``) do not count as epistemic hedges so certainty overclaims
+    on weak evidence tiers (``L2_ABSTRACT_ONLY`` / ``L3_METADATA_CITED``) are still flagged.
+    """
+    if _EPISTEMIC_HEDGE_EN_RE.search(text):
+        return True
+    return bool(_EPISTEMIC_HEDGE_TR_RE.search(_fold_tr_lower(text)))
+
+
+def _is_hedged_for_markers(
+    text: str,
+    markers: Sequence[str],
+    *,
+    epistemic_only: bool = False,
+) -> bool:
+    """Evaluate hedging on the clause containing the marker when a subordinate contrast exists."""
+    hedge_fn = is_epistemically_hedged if epistemic_only else is_hedged
+    if not hedge_fn(text):
+        return False
+    if not markers:
+        return True
+    has_contrast = bool(
+        _SUBORDINATE_LEAD_RE.match(text)
+        or re.search(r"(?:,\s*(?:but|yet|however)|;\s*(?:however|yet|but)?)", text, re.IGNORECASE)
+    )
+    if not has_contrast:
+        return True
+    clauses = [c.strip() for c in _CONTRAST_CLAUSE_SPLIT_RE.split(text) if c.strip()]
+    if len(clauses) <= 1:
+        return True
+    low_tr_clauses = [_fold_tr_lower(c) for c in clauses]
+    matched_clauses = [
+        clauses[idx]
+        for idx, c_low in enumerate(low_tr_clauses)
+        if any(_fold_tr_lower(mk) in c_low for mk in markers)
+    ]
+    if not matched_clauses:
+        return True
+    return all(hedge_fn(clause) for clause in matched_clauses)
 
 
 def causal_markers(text: str) -> list[str]:
@@ -941,12 +1125,16 @@ class KnowledgeContext:
             locale=locale if locale in {"tr", "en"} else "en",
         )
         for sid, src in ctx.sources.items():
-            if isinstance(src.get("citekey"), str):
-                ctx.citekeys[src["citekey"]] = sid
-            csl = src.get("csl") if isinstance(src.get("csl"), dict) else {}
-            authors = csl.get("author") if isinstance(csl.get("author"), list) else []
+            raw_ck = src.get("citekey")
+            if isinstance(raw_ck, str) and raw_ck:
+                ctx.citekeys[raw_ck] = sid
+            raw_csl = src.get("csl")
+            csl: dict[str, Any] = raw_csl if isinstance(raw_csl, dict) else {}
+            raw_authors = csl.get("author")
+            authors: list[Any] = raw_authors if isinstance(raw_authors, list) else []
             year = None
-            issued = csl.get("issued") if isinstance(csl.get("issued"), dict) else {}
+            raw_issued = csl.get("issued")
+            issued: dict[str, Any] = raw_issued if isinstance(raw_issued, dict) else {}
             parts = issued.get("date-parts") or issued.get("date_parts")
             if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0]:
                 year = str(parts[0][0])
@@ -980,14 +1168,15 @@ class KnowledgeContext:
             ctx.claim_tokens[cid] = content_tokens(statement)
             ctx.claim_entities[cid] = {_fold(m.group(0)) for m in _ENTITY_RE.finditer(statement)}
             stmt_nums = [t for t in extract_numbers(statement, locale=ctx.locale) if t.empirical]
-            primary = stmt_nums or struct_nums
-            secondary = ev_nums if primary else []
-            if not primary:
-                comparable_kinds = [t for t in ev_nums]
-                if len(comparable_kinds) <= 2:
-                    primary = ev_nums
-                else:
-                    secondary = ev_nums
+            if stmt_nums:
+                primary = stmt_nums
+                secondary = struct_nums + ev_nums
+            elif struct_nums:
+                primary = struct_nums
+                secondary = ev_nums
+            else:
+                primary = ev_nums
+                secondary = []
             ctx.primary_numbers[cid] = primary
             ctx.secondary_numbers[cid] = secondary
         return ctx
@@ -1163,22 +1352,22 @@ def _numeric_findings(
         if res in {"rounded", "more_precise"}:
             rounded.append({"reported": n.raw, "anchored": r.raw, "relation": res})
     for n in unmatched:
-        best_drift: tuple[Decimal, int, str, NumberToken] | None = None
+        best_drift: tuple[Decimal, int, int, str, NumberToken] | None = None
         for idx, r in enumerate(primary):
             if idx in consumed:
                 continue
             res = compare_numbers(n, r)
             if res is None or res in rank:
                 continue
-            ok, rv, _ = _comparable(n, r)
+            _, rv, _ = _comparable(n, r)
             dist = abs(abs(n.value) - abs(rv)) if res == "sign_flip" else abs(n.value - rv)
             prio = 0 if res in {"sign_flip", "p_tightened"} else 1
             if best_drift is None or (prio, dist) < (best_drift[1], best_drift[0]):
-                best_drift = (dist, prio, res, r)
+                best_drift = (dist, prio, idx, res, r)
         if best_drift is None:
             continue
-        _, _, res, r = best_drift
-        consumed.add(primary.index(r))
+        _, _, best_idx, res, r = best_drift
+        consumed.add(best_idx)
         subtype = {
             "sign_flip": "sign_flip",
             "p_tightened": "p_tightened",
@@ -1243,7 +1432,7 @@ def audit_document(
     file_label: str = "<memory>",
 ) -> dict[str, Any]:
     """Audit one Markdown document against the claim/evidence ledger (pure function)."""
-    if text.lstrip("\ufeff").lstrip().startswith(GENERATED_REPORT_MARKER):
+    if file_label != "<memory>" and _is_generated_report(Path(file_label)):
         return {
             "file": file_label,
             "sentences_analyzed": 0,
@@ -1323,7 +1512,7 @@ def audit_document(
                         sent=sent,
                         claim_id=cid,
                         message=f"Anchor references unknown claim {cid}.",
-                        remediation="Create the claim with 'ri knowledge' or fix the anchor ID.",
+                        remediation="Create the claim with 'ri claim add' or fix the anchor ID.",
                     )
                 )
 
@@ -1340,7 +1529,6 @@ def audit_document(
         )
         if anaphora and matches:
             guard["anaphora_links"] += 1
-        hedged = is_hedged(sent.text)
 
         for match in matches:
             tiers[f"tier{match.tier}"] += 1
@@ -1391,9 +1579,13 @@ def audit_document(
             modality = str(claim.get("modality") or "")
             causal = causal_markers(sent.text)
             certain = certainty_markers(sent.text)
-            if (causal or certain) and hedged:
+            causal_hedged = _is_hedged_for_markers(sent.text, causal)
+            tier_markers_hedged = _is_hedged_for_markers(
+                sent.text, certain + causal, epistemic_only=True
+            )
+            if (causal and causal_hedged) or ((certain or causal) and tier_markers_hedged):
                 guard["hedge_guards"] += 1
-            if allow_modality and modality != "causal" and causal and not hedged:
+            if allow_modality and modality != "causal" and causal and not causal_hedged:
                 sent_findings.append(
                     _finding(
                         CLAIM_MODALITY_ESCALATION,
@@ -1456,7 +1648,7 @@ def audit_document(
             weak_tier = tier in {"L2_ABSTRACT_ONLY", "L3_METADATA_CITED"} or bool(
                 src_tiers & {"L2_ABSTRACT_ONLY", "L3_METADATA_CITED"}
             ) and "L1_FULLTEXT_SPAN" not in src_tiers
-            if allow_modality and weak_tier and (certain or causal) and not hedged:
+            if allow_modality and weak_tier and (certain or causal) and not tier_markers_hedged:
                 sent_findings.append(
                     _finding(
                         TIER_OVERCLAIM_DRIFT,
@@ -1632,7 +1824,7 @@ def load_knowledge_context(ws: Workspace) -> KnowledgeContext:
 
 
 def _new_batch_id() -> str:
-    return f"drift-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(3)}"
+    return generate_batch_id("drift", token_bytes=3)
 
 
 def write_drift_packet(
@@ -1641,8 +1833,6 @@ def write_drift_packet(
     ctx: KnowledgeContext,
 ) -> tuple[str, str, str]:
     """Write ``.research/drift/<batch_id>.json`` atomically; return (batch_id, path, sha256)."""
-    from research_intel.audit.living_watch import atomic_write_text
-
     batch_id = _new_batch_id()
     items: list[dict[str, Any]] = []
     for idx, f_item in enumerate(
@@ -1659,9 +1849,9 @@ def write_drift_packet(
                         "evidence_id": ev.get("evidence_id"),
                         "source_id": ev.get("source_id"),
                         "relation": link.get("relation"),
-                        "untrusted_excerpt": redact_secrets(str(ev.get("verbatim_quote") or ""))[
-                            :400
-                        ],
+                        "untrusted_excerpt": wrap_untrusted_excerpt(
+                            redact_secrets(str(ev.get("verbatim_quote") or ""))[:400]
+                        ),
                     }
                 )
         items.append(
@@ -1686,9 +1876,7 @@ def write_drift_packet(
                 "evidence_excerpts": excerpts,
             }
         )
-    canonical = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    packet_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    packet = {
+    packet_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "packet_kind": "claim_drift_review",
         "batch_id": batch_id,
@@ -1704,11 +1892,36 @@ def write_drift_packet(
         ),
         "items": items,
         "waived_items": result["waived_items"],
-        "items_sha256": packet_sha,
     }
-    target = ws.research_dir / DRIFT_PACKET_DIRNAME / f"{batch_id}.json"
-    atomic_write_text(target, json.dumps(packet, ensure_ascii=False, indent=2) + "\n")
+    target, packet_sha, _sealed = seal_and_write_packet(
+        ws.research_dir / DRIFT_PACKET_DIRNAME,
+        batch_id,
+        packet_payload,
+        digest_field="items_sha256",
+    )
     return batch_id, _rel_posix(ws, target), packet_sha
+
+
+def verify_drift_packet(
+    ws: Workspace,
+    batch_id: str,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Load and cryptographically verify a sealed claim-drift review packet (constant-time)."""
+    ws_id: str | None = None
+    try:
+        ws_id = ws.load_config().workspace_id
+    except Exception:  # noqa: BLE001
+        ws_id = None
+    _target, packet, _digest = load_and_verify_packet(
+        ws.research_dir / DRIFT_PACKET_DIRNAME,
+        batch_id,
+        expected_sha256=expected_sha256,
+        expected_workspace_id=ws_id,
+        digest_field="items_sha256",
+    )
+    return packet
 
 
 def run_claim_drift(
@@ -1843,9 +2056,12 @@ __all__ = [
     "compare_numbers",
     "extract_directives",
     "extract_numbers",
+    "is_epistemically_hedged",
     "is_hedged",
     "load_knowledge_context",
     "parse_document",
     "run_claim_drift",
     "section_role",
+    "verify_drift_packet",
+    "write_drift_packet",
 ]

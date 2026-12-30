@@ -12,21 +12,17 @@ requires zero edits to the core engine.
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from research_intel.core.io_utils import read_text_utf8
 from research_intel.core.security import resolve_safe_path
 from research_intel.core.text import (
     extract_citations,
     fold_tr,
     norm_words,
     normalize_doi,
-    parse_markdown_sections,
-    parse_pipe_tables,
     strip_markdown,
 )
 from research_intel.core.workspace import Workspace
@@ -50,7 +46,11 @@ DEFAULT_PLACEHOLDER_PATTERNS: tuple[str, ...] = (
 )
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
-_RELATIVE_LINK_RE = re.compile(r"\]\((?!https?://|mailto:|#)[^)]+\)")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]+\)")
+_RELATIVE_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\((?!https?://|mailto:|#)[^)\n]+\)")
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
+_ISO_YM_RE = re.compile(r"\b((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])(?:[-/.]\d{1,2})?\b")
+_YEAR_4DIGIT_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _HEADING_PREFIX_RE = re.compile(
     r"^(?:(?:chapter|section|part|bolum|kisim)\s+[0-9ivxlcdm]+[\s.:;-]*|\d+(?:\.\d+)*\.?\s+)",
     flags=re.IGNORECASE,
@@ -61,6 +61,30 @@ _BRACKET_NUMERIC_CITE_RE = re.compile(
 _IEEE_RANGE_CITE_RE = re.compile(r"\[(\d+)\]\s*[-–—]\s*\[(\d+)\]")
 _PAREN_NUMERIC_CITE_RE = re.compile(
     r"\((\d{1,3}(?:\s*[-–—]\s*\d{1,3})?(?:\s*,\s*\d{1,3}(?:\s*[-–—]\s*\d{1,3})?)*)\)"
+)
+_VANCOUVER_NON_CITE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:ages?|aged|yas\w*|years?|yil\w*|months?|ay|aylar\w*|weeks?|hafta\w*|"
+    r"days?|gun\w*|hours?|saat\w*|minutes?|dakika\w*|seconds?|saniye\w*|"
+    r"groups?|grup\w*|cohorts?|kohort\w*|clusters?|kume\w*|arms?|kol\w*|"
+    r"sites?|samples?|orneklem\w*|scores?|puan\w*|scales?|olcek\w*|"
+    r"ranges?|aralik\w*|items?|madde\w*|questions?|soru\w*|trials?|"
+    r"sessions?|steps?|adim\w*|phases?|stages?|asama\w*|levels?|duzey\w*|"
+    r"grades?|sinif\w*|tables?|tablo\w*|figures?|figs?\.?|sekil\w*|"
+    r"eqs?\.?|equations?|denklem\w*|sections?|bolum\w*|chapters?|appendix|ek|"
+    r"cases?|olgu\w*|patients?|hasta\w*|subjects?|katilimci\w*|models?|"
+    r"percent(?:age|ile)?s?|yuzde\w*|iqr|ci|sd|ss|mean|ortalama|median|ortanca|"
+    r"min|max|n|k|df|accuracy|rate|ratio|count|total|sum|size|number|sayi|toplam|oran|"
+    r"of|at|to|from|is|was|were|by|per)"
+    r"(?:\s+[A-Za-z0-9]{1,2})?"
+    r"|[%=<>±~]"
+    r"|\b\d+(?:\.\d+)?\s*(?:mg|kg|g|cm|mm|m|ms|s|hz|db|tl|usd|eur|gbp|%)?"
+    r")\s*$",
+    flags=re.IGNORECASE,
+)
+_VANCOUVER_LIST_PREFIX_RE = re.compile(
+    r"(?:^|\n|[:;—–]\s*|,\s*|\b(?:and|or|ve|veya)\s+)$",
+    flags=re.IGNORECASE,
 )
 _APA_PAREN_CITE_RE = re.compile(
     r"\([A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]+(?:\s+(?:et\s+al\.|vd\.|(?:and|ve|&)\s+[A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü'-]+))?,\s*(?:18|19|20)\d{2}[a-z]?\)"
@@ -126,19 +150,21 @@ def _load_pack_rules_safe(
         requested_rules = cfg.active_pack.rules_file
 
     if requested_rules:
-        root = pack_root(pack_id, packs_dir=packs_dir)
+        root = pack_root(pack_id, packs_dir=packs_dir, workspace_root=ws.root)
         candidate = resolve_safe_path(root, requested_rules)
         if candidate.is_file():
-            return load_pack_rules(pack_id, requested_rules, packs_dir=packs_dir)
+            return load_pack_rules(
+                pack_id, requested_rules, packs_dir=packs_dir, workspace_root=ws.root
+            )
         # Workspace.init_workspace defaults unknown packs to rules/<pack_id>.json;
         # fall back transparently to pack.json's declared default_rules.
         if requested_rules == f"rules/{pack_id}.json":
-            return load_pack_rules(pack_id, None, packs_dir=packs_dir)
+            return load_pack_rules(pack_id, None, packs_dir=packs_dir, workspace_root=ws.root)
         raise FileNotFoundError(
             f"Configured rules_file {requested_rules!r} not found in pack {pack_id!r}"
         )
 
-    return load_pack_rules(pack_id, None, packs_dir=packs_dir)
+    return load_pack_rules(pack_id, None, packs_dir=packs_dir, workspace_root=ws.root)
 
 
 def _locate_document(
@@ -218,8 +244,8 @@ def _clean_char_count(body: str) -> int:
     return len(strip_markdown(_strip_comments(body)))
 
 
-def _parse_number(raw: str) -> float | None:
-    """Parse integer/decimal numbers supporting both EN (1,200.50) and TR (1.200,50) formats."""
+def _parse_number(raw: str, *, locale: str | None = None) -> float | None:
+    """Parse integer/decimal numbers cleanly across EN (1,200.50 / 1.500) and TR (1.200,50)."""
     if not raw:
         return None
     cleaned = re.sub(r"(?:TRY|USD|EUR|GBP|TL|\$|€|£)", "", raw, flags=re.IGNORECASE).strip()
@@ -234,6 +260,8 @@ def _parse_number(raw: str) -> float | None:
     if token[0] in "+-":
         sign, token = token[0], token[1:]
 
+    norm_locale = (locale or "").strip().lower() or None
+
     if "," in token and "." in token:
         if token.rfind(",") > token.rfind("."):
             # Turkish / European style: 12.500,75
@@ -242,12 +270,17 @@ def _parse_number(raw: str) -> float | None:
             # US / UK style: 12,500.75
             token = token.replace(",", "")
     elif "," in token:
-        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", token):
+        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3}){2,}", token):
+            token = token.replace(",", "")
+        elif re.fullmatch(r"[1-9]\d{0,2},\d{3}", token) and norm_locale != "tr":
             token = token.replace(",", "")
         else:
             token = token.replace(",", ".")
-    elif "." in token and re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", token):
-        token = token.replace(".", "")
+    elif "." in token:
+        if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3}){2,}", token):
+            token = token.replace(".", "")
+        elif re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", token) and norm_locale == "tr":
+            token = token.replace(".", "")
 
     try:
         return float(sign + token)
@@ -297,7 +330,7 @@ def _check_placeholders(
 
 
 def _check_relative_links(md_text: str, errors: list[str]) -> list[str]:
-    cleaned = _strip_fences(_strip_comments(md_text))
+    cleaned = _MD_IMAGE_RE.sub("", _strip_fences(_strip_comments(md_text)))
     hits: list[str] = []
     for match in _RELATIVE_LINK_RE.finditer(cleaned):
         hits.append(match.group(0))
@@ -454,6 +487,33 @@ def _expand_numeric_list(expr: str) -> set[int]:
     return out
 
 
+def _extract_vancouver_paren_citations(body_text: str) -> set[int]:
+    """Extract parenthetical Vancouver citations while ignoring age/group/list false positives."""
+    cited: set[int] = set()
+    for m in _PAREN_NUMERIC_CITE_RE.finditer(body_text):
+        before = body_text[max(0, m.start() - 48) : m.start()]
+        after = body_text[m.end() : min(len(body_text), m.end() + 16)]
+        folded_before = fold_tr(before, ascii_fold=True)
+
+        # Skip demographic, statistical, group-label, or unit-preceded parentheticals
+        # (e.g., `ages (18-25)`, `Group A (12)`, `accuracy (95)`, `50 mg (12)`).
+        if _VANCOUVER_NON_CITE_PREFIX_RE.search(folded_before):
+            continue
+
+        # Skip inline numbered list markers like `(1) first, (2) second` or `steps: (1) plan`.
+        after_stripped = after.lstrip()
+        has_punct_after = bool(after) and after[0] in ".,;:?!\n"
+        if _VANCOUVER_LIST_PREFIX_RE.search(before) and not has_punct_after and after_stripped:
+            continue
+
+        # Require a preceding word character (>= 2 chars) so bare standalone `(95)` is skipped.
+        if not re.search(r"[A-Za-zÇĞİÖŞÜçğıöşü]{2,}\s*$", before):
+            continue
+
+        cited.update(_expand_numeric_list(m.group(1)))
+    return cited
+
+
 def _check_citations_and_references(
     secs: dict[str, str],
     rules: dict[str, Any],
@@ -472,7 +532,7 @@ def _check_citations_and_references(
     ref_heading, ref_body = ref_sec
     entries = _extract_reference_entries(ref_body)
     body_text = "\n".join(
-        _strip_fences(_strip_comments(body))
+        _INLINE_CODE_RE.sub("", _strip_fences(_strip_comments(body)))
         for heading, body in secs.items()
         if heading != ref_heading
     )
@@ -499,8 +559,7 @@ def _check_citations_and_references(
         for m in _BRACKET_NUMERIC_CITE_RE.finditer(body_text):
             cited_nums.update(_expand_numeric_list(m.group(1)))
         if citation_mode == "numeric":
-            for m in _PAREN_NUMERIC_CITE_RE.finditer(body_text):
-                cited_nums.update(_expand_numeric_list(m.group(1)))
+            cited_nums.update(_extract_vancouver_paren_citations(body_text))
 
         ref_nums: set[int] = set()
         for idx, entry in enumerate(entries, start=1):
@@ -703,35 +762,54 @@ def _check_keywords_line(
     max_kw: int | None,
     aliases: Sequence[str] = ("keywords", "anahtar kelimeler"),
     errors: list[str],
+    warnings: list[str] | None = None,
+    missing_severity: str = "ignore",
+    label: str = "keywords",
     results: list[dict[str, Any]],
-) -> None:
+) -> bool:
     if min_kw is None or max_kw is None:
-        return
+        return False
     kw_line: str | None = None
     kw_sec = _find_section(secs, aliases)
     if kw_sec is not None:
         kw_lines = strip_markdown(_strip_comments(kw_sec[1])).splitlines()
         kw_line = next((ln.strip() for ln in kw_lines if ln.strip()), None)
     else:
+        folded_doc = fold_tr(_strip_comments(md_text), ascii_fold=True)
         for alias in aliases:
             pat = re.compile(
-                rf"(?:^|\n)\s*\**{re.escape(alias)}\**\s*[:\-]\s*(.+)",
+                rf"(?:^|\n)\s*(?:[-*•]\s*)?\**{re.escape(alias)}\**\s*[:\-]\**\s*(.+)",
                 flags=re.IGNORECASE,
             )
-            m = pat.search(fold_tr(_strip_comments(md_text), ascii_fold=True))
+            m = pat.search(folded_doc)
             if m:
                 kw_line = m.group(1).strip()
                 break
     if not kw_line:
-        return
-    sep = ";" if ";" in kw_line and "," not in kw_line else ","
+        if missing_severity == "error":
+            errors.append(
+                f"Required {label} line missing (expected {min_kw}-{max_kw} keywords)"
+            )
+            results.append(
+                {"rule": f"{label} {min_kw}-{max_kw}", "value": 0, "ok": False, "missing": True}
+            )
+        elif missing_severity == "warning" and warnings is not None:
+            warnings.append(
+                f"Recommended {label} line missing (expected {min_kw}-{max_kw} keywords)"
+            )
+            results.append(
+                {"rule": f"{label} {min_kw}-{max_kw}", "value": 0, "ok": False, "missing": True}
+            )
+        return False
+    sep = ";" if ";" in kw_line else ","
     items = [p.strip() for p in strip_markdown(kw_line).split(sep) if p.strip()]
     ok = min_kw <= len(items) <= max_kw
-    results.append({"rule": f"keywords {min_kw}-{max_kw}", "value": len(items), "ok": ok})
+    results.append({"rule": f"{label} {min_kw}-{max_kw}", "value": len(items), "ok": ok})
     if not ok:
         errors.append(
-            f"Keyword count ({len(items)}) outside allowed range [{min_kw}, {max_kw}]"
+            f"Keyword count ({len(items)}) outside allowed range [{min_kw}, {max_kw}] ({label})"
         )
+    return True
 
 
 def _finalize_result(
@@ -751,424 +829,6 @@ def _finalize_result(
     }
 
 
-# ---------------------------------------------------------------------------
-# 1. Literature Review (PRISMA 2020) Validator
-# ---------------------------------------------------------------------------
-
-_PRISMA_LABEL_MAP: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
-    (key, tuple(re.compile(pat) for pat in patterns))
-    for key, patterns in (
-        (
-            "other_removed_before_screening",
-            (
-                r"other reason",
-                r"diger neden",
-                r"automation tools",
-                r"otomasyon\w*.*(?:cikarilan|elenen|dislanan)",
-            ),
-        ),
-        (
-            "duplicates_removed",
-            (r"duplicate", r"mukerrer", r"tekrar\w*", r"yinele\w*"),
-        ),
-        (
-            "records_identified",
-            (
-                r"records identified",
-                r"identified",
-                r"tanimlanan kayit",
-                r"belirlenen kayit",
-                r"saptanan kayit",
-            ),
-        ),
-        (
-            "reports_excluded_fulltext",
-            (
-                r"reports excluded",
-                r"full-text excluded",
-                r"full text excluded",
-                r"tam met(?:in|n)\w*.*(?:dislanan|cikarilan)",
-            ),
-        ),
-        (
-            "records_excluded_title_abstract",
-            (
-                r"records excluded",
-                r"title/abstract excluded",
-                r"title and abstract excluded",
-                r"taramada dislanan",
-                r"baslik\w*\s*(?:ve|/)\s*ozet\w*.*(?:dislanan|elenen)",
-            ),
-        ),
-        ("records_screened", (r"records screened", r"screened", r"taranan kayit")),
-        ("reports_not_retrieved", (r"not retrieved", r"erisilemeyen", r"ulasilamayan")),
-        (
-            "reports_sought",
-            (
-                r"reports sought",
-                r"sought for retrieval",
-                r"tam met(?:in|n)\w*.*(?:aranan|istenen)",
-                r"erisim\w*.*aranan",
-            ),
-        ),
-        (
-            "reports_assessed",
-            (
-                r"reports assessed",
-                r"assessed for eligibility",
-                r"uygunlu\w*(?:\s+\w+)?\s+degerlendirilen",
-                r"tam met(?:in|n)\w*.*degerlendirilen",
-            ),
-        ),
-        (
-            "studies_included",
-            (r"studies included", r"included in review", r"dahil edilen calisma", r"dahil edilen"),
-        ),
-    )
-)
-
-
-def _extract_prisma_counts_from_md(md_text: str) -> dict[str, int] | None:
-    cleaned = _strip_comments(md_text)
-    tables = parse_pipe_tables(cleaned)
-    counts: dict[str, int] = {}
-    for rows in tables:
-        if not rows:
-            continue
-        headers = list(rows[0].keys())
-        label_col: str | None = None
-        count_col: str | None = None
-        for h in headers:
-            fh = fold_tr(h, ascii_fold=True)
-            if label_col is None and any(
-                k in fh for k in ("stage", "step", "prisma", "item", "asama", "adim")
-            ):
-                label_col = h
-                continue
-            if count_col is None and any(
-                k in fh for k in ("count", "n", "records", "sayi", "adet")
-            ):
-                count_col = h
-        if label_col is None or count_col is None:
-            continue
-
-        matched_in_table: dict[str, int] = {}
-        for row in rows:
-            lbl = fold_tr(row.get(label_col, ""), ascii_fold=True)
-            num = _parse_number(row.get(count_col, ""))
-            if num is None or not math.isfinite(num):
-                continue
-            for key, patterns in _PRISMA_LABEL_MAP:
-                if any(pat.search(lbl) for pat in patterns):
-                    matched_in_table[key] = int(round(num))
-                    break
-        if len(matched_in_table) >= 3:
-            counts.update(matched_in_table)
-            break
-    return counts or None
-
-
-def _validate_prisma_counts(
-    counts: dict[str, Any],
-    errors: list[str],
-    *,
-    source_label: str,
-) -> dict[str, Any]:
-    parsed: dict[str, int] = {}
-    int_keys = (
-        "records_identified",
-        "duplicates_removed",
-        "other_removed_before_screening",
-        "records_screened",
-        "records_excluded_title_abstract",
-        "reports_sought",
-        "reports_not_retrieved",
-        "reports_assessed",
-        "reports_excluded_fulltext",
-        "studies_included",
-    )
-    for k in int_keys:
-        if k in counts and counts[k] is not None:
-            val = counts[k]
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-                or int(val) != val
-            ):
-                errors.append(
-                    f"PRISMA ({source_label}) field {k!r} must be an integer, got {val!r}"
-                )
-                continue
-            ival = int(val)
-            if ival < 0:
-                errors.append(f"PRISMA ({source_label}) field {k!r} cannot be negative ({ival})")
-            parsed[k] = ival
-
-    # Equation 1: identified - duplicates - other == screened
-    if "records_identified" in parsed and "records_screened" in parsed:
-        dups = parsed.get("duplicates_removed", 0)
-        other = parsed.get("other_removed_before_screening", 0)
-        expected = parsed["records_identified"] - dups - other
-        if expected != parsed["records_screened"]:
-            errors.append(
-                f"PRISMA ({source_label}) screening mismatch: "
-                f"records_identified ({parsed['records_identified']}) - duplicates ({dups})"
-                f"{f' - other ({other})' if other else ''} = {expected}, "
-                f"but records_screened = {parsed['records_screened']}"
-            )
-
-    # Equation 2: screened - excluded_title_abstract == reports_sought (or assessed)
-    if "records_screened" in parsed and "records_excluded_title_abstract" in parsed:
-        excl_ta = parsed["records_excluded_title_abstract"]
-        after_screen = parsed["records_screened"] - excl_ta
-        if "reports_sought" in parsed:
-            if after_screen != parsed["reports_sought"]:
-                errors.append(
-                    f"PRISMA ({source_label}) retrieval mismatch: "
-                    f"records_screened ({parsed['records_screened']}) - "
-                    f"records_excluded_title_abstract ({excl_ta}) "
-                    f"= {after_screen}, but reports_sought = {parsed['reports_sought']}"
-                )
-        elif "reports_assessed" in parsed:
-            not_ret = parsed.get("reports_not_retrieved", 0)
-            if after_screen - not_ret != parsed["reports_assessed"]:
-                errors.append(
-                    f"PRISMA ({source_label}) full-text assessment mismatch: "
-                    f"expected {after_screen - not_ret}, "
-                    f"got reports_assessed = {parsed['reports_assessed']}"
-                )
-
-    # Equation 3: reports_sought - reports_not_retrieved == reports_assessed
-    if "reports_sought" in parsed and "reports_assessed" in parsed:
-        not_ret = parsed.get("reports_not_retrieved", 0)
-        expected_assessed = parsed["reports_sought"] - not_ret
-        if expected_assessed != parsed["reports_assessed"]:
-            errors.append(
-                f"PRISMA ({source_label}) assessment mismatch: "
-                f"reports_sought ({parsed['reports_sought']}) - "
-                f"reports_not_retrieved ({not_ret}) = {expected_assessed}, "
-                f"but reports_assessed = {parsed['reports_assessed']}"
-            )
-
-    # Equation 4: reports_assessed - reports_excluded_fulltext == studies_included
-    if (
-        "reports_assessed" in parsed
-        and "reports_excluded_fulltext" in parsed
-        and "studies_included" in parsed
-    ):
-        expected_inc = parsed["reports_assessed"] - parsed["reports_excluded_fulltext"]
-        if expected_inc != parsed["studies_included"]:
-            errors.append(
-                f"PRISMA ({source_label}) inclusion mismatch: "
-                f"reports_assessed ({parsed['reports_assessed']}) - "
-                f"reports_excluded_fulltext ({parsed['reports_excluded_fulltext']}) "
-                f"= {expected_inc}, but studies_included = {parsed['studies_included']}"
-            )
-
-    # Sanity bound: studies_included <= records_identified
-    if "studies_included" in parsed and "records_identified" in parsed:
-        if parsed["studies_included"] > parsed["records_identified"]:
-            errors.append(
-                f"PRISMA ({source_label}) impossible count: "
-                f"studies_included ({parsed['studies_included']}) > "
-                f"records_identified ({parsed['records_identified']})"
-            )
-
-    # Optional exclusion_reasons sum check
-    reasons = counts.get("exclusion_reasons")
-    if isinstance(reasons, dict) and "reports_excluded_fulltext" in parsed:
-        reason_sum = 0
-        for rname, rcount in reasons.items():
-            if (
-                isinstance(rcount, bool)
-                or not isinstance(rcount, (int, float))
-                or not math.isfinite(rcount)
-                or int(rcount) != rcount
-                or rcount < 0
-            ):
-                errors.append(
-                    f"PRISMA ({source_label}) invalid exclusion reason count "
-                    f"for {rname!r}: {rcount!r}"
-                )
-            else:
-                reason_sum += int(rcount)
-        if reason_sum != parsed["reports_excluded_fulltext"]:
-            errors.append(
-                f"PRISMA ({source_label}) full-text exclusion reasons sum ({reason_sum}) "
-                f"!= reports_excluded_fulltext ({parsed['reports_excluded_fulltext']})"
-            )
-
-    return parsed
-
-
-def validate_prisma_review(
-    ws: Workspace,
-    *,
-    stage: str | None = None,
-    strict: bool = False,
-    packs_dir: Path | str | None = None,
-) -> dict[str, Any]:
-    """Declarative PRISMA 2020 systematic literature review validator."""
-    rules = _load_pack_rules_safe(ws, "literature-review", packs_dir=packs_dir)
-    cfg = ws.load_config()
-    norm_stage = (stage or "").strip().lower().replace("_", "-") or None
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    results: list[dict[str, Any]] = []
-    checks: dict[str, Any] = {"stage": norm_stage}
-
-    # 1. Always validate structured pack_config["prisma"] if present
-    prisma_cfg = cfg.pack_config.get("prisma")
-    cfg_counts: dict[str, int] | None = None
-    if isinstance(prisma_cfg, dict):
-        if "database_register" in prisma_cfg or "other_methods" in prisma_cfg:
-            from research_intel.export.prisma_flow import validate_prisma_flow_counts
-
-            db_errs, db_warns = validate_prisma_flow_counts(prisma_cfg, strict=False)
-            errors.extend(db_errs)
-            warnings.extend(db_warns)
-            checks["prisma_dual_branch_config"] = prisma_cfg
-        else:
-            cfg_counts = _validate_prisma_counts(prisma_cfg, errors, source_label="pack_config")
-            checks["prisma_config"] = cfg_counts
-
-    # 1b. Dual-screener ledger (sources/screening.jsonl): CG5 fail-closed on unresolved FT conflicts
-    screening_path = ws.sources_dir / "screening.jsonl"
-    if screening_path.is_file():
-        from research_intel.audit.screening import summarize_screening
-        from research_intel.export.prisma_flow import (
-            compute_prisma_counts,
-            validate_prisma_flow_counts,
-        )
-
-        scr_summary = summarize_screening(ws)
-        checks["screening_ledger"] = scr_summary
-        ft_info = scr_summary["stages"]["full_text"]
-        if ft_info["conflicts_pending"] > 0:
-            errors.append(
-                f"PRISMA CG5 blocked: {ft_info['conflicts_pending']} unresolved full-text "
-                f"screening conflict(s) ({ft_info['conflicts_pending_ids']}); resolve via "
-                "'ri screen resolve'."
-            )
-        ta_info = scr_summary["stages"]["title_abstract"]
-        if ta_info["conflicts_pending"] > 0 and not scr_summary["auto_advance_uncertain"]:
-            warnings.append(
-                f"PRISMA screening: {ta_info['conflicts_pending']} unresolved title/abstract "
-                f"conflict(s) ({ta_info['conflicts_pending_ids']})."
-            )
-        ledger_counts = compute_prisma_counts(ws)
-        l_errs, l_warns = validate_prisma_flow_counts(ledger_counts, strict=False)
-        for le in l_errs:
-            if le not in errors:
-                errors.append(le)
-        for lw in l_warns:
-            if lw not in warnings:
-                warnings.append(lw)
-        checks["prisma_dual_branch"] = ledger_counts
-
-    # 2. Locate protocol or systematic review deliverable
-    is_protocol = norm_stage == "protocol"
-    protocol_cands = tuple(
-        _get_nested(rules, "document_candidates.protocol", [])
-        or ("outputs/drafts/review-protocol.md", "outputs/review-protocol.md")
-    )
-    review_cands = tuple(
-        _get_nested(rules, "document_candidates.review", [])
-        or (
-            "outputs/drafts/systematic-review.md",
-            "outputs/systematic-review.md",
-            "outputs/drafts/review.md",
-        )
-    )
-
-    if is_protocol:
-        doc_path = _locate_document(ws, ("review_protocol", "protocol"), protocol_cands)
-    else:
-        doc_path = _locate_document(ws, ("systematic_review", "review"), review_cands)
-        if doc_path is None and norm_stage is None:
-            doc_path = _locate_document(ws, ("review_protocol", "protocol"), protocol_cands)
-            if doc_path is not None:
-                is_protocol = True
-
-    if doc_path is None:
-        msg = (
-            "PRISMA review protocol (outputs/drafts/review-protocol.md) not found"
-            if is_protocol
-            else "Systematic review manuscript (outputs/drafts/systematic-review.md) not found"
-        )
-        if norm_stage in {"protocol", "screen", "extract", "synthesize", "audit"} or strict:
-            errors.append(msg)
-        else:
-            warnings.append(msg)
-        checks["document_found"] = False
-        return _finalize_result(errors, warnings, checks, strict=strict)
-
-    md_text = read_text_utf8(doc_path)
-    secs = parse_markdown_sections(md_text, max_level=3)
-    checks["document_found"] = True
-    checks["file"] = str(doc_path)
-    checks["document_kind"] = "protocol" if is_protocol else "systematic_review"
-
-    # 3. Required sections
-    sec_specs = (
-        rules.get("protocol_required_sections", [])
-        if is_protocol
-        else rules.get("review_required_sections", [])
-    )
-    _check_required_sections(
-        secs, sec_specs, md_text=md_text, stage=norm_stage, errors=errors, results=results
-    )
-
-    # 4. Inclusion/exclusion criteria, search databases & risk-of-bias elements
-    folded_body = fold_tr(_strip_comments(md_text), ascii_fold=True)
-    for elem in rules.get("methods_required_elements", []):
-        elem_id = str(elem["id"])
-        req_in_protocol = bool(elem.get("required_in_protocol", True))
-        if is_protocol and not req_in_protocol:
-            continue
-        keywords = [fold_tr(str(k), ascii_fold=True) for k in elem.get("keywords", [])]
-        if keywords and not any(k in folded_body for k in keywords):
-            errors.append(
-                f"PRISMA 2020 required methodological element missing: {elem_id} "
-                f"(expected keywords such as {elem.get('keywords', [])[:4]})"
-            )
-
-    # 5. PRISMA flow counts in Markdown + cross-check with pack_config
-    md_counts = _extract_prisma_counts_from_md(md_text)
-    if md_counts is not None:
-        parsed_md = _validate_prisma_counts(md_counts, errors, source_label="markdown_table")
-        checks["prisma_table"] = parsed_md
-        if cfg_counts is not None:
-            for k in set(cfg_counts) & set(parsed_md):
-                if cfg_counts[k] != parsed_md[k]:
-                    errors.append(
-                        f"PRISMA count mismatch between pack_config and Markdown table for {k!r}: "
-                        f"config={cfg_counts[k]} vs markdown={parsed_md[k]}"
-                    )
-    elif not is_protocol and cfg_counts is None:
-        errors.append(
-            "PRISMA 2020 flow counts missing: provide a PRISMA flow summary table in the review "
-            "or pack_config['prisma'] counts"
-        )
-
-    # 6. Placeholders, relative links, citations & catalog DOIs
-    checks["placeholders"] = _check_placeholders(md_text, rules, errors)
-    checks["relative_links"] = _check_relative_links(md_text, errors)
-    if not is_protocol:
-        checks["citations"] = _check_citations_and_references(
-            secs, rules, ws, citation_mode="author-year", errors=errors, warnings=warnings
-        )
-    checks["sections"] = results
-    return _finalize_result(errors, warnings, checks, strict=strict)
-
-
-# ---------------------------------------------------------------------------
-# 2. Journal Article (IMRaD + APA7 / IEEE / Vancouver) Validator
-# ---------------------------------------------------------------------------
-
-
 def _has_disclosure_statement(
     secs: dict[str, str],
     md_text: str,
@@ -1186,6 +846,59 @@ def _has_disclosure_statement(
     return False
 
 
+# ---------------------------------------------------------------------------
+# Backward-compatible facade delegations (keep ALLOWED_VALIDATOR_ENTRY_POINTS intact)
+# ---------------------------------------------------------------------------
+
+
+def _extract_prisma_counts_from_md(
+    md_text: str,
+    *,
+    locale: str | None = None,
+) -> dict[str, int] | None:
+    from research_intel.packs.val_literature_review import (
+        _extract_prisma_counts_from_md as _impl,
+    )
+
+    return _impl(md_text, locale=locale)
+
+
+def _flatten_dual_branch_prisma_counts(dual: dict[str, Any]) -> dict[str, int]:
+    from research_intel.packs.val_literature_review import (
+        _flatten_dual_branch_prisma_counts as _impl,
+    )
+
+    return _impl(dual)
+
+
+def _validate_prisma_counts(
+    counts: dict[str, Any],
+    errors: list[str],
+    *,
+    source_label: str,
+) -> dict[str, Any]:
+    from research_intel.packs.val_literature_review import (
+        _validate_prisma_counts as _impl,
+    )
+
+    return _impl(counts, errors, source_label=source_label)
+
+
+def validate_prisma_review(
+    ws: Workspace,
+    *,
+    stage: str | None = None,
+    strict: bool = False,
+    packs_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Declarative PRISMA 2020 systematic literature review validator."""
+    from research_intel.packs.val_literature_review import (
+        validate_prisma_review as _impl,
+    )
+
+    return _impl(ws, stage=stage, strict=strict, packs_dir=packs_dir)
+
+
 def validate_imrad_article(
     ws: Workspace,
     *,
@@ -1194,142 +907,11 @@ def validate_imrad_article(
     packs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Declarative IMRaD journal article validator supporting apa7, ieee, and vancouver."""
-    rules = _load_pack_rules_safe(ws, "journal-article", packs_dir=packs_dir)
-    cfg = ws.load_config()
-    norm_stage = (stage or "").strip().lower().replace("_", "-") or None
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    results: list[dict[str, Any]] = []
-    checks: dict[str, Any] = {"stage": norm_stage}
-
-    # 1. Style profile validation (apa7 | ieee | vancouver)
-    allowed_profiles = list(rules.get("allowed_style_profiles") or ["apa7", "ieee", "vancouver"])
-    default_profile = str(rules.get("default_style_profile") or "ieee")
-    raw_profile = (
-        cfg.pack_config.get("style_profile")
-        or cfg.pack_config.get("citation_style")
-        or default_profile
-    )
-    style_profile = str(raw_profile).strip().lower()
-    checks["style_profile"] = style_profile
-    if style_profile not in allowed_profiles:
-        errors.append(
-            f"Unsupported journal style_profile {style_profile!r}; "
-            f"must be one of {allowed_profiles}"
-        )
-        profile_cfg: dict[str, Any] = (
-            rules.get("style_profiles", {}).get(default_profile, {})
-        )
-    else:
-        profile_cfg = rules.get("style_profiles", {}).get(style_profile, {})
-
-    # 2. Optional revise-and-resubmit response letter check
-    if norm_stage == "revise-and-resubmit":
-        resp_cands = tuple(
-            _get_nested(rules, "document_candidates.response_to_reviewers", [])
-            or (
-                "outputs/drafts/response-to-reviewers.md",
-                "outputs/response-to-reviewers.md",
-            )
-        )
-        resp_path = _locate_document(ws, ("response_to_reviewers", "response"), resp_cands)
-        if resp_path is None:
-            errors.append(
-                "Response-to-reviewers document (outputs/drafts/response-to-reviewers.md) missing "
-                "for revise-and-resubmit stage"
-            )
-            checks["response_to_reviewers"] = {"found": False}
-        else:
-            resp_text = read_text_utf8(resp_path)
-            resp_placeholders = _check_placeholders(resp_text, rules, errors)
-            checks["response_to_reviewers"] = {
-                "found": True,
-                "file": str(resp_path),
-                "placeholders": resp_placeholders,
-            }
-
-    # 3. Locate IMRaD manuscript
-    ms_cands = tuple(
-        _get_nested(rules, "document_candidates.manuscript", [])
-        or (
-            "outputs/drafts/imrad-manuscript.md",
-            "outputs/drafts/manuscript.md",
-            "outputs/manuscript.md",
-        )
-    )
-    doc_path = _locate_document(ws, ("manuscript", "imrad_manuscript", "article"), ms_cands)
-    if doc_path is None:
-        msg = "IMRaD manuscript (outputs/drafts/imrad-manuscript.md) not found"
-        if norm_stage in {"draft", "audit", "submit", "revise-and-resubmit"} or strict:
-            errors.append(msg)
-        else:
-            warnings.append(msg)
-        checks["document_found"] = False
-        return _finalize_result(errors, warnings, checks, strict=strict)
-
-    md_text = read_text_utf8(doc_path)
-    secs = parse_markdown_sections(md_text, max_level=3)
-    checks["document_found"] = True
-    checks["file"] = str(doc_path)
-
-    # 4. Required IMRaD sections + style-profile abstract word bounds
-    sec_specs: list[dict[str, Any]] = []
-    for raw_spec in rules.get("required_sections", []):
-        spec = dict(raw_spec)
-        if spec.get("id") == "abstract":
-            if "abstract_min_words" in profile_cfg:
-                spec["min_words"] = int(profile_cfg["abstract_min_words"])
-            if "abstract_max_words" in profile_cfg:
-                spec["max_words"] = int(profile_cfg["abstract_max_words"])
-        sec_specs.append(spec)
-    _check_required_sections(
-        secs, sec_specs, md_text=md_text, stage=norm_stage, errors=errors, results=results
+    from research_intel.packs.val_journal_article import (
+        validate_imrad_article as _impl,
     )
 
-    # 5. Keywords check (when present)
-    _check_keywords_line(
-        secs,
-        md_text,
-        min_kw=profile_cfg.get("keywords_min"),
-        max_kw=profile_cfg.get("keywords_max"),
-        errors=errors,
-        results=results,
-    )
-
-    # 6. Mandatory ethics & data-availability disclosures (optional AI warning)
-    disclosure_status: dict[str, bool] = {}
-    for disc in rules.get("required_disclosures", []):
-        did = str(disc["id"])
-        aliases = list(disc.get("aliases") or [did])
-        present = _has_disclosure_statement(secs, md_text, aliases)
-        disclosure_status[did] = present
-        if not present:
-            if disc.get("severity", "error") == "warning":
-                warnings.append(f"Recommended journal disclosure missing: {did}")
-            else:
-                errors.append(
-                    f"Required journal disclosure missing: {did} "
-                    f"(include a heading or labeled statement such as {aliases[:3]})"
-                )
-    checks["disclosures"] = disclosure_status
-
-    # 7. Citations matching active style profile, placeholders, relative links
-    citation_mode = str(profile_cfg.get("citation_style") or "numeric-bracket")
-    if style_profile == "apa7":
-        citation_mode = "apa7"
-    checks["citations"] = _check_citations_and_references(
-        secs, rules, ws, citation_mode=citation_mode, errors=errors, warnings=warnings
-    )
-    checks["placeholders"] = _check_placeholders(md_text, rules, errors)
-    checks["relative_links"] = _check_relative_links(md_text, errors)
-    checks["sections"] = results
-    return _finalize_result(errors, warnings, checks, strict=strict)
-
-
-# ---------------------------------------------------------------------------
-# 3. Thesis / Dissertation (Bilingual TR+EN Abstract + Chapters) Validator
-# ---------------------------------------------------------------------------
+    return _impl(ws, stage=stage, strict=strict, packs_dir=packs_dir)
 
 
 def validate_thesis_workspace(
@@ -1340,144 +922,11 @@ def validate_thesis_workspace(
     packs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Declarative graduate thesis validator (chapter structure + bilingual TR/EN abstracts)."""
-    rules = _load_pack_rules_safe(ws, "thesis", packs_dir=packs_dir)
-    cfg = ws.load_config()
-    norm_stage = (stage or "").strip().lower().replace("_", "-") or None
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    results: list[dict[str, Any]] = []
-    checks: dict[str, Any] = {"stage": norm_stage}
-
-    cands = tuple(
-        _get_nested(rules, "document_candidates", [])
-        or (
-            "outputs/drafts/thesis.md",
-            "outputs/drafts/dissertation.md",
-            "outputs/drafts/thesis-outline.md",
-            "outputs/thesis.md",
-        )
-    )
-    doc_path = _locate_document(ws, ("thesis", "dissertation", "outline"), cands)
-    if doc_path is None:
-        msg = "Thesis manuscript/outline (outputs/drafts/thesis.md) not found"
-        if (
-            norm_stage
-            in {"proposal", "literature", "methodology", "findings", "writing", "defense-ready"}
-            or strict
-        ):
-            errors.append(msg)
-        else:
-            warnings.append(msg)
-        checks["document_found"] = False
-        return _finalize_result(errors, warnings, checks, strict=strict)
-
-    md_text = read_text_utf8(doc_path)
-    secs = parse_markdown_sections(md_text, max_level=3)
-    checks["document_found"] = True
-    checks["file"] = str(doc_path)
-
-    # 1. Bilingual Turkish (Özet) + English (Abstract) verification
-    bi_cfg = rules.get("bilingual_abstract") or {}
-    require_bilingual = cfg.pack_config.get(
-        "require_bilingual_abstract", bool(bi_cfg.get("required", True))
-    )
-    tr_aliases = list(bi_cfg.get("tr_aliases") or ["ozet", "turkce ozet"])
-    en_aliases = list(bi_cfg.get("en_aliases") or ["abstract", "english abstract"])
-    abs_min = int(bi_cfg.get("min_words", 50))
-    abs_max = int(bi_cfg.get("max_words", 350))
-
-    tr_sec = _find_section(secs, tr_aliases)
-    en_sec = _find_section(secs, en_aliases, exclude_headings={tr_sec[0]} if tr_sec else None)
-
-    bilingual_check: dict[str, Any] = {
-        "required": bool(require_bilingual),
-        "tr_found": tr_sec is not None,
-        "en_found": en_sec is not None,
-    }
-
-    if require_bilingual:
-        if tr_sec is None:
-            errors.append("Bilingual thesis requirement failed: Turkish 'Özet' section is missing")
-        if en_sec is None:
-            errors.append(
-                "Bilingual thesis requirement failed: English 'Abstract' section is missing"
-            )
-    else:
-        if tr_sec is None and en_sec is None:
-            errors.append("Thesis must include an Abstract ('Özet' or 'Abstract') section")
-
-    for label, sec in (("Özet (TR)", tr_sec), ("Abstract (EN)", en_sec)):
-        if sec is None:
-            continue
-        words = _clean_word_count(sec[1])
-        bilingual_check[f"{label}_words"] = words
-        if words < abs_min:
-            errors.append(f"Thesis {label} too short: {words} words (minimum {abs_min})")
-        elif words > abs_max:
-            errors.append(f"Thesis {label} exceeds word limit: {words} words (maximum {abs_max})")
-
-    if tr_sec is not None and en_sec is not None:
-        tr_norm = norm_words(strip_markdown(_strip_comments(tr_sec[1])))
-        en_norm = norm_words(strip_markdown(_strip_comments(en_sec[1])))
-        if tr_norm and tr_norm == en_norm:
-            errors.append(
-                "Bilingual thesis 'Özet' and 'Abstract' contain identical text; "
-                "provide distinct Turkish and English abstracts"
-            )
-    checks["bilingual_abstract"] = bilingual_check
-
-    # 2. Required chapters (stage-aware)
-    _check_required_sections(
-        secs,
-        rules.get("required_chapters", []),
-        md_text=md_text,
-        stage=norm_stage,
-        errors=errors,
-        results=results,
+    from research_intel.packs.val_thesis import (
+        validate_thesis_workspace as _impl,
     )
 
-    # 3. Ethics / Originality declaration
-    ethics_cfg = rules.get("ethics_declaration") or {}
-    ethics_stages = set(ethics_cfg.get("stages") or ["writing", "defense-ready"])
-    need_ethics = (
-        norm_stage is None
-        or norm_stage in ethics_stages
-        or cfg.privacy_policy.ethics_approval_required
-    )
-    if need_ethics:
-        eth_aliases = list(
-            ethics_cfg.get("aliases")
-            or [
-                "ethics",
-                "ethical approval",
-                "declaration of originality",
-                "etik",
-                "etik kurul",
-                "ozgunluk beyani",
-            ]
-        )
-        has_ethics = _has_disclosure_statement(secs, md_text, eth_aliases)
-        checks["ethics_declaration"] = has_ethics
-        if not has_ethics:
-            errors.append(
-                "Thesis ethics/originality declaration missing (add an Ethics/Originality "
-                "section or labeled statement)"
-            )
-
-    # 4. Citations, placeholders, relative links
-    checks["citations"] = _check_citations_and_references(
-        secs, rules, ws, citation_mode="author-year", errors=errors, warnings=warnings
-    )
-    checks["placeholders"] = _check_placeholders(md_text, rules, errors)
-    checks["relative_links"] = _check_relative_links(md_text, errors)
-    checks["sections"] = results
-    return _finalize_result(errors, warnings, checks, strict=strict)
-
-
-# ---------------------------------------------------------------------------
-# 4. Generic Grant Proposal (Work Packages + Budget Sum + Risks) Validator
-# ---------------------------------------------------------------------------
+    return _impl(ws, stage=stage, strict=strict, packs_dir=packs_dir)
 
 
 def _check_grant_work_plan(
@@ -1486,106 +935,14 @@ def _check_grant_work_plan(
     pack_config: dict[str, Any],
     errors: list[str],
     warnings: list[str],
+    *,
+    locale: str | None = None,
 ) -> dict[str, Any]:
-    wp_rules = rules.get("work_plan") or {}
-    aliases = list(
-        wp_rules.get("section_aliases")
-        or ["work plan", "work packages", "timeline", "calisma takvimi", "is paketleri"]
+    from research_intel.packs.val_grant_proposal import (
+        _check_grant_work_plan as _impl,
     )
-    wp_sec = _find_section(secs, aliases)
-    if wp_sec is None:
-        return {"found": False}
 
-    tables = parse_pipe_tables(_strip_comments(wp_sec[1]))
-    if not tables or not tables[0]:
-        errors.append("Grant Work Plan section must contain a non-empty work-package table")
-        return {"found": True, "table_found": False}
-
-    rows = tables[0]
-    headers = list(rows[0].keys())
-
-    def _pick_col(*needles: str) -> str | None:
-        for h in headers:
-            fh = fold_tr(h, ascii_fold=True)
-            if any(n in fh for n in needles):
-                return h
-        return None
-
-    col_wp = _pick_col("wp", "work package", "package", "task", "is paketi", "faaliyet")
-    col_month = _pick_col("month", "duration", "timeline", "ay", "sure")
-    col_pct = _pick_col("weight", "contribution", "share", "katki", "%")
-
-    max_months = int(
-        pack_config.get("max_months")
-        or pack_config.get("duration_months")
-        or wp_rules.get("default_max_months", 36)
-    )
-    min_wps = int(wp_rules.get("min_work_packages", 2))
-    target_pct = int(wp_rules.get("contribution_total", 100))
-
-    wp_count = 0
-    total_pct = 0.0
-    has_pct_values = False
-    observed_max_month = 0
-
-    for row in rows:
-        first_cell = fold_tr(next(iter(row.values()), ""), ascii_fold=True).strip()
-        wp_cell = fold_tr(row.get(col_wp, ""), ascii_fold=True).strip() if col_wp else first_cell
-        if first_cell in _SUMMARY_ROW_TOKENS or wp_cell in _SUMMARY_ROW_TOKENS:
-            continue
-
-        wp_count += 1
-        if col_pct is not None:
-            cell = row.get(col_pct, "")
-            pct_matches = re.findall(r"%\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*%", cell)
-            if pct_matches:
-                has_pct_values = True
-                raw_val = pct_matches[-1][0] or pct_matches[-1][1]
-                parsed = _parse_number(raw_val)
-                if parsed is not None:
-                    total_pct += parsed
-            else:
-                parsed = _parse_number(cell)
-                if parsed is not None:
-                    has_pct_values = True
-                    total_pct += parsed
-
-        if col_month is not None:
-            months = [int(x) for x in re.findall(r"\d+", row.get(col_month, ""))]
-            if months:
-                observed_max_month = max(observed_max_month, max(months))
-
-    if wp_count < min_wps:
-        errors.append(
-            f"Grant work plan must include at least {min_wps} work packages (found {wp_count})"
-        )
-
-    if col_pct is not None and has_pct_values:
-        if not math.isclose(total_pct, float(target_pct), abs_tol=0.01):
-            errors.append(
-                f"Work-package contribution weights must sum to {target_pct}% "
-                f"(got {total_pct:g}%)"
-            )
-    elif col_pct is None:
-        warnings.append("Work-package table has no contribution/weight (%) column")
-
-    if col_month is not None:
-        if observed_max_month <= 0:
-            errors.append("Work-package timeline contains no valid month numbers")
-        elif observed_max_month > max_months:
-            errors.append(
-                f"Work-package duration ({observed_max_month} months) "
-                f"exceeds limit ({max_months} months)"
-            )
-
-    return {
-        "found": True,
-        "table_found": True,
-        "work_package_count": wp_count,
-        "contribution_sum": total_pct if has_pct_values else None,
-        "max_month": observed_max_month,
-        "max_months_limit": max_months,
-    }
+    return _impl(secs, rules, pack_config, errors, warnings, locale=locale)
 
 
 def _check_grant_budget(
@@ -1593,166 +950,14 @@ def _check_grant_budget(
     rules: dict[str, Any],
     pack_config: dict[str, Any],
     errors: list[str],
+    *,
+    locale: str | None = None,
 ) -> dict[str, Any]:
-    budget_rules = rules.get("budget") or {}
-    cfg_budget = pack_config.get("budget")
-    max_amount: float | None = None
-    if isinstance(cfg_budget, dict) and isinstance(cfg_budget.get("max_amount"), (int, float)):
-        max_amount = float(cfg_budget["max_amount"])
-    elif isinstance(budget_rules.get("default_max_budget"), (int, float)):
-        max_amount = float(budget_rules["default_max_budget"])
+    from research_intel.packs.val_grant_proposal import (
+        _check_grant_budget as _impl,
+    )
 
-    excluded_raw = list(budget_rules.get("excluded_items") or [])
-    if isinstance(cfg_budget, dict) and isinstance(cfg_budget.get("excluded_items"), list):
-        excluded_raw.extend(cfg_budget["excluded_items"])
-    excluded_norm = [fold_tr(str(x), ascii_fold=True).split("(")[0].strip() for x in excluded_raw]
-
-    info: dict[str, Any] = {"max_amount": max_amount}
-    cfg_total: float | None = None
-
-    # 1. Validate pack_config["budget"] if present
-    if isinstance(cfg_budget, dict):
-        items = cfg_budget.get("items")
-        declared = cfg_budget.get("total")
-        if isinstance(items, dict):
-            item_sum = 0.0
-            for cat, amt in items.items():
-                if isinstance(amt, bool) or not isinstance(amt, (int, float)):
-                    errors.append(f"Budget config item {cat!r} has non-numeric amount: {amt!r}")
-                    continue
-                if amt < 0:
-                    errors.append(f"Budget config item {cat!r} cannot be negative ({amt})")
-                item_sum += float(amt)
-                fcat = fold_tr(str(cat), ascii_fold=True)
-                for ex in excluded_norm:
-                    if ex and ex in fcat and amt > 0:
-                        errors.append(
-                            f"Excluded budget category used in pack_config: {cat} ({amt})"
-                        )
-            info["config_items_sum"] = round(item_sum, 2)
-            if isinstance(declared, (int, float)):
-                cfg_total = float(declared)
-                if not math.isclose(item_sum, cfg_total, abs_tol=0.01):
-                    errors.append(
-                        f"Budget config items sum ({item_sum:g}) does not match declared total "
-                        f"({cfg_total:g})"
-                    )
-            else:
-                cfg_total = item_sum
-        elif isinstance(declared, (int, float)):
-            cfg_total = float(declared)
-
-        if cfg_total is not None:
-            info["config_total"] = round(cfg_total, 2)
-            if cfg_total < 0:
-                errors.append(f"Budget total cannot be negative ({cfg_total:g})")
-            if max_amount is not None and cfg_total > max_amount:
-                errors.append(
-                    f"Budget total ({cfg_total:g}) exceeds maximum allowed cap ({max_amount:g})"
-                )
-
-    # 2. Validate Markdown Budget table if document sections are available
-    if secs is not None:
-        aliases = list(
-            budget_rules.get("section_aliases")
-            or ["budget", "budget justification", "butce", "butce gerekcesi"]
-        )
-        b_sec = _find_section(secs, aliases)
-        if b_sec is not None:
-            tables = parse_pipe_tables(_strip_comments(b_sec[1]))
-            if not tables or not tables[0]:
-                errors.append("Grant Budget section must contain a structured budget table")
-                info["table_found"] = False
-                return info
-
-            rows = tables[0]
-            headers = list(rows[0].keys())
-            col_amount: str | None = None
-            col_cat: str | None = None
-            for h in headers:
-                fh = fold_tr(h, ascii_fold=True)
-                if col_amount is None and any(
-                    k in fh for k in ("amount", "cost", "budget", "tutar", "maliyet", "total")
-                ):
-                    col_amount = h
-                if col_cat is None and any(
-                    k in fh for k in ("category", "item", "line", "kalem", "gider", "tur")
-                ):
-                    col_cat = h
-
-            if col_amount is None:
-                errors.append("Grant Budget table is missing an Amount/Cost/Tutar column")
-                info["table_found"] = True
-                return info
-
-            line_sum = 0.0
-            declared_row_total: float | None = None
-            line_count = 0
-            for row in rows:
-                first_cell = fold_tr(next(iter(row.values()), ""), ascii_fold=True).strip()
-                cat_cell = (
-                    fold_tr(row.get(col_cat, ""), ascii_fold=True).strip()
-                    if col_cat
-                    else first_cell
-                )
-                amt = _parse_number(row.get(col_amount, ""))
-                is_total = (
-                    first_cell in _SUMMARY_ROW_TOKENS
-                    or cat_cell in _SUMMARY_ROW_TOKENS
-                    or first_cell.startswith("total")
-                    or first_cell.startswith("toplam")
-                )
-                if is_total:
-                    if amt is not None:
-                        declared_row_total = amt
-                    continue
-                if amt is None:
-                    errors.append(
-                        f"Budget table row has unparseable amount in column {col_amount!r}: "
-                        f"{row.get(col_amount, '')!r}"
-                    )
-                    continue
-                if amt < 0:
-                    errors.append(f"Budget table row has negative amount: {amt:g}")
-                line_sum += amt
-                line_count += 1
-                for ex in excluded_norm:
-                    if ex and ex in cat_cell and amt > 0:
-                        errors.append(f"Excluded budget category in table: {cat_cell} ({amt:g})")
-
-            info["table_found"] = True
-            info["table_line_count"] = line_count
-            info["table_items_sum"] = round(line_sum, 2)
-            info["table_declared_total"] = (
-                round(declared_row_total, 2) if declared_row_total is not None else None
-            )
-
-            if line_count == 0:
-                errors.append("Grant Budget table must contain at least one budget line item")
-            if declared_row_total is not None and not math.isclose(
-                line_sum, declared_row_total, abs_tol=0.01
-            ):
-                errors.append(
-                    f"Grant Budget table items sum ({line_sum:g}) does not match Total row "
-                    f"({declared_row_total:g})"
-                )
-            effective_table_total = (
-                declared_row_total if declared_row_total is not None else line_sum
-            )
-            if max_amount is not None and effective_table_total > max_amount:
-                errors.append(
-                    f"Grant Budget table total ({effective_table_total:g}) exceeds maximum cap "
-                    f"({max_amount:g})"
-                )
-            if cfg_total is not None and not math.isclose(
-                effective_table_total, cfg_total, abs_tol=0.01
-            ):
-                errors.append(
-                    f"Budget mismatch between pack_config ({cfg_total:g}) and Markdown table "
-                    f"({effective_table_total:g})"
-                )
-
-    return info
+    return _impl(secs, rules, pack_config, errors, locale=locale)
 
 
 def validate_grant_proposal(
@@ -1763,69 +968,11 @@ def validate_grant_proposal(
     packs_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Declarative generic grant proposal validator (sections, work packages, budget sum, risks)."""
-    rules = _load_pack_rules_safe(ws, "grant-proposal", packs_dir=packs_dir)
-    cfg = ws.load_config()
-    norm_stage = (stage or "").strip().lower().replace("_", "-") or None
-
-    errors: list[str] = []
-    warnings: list[str] = []
-    results: list[dict[str, Any]] = []
-    checks: dict[str, Any] = {"stage": norm_stage}
-
-    cands = tuple(
-        _get_nested(rules, "document_candidates", [])
-        or (
-            "outputs/drafts/grant-proposal.md",
-            "outputs/grant-proposal.md",
-            "outputs/drafts/proposal.md",
-        )
-    )
-    doc_path = _locate_document(ws, ("grant_proposal", "proposal"), cands)
-
-    if doc_path is None:
-        # Still validate workspace budget config even before the Markdown draft is written
-        checks["budget"] = _check_grant_budget(None, rules, cfg.pack_config, errors)
-        msg = "Grant proposal document (outputs/drafts/grant-proposal.md) not found"
-        if norm_stage in {"budget-timeline", "review", "submission-ready"} or strict:
-            errors.append(msg)
-        else:
-            warnings.append(msg)
-        checks["document_found"] = False
-        return _finalize_result(errors, warnings, checks, strict=strict)
-
-    md_text = read_text_utf8(doc_path)
-    secs = parse_markdown_sections(md_text, max_level=3)
-    checks["document_found"] = True
-    checks["file"] = str(doc_path)
-
-    # 1. Required sections (stage-aware)
-    _check_required_sections(
-        secs,
-        rules.get("required_sections", []),
-        md_text=md_text,
-        stage=norm_stage,
-        errors=errors,
-        results=results,
+    from research_intel.packs.val_grant_proposal import (
+        validate_grant_proposal as _impl,
     )
 
-    # 2. Work packages & budget validation (when applicable to stage)
-    if norm_stage in {None, "budget-timeline", "review", "submission-ready"}:
-        checks["work_plan"] = _check_grant_work_plan(
-            secs, rules, cfg.pack_config, errors, warnings
-        )
-        checks["budget"] = _check_grant_budget(secs, rules, cfg.pack_config, errors)
-    else:
-        checks["budget"] = _check_grant_budget(None, rules, cfg.pack_config, errors)
-
-    # 3. Citations, placeholders, relative links
-    if norm_stage not in {"concept"}:
-        checks["citations"] = _check_citations_and_references(
-            secs, rules, ws, citation_mode="author-year", errors=errors, warnings=warnings
-        )
-    checks["placeholders"] = _check_placeholders(md_text, rules, errors)
-    checks["relative_links"] = _check_relative_links(md_text, errors)
-    checks["sections"] = results
-    return _finalize_result(errors, warnings, checks, strict=strict)
+    return _impl(ws, stage=stage, strict=strict, packs_dir=packs_dir)
 
 
 __all__ = [

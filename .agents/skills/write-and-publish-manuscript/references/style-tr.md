@@ -1,8 +1,8 @@
 # Akademik Türkçe Yazım, Üslup ve Anlamsal Eleştiri Rehberi (`locale: "tr"`)
 
-## 1. İki Katmanlı Yazım Denetimi (Mekanik Taban + Anlamsal Eleştiri)
+## 1. Üç Katmanlı Yazım ve Köken Denetimi (Katman 0 Mekanik Taban + Katman 1 Anlamsal Triyaj + Katman 2 Eleştiri)
 
-`uv run ri check writing <dosya.md> --lang tr --strict --json` komutu **yalnızca hızlı bir mekanik tabandır** (`writing-tr.json` düzenli ifade kurallarıyla abartı, belirsizlik, uzun cümle ve yer tutucuları yakalar). Mekanik tabandan geçmek metnin bilimsel olarak kusursuz olduğu anlamına gelmez; güçlü Host Agent ardından aşağıdaki **5 Anlamsal Eleştiri** eksenini tek tek denetler:
+Yazım kalitesi **üç katmanlı** denetlenir: **Katman 0** deterministik araçlar (`ri check writing <dosya.md> --lang tr --strict --json`, `ri check claim-drift`, `ri check stats-integrity`) yalnızca hızlı bir mekanik tabandır (`writing-tr.json` abartı, belirsizlik, uzun cümle ve yer tutucuları yakalar) — bu tabandan geçmek metnin bilimsel olarak kusursuz olduğu anlamına gelmez; **Katman 1** yalıtılmış `fast` katmanlı `semantic-auditor` iddia kayması ve 4 sınıflı atıf bağlamı triyajı yapar; **Katman 2** ise güçlü Host Agent ile aşağıdaki **5 Anlamsal Eleştiri** eksenini tek tek denetler:
 
 | Anlamsal Risk | Türkçe Metinde Tipik Belirti | Doğru Akademik Düzeltme |
 | :--- | :--- | :--- |

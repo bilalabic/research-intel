@@ -33,6 +33,25 @@ def _finite_or_none(value: float | None) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
+def hedges_j(df: float) -> float:
+    """Exact Hedges (1981) small-sample bias correction factor J(df) via log-gamma.
+
+    Computes ``Gamma(df/2) / (sqrt(df/2) * Gamma((df-1)/2))`` using ``math.lgamma`` for
+    ``df <= 1e4`` and the exact asymptotic Stirling series for larger ``df`` to avoid
+    float64 cancellation.
+    """
+    if isinstance(df, bool) or not isinstance(df, (int, float)):
+        raise ValueError(f"Hedges J requires finite numeric df > 1; got {df!r}.")
+    df_f = float(df)
+    if not math.isfinite(df_f) or df_f <= 1.0:
+        raise ValueError(f"Hedges J requires finite df > 1; got {df!r}.")
+    if df_f > 1e4:
+        inv = 1.0 / df_f
+        return float(math.exp(-0.75 * inv - 0.5 * (inv * inv) - 0.375 * (inv**3)))
+    half = 0.5 * df_f
+    return float(math.exp(math.lgamma(half) - 0.5 * math.log(half) - math.lgamma(half - 0.5)))
+
+
 def _to_1d_finite(values: Sequence[float], *, name: str, min_len: int = 1) -> np.ndarray:
     arr = np.asarray(values, dtype=float)
     if arr.ndim != 1:
@@ -151,8 +170,8 @@ def t_test_two_sample(
             hedges_g = None
     else:
         cohens_d = _finite_or_none(mean_diff_s / pooled_sd_s)
-        # Hedges (1981) small-sample bias correction factor J
-        correction_j = 1.0 - 3.0 / (4.0 * df_pooled - 1.0)
+        # Exact Hedges (1981) small-sample bias correction factor J(df_pooled) via log-gamma
+        correction_j = hedges_j(df_pooled)
         hedges_g = _finite_or_none(cohens_d * correction_j) if cohens_d is not None else None
 
     out: dict[str, Any] = {

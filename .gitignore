@@ -7,16 +7,27 @@ __pycache__/
 dist/
 build/
 
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
 # Test & lint caches
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 .coverage
+coverage.xml
 htmlcov/
 
 # Research Intelligence disposable layer
 .research/
 
-# OS / editor noise
+# IDE, agent-local & OS noise
+.vscode/
+.idea/
+.claude/settings.local.json
 .DS_Store
 Thumbs.db

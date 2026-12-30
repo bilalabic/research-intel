@@ -11,12 +11,13 @@ Implements ADR-009 & BUG-03 fix:
 from __future__ import annotations
 
 import re
+import unicodedata
 import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from research_intel.core.text import fold_tr, norm_words, normalize_doi, text_similarity
+from research_intel.core.text import fold_tr, norm_words, text_similarity
 from research_intel.discovery import arxiv, crossref, europe_pmc, openalex
 from research_intel.discovery.http_client import (
     AcademicHttpClient,
@@ -25,6 +26,7 @@ from research_intel.discovery.http_client import (
     clean_doi_for_schema,
     clean_openalex_id,
     get_openalex_api_key,
+    normalize_doi_strict,
 )
 from research_intel.schemas.catalog import AuthoritySource, VorStatus
 from research_intel.schemas.common import CliMessage, VerificationStatus
@@ -37,6 +39,30 @@ _ZENODO_DOI_RE = re.compile(r"^10\.5281/zenodo\.(\d+)$", re.IGNORECASE)
 _ZENODO_URL_ID_RE = re.compile(r"zenodo\.org/records?/(\d+)", re.IGNORECASE)
 _ZENODO_MAX_ID_PROXIMITY = 5
 _TR_DIACRITIC_RE = re.compile(r"[çğıİöşüÇĞÖŞÜ]")
+_TR_UNIQUE_DIACRITIC_RE = re.compile(r"[ğĞşŞıİ]")
+_DE_FR_SIGNAL_WORDS: frozenset[str] = frozenset(
+    {
+        "der",
+        "die",
+        "das",
+        "und",
+        "uber",
+        "fur",
+        "mit",
+        "ein",
+        "eine",
+        "des",
+        "les",
+        "une",
+        "pour",
+        "dans",
+        "sur",
+        "avec",
+        "etude",
+        "zur",
+        "von",
+    }
+)
 _TR_SIGNAL_WORDS: frozenset[str] = frozenset(
     {
         "ve",
@@ -145,6 +171,7 @@ _EN_SIGNAL_WORDS: frozenset[str] = frozenset(
         "teachers",
     }
 )
+_HANDLE_NOT_FOUND_CODES: frozenset[int] = frozenset({100, 200})
 
 
 def _strip_arxiv_version(arxiv_id: str | None) -> str | None:
@@ -152,6 +179,41 @@ def _strip_arxiv_version(arxiv_id: str | None) -> str | None:
         return None
     norm = arxiv.normalize_arxiv_id(arxiv_id) or arxiv_id.strip()
     return _ARXIV_VERSION_RE.sub("", norm).lower() if norm else None
+
+
+def _is_preprint_doi(doi: str | None) -> bool:
+    if not doi:
+        return False
+    low = doi.lower()
+    return low.startswith(
+        (
+            "10.48550/arxiv.",
+            "10.1101/",
+            "10.21203/",
+            "10.31219/",
+            "10.31234/",
+            "10.2139/ssrn.",
+            "10.20944/preprints",
+            "10.26434/chemrxiv",
+            "10.31222/osf.io/",
+        )
+    )
+
+
+def _is_arxiv_only_record(rec: ProviderRecord) -> bool:
+    doi = clean_doi_for_schema(rec.doi)
+    has_non_preprint_doi = bool(doi and not _is_preprint_doi(doi))
+    if has_non_preprint_doi:
+        return False
+    if rec.provider == "arxiv":
+        return True
+    if doi and _ARXIV_DOI_RE.match(doi):
+        return True
+    if rec.venue and "arxiv" in rec.venue.lower():
+        return True
+    if rec.arxiv_id and not doi and (rec.is_preprint or rec.vor_status != "vor"):
+        return True
+    return False
 
 
 def _are_linked_preprint_vor(a: ProviderRecord, b: ProviderRecord) -> bool:
@@ -173,6 +235,89 @@ def _are_linked_preprint_vor(a: ProviderRecord, b: ProviderRecord) -> bool:
     arx_b = _strip_arxiv_version(b.arxiv_id)
     if arx_a and arx_b and arx_a == arx_b:
         return True
+    return False
+
+
+def _is_linked_preprint_vor_doi(
+    queried_doi: str,
+    rec: ProviderRecord,
+    all_records: Sequence[ProviderRecord],
+    *,
+    crossref_raw: dict[str, Any] | None = None,
+    openalex_raw: dict[str, Any] | None = None,
+    queried_arxiv_id: str | None = None,
+) -> bool:
+    """Return True when ``queried_doi`` (preprint) and ``rec.doi`` (VoR) are linked versions."""
+    q_doi = clean_doi_for_schema(queried_doi)
+    r_doi = clean_doi_for_schema(rec.doi)
+    if not q_doi or not r_doi or q_doi == r_doi:
+        return False
+
+    rec_pre = {d for x in rec.preprint_dois if (d := clean_doi_for_schema(x))}
+    if q_doi in rec_pre or clean_doi_for_schema(rec.vor_doi) == q_doi:
+        return True
+
+    q_arx = _strip_arxiv_version(queried_arxiv_id)
+    if q_arx is None:
+        m_arx = _ARXIV_DOI_RE.match(q_doi)
+        if m_arx:
+            q_arx = _strip_arxiv_version(m_arx.group(1))
+    r_arx = _strip_arxiv_version(rec.arxiv_id)
+    if q_arx and r_arx and q_arx == r_arx:
+        return True
+
+    for other in all_records:
+        if other is rec:
+            continue
+        other_doi = clean_doi_for_schema(other.doi)
+        other_arx = _strip_arxiv_version(other.arxiv_id)
+        if (other_doi == q_doi or (q_arx and other_arx and other_arx == q_arx)) and (
+            _are_linked_preprint_vor(other, rec)
+        ):
+            return True
+
+    cr_msg = _unwrap_crossref_message(crossref_raw)
+    if cr_msg is not None:
+        raw_rel = cr_msg.get("relation")
+        if isinstance(raw_rel, dict):
+            linked: set[str] = set()
+            cr_d = clean_doi_for_schema(cr_msg.get("DOI"))
+            if cr_d:
+                linked.add(cr_d)
+            for rel_key in ("is-preprint-of", "has-preprint"):
+                entries = raw_rel.get(rel_key)
+                if isinstance(entries, list):
+                    for entry in entries:
+                        if isinstance(entry, dict):
+                            rd = clean_doi_for_schema(entry.get("id"))
+                            if rd:
+                                linked.add(rd)
+            if q_doi in linked and r_doi in linked:
+                return True
+
+    if isinstance(openalex_raw, dict):
+        oa_linked: set[str] = set()
+        raw_ids = openalex_raw.get("ids")
+        ids_obj: dict[str, Any] = raw_ids if isinstance(raw_ids, dict) else {}
+        for cand in (openalex_raw.get("doi"), ids_obj.get("doi")):
+            cd = clean_doi_for_schema(str(cand) if cand else None)
+            if cd:
+                oa_linked.add(cd)
+        raw_locs = openalex_raw.get("locations")
+        if isinstance(raw_locs, list):
+            for loc in raw_locs:
+                if not isinstance(loc, dict):
+                    continue
+                ld = clean_doi_for_schema(loc.get("doi"))
+                if ld:
+                    oa_linked.add(ld)
+                for u_key in ("landing_page_url", "pdf_url"):
+                    u_val = loc.get(u_key)
+                    if isinstance(u_val, str) and q_doi in u_val.lower():
+                        oa_linked.add(q_doi)
+        if q_doi in oa_linked and r_doi in oa_linked:
+            return True
+
     return False
 
 
@@ -262,9 +407,9 @@ def _extract_raw_authors_titles_year(
             fam = str(a.get("family") or "").strip()
             giv = str(a.get("given") or "").strip()
             lit = str(a.get("name") or a.get("literal") or "").strip()
-            name = f"{giv} {fam}".strip() if (giv or fam) else lit
-            if name:
-                authors.append(name)
+            cr_name = f"{giv} {fam}".strip() if (giv or fam) else lit
+            if cr_name:
+                authors.append(cr_name)
         year: int | None = None
         for yk in ("published-print", "published-online", "issued", "published", "created"):
             yv = msg.get(yk)
@@ -285,13 +430,11 @@ def _extract_raw_authors_titles_year(
     for auth in raw.get("authorships") or []:
         if not isinstance(auth, dict):
             continue
-        author_obj = auth.get("author") or {}
-        name = (
-            (author_obj.get("display_name") if isinstance(author_obj, dict) else None)
-            or auth.get("raw_author_name")
-        )
-        if isinstance(name, str) and name.strip():
-            oa_authors.append(name.strip())
+        raw_author = auth.get("author")
+        author_obj: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+        oa_name: Any = author_obj.get("display_name") or auth.get("raw_author_name")
+        if isinstance(oa_name, str) and oa_name.strip():
+            oa_authors.append(oa_name.strip())
     oa_year = raw.get("publication_year")
     if isinstance(oa_year, str) and oa_year.isdigit():
         oa_year = int(oa_year)
@@ -302,31 +445,36 @@ def _extract_raw_authors_titles_year(
 
 def _title_language_hint(title: str, lang_hint: str | None = None) -> str:
     """Heuristically classify a title as 'tr', 'en', or 'other' for TR<->EN detection."""
-    cleaned = title.strip()
+    cleaned = unicodedata.normalize("NFC", title.strip())
     if not cleaned:
         return "other"
     tokens = set(norm_words(cleaned).split())
     tr_hits = len(tokens & _TR_SIGNAL_WORDS)
     en_hits = len(tokens & _EN_SIGNAL_WORDS)
+    de_fr_hits = len(tokens & _DE_FR_SIGNAL_WORDS)
+    has_tr_unique = bool(_TR_UNIQUE_DIACRITIC_RE.search(cleaned))
     has_tr_diacritics = bool(_TR_DIACRITIC_RE.search(cleaned))
 
-    if has_tr_diacritics and tr_hits >= 1:
+    if has_tr_unique and tr_hits >= 1:
         return "tr"
-    if tr_hits >= 2 and tr_hits > en_hits:
+    if has_tr_diacritics and tr_hits >= 1 and de_fr_hits == 0:
         return "tr"
-    if has_tr_diacritics and en_hits == 0:
+    if tr_hits >= 2 and tr_hits > en_hits and de_fr_hits == 0:
         return "tr"
-    if en_hits >= 2 and en_hits > tr_hits and not has_tr_diacritics:
+    # Only Turkish-unique diacritics (ğ/ş/ı/İ) qualify without TR signal words — never German ö/ü!
+    if has_tr_unique and en_hits == 0 and de_fr_hits == 0:
+        return "tr"
+    if en_hits >= 2 and en_hits > tr_hits and not has_tr_unique:
         return "en"
     if lang_hint:
         norm_lang = fold_tr(lang_hint, ascii_fold=True)
-        if norm_lang in ("tr", "tur", "turkish", "turkce") and en_hits <= 1:
+        if norm_lang in ("tr", "tur", "turkish", "turkce") and en_hits <= 1 and de_fr_hits == 0:
             return "tr"
-        if norm_lang in ("en", "eng", "english") and not has_tr_diacritics and tr_hits == 0:
+        if norm_lang in ("en", "eng", "english") and not has_tr_unique and tr_hits == 0:
             return "en"
-    if en_hits >= 1 and tr_hits == 0 and not has_tr_diacritics:
+    if en_hits >= 1 and tr_hits == 0 and not has_tr_unique and de_fr_hits == 0:
         return "en"
-    if tr_hits >= 1 and en_hits == 0:
+    if tr_hits >= 1 and en_hits == 0 and de_fr_hits == 0:
         return "tr"
     return "other"
 
@@ -337,15 +485,17 @@ def _looks_cross_language_pair(
     rec_lang: str | None = None,
 ) -> bool:
     """Return True when two titles appear to be a cross-language TR<->EN pair."""
-    lang_a = _title_language_hint(title_a)
-    lang_b = _title_language_hint(title_b, rec_lang)
+    nfc_a = unicodedata.normalize("NFC", title_a)
+    nfc_b = unicodedata.normalize("NFC", title_b)
+    lang_a = _title_language_hint(nfc_a)
+    lang_b = _title_language_hint(nfc_b, rec_lang)
     if (lang_a == "tr" and lang_b == "en") or (lang_a == "en" and lang_b == "tr"):
         return True
     # Also accept Turkish title paired with non-Turkish ASCII title when provider lang is en/tr
-    if lang_a == "tr" and not _TR_DIACRITIC_RE.search(title_b) and lang_b != "tr":
-        return bool(set(norm_words(title_b).split()) & _EN_SIGNAL_WORDS)
-    if lang_b == "tr" and not _TR_DIACRITIC_RE.search(title_a) and lang_a != "tr":
-        return bool(set(norm_words(title_a).split()) & _EN_SIGNAL_WORDS)
+    if lang_a == "tr" and not _TR_UNIQUE_DIACRITIC_RE.search(nfc_b) and lang_b != "tr":
+        return bool(set(norm_words(nfc_b).split()) & _EN_SIGNAL_WORDS)
+    if lang_b == "tr" and not _TR_UNIQUE_DIACRITIC_RE.search(nfc_a) and lang_a != "tr":
+        return bool(set(norm_words(nfc_a).split()) & _EN_SIGNAL_WORDS)
     return False
 
 
@@ -356,8 +506,8 @@ def _authors_overlap(authors_a: Sequence[str], authors_b: Sequence[str]) -> bool
         tokens = norm_words(name).split()
         if not tokens:
             continue
-        # Match surname (last token) or full name
-        if author_matches(tokens[-1], authors_b) or author_matches(name, authors_b):
+        # Match full name or surname
+        if author_matches(name, authors_b) or author_matches(tokens[-1], authors_b):
             return True
     return False
 
@@ -414,7 +564,8 @@ def _are_linked_zenodo_dois(
     # 2. Explicit OpenAlex ids / locations carrying both Zenodo DOIs or record IDs
     if isinstance(openalex_raw, dict):
         oa_zenodo_ids: set[int] = set()
-        ids_obj = openalex_raw.get("ids") if isinstance(openalex_raw.get("ids"), dict) else {}
+        raw_ids = openalex_raw.get("ids")
+        ids_obj: dict[str, Any] = raw_ids if isinstance(raw_ids, dict) else {}
         for raw_doi in (openalex_raw.get("doi"), ids_obj.get("doi")):
             norm = clean_doi_for_schema(str(raw_doi) if raw_doi else None)
             if norm and (zm := _ZENODO_DOI_RE.match(norm)):
@@ -561,32 +712,108 @@ def _is_subsequence(needle: list[str], tokens: list[str]) -> bool:
     return False
 
 
+def _token_or_initial_match(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) == 1 and b.startswith(a):
+        return True
+    if len(b) == 1 and a.startswith(b):
+        return True
+    return False
+
+
+def _given_tokens_match(g1: list[str], g2: list[str]) -> bool:
+    if not g1 or not g2:
+        return True
+    short, long_ = (g1, g2) if len(g1) <= len(g2) else (g2, g1)
+    pos = 0
+    for tok in short:
+        matched = False
+        while pos < len(long_):
+            if _token_or_initial_match(tok, long_[pos]):
+                pos += 1
+                matched = True
+                break
+            pos += 1
+        if not matched:
+            return False
+    return True
+
+
+def _parse_author_variants(raw: str) -> list[tuple[list[str], list[str]]]:
+    """Return candidate ``(given_tokens, family_tokens)`` splits for an author string."""
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if "," in stripped:
+        left, right = stripped.split(",", 1)
+        fam = norm_words(left).split()
+        giv = norm_words(right).split()
+        if fam:
+            return [(giv, fam)]
+    toks = norm_words(stripped).split()
+    if not toks:
+        return []
+    if len(toks) == 1:
+        return [([], toks)]
+
+    variants: list[tuple[list[str], list[str]]] = [(toks[:-1], [toks[-1]])]
+    # Support nobiliary / multi-word surnames like "Johannes van der Waals"
+    if len(toks) >= 3:
+        variants.append(([toks[0]], toks[1:]))
+    # Support Europe PMC / PubMed "Surname I" / "Surname AB" format (initials at end)
+    raw_parts = [p.strip(".,;") for p in stripped.split() if p.strip(".,;")]
+    if len(raw_parts) == 2 and len(toks) == 2:
+        second_raw = raw_parts[1]
+        if len(second_raw) == 1 or (
+            1 < len(second_raw) <= 3 and second_raw.isalpha() and second_raw.isupper()
+        ):
+            variants.append(([ch for ch in toks[1]], [toks[0]]))
+    return variants
+
+
 def author_matches(author: str | None, record_authors: Sequence[str]) -> bool:
-    """Check whether ``author`` matches an author name using Turkish-folded exact token matching."""
+    """Check whether ``author`` matches a name (middle initials, inverted, Turkish-folded)."""
     if not author:
         return True
     needle_tokens = norm_words(author).split()
     if not needle_tokens:
         return True
+    needle_variants = _parse_author_variants(author)
+
     for raw_name in record_authors:
         name_tokens = norm_words(raw_name).split()
+        if not name_tokens:
+            continue
         if len(needle_tokens) == 1:
             if needle_tokens[0] in name_tokens:
                 return True
-        elif _is_subsequence(needle_tokens, name_tokens):
+            continue
+        if _is_subsequence(needle_tokens, name_tokens):
             return True
+        name_variants = _parse_author_variants(raw_name)
+        for n_giv, n_fam in needle_variants:
+            for r_giv, r_fam in name_variants:
+                if n_fam == r_fam and _given_tokens_match(n_giv, r_giv):
+                    return True
     return False
 
 
-def doi_resolves(http: AcademicHttpClient, doi: str) -> tuple[bool | None, FetchResult]:
+def doi_resolves(
+    http: AcademicHttpClient,
+    doi: str,
+    *,
+    use_cache: bool | None = None,
+) -> tuple[bool | None, FetchResult]:
     """Check whether ``doi`` resolves at ``doi.org/api/handles``.
 
     Returns:
-        - ``(True, res)`` when HTTP 200 and ``responseCode == 1``.
-        - ``(False, res)`` ONLY on definite 404/410 or ``responseCode != 1`` (fabricated/dead DOI).
-        - ``(None, res)`` on timeout, network, 429, or 5xx transient errors (NEVER false CONFLICT).
+        - ``(True, res)`` when HTTP 200 and ``responseCode == 1`` (SUCCESS).
+        - ``(False, res)`` ONLY on definite 404/410 or ``responseCode in {100, 200}`` (dead DOI).
+        - ``(None, res)`` on timeout, network, 429, 5xx, or Handle server errors
+          (``responseCode in {2, 3, 4, 101}`` / unknown — NEVER false CONFLICT).
     """
-    norm = normalize_doi(doi)
+    norm = normalize_doi_strict(doi)
     if not norm:
         return False, FetchResult(
             status_code=400,
@@ -595,12 +822,28 @@ def doi_resolves(http: AcademicHttpClient, doi: str) -> tuple[bool | None, Fetch
             error_message="Empty or malformed DOI",
         )
     url = f"{DOI_HANDLES_API}/{urllib.parse.quote(norm, safe='/')}"
-    res = http.get_json(url, provider="doi_org")
+    res = http.get_json(url, provider="doi_org", cost_tier="lookup", use_cache=use_cache)
     if res.not_found:
         return False, res
     if res.transient_error or not res.ok or not isinstance(res.payload, dict):
         return None, res
-    return res.payload.get("responseCode") == 1, res
+    raw_rc = res.payload.get("responseCode")
+    if raw_rc == 1:
+        return True, res
+    if isinstance(raw_rc, int) and raw_rc in _HANDLE_NOT_FOUND_CODES:
+        return False, res
+    # RFC 3652 Handle server errors (2=ERROR, 3=SERVER_TOO_BUSY, 4=PROTOCOL_ERROR, 101, etc.)
+    transient_res = FetchResult(
+        status_code=res.status_code,
+        payload=res.payload,
+        not_found=False,
+        transient_error=True,
+        error_message=f"doi.org handle API returned transient responseCode={raw_rc!r}",
+        from_cache=res.from_cache,
+        url=res.url,
+        headers=res.headers,
+    )
+    return None, transient_res
 
 
 @dataclass
@@ -659,26 +902,60 @@ def _select_best_candidate(
 def _resolve_preprint_vor(
     records: Sequence[ProviderRecord],
     target_doi: str | None,
+    *,
+    queried_doi: str | None = None,
+    queried_arxiv_id: str | None = None,
+    linked_vor_doi: str | None = None,
 ) -> tuple[VorStatus, str | None, bool | None, list[CliMessage]]:
     """Determine Preprint vs Version-of-Record (VoR) status across provider records."""
     warnings: list[CliMessage] = []
-    vor_doi: str | None = None
+    vor_doi: str | None = clean_doi_for_schema(linked_vor_doi)
     any_preprint = False
     any_vor = False
     any_not_applicable = False
     peer_reviewed: bool | None = None
+    genuine_vor_dois: list[str] = []
+
+    q_doi = clean_doi_for_schema(queried_doi)
+    t_doi = clean_doi_for_schema(target_doi)
+    if vor_doi and vor_doi == q_doi and not _is_preprint_doi(q_doi):
+        vor_doi = None
 
     for rec in records:
-        if rec.vor_doi and rec.vor_doi != target_doi:
-            vor_doi = rec.vor_doi
-        if rec.is_preprint or rec.vor_status in ("preprint_only", "superseded_by_vor"):
+        rec_doi = clean_doi_for_schema(rec.doi)
+        rec_arxiv_only = _is_arxiv_only_record(rec)
+        rec_is_preprint = (
+            rec.is_preprint
+            or rec.vor_status in ("preprint_only", "superseded_by_vor")
+            or rec_arxiv_only
+        )
+        if rec.vor_doi:
+            cand_vor = clean_doi_for_schema(rec.vor_doi)
+            if (
+                cand_vor
+                and cand_vor != t_doi
+                and cand_vor != q_doi
+                and not _is_preprint_doi(cand_vor)
+            ):
+                vor_doi = vor_doi or cand_vor
+        if rec_is_preprint:
             any_preprint = True
-        if rec.vor_status == "vor" or rec.preprint_dois:
+        elif rec.vor_status == "vor" or rec.preprint_dois:
             any_vor = True
+            if rec_doi and not _is_preprint_doi(rec_doi) and rec_doi not in genuine_vor_dois:
+                genuine_vor_dois.append(rec_doi)
             if rec.peer_reviewed is True:
                 peer_reviewed = True
         if rec.vor_status == "not_applicable":
             any_not_applicable = True
+
+    if queried_arxiv_id and not (q_doi and not _is_preprint_doi(q_doi)):
+        any_preprint = True
+
+    # If caller queried a preprint/arXiv and a genuine published VoR DOI was also found, link it
+    if vor_doi is None and any_preprint and genuine_vor_dois:
+        if not (q_doi and q_doi in genuine_vor_dois):
+            vor_doi = genuine_vor_dois[0]
 
     if vor_doi:
         warnings.append(
@@ -695,7 +972,7 @@ def _resolve_preprint_vor(
         )
         return "superseded_by_vor", vor_doi, False, warnings
 
-    if any_preprint and not any_vor:
+    if any_preprint and not (any_vor and q_doi and q_doi in genuine_vor_dois):
         warnings.append(
             CliMessage(
                 code="PREPRINT_NOT_PEER_REVIEWED",
@@ -772,9 +1049,10 @@ def reconcile_source(
     openalex_id: str | None = None,
     mailto: str | None = None,
     include_europe_pmc: bool = True,
+    use_cache: bool | None = None,
 ) -> ReconciliationResult:
     """Reconcile a query across Crossref, OpenAlex, Europe PMC, arXiv, and ``doi.org``."""
-    norm_doi = normalize_doi(doi)
+    norm_doi = normalize_doi_strict(doi)
     clean_title = (title or "").strip() or None
     clean_arxiv_id = arxiv.normalize_arxiv_id(arxiv_id) if arxiv_id else None
     clean_oa_id = clean_openalex_id(openalex_id)
@@ -811,7 +1089,7 @@ def reconcile_source(
 
     # 1. Crossref (Polite Pool, Zero-Key Day-1)
     if norm_doi:
-        cr_rec, cr_res = crossref.lookup_doi(http, norm_doi, mailto=mailto)
+        cr_rec, cr_res = crossref.lookup_doi(http, norm_doi, mailto=mailto, use_cache=use_cache)
         _note_fetch("crossref", cr_res)
         if cr_rec is not None:
             found.append(cr_rec)
@@ -819,7 +1097,7 @@ def reconcile_source(
                 cr_raw = cr_res.payload
     elif clean_title:
         cr_list, cr_res = crossref.search_works(
-            http, clean_title, limit=5, bibliographic=True, mailto=mailto
+            http, clean_title, limit=5, bibliographic=True, mailto=mailto, use_cache=use_cache
         )
         _note_fetch("crossref", cr_res)
         best = _select_best_candidate(
@@ -830,21 +1108,23 @@ def reconcile_source(
 
     # 2. OpenAlex ($0 singleton DOI or Work-ID lookup; search when keyed)
     if norm_doi:
-        oa_rec, oa_res = openalex.lookup_doi(http, norm_doi)
+        oa_rec, oa_res = openalex.lookup_doi(http, norm_doi, use_cache=use_cache)
         _note_fetch("openalex", oa_res)
         if oa_rec is not None:
             found.append(oa_rec)
             if isinstance(oa_res.payload, dict):
                 oa_raw = oa_res.payload
     elif clean_oa_id:
-        oa_rec, oa_res = openalex.lookup_work_id(http, clean_oa_id)
+        oa_rec, oa_res = openalex.lookup_work_id(http, clean_oa_id, use_cache=use_cache)
         _note_fetch("openalex", oa_res)
         if oa_rec is not None:
             found.append(oa_rec)
             if isinstance(oa_res.payload, dict):
                 oa_raw = oa_res.payload
     elif clean_title and get_openalex_api_key() is not None:
-        oa_list, oa_res = openalex.search_works(http, clean_title, limit=5, per_page=100)
+        oa_list, oa_res = openalex.search_works(
+            http, clean_title, limit=5, per_page=100, use_cache=use_cache
+        )
         _note_fetch("openalex", oa_res)
         best = _select_best_candidate(
             oa_list, title=clean_title, year=year, author=author, rejected=rejected
@@ -855,12 +1135,14 @@ def reconcile_source(
     # 3. Europe PMC (Zero-Key Day-1 fallback / enrichment when <2 matches or title search)
     if include_europe_pmc and (len(found) < 2 or not norm_doi):
         if norm_doi:
-            epmc_rec, epmc_res = europe_pmc.lookup_doi(http, norm_doi)
+            epmc_rec, epmc_res = europe_pmc.lookup_doi(http, norm_doi, use_cache=use_cache)
             _note_fetch("europe_pmc", epmc_res)
             if epmc_rec is not None:
                 found.append(epmc_rec)
         elif clean_title:
-            epmc_list, epmc_res = europe_pmc.search_works(http, clean_title, limit=5)
+            epmc_list, epmc_res = europe_pmc.search_works(
+                http, clean_title, limit=5, use_cache=use_cache
+            )
             _note_fetch("europe_pmc", epmc_res)
             best = _select_best_candidate(
                 epmc_list, title=clean_title, year=year, author=author, rejected=rejected
@@ -870,7 +1152,7 @@ def reconcile_source(
 
     # 3b. Deterministic arXiv lookup when arxiv_id (or 10.48550/arXiv.* DOI) is present
     if clean_arxiv_id:
-        arx_rec, arx_res = arxiv.lookup_arxiv_id(http, clean_arxiv_id)
+        arx_rec, arx_res = arxiv.lookup_arxiv_id(http, clean_arxiv_id, use_cache=use_cache)
         _note_fetch("arxiv", arx_res)
         if arx_rec is not None:
             found.append(arx_rec)
@@ -879,7 +1161,10 @@ def reconcile_source(
     issues: list[str] = []
     agreeing: list[AuthoritySource] = []
     ref_title = clean_title or (found[0].title if found else None)
+    ref_year = year if year is not None else (found[0].year if found else None)
+    ref_authors = [author] if author else (found[0].author_display_names() if found else [])
     similarity_scores: list[float] = []
+    linked_vor_doi: str | None = None
 
     resolved_cache: dict[str, bool | None] = {}
     doi_transient = False
@@ -887,7 +1172,7 @@ def reconcile_source(
     def _check_doi_handle(candidate_doi: str) -> bool | None:
         nonlocal doi_transient, has_transient
         if candidate_doi not in resolved_cache:
-            resolved, handle_res = doi_resolves(http, candidate_doi)
+            resolved, handle_res = doi_resolves(http, candidate_doi, use_cache=use_cache)
             resolved_cache[candidate_doi] = resolved
             if resolved is None:
                 doi_transient = True
@@ -935,6 +1220,7 @@ def reconcile_source(
             ok = False
 
         zenodo_linked = False
+        preprint_vor_linked = False
         doi_ok = True
         if norm_doi and rec.doi and rec.doi != norm_doi:
             if _are_linked_zenodo_dois(
@@ -958,6 +1244,17 @@ def reconcile_source(
                         details={"queried_doi": norm_doi, "resolved_doi": rec.doi},
                     )
                 )
+            elif _is_linked_preprint_vor_doi(
+                norm_doi,
+                rec,
+                found,
+                crossref_raw=cr_raw,
+                openalex_raw=oa_raw,
+                queried_arxiv_id=clean_arxiv_id,
+            ):
+                preprint_vor_linked = True
+                if not _is_preprint_doi(rec.doi) and not rec.is_preprint:
+                    linked_vor_doi = linked_vor_doi or rec.doi
             else:
                 issues.append(f"{rec.provider}: DOI {rec.doi} != {norm_doi}")
                 doi_ok = False
@@ -977,16 +1274,22 @@ def reconcile_source(
                 and crossref_primary_title is not None
                 and text_similarity(rec.title, crossref_primary_title) >= TITLE_MATCH_THRESHOLD
             )
+            bilingual_year_ok = (
+                ref_year is not None and rec.year is not None and abs(ref_year - rec.year) <= 1
+            )
+            bilingual_author_ok = bool(rec.authors) and (
+                author_ok
+                if author
+                else _authors_overlap(ref_authors, rec.author_display_names())
+            )
             bilingual_doi_ok = (
                 norm_doi is not None
                 and primary_doi_resolved is True
                 and doi_ok
                 and year_ok
                 and author_ok
-                and year is not None
-                and rec.year is not None
-                and bool(author)
-                and bool(rec.authors)
+                and bilingual_year_ok
+                and bilingual_author_ok
                 and _looks_cross_language_pair(ref_title, rec.title, rec.language)
             )
             if alt_title_ok or bilingual_doi_ok:
@@ -1019,7 +1322,9 @@ def reconcile_source(
             similarity_scores.append(sim)
 
         rec_doi = clean_doi_for_schema(rec.doi)
-        if rec_doi and not (zenodo_linked and primary_doi_resolved is True):
+        if rec_doi and not (
+            (zenodo_linked or preprint_vor_linked) and primary_doi_resolved is True
+        ):
             resolved = _check_doi_handle(rec_doi)
             if primary_doi_resolved is None:
                 primary_doi_resolved = resolved
@@ -1048,7 +1353,11 @@ def reconcile_source(
     canonical = _merge_canonical(found)
     target_doi_final = norm_doi or (canonical.doi if canonical else None)
     vor_status, vor_doi, peer_reviewed, vor_warnings = _resolve_preprint_vor(
-        found, target_doi_final
+        found,
+        target_doi_final,
+        queried_doi=norm_doi,
+        queried_arxiv_id=clean_arxiv_id,
+        linked_vor_doi=linked_vor_doi,
     )
     warnings.extend(vor_warnings)
 

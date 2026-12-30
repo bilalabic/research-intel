@@ -18,6 +18,7 @@ Security & Privacy Guarantees:
 
 from __future__ import annotations
 
+import functools
 import html
 import json
 import re
@@ -26,6 +27,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from research_intel import __version__
+from research_intel.core.cli_envelope import sanitize_json_value
 from research_intel.core.io_utils import read_jsonl
 from research_intel.core.security import redact_secrets
 from research_intel.core.workspace import Workspace
@@ -38,6 +41,7 @@ from research_intel.schemas.state import WorkflowState
 
 UI_RESOURCE_URI = "ui://research-intel/evidence-explorer"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
+DEFAULT_MAX_TABLE_ROWS = 250
 
 _EMAIL_MASK_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
@@ -119,7 +123,12 @@ def _esc(value: Any, *, mask_emails: bool = False) -> str:
 
 def _safe_json_for_html(payload: Any) -> str:
     """Serialize JSON safely for inline ``<script type="application/json">`` embedding."""
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(
+        sanitize_json_value(payload),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
     # Escape HTML/script-breaking tokens so </script> or <script> can never appear verbatim.
     return (
         raw.replace("&", "\\u0026")
@@ -204,7 +213,8 @@ def _load_evidence_rows(ws: Workspace) -> list[dict[str, Any]]:
                 }
             )
         except ValidationError:
-            anchor = item.get("anchor") if isinstance(item.get("anchor"), dict) else {}
+            raw_anchor = item.get("anchor")
+            anchor: dict[str, Any] = raw_anchor if isinstance(raw_anchor, dict) else {}
             rows.append(
                 {
                     "evidence_id": _scrub_text(item.get("evidence_id", "ev-unknown")),
@@ -258,7 +268,8 @@ def _load_claim_rows(ws: Workspace) -> list[dict[str, Any]]:
                 }
             )
         except ValidationError:
-            ent = item.get("entailment") if isinstance(item.get("entailment"), dict) else {}
+            raw_ent = item.get("entailment")
+            ent: dict[str, Any] = raw_ent if isinstance(raw_ent, dict) else {}
             raw_links = item.get("evidence_links")
             links = raw_links if isinstance(raw_links, list) else []
             rows.append(
@@ -441,10 +452,35 @@ def _render_gate_cards(state: WorkflowState) -> tuple[str, list[dict[str, Any]]]
     return "\n".join(cards), summary
 
 
+def _render_truncation_notice(
+    section: str,
+    rendered_count: int,
+    total_count: int,
+    max_rows: int,
+    *,
+    latest_first: bool = False,
+) -> str:
+    if total_count <= rendered_count:
+        return ""
+    window_label = "latest" if latest_first else "first"
+    return (
+        f'<div class="truncation-notice" data-section="{_esc(section)}" '
+        f'data-rendered="{rendered_count}" data-total="{total_count}">'
+        f"Showing {window_label} <strong>{rendered_count}</strong> of "
+        f"<strong>{total_count}</strong> {_esc(section)} records "
+        f"(server-rendered window capped at {max_rows} rows to keep MCP Apps UI bounded; "
+        f"use <code>query_evidence</code> for full-corpus queries)."
+        "</div>"
+    )
+
+
 def _render_sources_section(
     catalog: SourceCatalog,
     evidence_count_by_source: dict[str, int],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> tuple[str, dict[str, int]]:
+    total_sources = len(catalog.sources)
     tier_counts: dict[str, int] = {tier.value: 0 for tier in _ALL_EVIDENCE_TIERS}
     for src in catalog.sources:
         tier_val = src.evidence_tier.value
@@ -452,7 +488,7 @@ def _render_sources_section(
 
     filter_buttons: list[str] = [
         f'<button type="button" class="chip active" data-tier-filter="ALL" aria-pressed="true">'
-        f'ALL <span class="chip-count">{len(catalog.sources)}</span></button>'
+        f'ALL <span class="chip-count">{total_sources}</span></button>'
     ]
     for tier in _ALL_EVIDENCE_TIERS:
         tone = _tier_tone(tier.value)
@@ -463,8 +499,9 @@ def _render_sources_section(
             f'{_esc(tier.value)} <span class="chip-count">{count}</span></button>'
         )
 
+    rendered_sources = catalog.sources[:max_rows]
     rows_html: list[str] = []
-    for src in catalog.sources:
+    for src in rendered_sources:
         tier_val = src.evidence_tier.value
         tone = _tier_tone(tier_val)
         doi = src.identifiers.doi or src.csl.DOI or ""
@@ -541,6 +578,14 @@ def _render_sources_section(
             "<code>sources/catalog.json</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_sources)
+    truncation_html = _render_truncation_notice("sources", rendered_count, total_sources, max_rows)
+    count_label = (
+        f"{rendered_count} / {total_sources} shown"
+        if total_sources <= max_rows
+        else f"{rendered_count} / {total_sources} shown (window capped)"
+    )
+
     section_html = (
         '<section class="panel" id="sources-panel" aria-labelledby="sources-heading">'
         '<div class="panel-head">'
@@ -548,8 +593,8 @@ def _render_sources_section(
         '<p class="panel-sub">Filter by verification tier (<code>L1</code>–<code>L3</code>) '
         "or fail-closed block status (<code>RETRACTED_BLOCKED</code> / "
         "<code>UNVERIFIED_BLOCKED</code>).</p></div>"
-        '<div class="count-pill" id="sources-visible-count">'
-        f"{len(catalog.sources)} / {len(catalog.sources)} shown</div>"
+        f'<div class="count-pill" id="sources-visible-count" '
+        f'data-total-count="{total_sources}">{count_label}</div>'
         "</div>"
         '<div class="toolbar">'
         f'<div class="chip-group" role="group" aria-label="Filter sources by tier">'
@@ -560,6 +605,7 @@ def _render_sources_section(
         'placeholder="Search title, citekey, author, DOI, tag…" autocomplete="off">'
         "</label>"
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table" id="sources-table">'
         "<thead><tr>"
@@ -581,9 +627,13 @@ def _render_sources_section(
 def _render_evidence_section(
     evidence_rows: list[dict[str, Any]],
     source_citekeys: dict[str, str],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> str:
+    total_evidence = len(evidence_rows)
+    rendered_evidence = evidence_rows[:max_rows]
     rows_html: list[str] = []
-    for ev in evidence_rows:
+    for ev in rendered_evidence:
         tier = str(ev["evidence_tier"])
         tone = _tier_tone(tier)
         citekey = source_citekeys.get(str(ev["source_id"]), str(ev["source_id"]))
@@ -596,7 +646,7 @@ def _render_evidence_section(
         )
         page_label = f"p.{ev['page_no']}" if ev["page_no"] is not None else "—"
         rows_html.append(
-            "<tr>"
+            '<tr class="evidence-row">'
             f'<td class="col-id"><div class="mono-primary"><code>{_esc(ev["evidence_id"])}</code>'
             f'</div><div class="mono-sub"><code>{_esc(citekey)}</code></div></td>'
             f'<td><span class="badge {tone}">{_esc(tier)}</span> '
@@ -616,14 +666,25 @@ def _render_evidence_section(
             "<code>knowledge/evidence.jsonl</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_evidence)
+    truncation_html = _render_truncation_notice(
+        "evidence", rendered_count, total_evidence, max_rows
+    )
+    count_label = (
+        f"{total_evidence} unit(s)"
+        if total_evidence <= max_rows
+        else f"{rendered_count} / {total_evidence} unit(s) shown"
+    )
+
     return (
         '<section class="panel" id="evidence-panel" aria-labelledby="evidence-heading">'
         '<div class="panel-head">'
         '<div><h2 id="evidence-heading">Anchored Evidence Units</h2>'
         '<p class="panel-sub">Deterministic quote/table spans from '
         "<code>knowledge/evidence.jsonl</code>.</p></div>"
-        f'<div class="count-pill">{len(evidence_rows)} unit(s)</div>'
+        f'<div class="count-pill">{count_label}</div>'
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table">'
         "<thead><tr>"
@@ -643,7 +704,10 @@ def _render_claims_section(
     claim_rows: list[dict[str, Any]],
     evidence_to_source: dict[str, str],
     source_citekeys: dict[str, str],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> tuple[str, dict[str, int]]:
+    total_claims = len(claim_rows)
     verdict_counts: dict[str, int] = {v: 0 for v in _VERDICT_ORDER}
     for claim in claim_rows:
         v = str(claim["verdict"])
@@ -651,7 +715,7 @@ def _render_claims_section(
 
     filter_buttons: list[str] = [
         f'<button type="button" class="chip active" data-verdict-filter="ALL" aria-pressed="true">'
-        f'ALL <span class="chip-count">{len(claim_rows)}</span></button>'
+        f'ALL <span class="chip-count">{total_claims}</span></button>'
     ]
     for verdict in _VERDICT_ORDER:
         cnt = verdict_counts.get(verdict, 0)
@@ -662,8 +726,9 @@ def _render_claims_section(
             f'{_esc(verdict)} <span class="chip-count">{cnt}</span></button>'
         )
 
+    rendered_claims = claim_rows[:max_rows]
     rows_html: list[str] = []
-    for claim in claim_rows:
+    for claim in rendered_claims:
         verdict = str(claim["verdict"])
         v_tone = _verdict_tone(verdict)
         tier = str(claim["strongest_evidence_tier"])
@@ -739,19 +804,28 @@ def _render_claims_section(
             "<code>knowledge/claims.jsonl</code>.</td></tr>"
         )
 
+    rendered_count = len(rendered_claims)
+    truncation_html = _render_truncation_notice("claims", rendered_count, total_claims, max_rows)
+    count_label = (
+        f"{rendered_count} / {total_claims} shown"
+        if total_claims <= max_rows
+        else f"{rendered_count} / {total_claims} shown (window capped)"
+    )
+
     section_html = (
         '<section class="panel" id="claims-panel" aria-labelledby="claims-heading">'
         '<div class="panel-head">'
         '<div><h2 id="claims-heading">Claims &amp; Layer B Entailment Verdicts</h2>'
         '<p class="panel-sub">Atomic claims linked to verified evidence units with '
         "overreach and entailment statuses.</p></div>"
-        '<div class="count-pill" id="claims-visible-count">'
-        f"{len(claim_rows)} / {len(claim_rows)} shown</div>"
+        f'<div class="count-pill" id="claims-visible-count" '
+        f'data-total-count="{total_claims}">{count_label}</div>'
         "</div>"
         '<div class="toolbar">'
         f'<div class="chip-group" role="group" aria-label="Filter claims by verdict">'
         f'{"".join(filter_buttons)}</div>'
         "</div>"
+        f"{truncation_html}"
         '<div class="table-wrap">'
         '<table class="data-table" id="claims-table">'
         "<thead><tr>"
@@ -769,10 +843,16 @@ def _render_claims_section(
     return section_html, verdict_counts
 
 
-def _render_provenance_section(prov_rows: list[dict[str, Any]]) -> str:
+def _render_provenance_section(
+    prov_rows: list[dict[str, Any]],
+    *,
+    max_rows: int = DEFAULT_MAX_TABLE_ROWS,
+) -> str:
+    total_prov = len(prov_rows)
+    rendered_prov = list(reversed(prov_rows[-max_rows:])) if prov_rows else []
     items_html: list[str] = []
-    # Display most recent first while preserving full scrubbed timeline
-    for ev in reversed(prov_rows):
+    # Display most recent first within the bounded render window
+    for ev in rendered_prov:
         llm_badge = (
             f'<span class="badge status-waived">LLM: {_esc(ev["disclosure_category"])}</span>'
             if ev["llm_involved"]
@@ -827,703 +907,46 @@ def _render_provenance_section(prov_rows: list[dict[str, Any]]) -> str:
         )
 
     llm_count = sum(1 for ev in prov_rows if ev["llm_involved"])
+    truncation_html = _render_truncation_notice(
+        "provenance", len(rendered_prov), total_prov, max_rows, latest_first=True
+    )
     return (
         '<section class="panel" id="provenance-panel" aria-labelledby="provenance-heading">'
         '<div class="panel-head">'
         '<div><h2 id="provenance-heading">Scrubbed PROV-O Provenance Timeline</h2>'
         '<p class="panel-sub">Privacy-scrubbed audit ledger from '
         "<code>logs/provenance.jsonl</code> (zero secrets, emails, PII, or cache reads).</p></div>"
-        f'<div class="count-pill">{len(prov_rows)} event(s) · {llm_count} LLM</div>'
+        f'<div class="count-pill">{total_prov} event(s) · {llm_count} LLM</div>'
         "</div>"
+        f"{truncation_html}"
         f'<ol class="timeline">{"".join(items_html)}</ol>'
         "</section>"
     )
 
 
-_CSS_STYLES = """
-:root {
-  color-scheme: light dark;
-  --bg: var(--color-background-primary, #f7f8fa);
-  --surface: var(--color-background-secondary, #ffffff);
-  --surface-alt: var(--color-background-tertiary, #f0f2f6);
-  --text: var(--color-text-primary, #171a21);
-  --text-muted: var(--color-text-secondary, #525c6e);
-  --border: var(--color-border-primary, #d8dee8);
-  --accent: var(--color-ring-primary, #2563eb);
-  --pass-bg: #e7f6ec;
-  --pass-fg: #146c36;
-  --pass-bd: #a6dfb8;
-  --fail-bg: #fdecec;
-  --fail-fg: #a61d24;
-  --fail-bd: #f5b5b8;
-  --warn-bg: #fff5e0;
-  --warn-fg: #8c5300;
-  --warn-bd: #f0cf88;
-  --info-bg: #e8f1ff;
-  --info-fg: #1a4ea6;
-  --info-bd: #b3cffd;
-  --pending-bg: #eef1f6;
-  --pending-fg: #4b5565;
-  --pending-bd: #cfd7e3;
-  --font-body: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
-  --font-mono: ui-monospace, "Cascadia Code", Consolas, "SFMono-Regular", monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --bg: var(--color-background-primary, #0f131a);
-    --surface: var(--color-background-secondary, #171c26);
-    --surface-alt: var(--color-background-tertiary, #1f2633);
-    --text: var(--color-text-primary, #edf1f7);
-    --text-muted: var(--color-text-secondary, #9aa6ba);
-    --border: var(--color-border-primary, #2d3748);
-    --accent: var(--color-ring-primary, #60a5fa);
-    --pass-bg: #113020;
-    --pass-fg: #7ce8a3;
-    --pass-bd: #1f5c3a;
-    --fail-bg: #3b1418;
-    --fail-fg: #ff9ea4;
-    --fail-bd: #6e242c;
-    --warn-bg: #38270d;
-    --warn-fg: #ffd07a;
-    --warn-bd: #664917;
-    --info-bg: #142847;
-    --info-fg: #93c5fd;
-    --info-bd: #244a80;
-    --pending-bg: #232a36;
-    --pending-fg: #b4bfcf;
-    --pending-bd: #394457;
-  }
-}
-
-:root[data-theme="dark"] {
-  --bg: var(--color-background-primary, #0f131a);
-  --surface: var(--color-background-secondary, #171c26);
-  --surface-alt: var(--color-background-tertiary, #1f2633);
-  --text: var(--color-text-primary, #edf1f7);
-  --text-muted: var(--color-text-secondary, #9aa6ba);
-  --border: var(--color-border-primary, #2d3748);
-  --accent: var(--color-ring-primary, #60a5fa);
-  --pass-bg: #113020;
-  --pass-fg: #7ce8a3;
-  --pass-bd: #1f5c3a;
-  --fail-bg: #3b1418;
-  --fail-fg: #ff9ea4;
-  --fail-bd: #6e242c;
-  --warn-bg: #38270d;
-  --warn-fg: #ffd07a;
-  --warn-bd: #664917;
-  --info-bg: #142847;
-  --info-fg: #93c5fd;
-  --info-bd: #244a80;
-  --pending-bg: #232a36;
-  --pending-fg: #b4bfcf;
-  --pending-bd: #394457;
-}
-
-* { box-sizing: border-box; }
-
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font-family: var(--font-body);
-  font-size: 14px;
-  line-height: 1.5;
-}
-
-code {
-  font-family: var(--font-mono);
-  font-size: 0.88em;
-}
-
-.app-shell {
-  max-width: 1280px;
-  margin: 0 auto;
-  padding: 18px 20px 36px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.ws-header {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 18px 20px;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 14px;
-}
-
-.ws-eyebrow {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.ws-title {
-  margin: 4px 0 8px;
-  font-size: 20px;
-  line-height: 1.25;
-}
-
-.meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.meta-pill {
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 12px;
-  color: var(--text);
-}
-
-.kpi-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.kpi-box {
-  min-width: 86px;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  text-align: center;
-}
-
-.kpi-value {
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1.2;
-}
-
-.kpi-label {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.gates-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 12px;
-}
-
-.gate-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-left-width: 4px;
-  border-radius: 10px;
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.gate-card.tone-pass { border-left-color: var(--pass-fg); }
-.gate-card.tone-fail { border-left-color: var(--fail-fg); }
-.gate-card.tone-waived { border-left-color: var(--info-fg); }
-.gate-card.tone-pending { border-left-color: var(--pending-fg); }
-
-.gate-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.gate-short {
-  font-weight: 700;
-  font-size: 13px;
-}
-
-.gate-id {
-  font-size: 11px;
-  color: var(--text-muted);
-  word-break: break-all;
-}
-
-.gate-label {
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.gate-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 16px 18px;
-}
-
-.panel-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.panel-head h2 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.panel-sub {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.count-pill {
-  font-size: 12px;
-  font-family: var(--font-mono);
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 4px 10px;
-}
-
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-
-.chip-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.chip {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--surface-alt);
-  color: var(--text);
-  border-radius: 999px;
-  padding: 5px 10px;
-  font-size: 11px;
-  font-family: var(--font-mono);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.chip:hover { border-color: var(--accent); }
-.chip.active {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  font-weight: 700;
-}
-
-.chip-count {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 0 6px;
-  font-size: 10px;
-}
-
-.search-wrap input {
-  width: 260px;
-  max-width: 100%;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
-  font-size: 13px;
-}
-
-.table-wrap {
-  overflow-x: auto;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-
-.data-table th,
-.data-table td {
-  text-align: left;
-  vertical-align: top;
-  padding: 10px 10px;
-  border-bottom: 1px solid var(--border);
-}
-
-.data-table th {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-  background: var(--surface-alt);
-}
-
-.col-id { min-width: 135px; }
-.col-title { min-width: 240px; }
-.col-verif { min-width: 155px; }
-.col-doi { min-width: 140px; word-break: break-all; }
-.col-num { text-align: right; white-space: nowrap; }
-.col-links { min-width: 165px; }
-.col-verdict { min-width: 210px; }
-
-.item-title { font-weight: 600; }
-.item-sub, .mono-sub, .muted {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.quote-cell {
-  font-style: italic;
-  max-width: 440px;
-}
-
-.badge {
-  display: inline-block;
-  border-radius: 6px;
-  padding: 2px 7px;
-  font-size: 11px;
-  font-weight: 600;
-  font-family: var(--font-mono);
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-
-.status-pass, .tier-l1, .verdict-pass {
-  background: var(--pass-bg);
-  color: var(--pass-fg);
-  border-color: var(--pass-bd);
-}
-
-.status-fail, .tier-retracted, .verdict-fail {
-  background: var(--fail-bg);
-  color: var(--fail-fg);
-  border-color: var(--fail-bd);
-}
-
-.tier-l2, .tier-unverified, .verdict-warn {
-  background: var(--warn-bg);
-  color: var(--warn-fg);
-  border-color: var(--warn-bd);
-}
-
-.status-waived, .tier-l3 {
-  background: var(--info-bg);
-  color: var(--info-fg);
-  border-color: var(--info-bd);
-}
-
-.status-pending, .verdict-pending {
-  background: var(--pending-bg);
-  color: var(--pending-fg);
-  border-color: var(--pending-bd);
-}
-
-.tag {
-  display: inline-block;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-}
-
-.tag-row, .flag-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 5px;
-}
-
-.inline-alert {
-  margin-top: 6px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.inline-alert.tone-fail {
-  background: var(--fail-bg);
-  color: var(--fail-fg);
-  border: 1px solid var(--fail-bd);
-}
-
-.inline-alert.tone-warn {
-  background: var(--warn-bg);
-  color: var(--warn-fg);
-  border: 1px solid var(--warn-bd);
-}
-
-.caveat-list {
-  margin: 5px 0 0;
-  padding-left: 16px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.link-pill {
-  font-size: 12px;
-  margin-bottom: 4px;
-}
-
-.rel-tag {
-  font-size: 10px;
-  text-transform: uppercase;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-}
-
-.rationale {
-  margin-top: 4px;
-  font-size: 12px;
-}
-
-.empty-row td, .timeline-empty {
-  text-align: center;
-  color: var(--text-muted);
-  padding: 18px;
-}
-
-.timeline {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.timeline-item {
-  display: grid;
-  grid-template-columns: 14px 1fr;
-  gap: 10px;
-  align-items: start;
-}
-
-.timeline-dot {
-  width: 10px;
-  height: 10px;
-  margin-top: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-
-.timeline-card {
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-}
-
-.timeline-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-
-.timeline-ts {
-  margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.prov-note {
-  margin-top: 5px;
-  font-size: 12px;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  border: 0;
-}
-
-.is-hidden {
-  display: none !important;
-}
-"""
-
-_CLIENT_JS = """
-(function () {
-  "use strict";
-
-  var activeTier = "ALL";
-  var activeVerdict = "ALL";
-  var searchQuery = "";
-
-  var sourceRows = Array.prototype.slice.call(document.querySelectorAll(".source-row"));
-  var sourceCountEl = document.getElementById("sources-visible-count");
-  var tierButtons = Array.prototype.slice.call(document.querySelectorAll("[data-tier-filter]"));
-  var searchInput = document.getElementById("source-search");
-
-  function applySourceFilters() {
-    var visible = 0;
-    var needle = searchQuery.trim().toLowerCase();
-    for (var i = 0; i < sourceRows.length; i += 1) {
-      var row = sourceRows[i];
-      var tier = row.getAttribute("data-tier") || "";
-      var blob = row.getAttribute("data-search") || "";
-      var tierMatch = activeTier === "ALL" || tier === activeTier;
-      var textMatch = needle === "" || blob.indexOf(needle) !== -1;
-      var show = tierMatch && textMatch;
-      row.classList.toggle("is-hidden", !show);
-      if (show) {
-        visible += 1;
-      }
-    }
-    if (sourceCountEl) {
-      sourceCountEl.textContent = visible + " / " + sourceRows.length + " shown";
-    }
-  }
-
-  for (var t = 0; t < tierButtons.length; t += 1) {
-    tierButtons[t].addEventListener("click", function (ev) {
-      var btn = ev.currentTarget;
-      activeTier = btn.getAttribute("data-tier-filter") || "ALL";
-      for (var k = 0; k < tierButtons.length; k += 1) {
-        var isActive = tierButtons[k] === btn;
-        tierButtons[k].classList.toggle("active", isActive);
-        tierButtons[k].setAttribute("aria-pressed", isActive ? "true" : "false");
-      }
-      applySourceFilters();
-    });
-  }
-
-  if (searchInput) {
-    searchInput.addEventListener("input", function (ev) {
-      searchQuery = ev.target.value || "";
-      applySourceFilters();
-    });
-  }
-
-  var claimRows = Array.prototype.slice.call(document.querySelectorAll(".claim-row"));
-  var claimCountEl = document.getElementById("claims-visible-count");
-  var verdictButtons = Array.prototype.slice.call(
-    document.querySelectorAll("[data-verdict-filter]")
-  );
-
-  function applyClaimFilters() {
-    var visible = 0;
-    for (var i = 0; i < claimRows.length; i += 1) {
-      var row = claimRows[i];
-      var verdict = row.getAttribute("data-verdict") || "";
-      var show = activeVerdict === "ALL" || verdict === activeVerdict;
-      row.classList.toggle("is-hidden", !show);
-      if (show) {
-        visible += 1;
-      }
-    }
-    if (claimCountEl) {
-      claimCountEl.textContent = visible + " / " + claimRows.length + " shown";
-    }
-  }
-
-  for (var v = 0; v < verdictButtons.length; v += 1) {
-    verdictButtons[v].addEventListener("click", function (ev) {
-      var btn = ev.currentTarget;
-      activeVerdict = btn.getAttribute("data-verdict-filter") || "ALL";
-      for (var k = 0; k < verdictButtons.length; k += 1) {
-        var isActive = verdictButtons[k] === btn;
-        verdictButtons[k].classList.toggle("active", isActive);
-        verdictButtons[k].setAttribute("aria-pressed", isActive ? "true" : "false");
-      }
-      applyClaimFilters();
-    });
-  }
-
-  // Optional MCP Apps host theme/CSS-variable synchronization (strict parent + allowlist).
-  var ALLOWED_HOST_CSS_VARS = {
-    "--color-background-primary": true,
-    "--color-background-secondary": true,
-    "--color-background-tertiary": true,
-    "--color-text-primary": true,
-    "--color-text-secondary": true,
-    "--color-border-primary": true,
-    "--color-ring-primary": true,
-    "--font-sans": true
-  };
-  var UNSAFE_CSS_VALUE_RE = /url\\s*\\(|expression\\s*\\(|@import|[;{}<>]/i;
-
-  window.addEventListener("message", function (event) {
-    if (!event || event.source !== window.parent) {
-      return;
-    }
-    var msg = event.data;
-    if (!msg || typeof msg !== "object") {
-      return;
-    }
-    var params = msg.params;
-    if (msg.method === "ui/notifications/host-context-changed" && params) {
-      if (params.theme === "dark" || params.theme === "light") {
-        document.documentElement.setAttribute("data-theme", params.theme);
-      }
-      if (params.styles && params.styles.variables && typeof params.styles.variables === "object") {
-        var vars = params.styles.variables;
-        var keys = Object.keys(vars);
-        for (var i = 0; i < keys.length; i += 1) {
-          var key = keys[i];
-          var val = vars[key];
-          if (
-            Object.prototype.hasOwnProperty.call(ALLOWED_HOST_CSS_VARS, key) &&
-            typeof val === "string" &&
-            val.length > 0 &&
-            val.length < 120 &&
-            !UNSAFE_CSS_VALUE_RE.test(val)
-          ) {
-            document.documentElement.style.setProperty(key, val);
-          }
-        }
-      }
-    }
-  });
-})();
-"""
+_EVIDENCE_EXPLORER_TEMPLATE_PATH = (
+    Path(__file__).resolve().parent / "assets" / "evidence_explorer.html"
+)
+_TEMPLATE_TOKEN_RE = re.compile(r"__RI_[A-Z0-9_]+__")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_evidence_explorer_template() -> str:
+    """Load the static Evidence Explorer HTML5/CSS/JS template from package assets."""
+    return _EVIDENCE_EXPLORER_TEMPLATE_PATH.read_text(encoding="utf-8")
 
 
 def render_evidence_explorer_html(
     workspace_root: Path | str,
     *,
     allowed_workspace_root: Path | str | None = None,
+    max_rows_per_section: int = DEFAULT_MAX_TABLE_ROWS,
 ) -> str:
     """Render a self-contained offline HTML5 MCP App Evidence Explorer for ``workspace_root``."""
+    max_rows = int(max_rows_per_section)
+    if max_rows < 1:
+        raise ValueError(f"max_rows_per_section must be >= 1, got {max_rows_per_section}.")
+
     if allowed_workspace_root is not None:
         from research_intel.mcp.tools import open_confined_workspace
 
@@ -1550,12 +973,26 @@ def render_evidence_explorer_html(
     source_citekeys = {src.source_id: src.citekey for src in catalog.sources}
 
     gate_cards_html, gates_summary = _render_gate_cards(state)
-    sources_section_html, tier_counts = _render_sources_section(catalog, evidence_count_by_source)
-    evidence_section_html = _render_evidence_section(evidence_rows, source_citekeys)
-    claims_section_html, verdict_counts = _render_claims_section(
-        claim_rows, evidence_to_source, source_citekeys
+    sources_section_html, tier_counts = _render_sources_section(
+        catalog,
+        evidence_count_by_source,
+        max_rows=max_rows,
     )
-    provenance_section_html = _render_provenance_section(provenance_rows)
+    evidence_section_html = _render_evidence_section(
+        evidence_rows,
+        source_citekeys,
+        max_rows=max_rows,
+    )
+    claims_section_html, verdict_counts = _render_claims_section(
+        claim_rows,
+        evidence_to_source,
+        source_citekeys,
+        max_rows=max_rows,
+    )
+    provenance_section_html = _render_provenance_section(
+        provenance_rows,
+        max_rows=max_rows,
+    )
 
     blocked_total = (
         tier_counts.get(EvidenceTier.RETRACTED_BLOCKED.value, 0)
@@ -1587,68 +1024,48 @@ def render_evidence_explorer_html(
             "verdict_counts": verdict_counts,
             "provenance_events": len(provenance_rows),
         },
+        "render_limits": {
+            "max_rows_per_section": max_rows,
+            "truncated": {
+                "sources": len(catalog.sources) > max_rows,
+                "evidence_units": len(evidence_rows) > max_rows,
+                "claims": len(claim_rows) > max_rows,
+                "provenance_events": len(provenance_rows) > max_rows,
+            },
+        },
     }
     safe_json_blob = _safe_json_for_html(embedded_summary)
     lang = "tr" if config.locale == "tr" else "en"
 
-    document = (
-        "<!DOCTYPE html>\n"
-        f'<html lang="{lang}">\n'
-        "<head>\n"
-        '<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        '<meta http-equiv="Content-Security-Policy" '
-        "content=\"default-src 'none'; style-src 'unsafe-inline'; "
-        "script-src 'unsafe-inline'; img-src data:; font-src data:; "
-        "base-uri 'none'; form-action 'none'; object-src 'none';\">\n"
-        f"<title>Research Intelligence Evidence Explorer — {_esc(config.title)}</title>\n"
-        f"<style>{_CSS_STYLES}</style>\n"
-        "</head>\n"
-        "<body>\n"
-        '<main class="app-shell">\n'
-        '<header class="ws-header">\n'
-        "<div>\n"
-        '<div class="ws-eyebrow">Research Intelligence Evidence Explorer · MCP App</div>\n'
-        f'<h1 class="ws-title">{_esc(config.title)}</h1>\n'
-        '<div class="meta-row">\n'
-        f'<span class="meta-pill">Workspace: <code>{_esc(config.workspace_id)}</code></span>\n'
-        f'<span class="meta-pill">Pack: <code>{_esc(pack.pack_id)}</code> '
-        f"v{_esc(pack.pack_version)}</span>\n"
-        f'<span class="meta-pill">Locale: <code>{_esc(config.locale)}</code></span>\n'
-        f'<span class="meta-pill">Type: <code>{_esc(config.project_type)}</code></span>\n'
-        f"{pack_stage_pill}\n"
-        "</div>\n"
-        "</div>\n"
-        '<div class="kpi-strip" aria-label="Workspace metrics">\n'
-        f'<div class="kpi-box"><div class="kpi-value">{len(catalog.sources)}</div>'
-        '<div class="kpi-label">Sources</div></div>\n'
-        f'<div class="kpi-box"><div class="kpi-value">{blocked_total}</div>'
-        '<div class="kpi-label">Blocked</div></div>\n'
-        f'<div class="kpi-box"><div class="kpi-value">{len(evidence_rows)}</div>'
-        '<div class="kpi-label">Evidence</div></div>\n'
-        f'<div class="kpi-box"><div class="kpi-value">{len(claim_rows)}</div>'
-        '<div class="kpi-label">Claims</div></div>\n'
-        f'<div class="kpi-box"><div class="kpi-value">{len(provenance_rows)}</div>'
-        '<div class="kpi-label">Provenance</div></div>\n'
-        "</div>\n"
-        "</header>\n"
-        '<section aria-label="Capability Gates CG1 through CG5">\n'
-        f'<div class="gates-grid">\n{gate_cards_html}\n</div>\n'
-        "</section>\n"
-        f"{sources_section_html}\n"
-        f"{evidence_section_html}\n"
-        f"{claims_section_html}\n"
-        f"{provenance_section_html}\n"
-        "</main>\n"
-        f'<script type="application/json" id="ri-explorer-data">{safe_json_blob}</script>\n'
-        f"<script>{_CLIENT_JS}</script>\n"
-        "</body>\n"
-        "</html>\n"
-    )
+    replacements: dict[str, str] = {
+        "__RI_LANG__": lang,
+        "__RI_TITLE__": _esc(config.title),
+        "__RI_WORKSPACE_ID__": _esc(config.workspace_id),
+        "__RI_PACK_ID__": _esc(pack.pack_id),
+        "__RI_PACK_VERSION__": _esc(pack.pack_version),
+        "__RI_ENGINE_VERSION__": _esc(__version__),
+        "__RI_LOCALE__": _esc(config.locale),
+        "__RI_PROJECT_TYPE__": _esc(config.project_type),
+        "__RI_PACK_STAGE_PILL__": pack_stage_pill,
+        "__RI_KPI_SOURCES__": str(len(catalog.sources)),
+        "__RI_KPI_BLOCKED__": str(blocked_total),
+        "__RI_KPI_EVIDENCE__": str(len(evidence_rows)),
+        "__RI_KPI_CLAIMS__": str(len(claim_rows)),
+        "__RI_KPI_PROVENANCE__": str(len(provenance_rows)),
+        "__RI_GATE_CARDS__": gate_cards_html,
+        "__RI_SOURCES_SECTION__": sources_section_html,
+        "__RI_EVIDENCE_SECTION__": evidence_section_html,
+        "__RI_CLAIMS_SECTION__": claims_section_html,
+        "__RI_PROVENANCE_SECTION__": provenance_section_html,
+        "__RI_SAFE_JSON_BLOB__": safe_json_blob,
+    }
+    template = _load_evidence_explorer_template()
+    document = _TEMPLATE_TOKEN_RE.sub(lambda m: replacements.get(m.group(0), m.group(0)), template)
     return _normalize_lf(document)
 
 
 __all__ = [
+    "DEFAULT_MAX_TABLE_ROWS",
     "UI_RESOURCE_MIME",
     "UI_RESOURCE_URI",
     "list_ui_resources",

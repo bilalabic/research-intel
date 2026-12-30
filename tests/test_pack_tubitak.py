@@ -670,3 +670,123 @@ def test_v21_038_tubitak_toplam_float_budget_strict_t07_regex_and_ooxml_guard(
     with pytest.raises(ValueError, match="DTD|ENTITY"):
         validate_t07_report(xxe_docx, check_template_sha256=False)
 
+
+# ---------------------------------------------------------------------------
+# 6. R23-027: Subsection Aggregation, Brand-Ban Hardening, Decimal/Header-% WP,
+#    Image-Safe Links, Word-Bounded Column Picker & Turkish Başlık T07 Heading
+# ---------------------------------------------------------------------------
+
+
+def test_r23_027_tubitak_subsection_aggregation_brand_ban_work_plan_and_images() -> None:
+    catalog = _cohen_catalog()
+
+    # 1. ### subsections aggregate into ## 2. Yöntem >= 350 chars; empty ### fails closed
+    md_with_subsecs = _make_valid_tybs_md().replace(
+        "## 2. Yöntem\n"
+        "Araştırma tasarımı nicel karşılaştırmalı değerlendirme yaklaşımına dayanır (Cohen, 1960). "
+        "Bağımsız değişken doğrulama yöntemi türü, bağımlı değişkenler ise kesinlik, duyarlılık "
+        "ve F1 puanıdır. Örneklem rastgele tabakalı seçimle belirlenen 120 yayından oluşur. "
+        "İstatistiksel analizlerde Wilson güven aralıkları, McNemar sınaması ve Holm düzeltmesi "
+        "kullanılacak, tüm veriler gizlilik ve etik ilkeler doğrultusunda işlenecektir.",
+        "## 2. Yöntem\n\n"
+        "### 2.1 Araştırma Tasarımı ve Örneklem\n"
+        "Araştırma tasarımı nicel karşılaştırmalı değerlendirme yaklaşımına dayanır (Cohen, 1960). "
+        "Bağımsız değişken doğrulama yöntemi türü, bağımlı değişkenler ise kesinlik, duyarlılık "
+        "ve F1 puanıdır. Örneklem rastgele tabakalı seçimle belirlenen 120 yayından oluşur.\n\n"
+        "### 2.2 İstatistiksel Analiz\n"
+        "İstatistiksel analizlerde Meta-analiz, Wilson güven aralıkları, McNemar sınaması ve "
+        "Holm düzeltmesi kullanılacak, tüm veriler gizlilik ve etik ilkeler doğrultusunda "
+        "işlenecektir. Meta-öğrenme ve Meta-veri standartları uygulanır.\n\n"
+        "<!-- ChatGPT burada sadece gizli yazar notudur -->\n"
+        "![Yöntem Akışı](outputs/figures/yontem-akisi.png)\n"
+        "Bkz. [Bölüm 1](#11) ve [iletişim](mailto:ekip@uni.edu.tr).",
+    )
+    res_sub = validate_tybs_application(md_text=md_with_subsecs, catalog=catalog, tybs_mode=True)
+    assert res_sub["ok"] is True, res_sub["errors"]
+
+    # Empty ### subsections under ## 2. Yöntem MUST fail section_min_chars
+    md_empty_sub = _make_valid_tybs_md().replace(
+        "## 2. Yöntem\n"
+        "Araştırma tasarımı nicel karşılaştırmalı değerlendirme yaklaşımına dayanır (Cohen, 1960). "
+        "Bağımsız değişken doğrulama yöntemi türü, bağımlı değişkenler ise kesinlik, duyarlılık "
+        "ve F1 puanıdır. Örneklem rastgele tabakalı seçimle belirlenen 120 yayından oluşur. "
+        "İstatistiksel analizlerde Wilson güven aralıkları, McNemar sınaması ve Holm düzeltmesi "
+        "kullanılacak, tüm veriler gizlilik ve etik ilkeler doğrultusunda işlenecektir.",
+        "## 2. Yöntem\n\n### 2.1 Tasarım\n\n### 2.2 Analiz\n",
+    )
+    res_empty = validate_tybs_application(md_text=md_empty_sub, catalog=catalog, tybs_mode=True)
+    assert res_empty["ok"] is False
+    assert any("2. Yöntem" in e and "350" in e for e in res_empty["errors"])
+
+    # 2. Case-insensitive brand ban catches lowercase "chatgpt", "openai", and "Meta Llama"
+    res_lc_brand = validate_tybs_application(
+        md_text=_make_valid_tybs_md(
+            extra_body="Ön testte chatgpt ve openai arayüzleri ile Meta Llama denenecektir."
+        ),
+        catalog=catalog,
+        tybs_mode=True,
+    )
+    assert res_lc_brand["ok"] is False
+    joined_brand = "\n".join(res_lc_brand["errors"])
+    assert "ChatGPT" in joined_brand
+    assert "OpenAI" in joined_brand
+    assert "Meta" in joined_brand
+
+    # 3. Decimal % (12.5% + %37,5 + %50) and header-% column ("Katkı (%)") with "Kaynak" column
+    md_decimal_wp = _make_valid_tybs_md(
+        work_plan_rows=(
+            "| 1-3 | İP1: Veri hazırlığı | Yürütücü | 120 kayıt — 12.5% |\n"
+            "| 4-7 | İP2: Deneyler | Yürütücü | F1 ≥ %90 — %37,5 |\n"
+            "| 8-10 | İP3: Arşivleme | Yürütücü | Kappa ≥ 0,80 — %50 |"
+        )
+    )
+    res_dec = validate_tybs_application(md_text=md_decimal_wp, catalog=catalog, tybs_mode=True)
+    assert res_dec["ok"] is True, res_dec["errors"]
+
+    md_header_pct = _make_valid_tybs_md().replace(
+        "| Proje Süresi (Ay) | Faaliyetler | Kim(ler) Tarafından Gerçekleştirileceği | "
+        "Başarı Ölçütü ve Katkısı |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 1-3 | İP1: Veri seti tasarımı ve protokol | Yürütücü | 120 kayıt — %30 |\n"
+        "| 4-7 | İP2: Doğrulama deneyleri ve analiz | Yürütücü, Ortak | F1 ≥ %90 — %40 |\n"
+        "| 8-10 | İP3: Değerlendirme ve açık arşivleme | Yürütücü, Danışman | Kappa ≥ 0,80 — %30 |",
+        "| Kaynak | Proje Süresi (Ay) | Faaliyetler | Katkı (%) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| 99 veri seti | 1-4 | İP1: Veri tasarımı | 30 |\n"
+        "| 88 örnek | 5-8 | İP2: Analiz | 40 |\n"
+        "| 77 kayıt | 9-10 | İP3: Arşivleme | 30 |",
+    )
+    res_hdr = validate_tybs_application(md_text=md_header_pct, catalog=catalog, tybs_mode=True)
+    assert res_hdr["ok"] is True, res_hdr["errors"]
+
+
+def test_r23_027_t07_turkish_baslik_style_and_numbered_kaynakca_docx(tmp_path: Path) -> None:
+    from docx import Document
+    from docx.enum.style import WD_STYLE_TYPE
+
+    doc = Document()
+    baslik1 = doc.styles.add_style("Başlık 1", WD_STYLE_TYPE.PARAGRAPH)
+    doc.add_paragraph("Proje konusu hakkında kısa bilgi")
+    doc.add_paragraph("Çalışmada doğrulama yöntemleri incelenmiştir (Cohen, 1960).")
+    doc.add_paragraph("Rapor dönemlerinde yapılan çalışmalar")
+    doc.add_paragraph("Veri seti ve analizler tamamlanmıştır.")
+    doc.add_paragraph("Sonuç")
+    doc.add_paragraph("Ölçülen doğruluk hedefleri karşılanmıştır.")
+    doc.add_paragraph("Çıktılar")
+    doc.add_paragraph("Açık veri seti yayımlanmıştır.")
+    doc.add_paragraph("Proje ile ilgili harcama kalemleri")
+    doc.add_paragraph("Harcamalar fatura ile belgelendirilmiştir.")
+    doc.add_paragraph("6. Kaynakça", style=baslik1)
+    doc.add_paragraph(
+        "1. Cohen, J. (1960). A Coefficient of Agreement for Nominal Scales. "
+        "Educational and Psychological Measurement, 20(1), 37-46. "
+        "https://doi.org/10.1177/001316446002000104"
+    )
+    out = tmp_path / "turkish-baslik-t07.docx"
+    doc.save(str(out))
+
+    rep = validate_t07_report(out, check_template_sha256=False, catalog=_cohen_catalog())
+    assert rep["ok"] is True, rep["errors"]
+    assert rep["checks"]["reference_entries"] == 1
+
+

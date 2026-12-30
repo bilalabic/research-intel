@@ -588,7 +588,13 @@ def _make_valid_thesis_md(
 ) -> str:
     tr_abs = _words(65, seed="arastirma")
     en_abs = tr_abs if identical_abstracts else _words(65, seed="dissertation")
-    en_section = f"## Abstract\n{en_abs}.\n\n" if include_en_abstract else ""
+    en_section = (
+        f"## Abstract\n{en_abs}.\n\n"
+        "**Keywords:** evidence verification, reproducibility, "
+        "academic integrity, thesis auditing\n\n"
+        if include_en_abstract
+        else ""
+    )
     ethics_sec = (
         "## Declaration of Originality and Ethics\n"
         "This thesis was approved by the University Ethics Committee (Ref: 2026-88) "
@@ -608,6 +614,8 @@ def _make_valid_thesis_md(
         "# Reproducible Evidence Architecture for Graduate Dissertations\n\n"
         f"{ethics_sec}"
         f"## Özet\n{tr_abs}.\n\n"
+        "**Anahtar Kelimeler:** kanıt doğrulama, tekrarlanabilirlik, "
+        "akademik bütünlük, tez denetimi\n\n"
         f"{en_section}"
         "## Chapter 1: Introduction\n"
         "Graduate theses require rigorous synthesis of verified primary sources across "
@@ -1145,3 +1153,227 @@ def test_prisma_flow_limit_truncated_count_not_counted_as_duplicates_v22(
     assert db["records_awaiting_screening"] == 1
     errs, _warns = validate_prisma_flow_counts(counts)
     assert errs == []
+
+
+# ---------------------------------------------------------------------------
+# 8. R23-027: Generic Domain Pack Validator & Runner Hardening Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r23_027_prisma_column_picker_images_and_dual_branch_config(tmp_path: Path) -> None:
+    ws = Workspace.init_workspace(
+        tmp_path / "lr-r23", pack_id="literature-review", locale="en", title="PRISMA R23"
+    )
+    ws.save_catalog(_page_2021_catalog())
+
+    # 1. Table with "Description" column does not collide with "n" + embedded SVG image passes
+    md_desc_col = _make_valid_prisma_review_md(
+        extra_text="![PRISMA Flow](outputs/prisma/prisma-flow.svg)"
+    ).replace(
+        "| PRISMA 2020 Stage | Count |\n"
+        "| :--- | ---: |\n"
+        "| Records identified from databases | 100 |\n"
+        "| Duplicates removed before screening | 20 |\n"
+        "| Records screened (title and abstract) | 80 |\n"
+        "| Records excluded at title/abstract screening | 55 |\n"
+        "| Reports sought for retrieval | 25 |\n"
+        "| Reports not retrieved | 3 |\n"
+        "| Reports assessed for eligibility (full text) | 22 |\n"
+        "| Reports excluded after full-text assessment | 10 |\n"
+        "| Studies included in review | 12 |",
+        "| Stage | Description | Count (n) |\n"
+        "| :--- | :--- | ---: |\n"
+        "| Records identified from databases | Databases searched | 100 |\n"
+        "| Duplicates removed before screening | Removed 20 duplicates | 20 |\n"
+        "| Records screened (title and abstract) | Title/abstract pass | 80 |\n"
+        "| Records excluded at title/abstract screening | Out of scope | 55 |\n"
+        "| Reports sought for retrieval | Full texts sought | 25 |\n"
+        "| Reports not retrieved | Paywalled PDFs | 3 |\n"
+        "| Reports assessed for eligibility (full text) | Assessed | 22 |\n"
+        "| Reports excluded after full-text assessment | Wrong design | 10 |\n"
+        "| Studies included in review | Included | 12 |",
+    )
+    write_text_utf8(ws.outputs_dir / "drafts" / "systematic-review.md", md_desc_col)
+    rep_tbl = validate_active_pack(ws, stage="audit", strict=True)
+    assert rep_tbl["ok"] is True, rep_tbl["errors"]
+
+    # 2. Dual-branch pack_config["prisma"] satisfies counts without requiring a Markdown table
+    cfg = ws.load_config()
+    cfg.pack_config["prisma"] = {
+        "database_register": {
+            "records_identified": 100,
+            "duplicates_removed": 20,
+            "other_removed_before_screening": 0,
+            "records_awaiting_screening": 0,
+            "records_screened": 80,
+            "records_excluded_title_abstract": 55,
+            "reports_sought": 25,
+            "reports_not_retrieved": 3,
+            "reports_awaiting_assessment": 0,
+            "reports_assessed": 22,
+            "reports_excluded_fulltext": 10,
+            "reports_included": 12,
+            "exclusion_reasons": {"wrong_study_design_research_type": 10},
+        },
+        "other_methods": {
+            "records_identified": 0,
+            "duplicates_removed": 0,
+            "other_removed_before_screening": 0,
+            "records_awaiting_screening": 0,
+            "records_screened": 0,
+            "records_excluded_title_abstract": 0,
+            "reports_sought": 0,
+            "reports_not_retrieved": 0,
+            "reports_awaiting_assessment": 0,
+            "reports_assessed": 0,
+            "reports_excluded_fulltext": 0,
+            "reports_included": 0,
+            "exclusion_reasons": {},
+        },
+        "studies_included": 12,
+        "reports_of_included_studies": 12,
+        "conflicts_pending": {"title_abstract": 0, "full_text": 0},
+    }
+    ws.save_config(cfg)
+    md_no_table = re.sub(
+        r"\| Stage \|.*?\n\n",
+        "All 12 included studies passed full-text eligibility verification with zero "
+        "conflicts.\n\n",
+        md_desc_col,
+        flags=re.DOTALL,
+    )
+    write_text_utf8(ws.outputs_dir / "drafts" / "systematic-review.md", md_no_table)
+    rep_dual = validate_active_pack(ws, stage="audit", strict=True)
+    assert rep_dual["ok"] is True, rep_dual["errors"]
+
+    # 3. Cross-check catches mismatch between dual-branch pack_config and Markdown table
+    write_text_utf8(
+        ws.outputs_dir / "drafts" / "systematic-review.md",
+        _make_valid_prisma_review_md(included=11).replace(
+            "| Reports excluded after full-text assessment | 10 |",
+            "| Reports excluded after full-text assessment | 11 |",
+        ),
+    )
+    rep_mismatch = validate_active_pack(ws, stage="audit")
+    assert rep_mismatch["ok"] is False
+    assert any("mismatch between dual-branch pack_config" in e for e in rep_mismatch["errors"])
+
+    # 4. Linked image targeting a local file is still caught as relative link
+    write_text_utf8(
+        ws.outputs_dir / "drafts" / "systematic-review.md",
+        md_no_table.replace(
+            "![PRISMA Flow](outputs/prisma/prisma-flow.svg)",
+            "[![PRISMA Flow](outputs/prisma/prisma-flow.svg)](../secret-notes.md)",
+        ),
+    )
+    rep_bad_link = validate_active_pack(ws, stage="audit")
+    assert rep_bad_link["ok"] is False
+    assert any("Relative/local Markdown link" in e for e in rep_bad_link["errors"])
+
+
+def test_r23_027_vancouver_guard_apa_inline_code_keywords_locale_numbers_and_grant(
+    tmp_path: Path,
+) -> None:
+    from research_intel.packs.generic_validators import _parse_number
+
+    # 1. Locale-aware _parse_number ("1.500" EN = 1.5, TR = 1500.0)
+    assert _parse_number("1.500", locale="en") == pytest.approx(1.5)
+    assert _parse_number("1.500", locale="tr") == pytest.approx(1500.0)
+    assert _parse_number("1,500", locale="en") == pytest.approx(1500.0)
+    assert _parse_number("1,500", locale="tr") == pytest.approx(1.5)
+    assert _parse_number("1.200.000", locale="en") == pytest.approx(1_200_000.0)
+
+    # 2. Vancouver ignores ages (18-25), Group A (12), (1) first, (2) second, value of (95)
+    ws_ja = Workspace.init_workspace(
+        tmp_path / "ja-r23", pack_id="journal-article", locale="en", title="Journal R23"
+    )
+    ws_ja.save_catalog(_page_2021_catalog())
+    cfg = ws_ja.load_config()
+    cfg.pack_config["style_profile"] = "vancouver"
+    ws_ja.save_config(cfg)
+    van_ref = (
+        "1. Page MJ. The PRISMA 2020 statement: an updated guideline for reporting "
+        "systematic reviews. BMJ. 2021;372:n71. https://doi.org/10.1136/bmj.n71"
+    )
+    van_md = _make_valid_imrad_md(cite_token="(1)", ref_line=van_ref).replace(
+        "verification, reproducibility, systematic auditing, academic integrity",
+        "clinical trials, randomized; meta-analysis; reporting, bias",
+    ).replace(
+        "false-positive blocks on valid catalog entries.",
+        "false-positive blocks on valid catalog entries among participants of ages (18-25) "
+        "in Group A (12) with accuracy (95) across steps: (1) planning and (2) auditing.",
+    )
+    write_text_utf8(ws_ja.outputs_dir / "drafts" / "imrad-manuscript.md", van_md)
+    rep_van = validate_active_pack(ws_ja, stage="submit", strict=True)
+    assert rep_van["ok"] is True, rep_van["errors"]
+
+    # Missing Keywords triggers warning (and fails strict)
+    van_no_kw = re.sub(r"\*\*Keywords:\*\*[^\n]+\n\n", "", van_md)
+    write_text_utf8(ws_ja.outputs_dir / "drafts" / "imrad-manuscript.md", van_no_kw)
+    rep_no_kw = validate_active_pack(ws_ja, stage="submit", strict=False)
+    assert rep_no_kw["ok"] is True
+    assert any("keywords line missing" in w.lower() for w in rep_no_kw["warnings"])
+    assert validate_active_pack(ws_ja, stage="submit", strict=True)["ok"] is False
+
+    # APA 7 ignores inline code `[1]`
+    cfg.pack_config["style_profile"] = "apa7"
+    ws_ja.save_config(cfg)
+    apa_ref = (
+        "Page, M. J. (2021). The PRISMA 2020 statement: an updated guideline for reporting "
+        "systematic reviews. BMJ, 372, n71. https://doi.org/10.1136/bmj.n71"
+    )
+    apa_md = _make_valid_imrad_md(cite_token="(Page, 2021)", ref_line=apa_ref).replace(
+        "false-positive blocks on valid catalog entries.",
+        "false-positive blocks when parsing inline token `[1]` inside code spans.",
+    )
+    write_text_utf8(ws_ja.outputs_dir / "drafts" / "imrad-manuscript.md", apa_md)
+    assert validate_active_pack(ws_ja, stage="audit", strict=True)["ok"] is True
+
+    # 3. Thesis enforces bilingual_abstract keywords_min / keywords_max
+    ws_th = Workspace.init_workspace(
+        tmp_path / "th-r23", pack_id="thesis", locale="tr", title="Thesis R23"
+    )
+    ws_th.save_catalog(_page_2021_catalog())
+    bad_kw_thesis = _make_valid_thesis_md().replace(
+        "evidence verification, reproducibility, academic integrity, thesis auditing",
+        "only-one-keyword",
+    )
+    write_text_utf8(ws_th.outputs_dir / "drafts" / "thesis.md", bad_kw_thesis)
+    rep_th_bad = validate_active_pack(ws_th, stage="defense-ready")
+    assert rep_th_bad["ok"] is False
+    assert any("Keyword count (1)" in e for e in rep_th_bad["errors"])
+
+    # 4. Grant: "Budget Category" vs "Amount (EUR)" + ISO "2026-01 to 2026-06" date-year guard
+    ws_gr = Workspace.init_workspace(
+        tmp_path / "gr-r23", pack_id="grant-proposal", locale="en", title="Grant R23"
+    )
+    ws_gr.save_catalog(_page_2021_catalog())
+    gr_md = (
+        _make_valid_grant_md()
+        .replace(
+            "| WP1: Protocol and Corpus | 1-6 | PI | Curated benchmark | 30% |\n"
+            "| WP2: Verification Engine | 7-18 | PI, Co-PI | Validated CLI | 45% |\n"
+            "| WP3: Evaluation | 19-24 | PI, Team | Public release | 25% |",
+            "| WP1: Protocol and Corpus | 2026-01 to 2026-06 | PI | Curated benchmark | 30% |\n"
+            "| WP2: Verification Engine | 2026-07 to 2027-06 | PI, Co-PI | Validated CLI | 45% |\n"
+            "| WP3: Evaluation | 2027-07 to 2027-12 | PI, Team | Public release | 25% |",
+        )
+        .replace(
+            "| Category | WP | Justification | Amount |",
+            "| Budget Category | WP | Justification | Amount (EUR) |",
+        )
+    )
+    write_text_utf8(ws_gr.outputs_dir / "drafts" / "grant-proposal.md", gr_md)
+    rep_gr = validate_active_pack(ws_gr, stage="submission-ready", strict=True)
+    assert rep_gr["ok"] is True, rep_gr["errors"]
+    assert (
+        rep_gr["checks"]["validators"]["grant-proposal"]["checks"]["work_plan"]["max_month"] == 24
+    )
+
+    # 5. Runner fails fast on invalid --stage without executing validators
+    bad_stage = validate_active_pack(ws_gr, stage="nonexistent-stage")
+    assert bad_stage["ok"] is False
+    assert len(bad_stage["errors"]) == 1
+    assert "Unknown stage" in bad_stage["errors"][0]
+    assert bad_stage["checks"]["validators"] == {}
+

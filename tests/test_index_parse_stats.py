@@ -374,10 +374,20 @@ def test_sqlite_fts_rebuild_schema_and_turkish_bm25_ranking(tmp_path: Path) -> N
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        assert {"docs_fts", "sources_meta", "evidence_meta", "claims_meta", "index_meta"} <= tables
+        assert {
+            "docs_content",
+            "docs_fts",
+            "docs_trigram",
+            "sources_meta",
+            "evidence_meta",
+            "claims_meta",
+            "index_meta",
+        } <= tables
         fts_cols = [row[1] for row in conn.execute("PRAGMA table_info(docs_fts)").fetchall()]
         assert "body_folded" in fts_cols
         assert "title_folded" in fts_cols
+        assert "title_stem" in fts_cols
+        assert "body_stem" in fts_cols
     finally:
         conn.close()
 
@@ -982,7 +992,11 @@ def test_t_test_two_sample_welch_and_student_exact_reference() -> None:
         ((n1 - 1) * np.var(arr_a, ddof=1) + (n2 - 1) * np.var(arr_b, ddof=1)) / (n1 + n2 - 2)
     )
     expected_d = (float(np.mean(arr_a)) - float(np.mean(arr_b))) / sp
-    expected_g = expected_d * (1.0 - 3.0 / (4.0 * (n1 + n2 - 2) - 1.0))
+    df_p = n1 + n2 - 2
+    expected_j = math.exp(
+        math.lgamma(df_p / 2.0) - 0.5 * math.log(df_p / 2.0) - math.lgamma((df_p - 1.0) / 2.0)
+    )
+    expected_g = expected_d * expected_j
     assert math.isclose(res_w["cohens_d"], expected_d, rel_tol=1e-12)
     assert math.isclose(res_w["hedges_g"], expected_g, rel_tol=1e-12)
     assert res_w["ci_low"] < res_w["mean_diff"] < res_w["ci_high"]

@@ -1,0 +1,45 @@
+name: Feature Request
+description: Propose a deterministic Layer 0 capability, Domain Pack improvement, or cross-host workflow enhancement.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `research-intel` keeps Python Layer 0 **100% deterministic (zero LLM SDKs)** and **MIT/Apache/BSD-clean (`CI-G8`)**. Proposals should fit cleanly into the three-tier architecture (`docs/ARCHITECTURE.md`).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement & Research Need
+      description: What scientific workflow gap or engineering bottleneck does this solve?
+      placeholder: "When conducting a systematic review with..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI surface, declarative pack schema, or skill/role behavior you envision.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Target Architectural Layer
+      options:
+        - Layer 0 — Deterministic Python Kernel (`ri` CLI)
+        - Layer 1 — Portable Agent Skills & Compiled 3-Host Roles
+        - Layer 2 — Deep Referee / Synthesis / Adversarial Review
+        - Domain Pack (Built-in or Declarative Custom Pack)
+        - Documentation / Quality Blueprint / DX
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Compatibility Impact
+      description: Note any schema (`SCHEMA_VERSION = "2.0.0"`), dependency, or cross-host impact.

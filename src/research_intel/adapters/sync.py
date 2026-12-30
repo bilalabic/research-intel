@@ -459,6 +459,15 @@ def sync_adapters(
         )
         suite = CiSuiteResult(ok=all(g.passed for g in gates.values()), gates=gates)
 
+    if not roles:
+        g7 = suite.gates.get("CI-G7")
+        if (
+            g7 is not None
+            and g7.details.get("roles_enabled")
+            and isinstance(g7.details.get("roles"), list)
+        ):
+            roles = [str(r) for r in g7.details["roles"]]
+
     skills = (
         sorted(p.name for p in agents_dir.iterdir() if p.is_dir()) if agents_dir.is_dir() else []
     )
@@ -488,8 +497,8 @@ def install_skills_global(
     """Install canonical flat skills physically into ``<home>/.agents/skills/`` and
     ``<home>/.claude/skills/`` with zero symlinks (preserving unrelated user skills).
 
-    When ``include_roles=True``, also compiles all 4 roles into ``<home>/.claude/agents/``,
-    ``<home>/.agents/agents/``, and ``<home>/.codex/agents/``.
+    When ``include_roles=True``, also compiles all 6 roles into ``<home>/.claude/agents/``,
+    ``<home>/.gemini/config/agents/``, and ``<home>/.codex/agents/``.
     When ``dry_run=True``, previews all planned changes without writing to disk.
     """
     if home_dir is not None:
@@ -526,20 +535,20 @@ def install_skills_global(
                 planned_changes.append(plan_c)
 
         if include_roles:
-            role_rep = compile_roles(eng, out_root=home, dry_run=True)
+            role_rep = compile_roles(eng, out_root=home, dry_run=True, global_install=True)
             roles = list(role_rep.roles)
             planned_changes.extend(role_rep.changes)
 
-        g2_violations: list[str] = []
+        dry_g2_violations: list[str] = []
         for root_dir in (agents_dst, claude_dst):
             if root_dir.is_symlink():
-                g2_violations.append(f"Symlink directory forbidden: {root_dir}")
+                dry_g2_violations.append(f"Symlink directory forbidden: {root_dir}")
         g2 = CiGateResult(
             gate_id="CI-G2",
             name="Zero Symlinks",
-            passed=len(g2_violations) == 0,
-            status="passed" if not g2_violations else "failed",
-            violations=g2_violations,
+            passed=len(dry_g2_violations) == 0,
+            status="passed" if not dry_g2_violations else "failed",
+            violations=dry_g2_violations,
             details={"dry_run": True},
         )
         source_dirs = [eng / ".agents" / "skills"]
@@ -549,16 +558,16 @@ def install_skills_global(
                     source_dirs.append(pdir / "skills")
         g3 = check_ci_g3_frontmatter_and_macros(source_dirs, only_skill_names=managed_names)
         g5 = check_ci_g5_size_budgets(None, source_dirs, only_skill_names=managed_names)
-        gates = {"CI-G2": g2, "CI-G3": g3, "CI-G5": g5}
+        dry_gates: dict[str, CiGateResult] = {"CI-G2": g2, "CI-G3": g3, "CI-G5": g5}
         return GlobalInstallReport(
-            ok=all(g.passed for g in gates.values()),
+            ok=all(g.passed for g in dry_gates.values()),
             home_dir=home,
             agents_skills_dir=agents_dst,
             claude_skills_dir=claude_dst,
             check_only=True,
             skills=list(managed.keys()),
             changes=[],
-            gates=gates,
+            gates=dry_gates,
             dry_run=True,
             include_roles=include_roles,
             roles=roles,
@@ -574,7 +583,7 @@ def install_skills_global(
             if _copy_skill_physical(src_skill, claude_dst / skill_name):
                 changes.append(f"installed:.claude/skills/{skill_name}")
         if include_roles:
-            role_write = compile_roles(eng, out_root=home, check=False)
+            role_write = compile_roles(eng, out_root=home, check=False, global_install=True)
             roles = list(role_write.roles)
             changes.extend(role_write.changes)
 
@@ -610,7 +619,11 @@ def install_skills_global(
     )
 
     role_agent_dirs = (
-        [home / ".claude" / "agents", home / ".agents" / "agents", home / ".codex" / "agents"]
+        [
+            home / ".claude" / "agents",
+            home / ".gemini" / "config" / "agents",
+            home / ".codex" / "agents",
+        ]
         if include_roles
         else []
     )
@@ -651,7 +664,7 @@ def install_skills_global(
         "CI-G5": g5,
     }
     if include_roles:
-        role_check = compile_roles(eng, out_root=home, check=True)
+        role_check = compile_roles(eng, out_root=home, check=True, global_install=True)
         roles = list(role_check.roles)
         gates["CI-G7"] = CiGateResult(
             gate_id="CI-G7",

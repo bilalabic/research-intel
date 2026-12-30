@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from research_intel.core.io_utils import atomic_replace
+from research_intel.core.security import validate_ooxml_zip
 
 WORD_TIMEOUT = 120
 SOFFICE_TIMEOUT = 120
@@ -42,6 +43,11 @@ class PdfRenderResult:
     page_count: int | None
     pdfa_guaranteed: bool
     warnings: list[str] = field(default_factory=list)
+
+
+def _is_windows() -> bool:
+    """Return True when running on Windows (isolated for safe cross-OS unit testing)."""
+    return sys.platform == "win32" or os.name == "nt"
 
 
 def word_script_path() -> Path:
@@ -82,6 +88,7 @@ def convert_with_word(
     timeout: int = WORD_TIMEOUT,
 ) -> PdfRenderResult:
     """Render DOCX to PDF/A-1 via single-pass Microsoft Word COM (Windows) atomically."""
+    validate_ooxml_zip(docx)
     ps = find_powershell()
     if not ps:
         raise RuntimeError("PowerShell executable not found.")
@@ -90,25 +97,20 @@ def convert_with_word(
         raise FileNotFoundError(f"Word COM script not found: {script}")
 
     pdf.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".pdf", dir=str(pdf.parent))
-    os.close(fd)
-    tmp_pdf = Path(tmp_name)
-    # Remove empty placeholder so Word creates the PDF fresh (and never leaves a 0-byte artifact)
-    tmp_pdf.unlink(missing_ok=True)
-
-    cmd = [
-        ps,
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script),
-        "-Docx",
-        str(docx),
-        "-Pdf",
-        str(tmp_pdf),
-    ]
-    try:
+    with tempfile.TemporaryDirectory(prefix=".tmp-word-out-", dir=str(pdf.parent)) as out_dir:
+        tmp_pdf = Path(out_dir) / f"{docx.stem}.pdf"
+        cmd = [
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Docx",
+            str(docx),
+            "-Pdf",
+            str(tmp_pdf),
+        ]
         try:
             res = subprocess.run(
                 cmd,
@@ -127,8 +129,6 @@ def convert_with_word(
             raise RuntimeError(f"Word PDF conversion failed: {detail}")
 
         atomic_replace(tmp_pdf, pdf)
-    finally:
-        tmp_pdf.unlink(missing_ok=True)
 
     return PdfRenderResult(
         docx_path=docx,
@@ -147,6 +147,7 @@ def convert_with_soffice(
     timeout: int = SOFFICE_TIMEOUT,
 ) -> PdfRenderResult:
     """Render DOCX to PDF via isolated headless LibreOffice ``soffice`` atomically."""
+    validate_ooxml_zip(docx)
     pdf.parent.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(prefix="ri-lo-profile-") as profile_dir,
@@ -209,12 +210,13 @@ def render_docx_to_pdf(
     docx = Path(docx_path).resolve()
     if not docx.is_file():
         raise FileNotFoundError(f"DOCX file not found: {docx}")
+    validate_ooxml_zip(docx)
 
     pdf = (Path(pdf_path) if pdf_path is not None else docx.with_suffix(".pdf")).resolve()
     pdf.parent.mkdir(parents=True, exist_ok=True)
 
     word_error: RuntimeError | None = None
-    if not prefer_libreoffice and os.name == "nt" and find_powershell():
+    if not prefer_libreoffice and _is_windows() and find_powershell():
         try:
             return convert_with_word(docx, pdf, timeout=timeout)
         except RuntimeError as exc:

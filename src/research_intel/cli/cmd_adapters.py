@@ -71,7 +71,7 @@ def handle_install_skills(args: argparse.Namespace) -> int:
                 errors=[CliMessage(code="INSTALL_SKILLS_ERROR", message=str(exc))],
             )
 
-        errors = [
+        errors: list[CliMessage | dict[str, object]] = [
             CliMessage(code=gid, message=msg) for gid, msg in report.suite.all_violations()
         ]
         return emit_result(
@@ -109,7 +109,7 @@ def handle_install_skills(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="INSTALL_SKILLS_ERROR", message=str(exc))],
         )
 
-    errors = [
+    global_errors: list[CliMessage | dict[str, object]] = [
         CliMessage(code=gid, message=msg)
         for gid, gate in g_report.gates.items()
         for msg in gate.violations
@@ -119,7 +119,7 @@ def handle_install_skills(args: argparse.Namespace) -> int:
         ok=g_report.ok,
         exit_code=ExitCode.OK if g_report.ok else ExitCode.GATE_BLOCKED,
         as_json=as_json,
-        errors=errors,
+        errors=global_errors,
         data={"mode": "global", **g_report.to_dict()},
     )
 
@@ -146,7 +146,9 @@ def handle_sync_adapters(args: argparse.Namespace) -> int:
             errors=[CliMessage(code="SYNC_ADAPTERS_ERROR", message=str(exc))],
         )
 
-    errors = [CliMessage(code=gid, message=msg) for gid, msg in report.suite.all_violations()]
+    errors: list[CliMessage | dict[str, object]] = [
+        CliMessage(code=gid, message=msg) for gid, msg in report.suite.all_violations()
+    ]
     return emit_result(
         "ri sync-adapters",
         ok=report.ok,
@@ -201,8 +203,9 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         action="store_true",
         default=False,
         help=(
-            "Also compile and install all 4 3-host subagent roles (.claude/agents, "
-            ".agents/agents, .codex/agents) into the target root."
+            "Also compile and install all 6 3-host subagent roles (~/.claude/agents, "
+            "~/.gemini/config/agents, ~/.codex/agents globally; .claude/agents, "
+            ".agents/agents, .codex/agents locally) into the target root."
         ),
     )
     p_install.add_argument(

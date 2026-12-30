@@ -2,7 +2,8 @@ schema_version: "2.0.0"
 name: semantic-auditor
 description: >-
   Isolated SHA-256 packet semantic auditor for 4-class citation-context
-  grounding and claim-drift paraphrase versus overreach cross-checking.
+  grounding and claim-drift cross-checking, writing transient JSON under
+  .research/ for sequential coordinator commit.
 capability_profile: packet_write_cli
 model_tier: fast
 instructions_file: prompts/semantic-auditor.md

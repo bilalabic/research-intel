@@ -2,7 +2,7 @@
 
 Covers:
 - Mandatory ``server/discover`` RPC (``protocolVersion == "2026-07-28"``, 5 tools, ``ttlMs``,
-  ``cacheScope == "workspace"``, MCP Apps UI resource).
+  ``cacheScope == "private"``, MCP Apps UI resource).
 - Stateless ``_meta`` propagation on every RPC without any stateful handshake.
 - Explicit rejection (``-32601``) of deprecated MCP 2026-07-28 primitives
   (``roots/list``, ``sampling/createMessage``, ``logging/setLevel``).
@@ -254,7 +254,7 @@ def test_server_discover_and_stateless_meta_propagation(tmp_path: Path) -> None:
     assert result["protocolVersion"] == "2026-07-28"
     assert result["serverInfo"]["name"] == "research-intel"
     assert result["ttlMs"] == DEFAULT_DISCOVER_TTL_MS
-    assert result["cacheScope"] == DEFAULT_CACHE_SCOPE == "workspace"
+    assert result["cacheScope"] == DEFAULT_CACHE_SCOPE == "private"
     assert "tools" in result["capabilities"]
     assert "resources" in result["capabilities"]
     assert result["capabilities"]["elicitation"]["form"] is True
@@ -1285,7 +1285,7 @@ def test_cli_mcp_discover_and_call_input_and_stdin(
     raw_out = json.loads(capsys.readouterr().out)
     assert raw_code == 0
     assert raw_out["protocolVersion"] == "2026-07-28"
-    assert raw_out["cacheScope"] == "workspace"
+    assert raw_out["cacheScope"] == "private"
 
     # `ri mcp call query_evidence --input <file>`
     args_file = tmp_path / "query_args.json"

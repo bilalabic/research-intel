@@ -13,6 +13,7 @@ from lxml import etree
 
 from research_intel.core.io_utils import sha256_bytes, sha256_file
 from research_intel.core.security import (
+    has_xml_dtd_or_entity,
     is_mocked_httpx_client,
     redact_secrets,
     sanitize_url,
@@ -66,16 +67,64 @@ def _direct_children_by_local(parent: etree._Element, local: str) -> list[etree.
     return [child for child in parent if _local_name(child.tag) == local]
 
 
+def _parse_grobid_coords(elem: etree._Element) -> dict[int, tuple[float, float, float, float]]:
+    """Parse GROBID ``coords="p,x,y,w,h;..."`` into per-page union bboxes ``(x0, top, x1, bot)``."""
+    raw = elem.get("coords")
+    if not raw:
+        return {}
+    per_page_boxes: dict[int, list[tuple[float, float, float, float]]] = {}
+    for part in raw.split(";"):
+        tokens = [tok.strip() for tok in part.split(",")]
+        if len(tokens) < 5:
+            continue
+        if not tokens[0].isdigit():
+            continue
+        pno = int(tokens[0])
+        if pno < 1:
+            continue
+        try:
+            x = float(tokens[1])
+            y = float(tokens[2])
+            w = float(tokens[3])
+            h = float(tokens[4])
+        except ValueError:
+            continue
+        if w < 0 or h < 0:
+            continue
+        per_page_boxes.setdefault(pno, []).append((x, y, x + w, y + h))
+
+    merged: dict[int, tuple[float, float, float, float]] = {}
+    for pno, boxes in per_page_boxes.items():
+        merged[pno] = (
+            round(min(b[0] for b in boxes), 2),
+            round(min(b[1] for b in boxes), 2),
+            round(max(b[2] for b in boxes), 2),
+            round(max(b[3] for b in boxes), 2),
+        )
+    return merged
+
+
+def _extract_coords_page_and_bbox(
+    elem: etree._Element | None,
+) -> tuple[int | None, tuple[float, float, float, float] | None]:
+    if elem is None:
+        return None, None
+    parsed = _parse_grobid_coords(elem)
+    if not parsed:
+        # Fallback to page-only integer if partial coords="p" attribute exists
+        raw = elem.get("coords")
+        if raw:
+            first_tok = raw.split(";")[0].split(",")[0].strip()
+            if first_tok.isdigit() and int(first_tok) >= 1:
+                return int(first_tok), None
+        return None, None
+    first_page = min(parsed)
+    return first_page, parsed[first_page]
+
+
 def _extract_coords_page(elem: etree._Element) -> int | None:
-    coords = elem.get("coords")
-    if not coords:
-        return None
-    first_box = coords.split(";")[0]
-    first_tok = first_box.split(",")[0].strip()
-    if first_tok.isdigit():
-        val = int(first_tok)
-        return val if val >= 1 else None
-    return None
+    page_no, _ = _extract_coords_page_and_bbox(elem)
+    return page_no
 
 
 def _extract_header_metadata(root: etree._Element) -> tuple[str | None, dict[str, Any]]:
@@ -247,16 +296,108 @@ def _extract_tei_tables(root: etree._Element) -> list[ExtractedTable]:
     return tables
 
 
-def _extract_div_body(div_el: etree._Element) -> str:
-    blocks: list[str] = []
+def _extract_tei_figure_captions(root: etree._Element) -> list[dict[str, Any]]:
+    """Extract non-table ``<figure>`` captions from GROBID TEI-XML."""
+    figs: list[dict[str, Any]] = []
+    for fig_el in root.iter():
+        if _local_name(fig_el.tag) != "figure":
+            continue
+        if (fig_el.get("type") or "").strip().lower() == "table":
+            continue
+        parts: list[str] = []
+        for cap_tag in ("label", "head", "figDesc"):
+            cap_el = _find_first_by_local(fig_el, cap_tag)
+            if cap_el is not None:
+                txt = _elem_text(cap_el)
+                if txt and txt not in parts:
+                    parts.append(txt)
+        if not parts:
+            continue
+        page_no, bbox = _extract_coords_page_and_bbox(fig_el)
+        figs.append(
+            {
+                "fig_id": fig_el.get("{http://www.w3.org/XML/1998/namespace}id")
+                or fig_el.get("id"),
+                "page_no": page_no,
+                "bbox": list(bbox) if bbox is not None else None,
+                "text": " — ".join(parts),
+                "xpath": _local_xpath(fig_el),
+            }
+        )
+    return figs
+
+
+def _extract_tei_references(root: etree._Element) -> list[dict[str, Any]]:
+    """Extract structured bibliography entries from ``<back><listBibl><biblStruct>``."""
+    refs: list[dict[str, Any]] = []
+    back = _find_first_by_local(root, "back")
+    if back is None:
+        return refs
+    for bibl in back.iter():
+        if _local_name(bibl.tag) != "biblStruct":
+            continue
+        raw = _elem_text(bibl)
+        if not raw:
+            continue
+        title_el = None
+        analytic = _find_first_by_local(bibl, "analytic")
+        if analytic is not None:
+            title_el = _find_first_by_local(analytic, "title")
+        if title_el is None:
+            monogr = _find_first_by_local(bibl, "monogr")
+            if monogr is not None:
+                title_el = _find_first_by_local(monogr, "title")
+
+        doi: str | None = None
+        for idno in bibl.iter():
+            if (
+                _local_name(idno.tag) == "idno"
+                and (idno.get("type") or "").strip().lower() == "doi"
+            ):
+                val = _elem_text(idno)
+                if val:
+                    doi = val
+                    break
+
+        year: int | None = None
+        for date_el in bibl.iter():
+            if _local_name(date_el.tag) != "date":
+                continue
+            when = date_el.get("when") or _elem_text(date_el)
+            ym = _YEAR_RE.search(when)
+            if ym:
+                year = int(ym.group(1))
+                break
+
+        surname_el = _find_first_by_local(bibl, "surname")
+        first_author = _elem_text(surname_el) if surname_el is not None else None
+        refs.append(
+            {
+                "ref_id": bibl.get("{http://www.w3.org/XML/1998/namespace}id") or bibl.get("id"),
+                "title": _elem_text(title_el) if title_el is not None else None,
+                "year": year,
+                "doi": doi,
+                "first_author": first_author or None,
+                "raw": raw,
+            }
+        )
+    return refs
+
+
+def _extract_div_blocks(
+    div_el: etree._Element,
+) -> list[tuple[str, int | None, tuple[float, float, float, float] | None]]:
+    """Extract direct non-head/non-div/non-figure blocks with per-block GROBID ``coords``."""
+    blocks: list[tuple[str, int | None, tuple[float, float, float, float] | None]] = []
     for child in div_el:
         lname = _local_name(child.tag)
         if lname in {"head", "div", "figure"}:
             continue
         txt = _elem_text(child)
         if txt:
-            blocks.append(txt)
-    return "\n".join(blocks)
+            pno, bbox = _extract_coords_page_and_bbox(child)
+            blocks.append((txt, pno, bbox))
+    return blocks
 
 
 def _heading_level_from_head(head_el: etree._Element | None, fallback_level: int) -> int:
@@ -273,11 +414,17 @@ def parse_tei_xml(
     source_id: str | None = None,
     doc_sha256: str | None = None,
     doc_id: str | None = None,
+    reject_dtd: bool = False,
 ) -> CanonicalDocument:
-    """Parse GROBID TEI-XML safely (XXE-disabled ``lxml``) into a ``CanonicalDocument``."""
+    """Parse GROBID TEI-XML safely (XXE-disabled lxml) into a multi-page CanonicalDocument."""
     raw_bytes = tei_xml.encode("utf-8") if isinstance(tei_xml, str) else tei_xml
     if not raw_bytes or not raw_bytes.strip():
         raise ValueError("GROBID TEI-XML payload is empty.")
+    if reject_dtd and has_xml_dtd_or_entity(raw_bytes):
+        raise ValueError(
+            "Disallowed XML DTD or ENTITY declaration in GROBID TEI-XML payload "
+            "(XXE/billion-laughs protection)."
+        )
 
     digest = doc_sha256 or sha256_bytes(raw_bytes)
     parser = etree.XMLParser(
@@ -295,66 +442,99 @@ def parse_tei_xml(
 
     title, metadata = _extract_header_metadata(root)
     tables = _extract_tei_tables(root)
+    tables_by_page: dict[int, list[ExtractedTable]] = {}
+    for tbl in tables:
+        tables_by_page.setdefault(tbl.page_no or 1, []).append(tbl)
 
-    sections: list[DocumentSection] = []
-    text_chunks: list[str] = []
+    fig_captions = _extract_tei_figure_captions(root)
+    if fig_captions:
+        metadata["figure_captions"] = fig_captions
+    parsed_refs = _extract_tei_references(root)
+    if parsed_refs:
+        metadata["parsed_references"] = parsed_refs
+
+    section_builders: list[dict[str, Any]] = []
     section_coord_pages: dict[str, int] = {}
-    cursor = 0
+    # page_items[page_no] = list of (text, bbox, section_idx, is_heading)
+    page_items: dict[
+        int, list[tuple[str, tuple[float, float, float, float] | None, int, bool]]
+    ] = {}
 
-    def append_section(
+    def register_section(
         *,
         sec_title: str,
-        sec_text: str,
+        blocks: list[tuple[str, int | None, tuple[float, float, float, float] | None]],
         level: int,
         xpath: str,
         section_id: str | None = None,
-        coord_page: int | None = None,
+        head_page: int | None = None,
+        head_bbox: tuple[float, float, float, float] | None = None,
     ) -> None:
-        nonlocal cursor
         clean_title = sec_title.strip() or "Untitled Section"
-        block = f"{clean_title}\n{sec_text}".strip() if sec_text else clean_title
-        if text_chunks:
-            cursor += 2  # "\n\n" separator
-        start = cursor
-        text_chunks.append(block)
-        cursor += len(block)
-        sec_id = section_id or f"sec-{len(sections) + 1}"
-        if coord_page is not None:
-            section_coord_pages[sec_id] = coord_page
-        sections.append(
-            DocumentSection(
-                section_id=sec_id,
-                title=clean_title,
-                level=min(max(level, 1), 6),
-                text=sec_text,
-                xpath=xpath,
-                page_no=1,
-                char_start=start,
-                char_end=cursor,
-            )
+        sec_idx = len(section_builders)
+        sec_id = section_id or f"sec-{sec_idx + 1}"
+
+        resolved_sec_page = head_page
+        if resolved_sec_page is None:
+            for _txt, bpno, _bb in blocks:
+                if bpno is not None:
+                    resolved_sec_page = bpno
+                    break
+        if resolved_sec_page is not None:
+            section_coord_pages[sec_id] = resolved_sec_page
+        effective_sec_page = resolved_sec_page or 1
+
+        sec_text = "\n".join(b_txt for b_txt, _p, _bb in blocks)
+        section_builders.append(
+            {
+                "section_id": sec_id,
+                "title": clean_title,
+                "level": min(max(level, 1), 6),
+                "text": sec_text,
+                "xpath": xpath,
+                "page_no": effective_sec_page,
+                "char_start": None,
+                "char_end": None,
+            }
         )
+
+        # Register heading line on section's page
+        page_items.setdefault(effective_sec_page, []).append(
+            (clean_title, head_bbox, sec_idx, True)
+        )
+        # Register each body paragraph on its own coords page (falling back to section page)
+        for b_txt, bpno, b_bbox in blocks:
+            target_page = bpno or effective_sec_page
+            page_items.setdefault(target_page, []).append((b_txt, b_bbox, sec_idx, False))
 
     # Abstract from <profileDesc><abstract>
     abstract_el = _find_first_by_local(root, "abstract")
     abstract_text: str | None = None
     if abstract_el is not None:
-        abs_paragraphs = [
-            _elem_text(el)
-            for el in abstract_el.iter()
-            if _local_name(el.tag) == "p" and _elem_text(el)
-        ]
-        abstract_text = "\n".join(abs_paragraphs) if abs_paragraphs else _elem_text(abstract_el)
-        if abstract_text:
-            append_section(
+        abs_p_els = [el for el in abstract_el.iter() if _local_name(el.tag) == "p"]
+        abs_blocks: list[tuple[str, int | None, tuple[float, float, float, float] | None]] = []
+        for p_el in abs_p_els:
+            ptxt = _elem_text(p_el)
+            if ptxt:
+                ppno, pbbox = _extract_coords_page_and_bbox(p_el)
+                abs_blocks.append((ptxt, ppno, pbbox))
+        if not abs_blocks:
+            fallback_abs = _elem_text(abstract_el)
+            if fallback_abs:
+                apno, abbox = _extract_coords_page_and_bbox(abstract_el)
+                abs_blocks.append((fallback_abs, apno, abbox))
+        if abs_blocks:
+            abstract_text = "\n".join(b[0] for b in abs_blocks)
+            abs_head_p, abs_head_bb = _extract_coords_page_and_bbox(abstract_el)
+            register_section(
                 sec_title="Abstract",
-                sec_text=abstract_text,
+                blocks=abs_blocks,
                 level=1,
                 xpath=_local_xpath(abstract_el),
                 section_id="abstract",
-                coord_page=_extract_coords_page(abstract_el),
+                head_page=abs_head_p,
+                head_bbox=abs_head_bb,
             )
-        else:
-            abstract_text = None
 
     # Body sections from <text><body><div>
     body_el = _find_first_by_local(root, "body")
@@ -373,20 +553,24 @@ def parse_tei_xml(
             else:
                 sec_title = "Body Section"
             level = _heading_level_from_head(head_el, depth)
-            body_text = _extract_div_body(div_el)
-            coord_page = _extract_coords_page(head_el) if head_el is not None else None
-            if coord_page is None:
-                coord_page = _extract_coords_page(div_el)
+            div_blocks = _extract_div_blocks(div_el)
+            head_page, head_bbox = _extract_coords_page_and_bbox(head_el)
+            if head_page is None:
+                div_page, div_bbox = _extract_coords_page_and_bbox(div_el)
+                head_page = div_page
+                if head_bbox is None:
+                    head_bbox = div_bbox
 
             xml_id = div_el.get("{http://www.w3.org/XML/1998/namespace}id") or div_el.get("id")
-            if body_text or head_el is not None:
-                append_section(
+            if div_blocks or head_el is not None:
+                register_section(
                     sec_title=sec_title,
-                    sec_text=body_text,
+                    blocks=div_blocks,
                     level=level,
                     xpath=_local_xpath(div_el),
                     section_id=xml_id,
-                    coord_page=coord_page,
+                    head_page=head_page,
+                    head_bbox=head_bbox,
                 )
             for child_div in _direct_children_by_local(div_el, "div"):
                 walk_div(child_div, depth + 1)
@@ -395,37 +579,97 @@ def parse_tei_xml(
             for div in top_divs:
                 walk_div(div, 1)
         else:
-            direct_body = _extract_div_body(body_el)
-            if direct_body:
-                append_section(
+            direct_blocks = _extract_div_blocks(body_el)
+            if direct_blocks:
+                bp, bb = _extract_coords_page_and_bbox(body_el)
+                register_section(
                     sec_title="Body",
-                    sec_text=direct_body,
+                    blocks=direct_blocks,
                     level=1,
                     xpath=_local_xpath(body_el),
                     section_id="body",
+                    head_page=bp,
+                    head_bbox=bb,
                 )
 
     if section_coord_pages:
         metadata["section_coord_pages"] = section_coord_pages
 
-    full_text = "\n\n".join(text_chunks)
+    # Assemble true per-page DocumentPages and compact page_line_spans for anchor_quote()
+    page_numbers = sorted(set(page_items) | set(tables_by_page))
+    pages: list[DocumentPage] = []
+    full_chunks: list[str] = []
+    page_line_spans: dict[str, list[list[float | int]]] = {}
+    cursor = 0
+
+    for pno in page_numbers:
+        if full_chunks:
+            cursor += 2  # "\n\n" page separator
+        page_start = cursor
+        entries = page_items.get(pno, [])
+
+        local_parts: list[str] = []
+        local_spans: list[list[float | int]] = []
+        local_cursor = 0
+        for txt, bbox, sec_idx, is_heading in entries:
+            if local_parts:
+                local_cursor += 1  # "\n" block separator within page
+            l_start = local_cursor
+            l_end = l_start + len(txt)
+            local_parts.append(txt)
+            local_cursor = l_end
+
+            if bbox is not None:
+                local_spans.append([l_start, l_end, bbox[0], bbox[1], bbox[2], bbox[3]])
+
+            sec_rec = section_builders[sec_idx]
+            g_start = page_start + l_start
+            g_end = page_start + l_end
+            if is_heading or sec_rec["char_start"] is None:
+                sec_rec["char_start"] = g_start
+                sec_rec["page_no"] = pno
+            if sec_rec["char_end"] is None or g_end > sec_rec["char_end"]:
+                sec_rec["char_end"] = g_end
+
+        page_text = "\n".join(local_parts)
+        full_chunks.append(page_text)
+        cursor = page_start + len(page_text)
+        if local_spans:
+            page_line_spans[str(pno)] = local_spans
+
+        pages.append(
+            DocumentPage(
+                page_no=pno,
+                text=page_text,
+                char_count=len(page_text),
+                char_start=page_start,
+                char_end=cursor,
+                tables=tables_by_page.get(pno, []),
+            )
+        )
+
+    if page_line_spans:
+        metadata["page_line_spans"] = page_line_spans
+
+    sections: list[DocumentSection] = [
+        DocumentSection(
+            section_id=sec["section_id"],
+            title=sec["title"],
+            level=sec["level"],
+            text=sec["text"],
+            xpath=sec["xpath"],
+            page_no=sec["page_no"],
+            char_start=sec["char_start"],
+            char_end=sec["char_end"],
+        )
+        for sec in section_builders
+    ]
+
+    full_text = "\n\n".join(full_chunks)
     low_density = len(full_text.strip()) < _LOW_TEXT_MIN_CHARS
     warnings: list[str] = []
     if low_density:
         warnings.append("GROBID TEI-XML yielded very low text content (<50 chars).")
-
-    pages: list[DocumentPage] = []
-    if full_text or tables:
-        pages.append(
-            DocumentPage(
-                page_no=1,
-                text=full_text,
-                char_count=len(full_text),
-                char_start=0,
-                char_end=len(full_text),
-                tables=tables,
-            )
-        )
 
     resolved_doc_id = doc_id or f"doc-grobid-{digest[:12]}"
     return CanonicalDocument(
@@ -443,6 +687,39 @@ def parse_tei_xml(
         tables=tables,
         metadata=metadata,
         warnings=warnings,
+    )
+
+
+def parse_grobid_tei_bytes(
+    tei_bytes: bytes | str,
+    *,
+    source_id: str | None = None,
+    doc_sha256: str | None = None,
+    doc_id: str | None = None,
+    reject_dtd: bool = True,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+) -> CanonicalDocument:
+    """Parse GROBID TEI-XML bytes into a ``CanonicalDocument`` with DTD/ENTITY hardening.
+
+    Enforces a strict byte-size ceiling and fail-closed ``<!DOCTYPE`` / ``<!ENTITY``
+    rejection by default (``reject_dtd=True``) before handing bytes to the XXE-safe
+    ``lxml`` parser.
+    """
+    raw_bytes = tei_bytes.encode("utf-8") if isinstance(tei_bytes, str) else bytes(tei_bytes)
+    if not raw_bytes or not raw_bytes.strip():
+        raise ValueError("GROBID TEI-XML payload is empty.")
+    bound = max(1024, int(max_bytes))
+    if len(raw_bytes) > bound:
+        raise ValueError(
+            f"GROBID TEI-XML payload exceeds maximum allowed size "
+            f"({len(raw_bytes)} > {bound} bytes)."
+        )
+    return parse_tei_xml(
+        raw_bytes,
+        source_id=source_id,
+        doc_sha256=doc_sha256,
+        doc_id=doc_id,
+        reject_dtd=reject_dtd,
     )
 
 

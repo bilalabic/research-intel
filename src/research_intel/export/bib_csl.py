@@ -1,8 +1,9 @@
-"""CSL-JSON, BibTeX, APA 7, and TÜBİTAK citation exporters & text citation checker."""
+"""CSL-JSON, BibTeX, RIS, APA 7, and TÜBİTAK citation exporters & text citation checker."""
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Literal
 
 from research_intel.core.text import extract_citations, fold_tr, normalize_doi
@@ -24,6 +25,21 @@ _CSL_TO_BIBTEX_TYPE: dict[str, str] = {
     "legislation": "misc",
     "standard": "misc",
     "webpage": "misc",
+}
+
+_CSL_TO_RIS_TYPE: dict[str, str] = {
+    "article-journal": "JOUR",
+    "paper-conference": "CONF",
+    "article": "GEN",
+    "book": "BOOK",
+    "chapter": "CHAP",
+    "thesis": "THES",
+    "report": "RPRT",
+    "dataset": "DATA",
+    "software": "COMP",
+    "legislation": "STAT",
+    "standard": "STAND",
+    "webpage": "ELEC",
 }
 
 
@@ -77,13 +93,211 @@ _BIB_ESCAPE_MAP: dict[str, str] = {
     "^": r"{\textasciicircum}",
     "~": r"{\textasciitilde}",
 }
-_VERBATIM_BIB_FIELDS: frozenset[str] = frozenset({"doi", "url"})
+
+# Canonical LaTeX diacritic encodings for Turkish & common European academic characters
+_LATEX_DIACRITIC_ENCODE: dict[str, str] = {
+    "ç": r"{\c{c}}",
+    "Ç": r"{\c{C}}",
+    "ğ": r"{\u{g}}",
+    "Ğ": r"{\u{G}}",
+    "ı": r"{\i}",
+    "İ": r"{\.{I}}",
+    "ö": r"{\"{o}}",
+    "Ö": r"{\"{O}}",
+    "ş": r"{\c{s}}",
+    "Ş": r"{\c{S}}",
+    "ü": r"{\"{u}}",
+    "Ü": r"{\"{U}}",
+    "â": r"{\^{a}}",
+    "Â": r"{\^{A}}",
+    "î": r"{\^{\i}}",
+    "Î": r"{\^{I}}",
+    "û": r"{\^{u}}",
+    "Û": r"{\^{U}}",
+    "á": r"{\'{a}}",
+    "Á": r"{\'{A}}",
+    "é": r"{\'{e}}",
+    "É": r"{\'{E}}",
+    "í": r"{\'{\i}}",
+    "Í": r"{\'{I}}",
+    "ó": r"{\'{o}}",
+    "Ó": r"{\'{O}}",
+    "ú": r"{\'{u}}",
+    "Ú": r"{\'{U}}",
+    "à": r"{\`{a}}",
+    "è": r"{\`{e}}",
+    "ä": r"{\"{a}}",
+    "Ä": r"{\"{A}}",
+    "ë": r"{\"{e}}",
+    "ï": r"{\"{\i}}",
+    "ñ": r"{\~{n}}",
+    "Ñ": r"{\~{N}}",
+    "ß": r"{\ss}",
+    "ø": r"{\o}",
+    "Ø": r"{\O}",
+    "æ": r"{\ae}",
+    "Æ": r"{\AE}",
+    "å": r"{\aa}",
+    "Å": r"{\AA}",
+}
+
+_LATEX_ACCENT_COMBINING: dict[str, str] = {
+    '"': "\u0308",
+    "'": "\u0301",
+    "`": "\u0300",
+    "^": "\u0302",
+    "~": "\u0303",
+    ".": "\u0307",
+    "c": "\u0327",
+    "u": "\u0306",
+    "v": "\u030c",
+    "=": "\u0304",
+    "r": "\u030a",
+}
+
+_LATEX_SPECIAL_DECODE: tuple[tuple[str, str], ...] = (
+    (r"{\textbackslash}", "\\"),
+    (r"\textbackslash{}", "\\"),
+    (r"\textbackslash", "\\"),
+    (r"{\textbraceleft}", "{"),
+    (r"\textbraceleft{}", "{"),
+    (r"{\textbraceright}", "}"),
+    (r"\textbraceright{}", "}"),
+    (r"{\textasciicircum}", "^"),
+    (r"\textasciicircum{}", "^"),
+    (r"{\textasciitilde}", "~"),
+    (r"\textasciitilde{}", "~"),
+    (r"{\ss}", "ß"),
+    (r"{\o}", "ø"),
+    (r"{\O}", "Ø"),
+    (r"{\ae}", "æ"),
+    (r"{\AE}", "Æ"),
+    (r"{\aa}", "å"),
+    (r"{\AA}", "Å"),
+    (r"{\i}", "ı"),
+)
+
+_LATEX_BRACED_ACCENT_RE = re.compile(
+    r"\{\\([\"'`^~.=cuvr])(?:\s*\{\\?([A-Za-z])\}|\s+([A-Za-z])|([A-Za-z]))\}"
+)
+_LATEX_PLAIN_ACCENT_RE = re.compile(
+    r"\\([\"'`^~.=cuvr])(?:\{\\?([A-Za-z])\}|(?<=[^A-Za-z])([A-Za-z]))"
+)
+_LATEX_DOTLESS_I_RE = re.compile(r"\\i(?![A-Za-z])")
+_LATEX_SIMPLE_ESCAPE_RE = re.compile(r"\\([&%#$_\{\}])")
+_CORPORATE_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
 
 
-def _bib_escape(value: str) -> str:
-    """Escape BibTeX/TeX specials in single pass so braces stay strictly balanced (BUG-14)."""
-    cleaned = re.sub(r"[\r\n]+", " ", value)
-    return "".join(_BIB_ESCAPE_MAP.get(ch, ch) for ch in cleaned)
+def _bib_escape(value: str, *, ascii_latex: bool = False) -> str:
+    """Escape BibTeX/TeX specials in single pass so braces stay strictly balanced (BUG-14).
+
+    When ``ascii_latex=True``, also encodes Turkish and European diacritics into canonical
+    balanced LaTeX commands (e.g. ``ç -> {\\c{c}}``, ``ğ -> {\\u{g}}``, ``İ -> {\\.{I}}``).
+    """
+    cleaned = re.sub(r"[\r\n]+", " ", unicodedata.normalize("NFC", value))
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in _BIB_ESCAPE_MAP:
+            out.append(_BIB_ESCAPE_MAP[ch])
+        elif ascii_latex and ch in _LATEX_DIACRITIC_ENCODE:
+            out.append(_LATEX_DIACRITIC_ENCODE[ch])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _decode_latex_accent(match: re.Match[str]) -> str:
+    cmd = match.group(1)
+    letter = match.group(2) or match.group(3) or (match.group(4) if match.lastindex == 4 else "")
+    if not letter:
+        return match.group(0)
+    comb = _LATEX_ACCENT_COMBINING.get(cmd)
+    if comb is None:
+        return match.group(0)
+    # Handle Turkish dotless-i base inside accented commands like {\^{\i}} -> î
+    base = "i" if letter == "i" and cmd in {"^", "'", "`", '"'} else letter
+    return unicodedata.normalize("NFC", base + comb)
+
+
+def unescape_bibtex_text(value: str) -> str:
+    """Losslessly unescape BibTeX TeX specials and Turkish/European LaTeX diacritics to UTF-8."""
+    if not value:
+        return ""
+    # Strip balanced outer braces/quotes once (never strip separate leading/trailing {..} groups!)
+    s = value.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1]
+    elif len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        s = _strip_outer_balanced_braces(s)
+
+    # Protect escaped literal braces/backslashes via temporary Private Use Area placeholders
+    # so subsequent brace stripping never eats literal '{' or '}' produced by \textbraceleft.
+    _P_BS = "\ue000"
+    _P_LB = "\ue001"
+    _P_RB = "\ue002"
+    placeholder_map = {
+        "\\": _P_BS,
+        "{": _P_LB,
+        "}": _P_RB,
+    }
+    for token, repl in _LATEX_SPECIAL_DECODE:
+        if token in s:
+            s = s.replace(token, placeholder_map.get(repl, repl))
+
+    # Decode accented LaTeX commands (braced first, then unbraced)
+    s = _LATEX_BRACED_ACCENT_RE.sub(_decode_latex_accent, s)
+    s = _LATEX_PLAIN_ACCENT_RE.sub(_decode_latex_accent, s)
+    s = _LATEX_DOTLESS_I_RE.sub("ı", s)
+    # Decode simple backslash escapes (\&, \%, \#, \$, \_, \{, \})
+    s = _LATEX_SIMPLE_ESCAPE_RE.sub(lambda m: placeholder_map.get(m.group(1), m.group(1)), s)
+    # Remove remaining BibTeX grouping braces (e.g. {{Title}} case-protection braces)
+    s = s.replace("{", "").replace("}", "")
+    # Restore literal backslash and braces
+    s = s.replace(_P_BS, "\\").replace(_P_LB, "{").replace(_P_RB, "}")
+    return unicodedata.normalize("NFC", s)
+
+
+def split_bibtex_authors(raw: str) -> list[str]:
+    """Split a BibTeX ``author`` value on top-level ``and`` while preserving braced groups."""
+    text = raw.strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            buf.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0 and ch.isspace():
+            m = re.match(r"\s+and\s+", text[i:], flags=re.IGNORECASE)
+            if m:
+                chunk = "".join(buf).strip()
+                if chunk:
+                    parts.append(chunk)
+                buf.clear()
+                i += m.end()
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _bib_verbatim(value: str) -> str:
@@ -92,14 +306,42 @@ def _bib_verbatim(value: str) -> str:
     return cleaned.replace("{", "%7B").replace("}", "%7D")
 
 
-def _format_author_bibtex(author: CslAuthor) -> str:
+def _strip_outer_balanced_braces(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        depth = 0
+        for idx, ch in enumerate(s):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    return s
+        if depth == 0:
+            return s[1:-1].strip()
+    return s
+
+
+def _format_author_bibtex(author: CslAuthor, *, ascii_latex: bool = False) -> str:
     if author.literal:
-        return "{" + _bib_escape(author.literal.strip()) + "}"
-    family = _bib_escape((author.family or "").strip())
-    given = _bib_escape((author.given or "").strip())
-    if family and given:
+        inner = _strip_outer_balanced_braces(author.literal)
+        return "{" + _bib_escape(inner, ascii_latex=ascii_latex) + "}"
+    family_raw = (author.family or "").strip()
+    given_raw = (author.given or "").strip()
+    if family_raw and given_raw:
+        family = _bib_escape(family_raw, ascii_latex=ascii_latex)
+        given = _bib_escape(given_raw, ascii_latex=ascii_latex)
         return f"{family}, {given}"
-    return family or given
+    if family_raw:
+        inner = _strip_outer_balanced_braces(family_raw)
+        escaped = _bib_escape(inner, ascii_latex=ascii_latex)
+        # Preserve corporate/institutional names containing 'and' or already braced as literal
+        if _CORPORATE_AND_RE.search(inner) or (
+            family_raw.startswith("{") and family_raw.endswith("}")
+        ):
+            return "{" + escaped + "}"
+        return escaped
+    return _bib_escape(given_raw, ascii_latex=ascii_latex)
 
 
 def extract_year(rec: SourceRecord) -> str:
@@ -291,7 +533,7 @@ def format_entry_apa(rec: SourceRecord, *, locale: Locale = "tr") -> str:
     return " ".join(p for p in parts if p)
 
 
-def to_bibtex_entry(rec: SourceRecord) -> str:
+def to_bibtex_entry(rec: SourceRecord, *, ascii_latex: bool = False) -> str:
     """Convert a ``SourceRecord`` to a deterministic BibTeX entry string."""
     kind = _CSL_TO_BIBTEX_TYPE.get(rec.csl.type, "misc")
     if kind == "article":
@@ -308,41 +550,167 @@ def to_bibtex_entry(rec: SourceRecord) -> str:
         venue_field = "howpublished"
 
     authors = " and ".join(
-        fmt for a in (rec.csl.author or []) if (fmt := _format_author_bibtex(a))
+        fmt
+        for a in (rec.csl.author or [])
+        if (fmt := _format_author_bibtex(a, ascii_latex=ascii_latex))
     )
     doi = _effective_doi(rec)
     pages = (rec.csl.page or "").replace("–", "--").replace("-", "--").strip()
     pages = re.sub(r"-{3,}", "--", pages)
 
+    extras = rec.csl.model_extra or {}
+    extra_issn = str(extras.get("ISSN") or extras.get("issn") or "").strip()
+    extra_institution = str(extras.get("institution") or "").strip()
+    extra_howpublished = str(extras.get("howpublished") or "").strip()
+
     preformatted_fields: dict[str, str | None] = {
         "author": authors or None,
-        "title": "{" + _bib_escape(rec.csl.title.strip()) + "}",
+        "title": "{" + _bib_escape(rec.csl.title.strip(), ascii_latex=ascii_latex) + "}",
         "year": extract_year(rec) or None,
         venue_field: (
-            _bib_escape(rec.csl.container_title.strip())
+            _bib_escape(rec.csl.container_title.strip(), ascii_latex=ascii_latex)
             if rec.csl.container_title and rec.csl.container_title.strip()
             else None
         ),
         "volume": (
-            _bib_escape(str(rec.csl.volume).strip()) if rec.csl.volume is not None else None
+            _bib_escape(str(rec.csl.volume).strip(), ascii_latex=ascii_latex)
+            if rec.csl.volume is not None
+            else None
         ),
         "number": (
-            _bib_escape(str(rec.csl.issue).strip()) if rec.csl.issue is not None else None
+            _bib_escape(str(rec.csl.issue).strip(), ascii_latex=ascii_latex)
+            if rec.csl.issue is not None
+            else None
         ),
-        "pages": _bib_escape(pages) if pages else None,
+        "pages": _bib_escape(pages, ascii_latex=ascii_latex) if pages else None,
         "doi": _bib_verbatim(doi) if doi else None,
         "isbn": (
             _bib_escape((rec.csl.ISBN or rec.identifiers.isbn or "").strip()) or None
         ),
+        "issn": _bib_escape(extra_issn) if extra_issn else None,
         "url": _bib_verbatim(rec.csl.URL) if (rec.csl.URL and rec.csl.URL.strip()) else None,
+        "language": (
+            _bib_escape(rec.csl.language.strip(), ascii_latex=ascii_latex)
+            if rec.csl.language and rec.csl.language.strip()
+            else None
+        ),
+        "abstract": (
+            _bib_escape(rec.csl.abstract.strip(), ascii_latex=ascii_latex)
+            if rec.csl.abstract and rec.csl.abstract.strip()
+            else None
+        ),
+        "yok_thesis_no": (
+            _bib_escape(rec.identifiers.yok_thesis_no.strip())
+            if rec.identifiers.yok_thesis_no and rec.identifiers.yok_thesis_no.strip()
+            else None
+        ),
         "note": _bib_escape(
-            f"Tier: {rec.evidence_tier.value}; Status: {rec.verification.status.value}"
+            f"Tier: {rec.evidence_tier.value}; Status: {rec.verification.status.value}",
+            ascii_latex=ascii_latex,
         ),
     }
+    if extra_institution and not preformatted_fields.get("institution"):
+        preformatted_fields["institution"] = _bib_escape(
+            extra_institution, ascii_latex=ascii_latex
+        )
+    if extra_howpublished and not preformatted_fields.get("howpublished"):
+        preformatted_fields["howpublished"] = _bib_escape(
+            extra_howpublished, ascii_latex=ascii_latex
+        )
+
     body = ",\n".join(
         f"  {k} = {{{v}}}" for k, v in preformatted_fields.items() if v
     )
     return f"@{kind}{{{rec.citekey},\n{body}\n}}\n"
+
+
+def _ris_clean(value: str) -> str:
+    return re.sub(r"[\r\n]+", " ", value).strip()
+
+
+def _format_author_ris(author: CslAuthor) -> str:
+    if author.literal:
+        return _ris_clean(author.literal)
+    family = _ris_clean(author.family or "")
+    given = _ris_clean(author.given or "")
+    if family and given:
+        return f"{family}, {given}"
+    return family or given
+
+
+def to_ris_entry(rec: SourceRecord) -> str:
+    """Convert a ``SourceRecord`` to a deterministic standard RIS record string."""
+    ris_type = _CSL_TO_RIS_TYPE.get(rec.csl.type, "GEN")
+    lines: list[str] = [
+        f"TY  - {ris_type}",
+        f"ID  - {_ris_clean(rec.citekey)}",
+        f"TI  - {_ris_clean(rec.csl.title)}",
+    ]
+
+    for author in rec.csl.author or []:
+        fmt = _format_author_ris(author)
+        if fmt:
+            lines.append(f"AU  - {fmt}")
+
+    year = extract_year(rec)
+    if year:
+        lines.append(f"PY  - {_ris_clean(year)}")
+
+    venue = _ris_clean(rec.csl.container_title or "")
+    if venue:
+        if ris_type == "JOUR":
+            lines.append(f"JF  - {venue}")
+        elif ris_type in {"CONF", "CHAP"}:
+            lines.append(f"T2  - {venue}")
+        else:
+            lines.append(f"PB  - {venue}")
+
+    if rec.csl.volume is not None and str(rec.csl.volume).strip():
+        lines.append(f"VL  - {_ris_clean(str(rec.csl.volume))}")
+    if rec.csl.issue is not None and str(rec.csl.issue).strip():
+        lines.append(f"IS  - {_ris_clean(str(rec.csl.issue))}")
+
+    raw_page = _ris_clean(rec.csl.page or "")
+    if raw_page:
+        page_parts = re.split(r"\s*[-–—]+\s*", raw_page, maxsplit=1)
+        if page_parts[0]:
+            lines.append(f"SP  - {page_parts[0]}")
+        if len(page_parts) == 2 and page_parts[1]:
+            lines.append(f"EP  - {page_parts[1]}")
+
+    doi = _effective_doi(rec)
+    if doi:
+        lines.append(f"DO  - {_ris_clean(doi)}")
+
+    isbn = _ris_clean(rec.identifiers.isbn or rec.csl.ISBN or "")
+    if isbn:
+        lines.append(f"SN  - {isbn}")
+    else:
+        extras = rec.csl.model_extra or {}
+        issn = _ris_clean(str(extras.get("ISSN") or extras.get("issn") or ""))
+        if issn:
+            lines.append(f"SN  - {issn}")
+
+    if rec.csl.URL and rec.csl.URL.strip():
+        lines.append(f"UR  - {_ris_clean(rec.csl.URL)}")
+    if rec.csl.language and rec.csl.language.strip():
+        lines.append(f"LA  - {_ris_clean(rec.csl.language)}")
+    if rec.csl.abstract and rec.csl.abstract.strip():
+        lines.append(f"AB  - {_ris_clean(rec.csl.abstract)}")
+
+    for tag in rec.tags:
+        cleaned_tag = _ris_clean(tag)
+        if cleaned_tag:
+            lines.append(f"KW  - {cleaned_tag}")
+
+    if rec.identifiers.yok_thesis_no and rec.identifiers.yok_thesis_no.strip():
+        lines.append(f"N1  - yok_thesis_no: {_ris_clean(rec.identifiers.yok_thesis_no)}")
+
+    lines.append(
+        f"N1  - Tier: {rec.evidence_tier.value}; Status: {rec.verification.status.value}"
+    )
+    lines.append("ER  - ")
+    return "\n".join(lines) + "\n"
 
 
 def _select_sources(
@@ -362,7 +730,12 @@ def _select_sources(
     return selected
 
 
-def export_bibtex(catalog: SourceCatalog, *, include_blocked: bool = False) -> str:
+def export_bibtex(
+    catalog: SourceCatalog,
+    *,
+    include_blocked: bool = False,
+    ascii_latex: bool = False,
+) -> str:
     """Export ``sources/catalog.json`` to a deterministic BibTeX string."""
     selected = _select_sources(catalog, include_blocked=include_blocked)
     header = (
@@ -371,7 +744,20 @@ def export_bibtex(catalog: SourceCatalog, *, include_blocked: bool = False) -> s
     )
     if not selected:
         return header
-    return header + "\n".join(to_bibtex_entry(rec) for rec in selected)
+    return header + "\n".join(to_bibtex_entry(rec, ascii_latex=ascii_latex) for rec in selected)
+
+
+def export_ris(
+    catalog: SourceCatalog,
+    *,
+    include_blocked: bool = False,
+    citekeys: set[str] | None = None,
+) -> str:
+    """Export ``sources/catalog.json`` to a deterministic standard RIS string."""
+    selected = _select_sources(catalog, include_blocked=include_blocked, citekeys=citekeys)
+    if not selected:
+        return ""
+    return "\n".join(to_ris_entry(rec) for rec in selected)
 
 
 def export_csl_json(
@@ -428,9 +814,14 @@ def source_citation_keys(
     rec: SourceRecord,
     *,
     institution_aliases: dict[str, list[str]] | dict[str, str] | None = None,
+    _normalized_aliases: dict[str, str] | None = None,
 ) -> set[tuple[str, str]]:
     """Compute all normalized ``(author_or_institution_key, year)`` keys for a source."""
-    aliases = _normalize_aliases(institution_aliases)
+    aliases = (
+        _normalized_aliases
+        if _normalized_aliases is not None
+        else _normalize_aliases(institution_aliases)
+    )
     year = extract_year(rec)
     year_variants = {year} if year else {"t.y.", "n.d."}
 
@@ -490,9 +881,15 @@ def _tr_capitalize(text: str) -> str:
 def _prepare_citation_text(
     text: str,
     institution_aliases: dict[str, list[str]] | dict[str, str] | None,
+    *,
+    _normalized_aliases: dict[str, str] | None = None,
 ) -> str:
     """Rewrite narrative multi-word institutional aliases before ``(YEAR)`` for clean extraction."""
-    aliases = _normalize_aliases(institution_aliases)
+    aliases = (
+        _normalized_aliases
+        if _normalized_aliases is not None
+        else _normalize_aliases(institution_aliases)
+    )
     if not aliases:
         return text
     # Sort longest multi-word phrases first so sub-phrases don't preempt full names
@@ -526,13 +923,16 @@ def match_cited_sources(
     include_blocked: bool = False,
 ) -> list[SourceRecord]:
     """Return sorted ``SourceRecord`` objects cited in ``text``."""
-    prepared = _prepare_citation_text(text, institution_aliases)
+    normalized_aliases = _normalize_aliases(institution_aliases)
+    prepared = _prepare_citation_text(
+        text, institution_aliases, _normalized_aliases=normalized_aliases
+    )
     cited = extract_citations(prepared, institution_aliases=institution_aliases)
     matched: list[SourceRecord] = []
     for rec in catalog.sources:
         if not include_blocked and is_source_blocked(rec):
             continue
-        keys = source_citation_keys(rec, institution_aliases=institution_aliases)
+        keys = source_citation_keys(rec, _normalized_aliases=normalized_aliases)
         if keys & cited:
             matched.append(rec)
     matched.sort(key=sort_key)
@@ -546,7 +946,10 @@ def check_citations(
     institution_aliases: dict[str, list[str]] | dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Cross-check inline citations in ``text`` against ``sources/catalog.json``."""
-    prepared = _prepare_citation_text(text, institution_aliases)
+    normalized_aliases = _normalize_aliases(institution_aliases)
+    prepared = _prepare_citation_text(
+        text, institution_aliases, _normalized_aliases=normalized_aliases
+    )
     cited = extract_citations(prepared, institution_aliases=institution_aliases)
 
     matched_source_ids: list[str] = []
@@ -555,7 +958,7 @@ def check_citations(
     uncited_source_ids: list[str] = []
 
     for rec in catalog.sources:
-        keys = source_citation_keys(rec, institution_aliases=institution_aliases)
+        keys = source_citation_keys(rec, _normalized_aliases=normalized_aliases)
         overlap = keys & cited
         if overlap:
             matched_pairs.update(overlap)

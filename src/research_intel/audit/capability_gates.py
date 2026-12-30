@@ -17,10 +17,16 @@ from pydantic import ValidationError
 from research_intel.audit.consistency import (
     _source_citation_keys,
     check_consistency,
-    detect_synthetic_leaks,
 )
-from research_intel.audit.privacy import scan_provenance, scan_workspace_privacy
-from research_intel.core.io_utils import read_jsonl, read_text_utf8
+from research_intel.audit.entailment import BLOCKING_OVERREACH_FLAGS
+from research_intel.audit.privacy import (
+    _extract_docx_lines,
+    scan_provenance,
+    scan_workspace_privacy,
+)
+from research_intel.audit.writing_lint import is_generated_report
+from research_intel.core.io_utils import read_jsonl, read_text_utf8, workspace_file_lock
+from research_intel.core.security import PathEscapeError, resolve_safe_path
 from research_intel.core.text import extract_citations, fold_tr, normalize_doi
 from research_intel.core.workspace import Workspace
 from research_intel.schemas.catalog import SourceCatalog, SourceRecord
@@ -75,6 +81,8 @@ _BLOCKING_CLAIM_STATUSES: frozenset[EntailmentStatus] = frozenset(
         EntailmentStatus.UNSUPPORTED_NEI,
     }
 )
+_VALID_SCREENING_RECORD_TYPES: frozenset[str] = frozenset({"vote", "resolution"})
+_VALID_SCREENING_DECISIONS: frozenset[str] = frozenset({"include", "exclude", "uncertain"})
 
 
 def _issue(code: str, message: str, *, source_id: str | None = None) -> dict[str, Any]:
@@ -171,64 +179,141 @@ def _eval_cg1(ws: Workspace) -> tuple[dict[str, Any], WorkspaceConfig | None, Wo
     return report, config, state
 
 
+def _load_output_citation_context(
+    ws: Workspace,
+    institution_aliases: dict[str, list[str]],
+) -> tuple[list[str], set[tuple[str, str]]]:
+    """Read outputs/**/*.md and outputs/**/*.docx for citation / source reference checks."""
+    texts: list[str] = []
+    cited_author_years: set[tuple[str, str]] = set()
+    if not ws.outputs_dir.is_dir():
+        return texts, cited_author_years
+
+    for path in sorted(ws.outputs_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix == ".md":
+            if is_generated_report(path):
+                continue
+            try:
+                text = read_text_utf8(path)
+            except OSError:
+                continue
+        elif suffix == ".docx":
+            try:
+                text = "\n".join(_extract_docx_lines(path))
+            except Exception:  # noqa: BLE001
+                continue
+        else:
+            continue
+        texts.append(text)
+        for auth, yr in extract_citations(text, institution_aliases=institution_aliases):
+            auth_fold = fold_tr(auth, ascii_fold=True)
+            yr_low = yr.lower()
+            cited_author_years.add((auth_fold, yr_low))
+            if yr_low and yr_low[0].isdigit():
+                cited_author_years.add((auth_fold, yr_low[:4]))
+    return texts, cited_author_years
+
+
 def _load_prisma_pre_screening_context(
     ws: Workspace,
-) -> tuple[bool, set[str], set[str], list[str], set[tuple[str, str]]]:
-    """Collect evidence/screening/output refs for PRISMA pre-screening exclusions.
+    institution_aliases: dict[str, list[str]],
+) -> tuple[bool, set[str], set[str], set[str], list[str], set[tuple[str, str]]]:
+    """Collect evidence/screening/output refs for PRISMA screening & exclusion verification.
 
-    Returns ``(eligible, evidenced_ids, included_screening_ids, md_texts, cited_author_years)``.
-    If ``sources/screening.jsonl`` does not exist or cannot be parsed safely, ``eligible`` is
-    ``False`` so CG2 remains strictly fail-closed.
+    Returns ``(eligible, evidenced_ids, included_screening_ids, resolved_excluded_ids,
+    output_texts, cited_author_years)``.
+    A missing, 0-byte, or malformed ``sources/screening.jsonl`` yields ``eligible=False`` so CG2
+    remains strictly fail-closed.
     """
-    screening_path = ws.sources_dir / "screening.jsonl"
-    if not screening_path.is_file():
-        return False, set(), set(), [], set()
-
-    included_ids: set[str] = set()
-    try:
-        for row in read_jsonl(screening_path):
-            if row.get("decision") == "include" and row.get("source_id"):
-                included_ids.add(str(row["source_id"]))
-    except ValueError:
-        return False, set(), set(), [], set()
-
     evidenced_ids: set[str] = set()
+    ev_readable = True
     try:
         for row in read_jsonl(ws.evidence_path):
             if row.get("source_id"):
                 evidenced_ids.add(str(row["source_id"]))
     except ValueError:
-        return False, set(), set(), [], set()
+        ev_readable = False
 
-    md_texts: list[str] = []
-    cited_author_years: set[tuple[str, str]] = set()
-    if ws.outputs_dir.is_dir():
-        for md_path in sorted(ws.outputs_dir.rglob("*.md")):
-            if not md_path.is_file():
-                continue
-            try:
-                text = read_text_utf8(md_path)
-            except OSError:
-                continue
-            md_texts.append(text)
-            for auth, yr in extract_citations(text):
-                cited_author_years.add((fold_tr(auth, ascii_fold=True), yr))
+    output_texts, cited_author_years = _load_output_citation_context(ws, institution_aliases)
 
-    return True, evidenced_ids, included_ids, md_texts, cited_author_years
+    screening_path = ws.sources_dir / "screening.jsonl"
+    if not ev_readable or not screening_path.is_file():
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+
+    included_ids: set[str] = set()
+    vote_decisions: dict[tuple[str, str], dict[str, str]] = {}
+    resolutions: dict[tuple[str, str], str] = {}
+    valid_record_count = 0
+
+    try:
+        rows = read_jsonl(screening_path)
+    except ValueError:
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+
+    for row in rows:
+        rec_type = row.get("record_type")
+        sid = row.get("source_id")
+        decision = row.get("decision")
+        stage = str(row.get("stage") or "title_abstract")
+        if (
+            rec_type not in _VALID_SCREENING_RECORD_TYPES
+            or not isinstance(sid, str)
+            or not sid.strip()
+            or decision not in _VALID_SCREENING_DECISIONS
+        ):
+            return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+        valid_record_count += 1
+        if decision == "include":
+            included_ids.add(sid)
+        if rec_type == "resolution":
+            resolutions[(stage, sid)] = str(decision)
+        elif rec_type == "vote":
+            slot = str(row.get("slot") or "")
+            if slot in {"a", "b"}:
+                vote_decisions.setdefault((stage, sid), {})[slot] = str(decision)
+
+    # Reject 0-byte / empty screening.jsonl bypass (must contain >= 1 valid screening record)
+    if valid_record_count < 1:
+        return False, evidenced_ids, set(), set(), output_texts, cited_author_years
+
+    # Determine sources explicitly excluded by human resolution or agreed dual-screening votes
+    resolved_excluded_ids: set[str] = set()
+    all_stage_sids = set(vote_decisions) | set(resolutions)
+    for stage, sid in all_stage_sids:
+        if (stage, sid) in resolutions:
+            if resolutions[(stage, sid)] == "exclude":
+                resolved_excluded_ids.add(sid)
+        else:
+            slots = vote_decisions.get((stage, sid), {})
+            if slots.get("a") == "exclude" and slots.get("b") == "exclude":
+                resolved_excluded_ids.add(sid)
+
+    return (
+        True,
+        evidenced_ids,
+        included_ids,
+        resolved_excluded_ids,
+        output_texts,
+        cited_author_years,
+    )
 
 
 def _is_source_cited_in_outputs(
     src: SourceRecord,
-    md_texts: Sequence[str],
+    output_texts: Sequence[str],
     cited_author_years: set[tuple[str, str]],
+    institution_aliases: dict[str, list[str]] | None = None,
 ) -> bool:
-    if not md_texts:
+    if not output_texts:
         return False
-    if _source_citation_keys(src) & cited_author_years:
+    if _source_citation_keys(src, institution_aliases) & cited_author_years:
         return True
     src_doi = normalize_doi(src.identifiers.doi or src.csl.DOI)
     ck_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(src.citekey)}(?![A-Za-z0-9_-])")
-    for text in md_texts:
+    for text in output_texts:
         if src.source_id in text:
             return True
         if ck_pat.search(text):
@@ -238,10 +323,46 @@ def _is_source_cited_in_outputs(
     return False
 
 
+def _validate_l1_fulltext_files(ws: Workspace, src: SourceRecord) -> list[dict[str, Any]]:
+    """Enforce DL-03: L1_FULLTEXT_SPAN sources require PDF/JATS path+sha256 & safe path."""
+    issues: list[dict[str, Any]] = []
+    has_pdf = bool(src.files.local_pdf_path and src.files.pdf_sha256)
+    has_jats = bool(src.files.jats_xml_path and src.files.jats_sha256)
+    if not (has_pdf or has_jats):
+        issues.append(
+            _issue(
+                "L1_MISSING_FULLTEXT_FILE",
+                f"L1_FULLTEXT_SPAN source '{src.source_id}' requires "
+                "(local_pdf_path + pdf_sha256) or (jats_xml_path + jats_sha256).",
+                source_id=src.source_id,
+            )
+        )
+        return issues
+
+    for label, raw_path in (
+        ("local_pdf_path", src.files.local_pdf_path),
+        ("jats_xml_path", src.files.jats_xml_path),
+    ):
+        if not raw_path:
+            continue
+        try:
+            resolve_safe_path(ws.root, raw_path)
+        except (PathEscapeError, ValueError, OSError) as exc:
+            issues.append(
+                _issue(
+                    "L1_INVALID_FULLTEXT_PATH",
+                    f"L1_FULLTEXT_SPAN source '{src.source_id}' has unsafe {label}: {exc}",
+                    source_id=src.source_id,
+                )
+            )
+    return issues
+
+
 def _eval_cg2(
     ws: Workspace,
     *,
     strict: bool = False,
+    config: WorkspaceConfig | None = None,
 ) -> tuple[dict[str, Any], SourceCatalog | None, dict[str, int]]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -288,17 +409,51 @@ def _eval_cg2(
             counts,
         )
 
-    active_sources = [s for s in catalog.sources if s.lifecycle_status != "screened_out"]
-    counts["total_sources"] = len(active_sources)
-    verified_count = 0
+    institution_aliases: dict[str, list[str]] = {}
+    if config is not None:
+        institution_aliases = config.institution_aliases
+    elif ws.config_path.is_file():
+        try:
+            institution_aliases = ws.load_config().institution_aliases
+        except Exception:  # noqa: BLE001
+            institution_aliases = {}
 
     (
         has_screening_ctx,
         evidenced_ids,
         included_screening_ids,
-        output_md_texts,
+        resolved_excluded_ids,
+        output_texts,
         cited_author_years,
-    ) = _load_prisma_pre_screening_context(ws)
+    ) = _load_prisma_pre_screening_context(ws, institution_aliases)
+
+    active_sources: list[SourceRecord] = []
+    for src in catalog.sources:
+        if src.lifecycle_status == "screened_out":
+            cited = _is_source_cited_in_outputs(
+                src, output_texts, cited_author_years, institution_aliases
+            )
+            evidenced = src.source_id in evidenced_ids
+            if cited or evidenced:
+                counts["blocked_sources"] += 1
+                errors.append(
+                    _issue(
+                        "SCREENED_OUT_SOURCE_IN_USE",
+                        f"Source '{src.source_id}' is marked 'screened_out' but is still "
+                        f"{'evidenced' if evidenced else 'cited in outputs'}.",
+                        source_id=src.source_id,
+                    )
+                )
+                continue
+            if not _is_source_verified(src) and src.source_id not in resolved_excluded_ids:
+                # Prevent bypassing CG2 by setting lifecycle_status='screened_out' without screening
+                active_sources.append(src)
+                continue
+            continue
+        active_sources.append(src)
+
+    counts["total_sources"] = len(active_sources)
+    verified_count = 0
 
     for src in active_sources:
         if (
@@ -307,7 +462,9 @@ def _eval_cg2(
             and not (_is_retracted(src) and src.verification.allow_retracted_as_subject)
             and src.source_id not in evidenced_ids
             and src.source_id not in included_screening_ids
-            and not _is_source_cited_in_outputs(src, output_md_texts, cited_author_years)
+            and not _is_source_cited_in_outputs(
+                src, output_texts, cited_author_years, institution_aliases
+            )
         ):
             counts["pre_screening_excluded"] += 1
             warnings.append(
@@ -377,12 +534,19 @@ def _eval_cg2(
             )
             continue
 
-        verified_count += 1
         if src.evidence_tier == EvidenceTier.L1_FULLTEXT_SPAN:
+            l1_issues = _validate_l1_fulltext_files(ws, src)
+            if l1_issues:
+                counts["blocked_sources"] += 1
+                errors.extend(l1_issues)
+                continue
+            verified_count += 1
             counts["l1_fulltext_sources"] += 1
         elif src.evidence_tier == EvidenceTier.L2_ABSTRACT_ONLY:
+            verified_count += 1
             counts["l2_abstract_sources"] += 1
         elif src.evidence_tier == EvidenceTier.L3_METADATA_CITED:
+            verified_count += 1
             counts["l3_metadata_sources"] += 1
             if src.user_attestation is None:
                 att_issue = _issue(
@@ -471,12 +635,33 @@ def _eval_cg3(
         )
 
     for ev in units:
+        if ev.data_origin == "synthetic_demo":
+            errors.append(
+                _issue(
+                    "SYNTHETIC_LEAK",
+                    f"Evidence '{ev.evidence_id}' has data_origin='synthetic_demo' and cannot "
+                    "pass CG3_EVIDENCE_LINKED.",
+                    source_id=ev.source_id,
+                )
+            )
+            continue
+
         src = catalog.get_by_id(ev.source_id)
         if src is None:
             errors.append(
                 _issue(
                     "EVIDENCE_ORPHAN_SOURCE",
                     f"Evidence '{ev.evidence_id}' links to missing source '{ev.source_id}'.",
+                    source_id=ev.source_id,
+                )
+            )
+            continue
+
+        if src.lifecycle_status == "screened_out":
+            errors.append(
+                _issue(
+                    "EVIDENCE_SCREENED_OUT_SOURCE",
+                    f"Evidence '{ev.evidence_id}' links to screened_out source '{ev.source_id}'.",
                     source_id=ev.source_id,
                 )
             )
@@ -579,9 +764,24 @@ def _eval_cg3(
 def _eval_cg4(
     ws: Workspace,
     evidence_units: list[EvidenceUnit] | None,
+    *,
+    catalog: SourceCatalog | None = None,
+    strict: bool = False,
+    consistency_report: dict[str, Any] | None = None,
+    synthetic_report: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+
+    if catalog is None:
+        if ws.catalog_path.is_file():
+            try:
+                catalog = ws.load_catalog()
+            except (ValidationError, ValueError) as exc:
+                errors.append(_issue("INVALID_CATALOG", f"Cannot verify claim sources: {exc}"))
+                catalog = SourceCatalog()
+        else:
+            catalog = SourceCatalog()
 
     if evidence_units is None:
         evidence_units = []
@@ -622,6 +822,7 @@ def _eval_cg4(
     blocking_entailment_count = 0
 
     for claim in claims:
+        claim_is_blocking = False
         if not claim.evidence_links:
             errors.append(
                 _issue(
@@ -630,7 +831,13 @@ def _eval_cg4(
                 )
             )
 
+        linked_supporting_tiers: list[EvidenceTier] = []
+        linked_all_tiers: list[EvidenceTier] = []
+        has_supporting_link = False
+
         for link in claim.evidence_links:
+            if link.relation == "supports":
+                has_supporting_link = True
             ev = evidence_by_id.get(link.evidence_id)
             if ev is None:
                 errors.append(
@@ -639,7 +846,8 @@ def _eval_cg4(
                         f"Claim '{claim.claim_id}' links to missing evidence '{link.evidence_id}'.",
                     )
                 )
-            elif ev.data_origin == "synthetic_demo":
+                continue
+            if ev.data_origin == "synthetic_demo":
                 errors.append(
                     _issue(
                         "SYNTHETIC_LEAK",
@@ -647,23 +855,94 @@ def _eval_cg4(
                         f"'{ev.evidence_id}'.",
                     )
                 )
+                continue
+
+            linked_all_tiers.append(ev.evidence_tier)
+            if link.relation == "supports":
+                linked_supporting_tiers.append(ev.evidence_tier)
+
+            # Live source verification/retraction guard even when CG4 runs standalone
+            src = catalog.get_by_id(ev.source_id)
+            if src is None:
+                errors.append(
+                    _issue(
+                        "CLAIM_SOURCE_MISSING",
+                        f"Claim '{claim.claim_id}' evidence '{ev.evidence_id}' links to "
+                        f"uncataloged source '{ev.source_id}'.",
+                        source_id=ev.source_id,
+                    )
+                )
+            elif src.lifecycle_status == "screened_out" or not _is_source_verified(src):
+                errors.append(
+                    _issue(
+                        "CLAIM_SOURCE_BLOCKED",
+                        f"Claim '{claim.claim_id}' relies on blocked/unverified/screened_out "
+                        f"source '{ev.source_id}' ({src.evidence_tier.value}).",
+                        source_id=ev.source_id,
+                    )
+                )
+
+        # Claim-vs-evidence tier ceiling
+        tier_pool = linked_supporting_tiers or linked_all_tiers
+        if tier_pool:
+            max_ev_rank = max(_TIER_RANK[t] for t in tier_pool)
+            claim_rank = _TIER_RANK[EvidenceTier(claim.strongest_evidence_tier)]
+            if claim_rank > max_ev_rank:
+                errors.append(
+                    _issue(
+                        "CLAIM_TIER_ESCALATION_BLOCKED",
+                        f"Claim '{claim.claim_id}' declares strongest_evidence_tier="
+                        f"{claim.strongest_evidence_tier} exceeding its linked evidence tier.",
+                    )
+                )
 
         status = claim.entailment.status
         if status in _BLOCKING_CLAIM_STATUSES:
-            blocking_entailment_count += 1
+            claim_is_blocking = True
             errors.append(
                 _issue(
                     f"ENTAILMENT_{status.value}",
                     f"Claim '{claim.claim_id}' has blocking entailment verdict '{status.value}'.",
                 )
             )
+        elif strict and status == EntailmentStatus.PARTIALLY_SUPPORTED:
+            claim_is_blocking = True
+            errors.append(
+                _issue(
+                    "ENTAILMENT_PARTIALLY_SUPPORTED_STRICT",
+                    f"Claim '{claim.claim_id}' is PARTIALLY_SUPPORTED and blocked under --strict.",
+                )
+            )
         elif status not in _ALLOWED_CLAIM_STATUSES:
-            blocking_entailment_count += 1
+            claim_is_blocking = True
             errors.append(
                 _issue(
                     "CLAIM_ENTAILMENT_PENDING",
                     f"Claim '{claim.claim_id}' has not completed Layer B entailment "
                     f"(status='{status.value}').",
+                )
+            )
+
+        if status in _ALLOWED_CLAIM_STATUSES and claim.evidence_links and not has_supporting_link:
+            claim_is_blocking = True
+            errors.append(
+                _issue(
+                    "CLAIM_NO_SUPPORTING_EVIDENCE",
+                    f"Claim '{claim.claim_id}' is marked '{status.value}' without any "
+                    "relation='supports' evidence link.",
+                )
+            )
+
+        blocking_flags = [
+            f for f in claim.entailment.overreach_flags if f in BLOCKING_OVERREACH_FLAGS
+        ]
+        if blocking_flags:
+            claim_is_blocking = True
+            errors.append(
+                _issue(
+                    "CLAIM_OVERREACH_FLAG",
+                    f"Claim '{claim.claim_id}' carries blocking overreach flag(s): "
+                    f"{blocking_flags}.",
                 )
             )
 
@@ -675,6 +954,7 @@ def _eval_cg4(
                 )
             )
         if not claim.entailment.tier_overclaim_ok:
+            claim_is_blocking = True
             errors.append(
                 _issue(
                     "CLAIM_TIER_OVERCLAIM",
@@ -682,8 +962,13 @@ def _eval_cg4(
                 )
             )
 
-    # Cross-doc consistency & synthetic leak checks (outputs/ + claims)
-    consistency_rep = check_consistency(ws)
+        if claim_is_blocking:
+            blocking_entailment_count += 1
+
+    # Cross-doc consistency & synthetic leak checks (reuses pre-computed reports when supplied)
+    consistency_rep = (
+        consistency_report if consistency_report is not None else check_consistency(ws)
+    )
     seen_synth_msgs = {e["message"] for e in errors}
     for prob in consistency_rep["problems"]:
         if prob["message"] not in seen_synth_msgs:
@@ -692,10 +977,14 @@ def _eval_cg4(
     for warn in consistency_rep["warnings"]:
         warnings.append(_issue(str(warn["code"]), str(warn["message"])))
 
-    # Double-check standalone synthetic leak scan in case no .md docs existed in outputs/
-    for leak in detect_synthetic_leaks(ws):
+    synth_leaks = (
+        list(synthetic_report)
+        if synthetic_report is not None
+        else list(consistency_rep.get("synthetic_leaks") or [])
+    )
+    for leak in synth_leaks:
         if leak["message"] not in seen_synth_msgs:
-            errors.append(_issue("SYNTHETIC_LEAK", str(leak["message"])))
+            errors.append(_issue(str(leak.get("code") or "SYNTHETIC_LEAK"), str(leak["message"])))
             seen_synth_msgs.add(leak["message"])
 
     ok = len(errors) == 0
@@ -711,7 +1000,7 @@ def _eval_cg4(
                 "claims_total": len(claims),
                 "claims_blocking_entailment": blocking_entailment_count,
                 "consistency_ok": consistency_rep["ok"],
-                "synthetic_leaks_count": len(consistency_rep["synthetic_leaks"]),
+                "synthetic_leaks_count": len(synth_leaks),
             },
         },
         len(claims),
@@ -719,11 +1008,31 @@ def _eval_cg4(
     )
 
 
+def _filter_provenance_privacy_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Restrict a pre-computed workspace privacy report strictly to ``scope == 'provenance'``."""
+    prov_errors = [
+        f for f in (report.get("errors") or []) if f.get("scope") == "provenance"
+    ]
+    prov_warnings = [
+        f for f in (report.get("warnings") or []) if f.get("scope") == "provenance"
+    ]
+    scopes = report.get("scopes")
+    filtered: dict[str, Any] = {
+        "ok": len(prov_errors) == 0,
+        "errors": prov_errors,
+        "warnings": prov_warnings,
+    }
+    if isinstance(scopes, dict) and "provenance" in scopes:
+        filtered["scopes"] = {"provenance": scopes["provenance"]}
+    return filtered
+
+
 def _eval_cg5(
     ws: Workspace,
     *,
     stage: str | None = None,
     strict: bool = False,
+    privacy_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -737,19 +1046,20 @@ def _eval_cg5(
             pack_available = True
             pack_result = validate_fn(ws, stage=stage, strict=strict)
         else:
-            warnings.append(
+            errors.append(
                 _issue(
                     "PACK_RUNNER_UNAVAILABLE",
-                    "research_intel.packs.runner does not expose validate_active_pack.",
+                    "research_intel.packs.runner does not expose validate_active_pack "
+                    "(CG5 fails closed).",
                 )
             )
     except ModuleNotFoundError as exc:
         if exc.name in {"research_intel.packs", "research_intel.packs.runner"}:
-            warnings.append(
+            errors.append(
                 _issue(
                     "PACK_RUNNER_UNAVAILABLE",
                     "Domain Pack runner (research_intel.packs.runner) is not installed; "
-                    "skipping pack-specific validators.",
+                    "CG5_PACK_VALIDATED fails closed.",
                 )
             )
         else:
@@ -775,11 +1085,25 @@ def _eval_cg5(
                 )
             )
 
-    # Mandatory privacy check on logs/provenance.jsonl (plus full workspace scan in strict mode)
+    # Mandatory privacy check on logs/provenance.jsonl (plus full workspace scan in strict mode).
+    # In non-strict mode, filter any supplied multi-scope privacy_report to scope == "provenance"
+    # so `ri check gates`, `ri check all`, and MCP `audit_workspace` emit identical CG5 decisions.
+    required_strict_scopes = {"provenance", "outputs", "cache"}
     if strict:
-        privacy_rep = scan_workspace_privacy(ws)
+        if privacy_report is not None and required_strict_scopes <= set(
+            privacy_report.get("scopes") or {}
+        ):
+            privacy_rep = privacy_report
+        else:
+            privacy_rep = scan_workspace_privacy(ws)
     else:
-        privacy_rep = scan_provenance(ws)
+        if privacy_report is not None and (
+            "scopes" not in privacy_report
+            or "provenance" in (privacy_report.get("scopes") or {})
+        ):
+            privacy_rep = _filter_provenance_privacy_report(privacy_report)
+        else:
+            privacy_rep = scan_provenance(ws)
 
     for finding in privacy_rep.get("errors") or []:
         errors.append(
@@ -818,6 +1142,9 @@ def evaluate_gates(
     stage: str | None = None,
     strict: bool = False,
     persist: bool = True,
+    consistency_report: dict[str, Any] | None = None,
+    privacy_report: dict[str, Any] | None = None,
+    synthetic_report: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate requested non-linear capability gates (default: all CG1..CG5) and persist state."""
     if gates:
@@ -855,7 +1182,7 @@ def evaluate_gates(
     counters_update: dict[str, int] = {}
 
     if CapabilityGateId.CG2_SOURCES_VERIFIED in requested:
-        cg2_rep, catalog, src_counts = _eval_cg2(ws, strict=strict)
+        cg2_rep, catalog, src_counts = _eval_cg2(ws, strict=strict, config=config)
         gate_reports[CapabilityGateId.CG2_SOURCES_VERIFIED.value] = cg2_rep
         counters_update.update(
             {k: v for k, v in src_counts.items() if k in WorkflowCounters.model_fields}
@@ -867,16 +1194,23 @@ def evaluate_gates(
         counters_update["evidence_units"] = len(evidence_units)
 
     if CapabilityGateId.CG4_CLAIMS_AUDITED in requested:
-        cg4_rep, claims_total, claims_blocking = _eval_cg4(ws, evidence_units)
+        cg4_rep, claims_total, claims_blocking = _eval_cg4(
+            ws,
+            evidence_units,
+            catalog=catalog,
+            strict=strict,
+            consistency_report=consistency_report,
+            synthetic_report=synthetic_report,
+        )
         gate_reports[CapabilityGateId.CG4_CLAIMS_AUDITED.value] = cg4_rep
         counters_update["claims_total"] = claims_total
         counters_update["claims_blocking_entailment"] = claims_blocking
 
     if CapabilityGateId.CG5_PACK_VALIDATED in requested:
-        cg5_rep = _eval_cg5(ws, stage=stage, strict=strict)
+        cg5_rep = _eval_cg5(ws, stage=stage, strict=strict, privacy_report=privacy_report)
         gate_reports[CapabilityGateId.CG5_PACK_VALIDATED.value] = cg5_rep
 
-    # Persist updated gate snapshots + counters to state/workflow.json
+    # Persist updated gate snapshots + counters to state/workflow.json under file lock
     if state is not None and not cg1_corrupt:
         updated_gates = state.capability_gates.model_copy(deep=True)
         for gid in requested:
@@ -898,7 +1232,8 @@ def evaluate_gates(
             }
         )
         if persist:
-            ws.save_state(state)
+            with workspace_file_lock(ws.state_path):
+                ws.save_state(state)
         capability_gates_summary = state.capability_gates.as_status_dict()
         counters_dump = state.counters.model_dump(mode="json")
     else:

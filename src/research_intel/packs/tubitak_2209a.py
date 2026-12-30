@@ -41,7 +41,22 @@ T07_TEMPLATE_SHA256_16 = "8401F2AE6E0E8D08"
 T07_TEMPLATE_SHA256 = "8401f2ae6e0e8d081bf0122ee3a7660d8763d5285a78af8c5e258c73dc3aaf7b"
 TUBITAK_ALLOWED_DOMAINS: tuple[str, ...] = ("tubitak.gov.tr",)
 
-RELATIVE_LINK_RE = re.compile(r"\]\((?!https?:)[^)]+\)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
+_FENCE_BLOCK_RE = re.compile(r"(```.*?```|~~~.*?~~~)", flags=re.DOTALL)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]+\)")
+RELATIVE_LINK_RE = re.compile(r"(?<!!)\[[^\]\n]*\]\((?!https?://|mailto:|#)[^)\n]+\)")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})[ \t]*$")
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_META_ACADEMIC_FOLLOW_RE = re.compile(
+    r"^\s+(?:analiz\w*|analysis\w*|analytic\w*|veri\w*|data\w*|ogren\w*|learn\w*|"
+    r"bilis\w*|cognit\w*|sentez\w*|synth\w*|regres\w*|arastirma\w*|research\w*|"
+    r"model\w*|sezgisel\w*|heurist\w*|teori\w*|theory\w*|bilim\w*|science\w*|"
+    r"degerlendir\w*|eval\w*|calisma\w*|study\w*|inceleme\w*|review\w*|"
+    r"etiket\w*|tag\w*|ozellik\w*|feature\w*)\b"
+)
+_ISO_YM_RE = re.compile(r"\b((?:19|20)\d{2})[-/.](0?[1-9]|1[0-2])(?:[-/.]\d{1,2})?\b")
+_YEAR_4DIGIT_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 
 T07_SECTIONS: dict[str, str] = {
     "intro": "Proje konusu hakkında kısa bilgi",
@@ -64,11 +79,99 @@ PLACEHOLDER_PATTERNS: tuple[str, ...] = (
 )
 
 _CAPTION_STYLES: frozenset[str] = frozenset({"RI Caption", "KL Caption", "Caption"})
-_REFERENCE_STYLES: frozenset[str] = frozenset({"RI Reference", "KL Reference"})
 _SUMMARY_ROW_LABELS: frozenset[str] = frozenset(
     {"toplam", "genel toplam", "total", "grand total", "sum"}
 )
 _MAX_CONFIG_REGEX_LEN = 256
+
+
+def _strip_comments_and_fences(text: str) -> str:
+    return _FENCE_BLOCK_RE.sub("", _HTML_COMMENT_RE.sub("", text))
+
+
+def _aggregate_section_bodies(md: str) -> tuple[dict[str, str], dict[str, str | None]]:
+    """Aggregate each heading's body with descendant subsection prose (omitting subheadings).
+
+    Returns ``(aggregated_bodies, parent_heading_map)`` while ignoring headings inside
+    CommonMark fenced code blocks.
+    """
+    text = md.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    bodies: dict[str, str] = {}
+    parent_map: dict[str, str | None] = {}
+    stack: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines():
+        if not in_fence:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm is not None:
+                marker, info = fm.group(1), fm.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    in_fence = True
+                    fence_char, fence_len = marker[0], len(marker)
+                    for _, h_title in stack:
+                        bodies[h_title] += line + "\n"
+                    continue
+        else:
+            cm = _FENCE_CLOSE_RE.match(line)
+            if cm is not None:
+                marker = cm.group(1)
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+            for _, h_title in stack:
+                bodies[h_title] += line + "\n"
+            continue
+
+        hm = _ATX_HEADING_RE.match(line)
+        if hm:
+            level = len(hm.group(1))
+            title = hm.group(2).strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            parent_title = stack[-1][1] if stack else None
+            if level <= 3:
+                parent_map.setdefault(title, parent_title)
+                if title in bodies:
+                    if bodies[title].strip():
+                        bodies[title] = bodies[title].rstrip("\n") + "\n\n"
+                else:
+                    bodies[title] = ""
+                stack.append((level, title))
+            continue
+
+        for _, h_title in stack:
+            bodies[h_title] += line + "\n"
+
+    return bodies, parent_map
+
+
+def _contains_banned_brand(text: str, brand: str) -> bool:
+    """Case-insensitive, compound-safe commercial brand matcher."""
+    if not brand:
+        return False
+    cleaned = _strip_comments_and_fences(text)
+    if fold_tr(brand, ascii_fold=True) == "meta":
+        for match in re.finditer(r"(?<![\w-])meta(?![\w-])", cleaned, flags=re.IGNORECASE):
+            after = fold_tr(cleaned[match.end() : match.end() + 40], ascii_fold=True)
+            if _META_ACADEMIC_FOLLOW_RE.match(after):
+                continue
+            return True
+        return False
+    return re.search(rf"(?<!\w){re.escape(brand)}(?!\w)", cleaned, flags=re.IGNORECASE) is not None
+
+
+def _is_docx_heading_style(style: str) -> bool:
+    fs = fold_tr(style, ascii_fold=True).strip()
+    return fs.startswith("heading") or fs.startswith("baslik")
+
+
+def _is_docx_references_heading(stripped: str) -> bool:
+    cleaned = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", stripped).strip()
+    return fold_tr(cleaned, ascii_fold=True) in {"kaynaklar", "kaynakca", "references"}
 
 
 def _is_summary_row(row: dict[str, str]) -> bool:
@@ -130,6 +233,7 @@ def _entry_author_year(entry: str) -> tuple[set[str], str]:
         raw_y = m.group(1) or m.group(2)
         year = "t.y." if raw_y in ("t.y", "t.y.") else raw_y[:4]
     head = entry[: m.start()] if m else entry
+    head = re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s+", "", head)
     first = re.split(r"[,.(]", head)[0].strip()
     folded_full = fold_tr(first, ascii_fold=True)
     tokens = folded_full.split()
@@ -317,21 +421,23 @@ def _check_work_plan(
     rows = tables[0]
     headers = list(rows[0].keys())
 
-    def _pick_col(*needles: str) -> str | None:
+    def _pick_col_re(*patterns: str) -> str | None:
         for h in headers:
             fh = fold_tr(h, ascii_fold=True)
-            if any(fold_tr(n, ascii_fold=True) in fh for n in needles):
+            if any(re.search(pat, fh) for pat in patterns):
                 return h
         return None
 
-    col_pct = _pick_col("katkı", "katki")
-    col_month = _pick_col("ay", "süre", "sure")
-    col_step = _pick_col("iş paketi", "is paketi", "faaliyet")
+    col_pct = _pick_col_re(r"(?<!\w)katki\w*", r"%")
+    col_month = _pick_col_re(r"(?<!\w)(?:ay|aylar\w*|sure\w*)(?!\w)")
+    col_step = _pick_col_re(r"(?<!\w)(?:is\s+paket\w*|faaliyet\w*|is\s+adim\w*)")
 
     forbidden = [fold_tr(str(s), ascii_fold=True) for s in wp.get("forbidden_steps", [])]
-    total_pct = 0
+    total_pct = 0.0
     max_month = 0
+    iso_ym_points: list[tuple[int, int]] = []
     step_count = 0
+    header_has_pct = bool(col_pct and "%" in col_pct)
 
     for row in rows:
         if _is_summary_row(row):
@@ -339,14 +445,27 @@ def _check_work_plan(
         step_count += 1
         if col_pct is not None:
             cell = row.get(col_pct, "")
-            pct_matches = re.findall(r"%\s*(\d+)|(\d+)\s*%", cell)
-            pct_vals = [int(a or b) for a, b in pct_matches]
-            total_pct += pct_vals[-1] if pct_vals else 0
+            pct_matches = re.findall(r"%\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*%", cell)
+            if pct_matches:
+                raw_pct = pct_matches[-1][0] or pct_matches[-1][1]
+                total_pct += float(raw_pct.replace(",", "."))
+            elif header_has_pct:
+                plain = re.sub(r"[*_`:]+", "", cell).strip()
+                m_plain = re.fullmatch(r"(\d+(?:[.,]\d+)?)", plain)
+                if m_plain:
+                    total_pct += float(m_plain.group(1).replace(",", "."))
 
         if col_month is not None:
-            months = [int(x) for x in re.findall(r"\d+", row.get(col_month, ""))]
-            if months:
-                max_month = max(max_month, max(months))
+            month_cell = row.get(col_month, "")
+            ym_hits = _ISO_YM_RE.findall(month_cell)
+            if ym_hits:
+                for y_str, m_str in ym_hits:
+                    iso_ym_points.append((int(y_str), int(m_str)))
+            else:
+                cleaned_m = _YEAR_4DIGIT_RE.sub(" ", month_cell)
+                months = [int(x) for x in re.findall(r"\d+", cleaned_m)]
+                if months:
+                    max_month = max(max_month, max(months))
 
         if col_step is not None:
             raw_step = row.get(col_step, "").strip()
@@ -354,6 +473,12 @@ def _check_work_plan(
             for bad in forbidden:
                 if bad and bad in folded_step:
                     errors.append(f"Ayrı iş adımı olmamalı (yasak iş adımı): {raw_step}")
+
+    if iso_ym_points:
+        min_y, min_m = min(iso_ym_points)
+        max_y, max_m = max(iso_ym_points)
+        span_months = (max_y - min_y) * 12 + (max_m - min_m) + 1
+        max_month = max(max_month, span_months)
 
     min_steps = int(wp.get("min_steps", 1))
     if step_count < min_steps:
@@ -363,9 +488,18 @@ def _check_work_plan(
 
     target_pct = int(wp.get("contribution_total", 100))
     max_months = int(_get_nested(rules, "duration.max_months", 12))
+    pct_display: int | float = (
+        int(round(total_pct))
+        if math.isclose(total_pct, round(total_pct), abs_tol=1e-9)
+        else round(total_pct, 2)
+    )
 
     results.append(
-        {"rule": f"Katkı toplamı %{target_pct}", "value": total_pct, "ok": total_pct == target_pct}
+        {
+            "rule": f"Katkı toplamı %{target_pct}",
+            "value": pct_display,
+            "ok": math.isclose(total_pct, float(target_pct), abs_tol=0.01),
+        }
     )
     results.append(
         {
@@ -464,7 +598,12 @@ def validate_tybs_application(
         if workspace is not None and workspace.config_path.is_file():
             cfg = workspace.load_config()
             rules_rel = cfg.active_pack.rules_file
-        active_rules = load_pack_rules(PACK_ID, rules_rel, packs_dir=packs_dir)
+        active_rules = load_pack_rules(
+            PACK_ID,
+            rules_rel,
+            packs_dir=packs_dir,
+            workspace_root=workspace.root if workspace is not None else None,
+        )
 
     ws_cfg = None
     if workspace is not None and workspace.config_path.is_file():
@@ -489,6 +628,7 @@ def validate_tybs_application(
             effective_id_patterns.extend(ws_checks.get("internal_id_patterns") or [])
 
     secs = parse_markdown_sections(md_text, max_level=3)
+    agg_secs, parent_map = _aggregate_section_bodies(md_text)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
@@ -506,14 +646,15 @@ def validate_tybs_application(
     else:
         errors.append("Özet bölümü bulunamadı")
 
-    # 2. Section minimum character counts
+    # 2. Section minimum character counts (aggregating child ### subsections)
     sec_min = int(_get_nested(active_rules, "section_min_chars.min_chars", 350))
     for prefix in _get_nested(active_rules, "section_min_chars.sections", ["1.1", "1.2", "2."]):
         sec = _find_section(secs, str(prefix))
         if not sec:
             errors.append(f"{prefix} bölümü bulunamadı")
             continue
-        chars = len(strip_markdown(sec[1]))
+        effective_body = agg_secs.get(sec[0], sec[1])
+        chars = len(strip_markdown(_HTML_COMMENT_RE.sub("", effective_body)))
         ok = chars >= sec_min
         results.append({"rule": f"{sec[0]} ≥{sec_min} karakter", "value": chars, "ok": ok})
         if ok and _near(chars, sec_min):
@@ -569,11 +710,18 @@ def validate_tybs_application(
     # 7. TYBS-specific checks (brand ban incl. Başlık BUG-05, links, citations, dual DOI BUG-01)
     if tybs_mode:
         tybs_prefixes = tuple(str(s) for s in active_rules.get("tybs_sections", []))
-        body_parts = [
-            body
-            for heading, body in secs.items()
-            if any(_title_matches(heading, pref) for pref in tybs_prefixes)
-        ]
+
+        def _in_tybs_scope(heading: str) -> bool:
+            cur: str | None = heading
+            seen_h: set[str] = set()
+            while cur is not None and cur not in seen_h:
+                seen_h.add(cur)
+                if any(_title_matches(cur, pref) for pref in tybs_prefixes):
+                    return True
+                cur = parent_map.get(cur)
+            return False
+
+        body_parts = [body for heading, body in secs.items() if _in_tybs_scope(heading)]
         tybs_body = "\n".join(body_parts)
         # BUG-05 closed: rules brand_ban applies to BOTH Başlık and proposal body
         brand_body = f"{title_sec[1]}\n{tybs_body}" if title_sec else tybs_body
@@ -581,10 +729,11 @@ def validate_tybs_application(
         default_brands = list(_get_nested(active_rules, "brand_ban.default_brands", []) or [])
         all_brands = list(dict.fromkeys([*default_brands, *effective_extra_brands]))
         for brand in all_brands:
-            if brand and re.search(rf"(?<!\w){re.escape(brand)}(?!\w)", brand_body):
+            if _contains_banned_brand(brand_body, brand):
                 errors.append(f"Marka/ürün adı (marka yasağı): {brand}")
 
-        for match in RELATIVE_LINK_RE.finditer(tybs_body):
+        cleaned_tybs_for_links = _MD_IMAGE_RE.sub("", _strip_comments_and_fences(tybs_body))
+        for match in RELATIVE_LINK_RE.finditer(cleaned_tybs_for_links):
             errors.append(f"İç kimlik/bağlantı TYBS metninde: {match.group(0)}")
         for pat in effective_id_patterns:
             if not isinstance(pat, str) or not pat:
@@ -696,12 +845,15 @@ def verify_t07_template_hash(
     template_path: Path | str | None = None,
     *,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify the official TÜBİTAK 2209-A T07 DOCX template SHA-256 (``8401F2AE6E0E8D08``)."""
     tpl = (
         Path(template_path)
         if template_path is not None
-        else pack_root(PACK_ID, packs_dir=packs_dir) / "templates" / "official-report-template.docx"
+        else pack_root(PACK_ID, packs_dir=packs_dir, workspace_root=workspace_root)
+        / "templates"
+        / "official-report-template.docx"
     )
     if not tpl.is_file():
         return {
@@ -743,7 +895,11 @@ def validate_t07_report(
     checks: dict[str, Any] = {}
 
     if check_template_sha256:
-        tpl_check = verify_t07_template_hash(template_path, packs_dir=packs_dir)
+        tpl_check = verify_t07_template_hash(
+            template_path,
+            packs_dir=packs_dir,
+            workspace_root=workspace.root if workspace is not None else None,
+        )
         checks["template"] = tpl_check
         if not tpl_check["ok"]:
             errors.append(str(tpl_check["error"]))
@@ -775,10 +931,11 @@ def validate_t07_report(
             if cm:
                 captions[cm.group(1)].append(int(cm.group(2)))
             continue
-        if style.startswith("Heading") and stripped in {"Kaynaklar", "Kaynakça"}:
+        is_heading = _is_docx_heading_style(style)
+        if is_heading and _is_docx_references_heading(stripped):
             in_refs = True
             continue
-        if style.startswith("Heading") or stripped.startswith(
+        if is_heading or stripped.startswith(
             ("PROJE YÜRÜTÜCÜSÜNÜN", "AKADEMİK DANIŞMAN", "İMZA", "Tarih")
         ):
             in_refs = False
@@ -858,12 +1015,12 @@ def validate_t07_report(
     sections_present: list[str] = []
     empty_sections: list[str] = []
     for sec_key, label in T07_SECTIONS.items():
-        idx = next((i for i, t in enumerate(texts) if _is_t07_label(t, label)), None)
-        if idx is None:
+        sec_idx = next((i for i, t in enumerate(texts) if _is_t07_label(t, label)), None)
+        if sec_idx is None:
             errors.append(f"T07 zorunlu bölüm etiketi eksik: {label}")
             continue
         sections_present.append(sec_key)
-        nxt = next((x for x in texts[idx + 1 :] if x), "")
+        nxt = next((x for x in texts[sec_idx + 1 :] if x), "")
         if any(_is_t07_label(nxt, lb) for lb in labels) or nxt.startswith(
             ("PROJE YÜRÜTÜCÜSÜNÜN", "Kaynaklar", "Kaynakça", "Tarih")
         ) or not nxt:
@@ -916,11 +1073,17 @@ def watch_call_sources(
     pack_id: str = PACK_ID,
     rules_rel: str | None = None,
     packs_dir: Path | str | None = None,
+    workspace_root: Path | str | None = None,
     cache_dir: Path | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Watch TÜBİTAK official call documents strictly allowlisted to ``tubitak.gov.tr``."""
-    rules = load_pack_rules(pack_id, rules_rel, packs_dir=packs_dir)
+    rules = load_pack_rules(
+        pack_id,
+        rules_rel,
+        packs_dir=packs_dir,
+        workspace_root=workspace_root,
+    )
     sources = list(rules.get("sources") or [])
     report = watch_sources(
         sources,
@@ -982,7 +1145,11 @@ def validate_workspace_tybs(
         doc_path = _locate_workspace_doc(
             ws,
             "tybs",
-            ("outputs/tybs/tybs-application.md", "report/tybs/tybs-application.md"),
+            (
+                "outputs/tybs/tybs-application.md",
+                "report/tybs/tybs-application.md",
+                "outputs/drafts/tybs-application.md",
+            ),
         )
         if doc_path is None and not norm_stage:
             doc_path = _locate_workspace_doc(
@@ -996,7 +1163,12 @@ def validate_workspace_tybs(
     if doc_path is None:
         # Still check workspace budget cap even before drafts exist
         cfg = ws.load_config()
-        rules = load_pack_rules(PACK_ID, cfg.active_pack.rules_file, packs_dir=packs_dir)
+        rules = load_pack_rules(
+            PACK_ID,
+            cfg.active_pack.rules_file,
+            packs_dir=packs_dir,
+            workspace_root=ws.root,
+        )
         b_results: list[dict[str, Any]] = []
         b_errors: list[str] = []
         b_warnings: list[str] = []
@@ -1033,6 +1205,7 @@ def validate_workspace_tybs(
         "errors": res["errors"],
         "warnings": res["warnings"],
         "checks": {
+            "document_found": True,
             "file": res["file"],
             "tybs_mode": not is_proposal_only,
             "results": res["results"],
@@ -1057,7 +1230,7 @@ def validate_workspace_t07(
             "checks": {"skipped": f"{norm_stage} stage"},
         }
 
-    tpl_check = verify_t07_template_hash(packs_dir=packs_dir)
+    tpl_check = verify_t07_template_hash(packs_dir=packs_dir, workspace_root=ws.root)
     errors: list[str] = []
     warnings: list[str] = []
     if not tpl_check["ok"]:

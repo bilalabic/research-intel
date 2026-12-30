@@ -1,12 +1,12 @@
 ---
 name: tubitak-2209a-prepare-proposal
-description: Draft, refine, budget, schedule, and validate a TÜBİTAK 2209-A research proposal and TYBS submission using active call rules (`packs/tubitak-2209a/rules/`), semantic Proposal-to-TYBS section mapping, 4-item budget/100% work-package rules, brand-ban & dual TÜBİTAK/APA DOI checks (`ri pack check --stage tybs --strict`). Use when writing a 2209-A proposal, preparing budget/timeline, or validating TYBS transfer.
+description: Draft, budget, schedule, and audit a TÜBİTAK 2209-A undergraduate proposal and TYBS transfer using active call rules (`packs/tubitak-2209a/rules/`), 4-item budget/100% WP checks, brand-ban, and dual TÜBİTAK/APA DOI rules (`ri pack check --stage tybs --strict`).
 license: MIT
 compatibility: Works on Claude Code, OpenAI Codex, and Google Antigravity with uv and Python >=3.11.
 metadata:
   layer: pack
   pack_id: tubitak-2209a
-  version: "2.0.0"
+  version: "2.3.0"
   gates: "CG5_PACK_VALIDATED"
 ---
 
@@ -24,8 +24,8 @@ Guide a student research team through drafting a TÜBİTAK 2209-A proposal, buil
 
 1. **Confirm Active Pack, Locale (`tr`), and Call Rules:**
    ```powershell
-   uv run ri status --json
-   uv run ri pack validate tubitak-2209a --json
+   ri status --json
+   ri pack validate tubitak-2209a --require-skills --json
    ```
    Read numeric limits (budget cap, duration cap, abstract word bounds, minimum section characters, deadlines, banned brands) strictly from `packs/tubitak-2209a/rules/2209a-<year>.json` — never hardcode prior-year limits from memory.
 2. **Verify Eligibility & Upstream Capability Gates (`CG1`..`CG4`):**
@@ -44,14 +44,15 @@ Guide a student research team through drafting a TÜBİTAK 2209-A proposal, buil
    - **Bütçe (TYBS Budget Screen Only):** Within `rules.budget.max_tl` (`12.000 TL` in 2026), strictly inside the 4 allowed items (`Makine Teçhizat`, `Hizmet Alımı`, `Sarf Malzemesi`, `Ulaşım`), ZERO excluded items (conference registration, publication fee, patent, accommodation, daily per diem/meals), student coordinator IBAN only, VAT-included quotes tied to specific work packages.
 5. **Convert to TYBS Format & Run Fail-Closed Pack Validation:**
    ```powershell
-   uv run ri check writing outputs/tybs/tybs-application.md --lang tr --strict --json
-   uv run ri check consistency --docs outputs/drafts/proposal.md outputs/tybs/tybs-application.md --json
-   uv run ri pack check --stage tybs --strict --json
-   uv run ri export ai-disclosure --format tubitak-uyz --out outputs/tybs/uyz-beyani.md --json
+   ri check writing outputs/tybs/tybs-application.md --lang tr --strict --json
+   ri check consistency --docs outputs/drafts/proposal.md outputs/tybs/tybs-application.md --json
+   ri pack check --stage tybs --strict --json
+   ri check all --strict --json
+   ri export ai-disclosure --format tubitak-uyz --out outputs/tybs/uyz-beyani.md --json
    ```
-   Confirm zero brand-ban hits (including Title), dual TÜBİTAK/APA DOI completeness, 1:1 citation-reference match, and zero semantic cross-doc numeric mismatches (`section_equivalence_map`).
+   Confirm zero brand-ban hits (including Title), dual TÜBİTAK/APA DOI completeness, 1:1 citation-reference match, clean forensic `stats-integrity` / `claim-drift` / offline `living-watch` (`ri check all --strict`), and zero semantic cross-doc numeric mismatches (`section_equivalence_map`).
 6. **Complete TYBS Portal Entry & Advisor Approval Checklist:**
-   Guide the student through TYBS rich-text entry (`Resim Yükle`, `Tablo`, `Özel karakter`, `Proje Önerisini Önizle`), ÜYZ Kaynakça Taahhütnamesi, and advisor approval well before the shared deadline.
+   Guide the student through TYBS rich-text entry (`Resim Yükle`, `Tablo`, `Özel karakter`, `Proje Önerisini Önizle`), ÜYZ Kaynakça Taahhütnamesi, and advisor approval well before the shared deadline in `rules/2209a-<year>.json`.
 
 ## Fail-Closed Guardrails
 

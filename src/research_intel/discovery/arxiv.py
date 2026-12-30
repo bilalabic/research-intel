@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable
 
@@ -32,7 +33,7 @@ _ARXIV_ID_RE = re.compile(
 
 
 class ArxivPacer:
-    """Enforces arXiv's polite 1-request-per-3-seconds pacing rule (injectable clock/sleep)."""
+    """Thread-safe pacer enforcing arXiv's polite 1-request-per-3-seconds rule."""
 
     def __init__(
         self,
@@ -44,21 +45,23 @@ class ArxivPacer:
         self.min_interval_seconds = max(0.0, min_interval_seconds)
         self._clock = clock
         self._sleep_fn = sleep_fn
+        self._lock = threading.Lock()
         self._last_request_at: float | None = None
 
     def wait_if_needed(self, *, sleep_fn: Callable[[float], None] | None = None) -> float:
         """Sleep only if less than ``min_interval_seconds`` elapsed since the last request."""
-        now = self._clock()
-        slept = 0.0
-        if self._last_request_at is not None:
-            elapsed = now - self._last_request_at
-            remaining = self.min_interval_seconds - elapsed
-            if remaining > 0:
-                (sleep_fn or self._sleep_fn or time.sleep)(remaining)
-                slept = remaining
-                now = self._clock()
-        self._last_request_at = now
-        return slept
+        with self._lock:
+            now = self._clock()
+            slept = 0.0
+            if self._last_request_at is not None:
+                elapsed = now - self._last_request_at
+                remaining = self.min_interval_seconds - elapsed
+                if remaining > 0:
+                    (sleep_fn or self._sleep_fn or time.sleep)(remaining)
+                    slept = remaining
+                    now = self._clock()
+            self._last_request_at = now
+            return slept
 
 
 _DEFAULT_PACER = ArxivPacer()
@@ -163,21 +166,31 @@ def search_works(
     *,
     limit: int = 10,
     pacer: ArxivPacer | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[list[ProviderRecord], FetchResult]:
-    """Query arXiv Atom API with shared polite 3-second pacing (skipped on cache hit)."""
+    """Query arXiv Atom API with shared polite 3-second pacing (skipped on fresh cache hit)."""
     params = {
         "search_query": f"all:{query}",
         "start": 0,
         "max_results": max(1, min(limit, 50)),
     }
-    # Check if already cached before invoking pacing delay
+    # Check if already freshly cached before invoking pacing delay
     active_pacer = pacer if pacer is not None else _DEFAULT_PACER
     full_url = http._compose_url(ARXIV_API_URL, params)
-    cache_file = http._cache_file(full_url) if http.use_cache else None
-    if cache_file is None or not cache_file.is_file():
+    effective_cache = http.use_cache if use_cache is None else use_cache
+    if not (
+        effective_cache
+        and http.has_fresh_cache(full_url, expect_json=False, cost_tier="search")
+    ):
         active_pacer.wait_if_needed(sleep_fn=http.sleep_fn if pacer is None else None)
 
-    res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
+    res = http.get_text(
+        ARXIV_API_URL,
+        params=params,
+        provider="arxiv",
+        cost_tier="search",
+        use_cache=use_cache,
+    )
     if not res.ok or not isinstance(res.payload, str):
         return [], res
     return parse_arxiv_feed(res.payload)[:limit], res
@@ -188,6 +201,7 @@ def lookup_arxiv_id(
     arxiv_id: str,
     *,
     pacer: ArxivPacer | None = None,
+    use_cache: bool | None = None,
 ) -> tuple[ProviderRecord | None, FetchResult]:
     """Fetch a single arXiv preprint record by arXiv ID."""
     clean_id = normalize_arxiv_id(arxiv_id) or arxiv_id.strip()
@@ -196,11 +210,20 @@ def lookup_arxiv_id(
     params = {"id_list": clean_id}
     active_pacer = pacer if pacer is not None else _DEFAULT_PACER
     full_url = http._compose_url(ARXIV_API_URL, params)
-    cache_file = http._cache_file(full_url) if http.use_cache else None
-    if cache_file is None or not cache_file.is_file():
+    effective_cache = http.use_cache if use_cache is None else use_cache
+    if not (
+        effective_cache
+        and http.has_fresh_cache(full_url, expect_json=False, cost_tier="lookup")
+    ):
         active_pacer.wait_if_needed(sleep_fn=http.sleep_fn if pacer is None else None)
 
-    res = http.get_text(ARXIV_API_URL, params=params, provider="arxiv")
+    res = http.get_text(
+        ARXIV_API_URL,
+        params=params,
+        provider="arxiv",
+        cost_tier="lookup",
+        use_cache=use_cache,
+    )
     if not res.ok or not isinstance(res.payload, str):
         return None, res
     records = parse_arxiv_feed(res.payload)

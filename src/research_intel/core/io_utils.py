@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -18,29 +19,43 @@ import yaml
 from pydantic import BaseModel
 
 MAX_YAML_BYTES: int = 2 * 1024 * 1024  # 2 MiB safety bound for YAML inputs
-_MAX_YAML_ALIAS_EXPANSIONS: int = 1000
+_MAX_YAML_NODES: int = 50_000
+_MAX_YAML_DEPTH: int = 32
 _RETRYABLE_WINERRORS: frozenset[int] = frozenset({5, 32})
+_THREAD_LOCK_STATE = threading.local()
 
 
 class _BoundedSafeLoader(yaml.SafeLoader):
-    """SafeLoader subclass that bounds YAML alias dereferences against alias-bomb DoS."""
+    """SafeLoader subclass that rejects YAML aliases and bounds node count & nesting depth."""
 
     def __init__(self, stream: Any) -> None:
         super().__init__(stream)
-        self._alias_count = 0
+        self._node_count = 0
+        self._depth = 0
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
-            self._alias_count += 1
-            if self._alias_count > _MAX_YAML_ALIAS_EXPANSIONS:
-                raise ValueError(
-                    f"YAML input exceeds maximum alias expansions ({_MAX_YAML_ALIAS_EXPANSIONS})."
-                )
-        return super().compose_node(parent, index)
+            raise ValueError(
+                "YAML aliases/anchors are disallowed (alias-bomb protection)."
+            )
+        self._node_count += 1
+        if self._node_count > _MAX_YAML_NODES:
+            raise ValueError(
+                f"YAML input exceeds maximum node count ({_MAX_YAML_NODES})."
+            )
+        self._depth += 1
+        if self._depth > _MAX_YAML_DEPTH:
+            raise ValueError(
+                f"YAML input exceeds maximum nesting depth ({_MAX_YAML_DEPTH})."
+            )
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
 
 
 def safe_load_yaml(text: str, *, max_bytes: int = MAX_YAML_BYTES) -> Any:
-    """Parse YAML safely with bounded input size (2 MiB default) and alias expansion limit."""
+    """Parse YAML safely with bounded input size (2 MiB default), no aliases, and depth/node cap."""
     encoded_len = len(text.encode("utf-8"))
     if encoded_len > max_bytes:
         raise ValueError(
@@ -54,7 +69,7 @@ def _is_retryable_replace_error(exc: OSError) -> bool:
     winerror = getattr(exc, "winerror", None)
     if winerror is not None:
         return int(winerror) in _RETRYABLE_WINERRORS
-    return isinstance(exc, PermissionError) and os.name == "nt"
+    return isinstance(exc, PermissionError) and sys.platform == "win32"
 
 
 def atomic_replace(
@@ -77,6 +92,14 @@ def atomic_replace(
             time.sleep(delay * (2**attempt))
 
 
+def _thread_lock_counts() -> dict[str, int]:
+    counts: dict[str, int] | None = getattr(_THREAD_LOCK_STATE, "counts", None)
+    if counts is None:
+        counts = {}
+        _THREAD_LOCK_STATE.counts = counts
+    return counts
+
+
 @contextlib.contextmanager
 def workspace_file_lock(
     lock_path: Path | str,
@@ -84,19 +107,37 @@ def workspace_file_lock(
 ) -> Iterator[Path]:
     """Acquire an advisory cross-platform file lock on a ``.lock`` sibling file.
 
-    Uses stdlib ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Never locks
-    the target data file itself so atomic temp-file ``os.replace()`` remains safe on Windows.
+    Uses stdlib ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Re-entrant
+    within the same thread (via per-thread refcount keyed by resolved lock path) while
+    remaining strictly exclusive across different threads and processes. Never locks the
+    target data file itself so atomic temp-file ``os.replace()`` remains safe on Windows.
     """
     raw = Path(lock_path)
     target = raw if raw.suffix == ".lock" else Path(f"{raw}.lock")
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = str(target.resolve())
+
+    counts = _thread_lock_counts()
+    held = counts.get(lock_key, 0)
+    if held > 0:
+        counts[lock_key] = held + 1
+        try:
+            yield target
+        finally:
+            remaining = counts.get(lock_key, 1) - 1
+            if remaining <= 0:
+                counts.pop(lock_key, None)
+            else:
+                counts[lock_key] = remaining
+        return
+
     deadline = time.monotonic() + max(0.0, float(timeout_sec))
 
     fh = target.open("a+b")
     locked = False
     try:
         sleep_sec = 0.01
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             while True:
@@ -132,11 +173,13 @@ def workspace_file_lock(
                         raise
                     time.sleep(sleep_sec)
                     sleep_sec = min(0.05, sleep_sec * 1.5)
+        counts[lock_key] = 1
         yield target
     finally:
         if locked:
+            counts.pop(lock_key, None)
             try:
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     fh.seek(0)
@@ -174,7 +217,7 @@ def read_text_utf8(path: Path | str) -> str:
 
 
 def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> Path:
-    """Write pure-LF UTF-8 text (no BOM), using atomic rename by default."""
+    """Write pure-LF UTF-8 text (no BOM), fsyncing and using atomic rename by default."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
@@ -188,6 +231,8 @@ def write_text_utf8(path: Path | str, content: str, *, atomic: bool = True) -> P
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(normalized)
+            fh.flush()
+            os.fsync(fh.fileno())
         atomic_replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -245,6 +290,27 @@ def append_jsonl(path: Path | str, record: dict[str, Any] | BaseModel) -> Path:
     return target
 
 
+def append_jsonl_locked(
+    path: Path | str,
+    record: dict[str, Any] | BaseModel,
+    *,
+    lock_path: Path | str | None = None,
+    timeout_sec: float = 10.0,
+) -> Path:
+    """Append a single compact UTF-8 LF JSON line under an advisory sibling file lock + fsync."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = _serialize_obj(record)
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    lock_target = Path(lock_path) if lock_path is not None else target
+    with workspace_file_lock(lock_target, timeout_sec=timeout_sec):
+        with target.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return target
+
+
 def write_jsonl(
     path: Path | str,
     records: Iterable[dict[str, Any] | BaseModel],
@@ -260,11 +326,31 @@ def write_jsonl(
     return write_text_utf8(path, content, atomic=atomic)
 
 
+def read_stdin_text(*, max_bytes: int = MAX_YAML_BYTES) -> str:
+    """Read UTF-8 text from ``sys.stdin`` bounded strictly to ``max_bytes``."""
+    limit = max(1, int(max_bytes))
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        raw_bytes = buf.read(limit + 1)
+        if len(raw_bytes) > limit:
+            raise ValueError(
+                f"Structured stdin input exceeds maximum allowed size ({limit} bytes)."
+            )
+        return raw_bytes.decode("utf-8-sig")
+    raw_text = sys.stdin.read(limit + 1)
+    if len(raw_text.encode("utf-8")) > limit:
+        raise ValueError(
+            f"Structured stdin input exceeds maximum allowed size ({limit} bytes)."
+        )
+    return raw_text.lstrip("\ufeff")
+
+
 def load_structured_input(
     input_path: str | Path | None = None,
     use_stdin: bool = False,
     *,
     allow_yaml: bool = True,
+    max_bytes: int = MAX_YAML_BYTES,
 ) -> Any:
     """Load structured JSON (or YAML) safely via ``--input`` file or ``--stdin``.
 
@@ -281,20 +367,15 @@ def load_structured_input(
 
     is_yaml_file = False
     if use_stdin:
-        buf = getattr(sys.stdin, "buffer", None)
-        if buf is not None:
-            raw_bytes = buf.read()
-            raw_text = raw_bytes.decode("utf-8-sig")
-        else:
-            raw_text = sys.stdin.read().lstrip("\ufeff")
+        raw_text = read_stdin_text(max_bytes=max_bytes)
     else:
         p = Path(input_path)  # type: ignore[arg-type]
         if not p.is_file():
             raise FileNotFoundError(f"Input file not found: {p}")
         is_yaml_file = p.suffix.lower() in {".yml", ".yaml"}
-        if is_yaml_file and allow_yaml and p.stat().st_size > MAX_YAML_BYTES:
+        if is_yaml_file and allow_yaml and p.stat().st_size > max_bytes:
             raise ValueError(
-                f"YAML structured input file exceeds maximum allowed size ({MAX_YAML_BYTES} bytes)."
+                f"YAML structured input file exceeds maximum allowed size ({max_bytes} bytes)."
             )
         raw_text = read_text_utf8(p)
 
@@ -303,14 +384,14 @@ def load_structured_input(
         raise ValueError("Structured input is empty.")
 
     if is_yaml_file and allow_yaml:
-        return safe_load_yaml(stripped)
+        return safe_load_yaml(stripped, max_bytes=max_bytes)
 
     try:
         return json.loads(stripped)
     except json.JSONDecodeError as exc:
         if allow_yaml:
             try:
-                parsed = safe_load_yaml(stripped)
+                parsed = safe_load_yaml(stripped, max_bytes=max_bytes)
                 if isinstance(parsed, (dict, list)):
                     return parsed
             except yaml.YAMLError:
@@ -321,6 +402,11 @@ def load_structured_input(
 def sha256_bytes(data: bytes) -> str:
     """Compute lowercase 64-char SHA-256 hex digest of bytes."""
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    """Compute lowercase 64-char SHA-256 hex digest of UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def sha256_file(path: Path | str, *, chunk_size: int = 65536) -> str:

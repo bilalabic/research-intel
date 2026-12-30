@@ -7,6 +7,8 @@ Covers:
                            ``docx_writer.py`` table/frontmatter/inline fuzzing
     FUZZ-13 (seed 220913): ``export/xlsx_matrix.py`` formula neutralization + ``interop/zotero.py``
                            SSRF strictness + ``audit/stats_integrity.py`` adversarial / ReDoS fuzz
+    FUZZ-14 (seed 220914): ``export/meta_analysis.py`` finiteness, bounds, mKH truncation,
+                           shift/negation/permutation invariance, and binary zero-cell fuzz
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from research_intel.export.md_to_docx import (
     build_docx,
     parse_frontmatter,
 )
+from research_intel.export.meta_analysis import run_meta_analysis
 from research_intel.export.stats import (
     association_test,
     cohen_kappa,
@@ -466,3 +469,178 @@ def test_fuzz_13_xlsx_formula_neutralization_and_stats_integrity_adversarial(
         assert gm["status"] in {"consistent", "not_applicable"}
 
     assert time.perf_counter() - t0 < 5.0
+
+
+# ---------------------------------------------------------------------------
+# FUZZ-14: export/meta_analysis.py (seed 220914)
+# ---------------------------------------------------------------------------
+
+
+def test_fuzz_14_meta_analysis_invariants_and_boundaries() -> None:
+    rng = random.Random(220914)
+
+    # Degenerate boundaries must stay strictly RFC-8259 finite (no NaN / Inf)
+    boundary_cases: list[tuple[list[dict[str, Any]], str]] = [
+        ([{"yi": 0.0, "vi": 0.1}, {"yi": 0.0, "vi": 0.1}], "generic"),
+        ([{"yi": 1.5, "vi": 0.05}, {"yi": 1.5, "vi": 0.05}, {"yi": 1.5, "vi": 0.05}], "generic"),
+        ([{"yi": -2.0, "vi": 1e-8}, {"yi": 2.0, "vi": 1e4}, {"yi": 0.5, "vi": 0.1}], "generic"),
+        ([{"a": 0, "b": 10, "c": 0, "d": 10}, {"a": 10, "b": 0, "c": 0, "d": 10}], "log_or"),
+        ([{"a": 0, "b": 10, "c": 0, "d": 10}, {"a": 5, "b": 5, "c": 0, "d": 10}], "log_rr"),
+        ([{"a": 0, "b": 10, "c": 0, "d": 10}, {"a": 0, "b": 15, "c": 0, "d": 15}], "rd"),
+        ([{"r": -0.99, "n": 4}, {"r": 0.99, "n": 4}, {"r": 0.0, "n": 50}], "fisher_z"),
+    ]
+    for studies, measure in boundary_cases:
+        for est in ("dl", "pm", "reml", "sj"):
+            res = run_meta_analysis(
+                studies,
+                measure=measure,  # type: ignore[arg-type]
+                estimator=est,  # type: ignore[arg-type]
+                ci_method="mkh",
+            )
+            _assert_rfc8259_json(res)
+            assert res["heterogeneity"]["tau2"] >= 0.0
+            assert 0.0 <= res["heterogeneity"]["i2"] <= 1.0
+            assert 0.0 <= res["random_effects"]["p"] <= 1.0
+
+    # Randomized generic property loop: finiteness, bounds, mKH >= Wald SE, shift/neg/perm
+    estimators = ("dl", "pm", "reml", "sj")
+    for trial in range(70):
+        k = rng.randint(2, 12)
+        yi = [rng.uniform(-3.0, 3.0) for _ in range(k)]
+        vi = [10.0 ** rng.uniform(-2.5, 0.5) for _ in range(k)]
+        est = estimators[trial % 4]
+        ci_method = "mkh" if trial % 2 == 0 else "wald"
+        studies = [{"study_id": f"F{i}", "yi": yi[i], "vi": vi[i]} for i in range(k)]
+
+        res = run_meta_analysis(
+            studies,
+            estimator=est,  # type: ignore[arg-type]
+            ci_method=ci_method,  # type: ignore[arg-type]
+        )
+        _assert_rfc8259_json(res)
+
+        fe = res["fixed_effect"]
+        re = res["random_effects"]
+        het = res["heterogeneity"]
+        assert fe["ci_low"] <= fe["estimate"] <= fe["ci_high"]
+        assert re["ci_low"] <= re["estimate"] <= re["ci_high"]
+        assert re["mkh"]["se"] >= re["wald"]["se"] - 1e-12
+        assert het["tau2"] >= 0.0
+        assert het["q"] >= 0.0
+        assert 0.0 <= het["p_q"] <= 1.0
+        assert 0.0 <= het["i2"] <= 1.0
+        assert 0.0 <= het["i2_re"] <= 1.0
+        assert het["tau2_ci"][0] <= het["tau2_ci"][1] + 1e-12
+        assert 0.0 <= het["i2_ci"][0] <= het["i2_ci"][1] + 1e-12 <= 1.0 + 1e-12
+        assert math.isclose(
+            sum(st["weight_fe"] for st in res["studies"]), 1.0, rel_tol=1e-9, abs_tol=1e-9
+        )
+        assert math.isclose(
+            sum(st["weight_re"] for st in res["studies"]), 1.0, rel_tol=1e-9, abs_tol=1e-9
+        )
+
+        # Paule-Mandel defining equation when tau2_pm > 0
+        t2_pm = het["tau2_estimators"]["pm"]
+        if t2_pm > 1e-9:
+            w_pm = [1.0 / (v + t2_pm) for v in vi]
+            mu_pm = sum(wi * y for wi, y in zip(w_pm, yi, strict=True)) / sum(w_pm)
+            q_pm = sum(wi * ((y - mu_pm) ** 2) for wi, y in zip(w_pm, yi, strict=True))
+            assert math.isclose(q_pm, float(k - 1), rel_tol=1e-6, abs_tol=1e-6)
+
+        if k >= 3:
+            pi = res["prediction_interval"]
+            assert pi["available"] is True
+            assert pi["low"] <= re["estimate"] <= pi["high"]
+
+        # Shift, negation, and permutation invariance on first 20 trials
+        if trial < 20:
+            shift = rng.uniform(-25.0, 25.0)
+            res_shift = run_meta_analysis(
+                [{"study_id": f"F{i}", "yi": yi[i] + shift, "vi": vi[i]} for i in range(k)],
+                estimator=est,  # type: ignore[arg-type]
+                ci_method=ci_method,  # type: ignore[arg-type]
+                include_bias=False,
+                include_influence=False,
+            )
+            assert math.isclose(
+                res_shift["random_effects"]["estimate"],
+                re["estimate"] + shift,
+                rel_tol=1e-6,
+                abs_tol=1e-6,
+            )
+            assert math.isclose(
+                res_shift["heterogeneity"]["tau2"], het["tau2"], rel_tol=1e-5, abs_tol=1e-7
+            )
+
+            res_neg = run_meta_analysis(
+                [{"study_id": f"F{i}", "yi": -yi[i], "vi": vi[i]} for i in range(k)],
+                estimator=est,  # type: ignore[arg-type]
+                ci_method=ci_method,  # type: ignore[arg-type]
+                include_bias=False,
+                include_influence=False,
+            )
+            assert math.isclose(
+                res_neg["random_effects"]["estimate"], -re["estimate"], rel_tol=1e-6, abs_tol=1e-6
+            )
+            assert math.isclose(
+                res_neg["random_effects"]["p"], re["p"], rel_tol=1e-6, abs_tol=1e-7
+            )
+
+            perm = list(studies)
+            rng.shuffle(perm)
+            res_perm = run_meta_analysis(
+                perm,
+                estimator=est,  # type: ignore[arg-type]
+                ci_method=ci_method,  # type: ignore[arg-type]
+                include_bias=False,
+                include_influence=False,
+            )
+            assert math.isclose(
+                res_perm["random_effects"]["estimate"], re["estimate"], rel_tol=1e-6, abs_tol=1e-6
+            )
+            assert math.isclose(
+                res_perm["heterogeneity"]["q"], het["q"], rel_tol=1e-8, abs_tol=1e-8
+            )
+
+    # Randomized raw-arm converter fuzzing (SMD, MD, binary 2x2 with zero cells, Fisher z)
+    for _ in range(25):
+        k = rng.randint(3, 7)
+        smd_studies = [
+            {
+                "study_id": f"C{i}",
+                "m1": rng.uniform(-10.0, 10.0),
+                "sd1": rng.uniform(0.5, 5.0),
+                "n1": rng.randint(4, 50),
+                "m2": rng.uniform(-10.0, 10.0),
+                "sd2": rng.uniform(0.5, 5.0),
+                "n2": rng.randint(4, 50),
+            }
+            for i in range(k)
+        ]
+        _assert_rfc8259_json(run_meta_analysis(smd_studies, measure="smd", estimator="reml"))
+        _assert_rfc8259_json(run_meta_analysis(smd_studies, measure="md", estimator="dl"))
+
+        bin_studies = [
+            {
+                "study_id": f"B{i}",
+                "a": rng.randint(0, 20),
+                "b": rng.randint(1, 40),
+                "c": rng.randint(0, 20),
+                "d": rng.randint(1, 40),
+            }
+            for i in range(k)
+        ]
+        for bin_m in ("log_or", "log_rr", "rd"):
+            _assert_rfc8259_json(
+                run_meta_analysis(bin_studies, measure=bin_m, estimator="pm")  # type: ignore[arg-type]
+            )
+
+        cor_studies = [
+            {"study_id": f"R{i}", "r": rng.uniform(-0.92, 0.92), "n": rng.randint(6, 120)}
+            for i in range(k)
+        ]
+        res_cor = run_meta_analysis(cor_studies, measure="fisher_z", estimator="sj")
+        _assert_rfc8259_json(res_cor)
+        bt_r = res_cor["random_effects"]["back_transformed"]["estimate"]
+        assert -1.0 <= bt_r <= 1.0
+

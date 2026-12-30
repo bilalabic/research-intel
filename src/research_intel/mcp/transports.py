@@ -10,22 +10,30 @@ Strictly adheres to ADR-006:
 from __future__ import annotations
 
 import hmac
+import io
 import ipaddress
 import json
 import os
 import socket
 import sys
 import threading
+import time
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Protocol, TextIO
 
 from research_intel.mcp.protocol import (
+    HEADER_MISMATCH_ERROR,
     MCP_PROTOCOL_VERSION,
+    META_PROTOCOL_VERSION_KEY,
     PARSE_ERROR,
+    UNSUPPORTED_PROTOCOL_VERSION_ERROR,
+    _extract_request_meta,
+    _is_valid_jsonrpc_id,
+    dumps_json_strict,
     exceeds_json_depth,
     jsonrpc_error,
 )
@@ -37,6 +45,13 @@ DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_STDIO_LINE_BYTES = DEFAULT_MAX_BODY_BYTES
 DEFAULT_HTTP_TIMEOUT_SEC = 15.0
 DEFAULT_MAX_CONNECTIONS = 32
+
+OAUTH_PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
+OAUTH_BEARER_METHODS_SUPPORTED: tuple[str, ...] = ("header",)
+OAUTH_SCOPES_SUPPORTED: tuple[str, ...] = (
+    "research-intel:read",
+    "research-intel:write",
+)
 
 _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _WILDCARD_HOSTS: frozenset[str] = frozenset({"0.0.0.0", "::", "*", ""})
@@ -162,6 +177,41 @@ def format_stdio_trust_warning(allowed_workspace_root: Path) -> str:
     )
 
 
+def _read_bounded_stdio_line(
+    in_stream: TextIO,
+    max_line_bytes: int,
+) -> tuple[str | None, bool]:
+    """Read one line enforcing a byte-safe UTF-8 cap without buffering 4x multi-byte chars.
+
+    Returns ``(line_or_None_at_eof, oversized)``. When ``oversized`` is True, the remainder
+    of the physical line up to ``\\n`` or EOF has already been drained and discarded.
+    """
+    chunk_chars = max(1, min(4096, (max_line_bytes // 4) or 1))
+    chunks: list[str] = []
+    total_bytes = 0
+
+    while True:
+        chunk = in_stream.readline(chunk_chars)
+        if chunk == "":
+            if not chunks:
+                return None, False
+            return "".join(chunks), False
+
+        total_bytes += len(chunk.encode("utf-8", errors="replace"))
+        if total_bytes > max_line_bytes:
+            if not chunk.endswith("\n"):
+                drain_size = max(chunk_chars, 4096)
+                while True:
+                    discarded = in_stream.readline(drain_size)
+                    if not discarded or discarded.endswith("\n"):
+                        break
+            return "", True
+
+        chunks.append(chunk)
+        if chunk.endswith("\n"):
+            return "".join(chunks), False
+
+
 def serve_stdio(
     server: McpRequestHandler,
     *,
@@ -194,26 +244,16 @@ def serve_stdio(
 
     try:
         while True:
-            raw_line = in_stream.readline(max_line_bytes + 1)
-            if raw_line == "":
+            raw_line, oversized = _read_bounded_stdio_line(in_stream, max_line_bytes)
+            if raw_line is None:
                 break
-            oversized = (not raw_line.endswith("\n") and len(raw_line) > max_line_bytes) or (
-                len(raw_line.encode("utf-8", errors="replace")) > max_line_bytes
-            )
             if oversized:
-                if not raw_line.endswith("\n"):
-                    while True:
-                        chunk = in_stream.readline(max_line_bytes)
-                        if not chunk or chunk.endswith("\n"):
-                            break
                 err_resp = jsonrpc_error(
                     None,
                     PARSE_ERROR,
                     f"Stdio JSON-RPC frame exceeds limit of {max_line_bytes} bytes.",
                 )
-                out_stream.write(
-                    json.dumps(err_resp, ensure_ascii=False, separators=(",", ":")) + "\n"
-                )
+                out_stream.write(dumps_json_strict(err_resp, separators=(",", ":")) + "\n")
                 out_stream.flush()
                 continue
             stripped = raw_line.strip()
@@ -221,9 +261,7 @@ def serve_stdio(
                 continue
             response = server.handle_raw(stripped)
             if response is not None:
-                out_stream.write(
-                    json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n"
-                )
+                out_stream.write(dumps_json_strict(response, separators=(",", ":")) + "\n")
                 out_stream.flush()
     except KeyboardInterrupt:
         return 0
@@ -416,6 +454,46 @@ class StreamableHttpMcpServer(ThreadingHTTPServer):
             self._conn_semaphore.release()
 
 
+class _DeadlineSocketIO(io.RawIOBase):
+    """Non-owning raw socket reader enforcing a monotonic wall-clock request deadline.
+
+    Prevents Slowloris attacks that trickle 1 byte before each per-``recv()`` timeout by
+    shrinking ``sock.settimeout(deadline - time.monotonic())`` prior to every read.
+    """
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        get_deadline: Callable[[], float],
+    ) -> None:
+        super().__init__()
+        self._sock = sock
+        self._get_deadline = get_deadline
+        self.bytes_read: int = 0
+        self.timed_out: bool = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        while True:
+            remaining = self._get_deadline() - time.monotonic()
+            if remaining <= 0.0:
+                self.timed_out = True
+                raise TimeoutError("HTTP request wall-clock deadline exceeded.")
+            self._sock.settimeout(remaining)
+            try:
+                n = self._sock.recv_into(b)
+            except InterruptedError:
+                continue
+            except TimeoutError:
+                self.timed_out = True
+                raise
+            if n > 0:
+                self.bytes_read += n
+            return n
+
+
 def _make_streamable_http_handler(
     *,
     request_timeout: float = DEFAULT_HTTP_TIMEOUT_SEC,
@@ -428,9 +506,65 @@ def _make_streamable_http_handler(
         def _app(self) -> StreamableHttpMcpServer:
             return self.server  # type: ignore[return-value]
 
+        def setup(self) -> None:
+            super().setup()
+            self._request_deadline: float = time.monotonic() + self._app.request_timeout
+            self._deadline_raw = _DeadlineSocketIO(
+                self.connection,
+                lambda: self._request_deadline,
+            )
+            self._response_sent: bool = False
+            self._validated_origin: str | None = None
+            self.request_version = self.protocol_version
+            old_rfile = self.rfile
+            self.rfile = io.BufferedReader(self._deadline_raw, buffer_size=8192)
+            try:
+                old_rfile.close()
+            except OSError:
+                pass
+
+        def handle_one_request(self) -> None:
+            self._request_deadline = time.monotonic() + self._app.request_timeout
+            self._deadline_raw.timed_out = False
+            self._response_sent = False
+            self._validated_origin = None
+            self.request_version = self.protocol_version
+            start_bytes = self._deadline_raw.bytes_read
+            super().handle_one_request()
+            if self._deadline_raw.timed_out and not self._response_sent:
+                self.close_connection = True
+                if self._deadline_raw.bytes_read > start_bytes:
+                    self._send_json(
+                        HTTPStatus.REQUEST_TIMEOUT,
+                        {
+                            "error": "request_timeout",
+                            "message": (
+                                "HTTP request exceeded total wall-clock timeout deadline."
+                            ),
+                        },
+                        close_connection=True,
+                    )
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Suppress unredacted stdlib HTTP access logs so tokens never leak to stderr.
             return
+
+        def _read_exact_body(self, content_length: int) -> bytes:
+            """Read exactly ``content_length`` bytes bounded by ``self._request_deadline``."""
+            if content_length <= 0:
+                return b""
+            chunks: list[bytes] = []
+            remaining_bytes = content_length
+            while remaining_bytes > 0:
+                if self._request_deadline - time.monotonic() <= 0.0:
+                    self._deadline_raw.timed_out = True
+                    raise TimeoutError("HTTP request wall-clock deadline exceeded.")
+                chunk = self.rfile.read(min(remaining_bytes, 65536))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining_bytes -= len(chunk)
+            return b"".join(chunks)
 
         def _send_json(
             self,
@@ -440,8 +574,13 @@ def _make_streamable_http_handler(
             extra_headers: dict[str, str] | None = None,
             close_connection: bool = False,
         ) -> None:
+            self._response_sent = True
+            try:
+                self.connection.settimeout(max(1.0, min(5.0, self._app.request_timeout)))
+            except OSError:
+                pass
             body = (
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                dumps_json_strict(payload, separators=(",", ":")).encode("utf-8")
                 if payload is not None
                 else b""
             )
@@ -466,6 +605,7 @@ def _make_streamable_http_handler(
                 self.close_connection = True
 
         def _check_host_and_origin(self) -> bool:
+            self._validated_origin = None
             # 1. Strict Host header allowlist (anti-DNS-rebinding)
             host_headers = self.headers.get_all("Host") or []
             if len(host_headers) != 1:
@@ -531,6 +671,7 @@ def _make_streamable_http_handler(
                         close_connection=True,
                     )
                     return False
+                self._validated_origin = origin_norm
 
             return True
 
@@ -586,11 +727,255 @@ def _make_streamable_http_handler(
                 return False
             return True
 
+        def _parse_sep2243_headers(
+            self,
+        ) -> tuple[bool, str | None, str | None, str | None]:
+            """Validate SEP-2243 HTTP routing headers when provided (pre-body)."""
+            proto_headers = self.headers.get_all("MCP-Protocol-Version") or []
+            if len(proto_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    jsonrpc_error(
+                        None,
+                        HEADER_MISMATCH_ERROR,
+                        "Duplicate MCP-Protocol-Version headers rejected.",
+                        data={"header": "MCP-Protocol-Version"},
+                    ),
+                    close_connection=True,
+                )
+                return False, None, None, None
+
+            hdr_proto: str | None = None
+            if len(proto_headers) == 1:
+                hdr_proto = proto_headers[0].strip()
+                if hdr_proto != MCP_PROTOCOL_VERSION:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        jsonrpc_error(
+                            None,
+                            UNSUPPORTED_PROTOCOL_VERSION_ERROR,
+                            (
+                                f"Unsupported MCP-Protocol-Version header {hdr_proto!r}; "
+                                f"supported version is {MCP_PROTOCOL_VERSION!r}."
+                            ),
+                            data={
+                                "header": "MCP-Protocol-Version",
+                                "received": hdr_proto,
+                                "supportedProtocolVersions": [MCP_PROTOCOL_VERSION],
+                            },
+                        ),
+                        close_connection=True,
+                    )
+                    return False, None, None, None
+
+            method_headers = self.headers.get_all("Mcp-Method") or []
+            if len(method_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    jsonrpc_error(
+                        None,
+                        HEADER_MISMATCH_ERROR,
+                        "Duplicate Mcp-Method headers rejected.",
+                        data={"header": "Mcp-Method"},
+                    ),
+                    close_connection=True,
+                )
+                return False, None, None, None
+            hdr_method: str | None = None
+            if len(method_headers) == 1:
+                hdr_method = method_headers[0].strip()
+                if not hdr_method:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        jsonrpc_error(
+                            None,
+                            HEADER_MISMATCH_ERROR,
+                            "Empty Mcp-Method header rejected.",
+                            data={"header": "Mcp-Method"},
+                        ),
+                        close_connection=True,
+                    )
+                    return False, None, None, None
+
+            name_headers = self.headers.get_all("Mcp-Name") or []
+            if len(name_headers) > 1:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    jsonrpc_error(
+                        None,
+                        HEADER_MISMATCH_ERROR,
+                        "Duplicate Mcp-Name headers rejected.",
+                        data={"header": "Mcp-Name"},
+                    ),
+                    close_connection=True,
+                )
+                return False, None, None, None
+            hdr_name: str | None = None
+            if len(name_headers) == 1:
+                hdr_name = name_headers[0].strip()
+                if not hdr_name:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        jsonrpc_error(
+                            None,
+                            HEADER_MISMATCH_ERROR,
+                            "Empty Mcp-Name header rejected.",
+                            data={"header": "Mcp-Name"},
+                        ),
+                        close_connection=True,
+                    )
+                    return False, None, None, None
+
+            return True, hdr_proto, hdr_method, hdr_name
+
+        def _validate_sep2243_body_equality(
+            self,
+            parsed_json: Any,
+            *,
+            hdr_proto: str | None,
+            hdr_method: str | None,
+            hdr_name: str | None,
+        ) -> bool:
+            """Verify SEP-2243 routing headers strictly equal JSON-RPC body fields."""
+            if hdr_proto is None and hdr_method is None and hdr_name is None:
+                return True
+
+            req_id = (
+                parsed_json.get("id")
+                if isinstance(parsed_json, dict) and _is_valid_jsonrpc_id(parsed_json.get("id"))
+                else None
+            )
+            body_method = parsed_json.get("method") if isinstance(parsed_json, dict) else None
+            raw_params = parsed_json.get("params") if isinstance(parsed_json, dict) else None
+            body_params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+
+            if hdr_proto is not None and isinstance(parsed_json, dict):
+                body_meta = _extract_request_meta(parsed_json, body_params)
+                for candidate in (
+                    body_meta.get(META_PROTOCOL_VERSION_KEY),
+                    body_meta.get("protocolVersion"),
+                    body_params.get("protocolVersion"),
+                ):
+                    if isinstance(candidate, str) and candidate.strip():
+                        if candidate.strip() != hdr_proto:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                jsonrpc_error(
+                                    req_id,
+                                    HEADER_MISMATCH_ERROR,
+                                    (
+                                        f"MCP-Protocol-Version header {hdr_proto!r} does not "
+                                        f"match body protocolVersion {candidate.strip()!r}."
+                                    ),
+                                    data={
+                                        "header": "MCP-Protocol-Version",
+                                        "headerValue": hdr_proto,
+                                        "bodyValue": candidate.strip(),
+                                    },
+                                ),
+                                close_connection=True,
+                            )
+                            return False
+
+            if hdr_method is not None:
+                if not isinstance(body_method, str) or hdr_method != body_method:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        jsonrpc_error(
+                            req_id,
+                            HEADER_MISMATCH_ERROR,
+                            (
+                                f"Mcp-Method header {hdr_method!r} does not match "
+                                f"JSON-RPC method {body_method!r}."
+                            ),
+                            data={
+                                "header": "Mcp-Method",
+                                "headerValue": hdr_method,
+                                "bodyValue": body_method,
+                            },
+                        ),
+                        close_connection=True,
+                    )
+                    return False
+
+            if hdr_name is not None:
+                expected_name: Any = None
+                if body_method in {"tools/call", "prompts/get", "skills/get"}:
+                    expected_name = body_params.get("name")
+                elif body_method == "resources/read":
+                    expected_name = body_params.get("uri")
+                elif body_method == "tasks/get":
+                    expected_name = body_params.get("taskId")
+                if not isinstance(expected_name, str) or hdr_name != expected_name:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        jsonrpc_error(
+                            req_id,
+                            HEADER_MISMATCH_ERROR,
+                            (
+                                f"Mcp-Name header {hdr_name!r} does not match "
+                                f"JSON-RPC target name {expected_name!r}."
+                            ),
+                            data={
+                                "header": "Mcp-Name",
+                                "headerValue": hdr_name,
+                                "bodyValue": expected_name,
+                            },
+                        ),
+                        close_connection=True,
+                    )
+                    return False
+
+            return True
+
+        def _build_oauth_protected_resource_metadata(self) -> dict[str, Any]:
+            """Build RFC 9728 OAuth 2.1 Protected Resource Metadata from validated Host."""
+            host_header = (self.headers.get("Host") or "").strip()
+            parsed_host = _parse_host_header(host_header)
+            if parsed_host is not None:
+                hostname, port = parsed_host
+                host_fmt = f"[{hostname}]" if ":" in hostname else hostname
+                authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+            else:
+                raw_host, bound_port = self._app.server_address[:2]
+                bound_str = (
+                    raw_host.decode("utf-8", errors="replace")
+                    if isinstance(raw_host, (bytes, bytearray))
+                    else str(raw_host)
+                )
+                host_fmt = f"[{bound_str}]" if ":" in bound_str else bound_str
+                authority = f"{host_fmt}:{bound_port}"
+
+            return {
+                "resource": f"http://{authority}/mcp",
+                "bearer_methods_supported": list(OAUTH_BEARER_METHODS_SUPPORTED),
+                "scopes_supported": list(OAUTH_SCOPES_SUPPORTED),
+                "resource_name": "Research Intelligence Kit MCP Server",
+                "mcp_protocol_version": MCP_PROTOCOL_VERSION,
+            }
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host_and_origin():
                 return
 
             parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path in {
+                OAUTH_PROTECTED_RESOURCE_PATH,
+                f"{OAUTH_PROTECTED_RESOURCE_PATH}/mcp",
+            }:
+                cors_headers: dict[str, str] | None = None
+                if self._validated_origin is not None:
+                    cors_headers = {
+                        "Access-Control-Allow-Origin": self._validated_origin,
+                        "Vary": "Origin",
+                    }
+                self._send_json(
+                    HTTPStatus.OK,
+                    self._build_oauth_protected_resource_metadata(),
+                    extra_headers=cors_headers,
+                )
+                return
+
             if parsed.path in {"/mcp", "/sse", "/messages"}:
                 self._send_json(
                     HTTPStatus.METHOD_NOT_ALLOWED,
@@ -611,6 +996,57 @@ def _make_streamable_http_handler(
                 close_connection=True,
             )
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
+
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path in {"/mcp", "/sse", "/messages"}:
+                self._send_json(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    {
+                        "error": "method_not_allowed",
+                        "message": (
+                            f"Stateless MCP {MCP_PROTOCOL_VERSION} server maintains no sessions; "
+                            "DELETE /mcp is not supported. Use Streamable HTTP POST /mcp."
+                        ),
+                    },
+                    extra_headers={"Allow": "POST"},
+                    close_connection=True,
+                )
+                return
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": "not_found", "message": f"Unknown endpoint {parsed.path!r}."},
+                close_connection=True,
+            )
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
+
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != "/mcp":
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "not_found", "message": f"Unknown endpoint {parsed.path!r}."},
+                    close_connection=True,
+                )
+                return
+
+            headers: dict[str, str] = {
+                "Allow": "POST, OPTIONS",
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": (
+                    "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Method, Mcp-Name"
+                ),
+                "Access-Control-Max-Age": "600",
+            }
+            if self._validated_origin is not None:
+                headers["Access-Control-Allow-Origin"] = self._validated_origin
+                headers["Vary"] = "Origin"
+            self._send_json(HTTPStatus.NO_CONTENT, None, extra_headers=headers)
+
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_host_and_origin():
                 return
@@ -628,6 +1064,10 @@ def _make_streamable_http_handler(
                 return
 
             if not self._check_content_type():
+                return
+
+            sep_ok, hdr_proto, hdr_method, hdr_name = self._parse_sep2243_headers()
+            if not sep_ok:
                 return
 
             # Reject Transfer-Encoding (including chunked / CL.TE smuggling) with 411 + close
@@ -696,7 +1136,7 @@ def _make_streamable_http_handler(
                 return
 
             try:
-                raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+                raw_body = self._read_exact_body(content_length)
             except (TimeoutError, OSError):
                 self._send_json(
                     HTTPStatus.REQUEST_TIMEOUT,
@@ -733,17 +1173,33 @@ def _make_streamable_http_handler(
                 )
                 return
 
+            if not self._validate_sep2243_body_equality(
+                parsed_json,
+                hdr_proto=hdr_proto,
+                hdr_method=hdr_method,
+                hdr_name=hdr_name,
+            ):
+                return
+
             handle_req = getattr(self._app.mcp_server, "handle_request", None)
             if callable(handle_req):
                 response = handle_req(parsed_json)
             else:
                 response = self._app.mcp_server.handle_raw(decoded)
 
+            cors_headers: dict[str, str] | None = None
+            if self._validated_origin is not None:
+                cors_headers = {
+                    "Access-Control-Allow-Origin": self._validated_origin,
+                    "Access-Control-Expose-Headers": "MCP-Protocol-Version",
+                    "Vary": "Origin",
+                }
+
             if response is None:
-                self._send_json(HTTPStatus.ACCEPTED, None)
+                self._send_json(HTTPStatus.ACCEPTED, None, extra_headers=cors_headers)
                 return
 
-            self._send_json(HTTPStatus.OK, response)
+            self._send_json(HTTPStatus.OK, response, extra_headers=cors_headers)
 
     return _McpStreamableHttpHandler
 
@@ -809,7 +1265,12 @@ def serve_streamable_http(
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
     )
-    bound_host, bound_port = httpd.server_address[:2]
+    raw_host, bound_port = httpd.server_address[:2]
+    bound_host = (
+        raw_host.decode("utf-8", errors="replace")
+        if isinstance(raw_host, (bytes, bytearray))
+        else str(raw_host)
+    )
     auth_label = f"OAuth2.1-Bearer(env={auth_token_env})" if require_auth else "disabled"
     err_stream.write(
         f"[research-intel] Streamable HTTP MCP {MCP_PROTOCOL_VERSION} listening on "
@@ -835,6 +1296,9 @@ __all__ = [
     "DEFAULT_MAX_CONNECTIONS",
     "DEFAULT_MAX_STDIO_LINE_BYTES",
     "McpRequestHandler",
+    "OAUTH_BEARER_METHODS_SUPPORTED",
+    "OAUTH_PROTECTED_RESOURCE_PATH",
+    "OAUTH_SCOPES_SUPPORTED",
     "STDIO_TRUST_WARNING_PREFIX",
     "StreamableHttpMcpServer",
     "create_streamable_http_app",

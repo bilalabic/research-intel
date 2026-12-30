@@ -31,6 +31,7 @@ from research_intel.core.io_utils import (
     write_jsonl,
     write_text_utf8,
 )
+from research_intel.core.provenance import record_events_batch
 from research_intel.core.security import (
     detect_provenance_violations,
     redact_secrets,
@@ -39,7 +40,9 @@ from research_intel.core.security import (
 )
 from research_intel.core.text import fold_tr, normalize_doi, parse_pipe_tables
 from research_intel.core.workspace import (
+    _WORKSPACE_GITATTRIBUTES,
     _WORKSPACE_GITIGNORE,
+    Workspace,
     _render_agents_md,
     slugify_workspace_id,
 )
@@ -72,6 +75,7 @@ from research_intel.schemas.provenance import (
     DisclosureCategory,
     ProvenanceEvent,
 )
+from research_intel.schemas.screening import SearchBranch, SearchLogEntry
 from research_intel.schemas.state import (
     CapabilityGatesMap,
     GateCheckResult,
@@ -102,7 +106,7 @@ _TCKN_EXPLICIT_SCRUB_RE = re.compile(
     r"\b(?:tckn|tc\s*kimlik(?:\s*no)?)\s*[:=#]?\s*\d{11}\b",
     re.IGNORECASE,
 )
-_ELEVEN_DIGITS_RE = re.compile(r"(?<!\d)([1-9]\d{10})(?!\d)")
+_ELEVEN_DIGITS_RE = re.compile(r"(?<![A-Za-z0-9])([1-9]\d{10})(?![A-Za-z0-9])")
 _PROMPT_TAG_RE = re.compile(
     r"(?:(?:system|user|assistant)\s+prompt\s*:|</?(?:system|user_request|system_prompt)>|"
     r"\b(?:BEGIN|RAW)\s+PROMPT\b|```prompt\b)",
@@ -677,12 +681,16 @@ def _convert_project_json(
     source_root: Path,
     warnings: list[str],
 ) -> WorkspaceConfig:
-    proj = legacy_project.get("project") if isinstance(legacy_project.get("project"), dict) else {}
-    team = legacy_project.get("team") if isinstance(legacy_project.get("team"), dict) else {}
-    call = legacy_project.get("call") if isinstance(legacy_project.get("call"), dict) else {}
-    checks = legacy_project.get("checks") if isinstance(legacy_project.get("checks"), dict) else {}
+    proj_raw = legacy_project.get("project")
+    proj: dict[str, Any] = proj_raw if isinstance(proj_raw, dict) else {}
+    team_raw = legacy_project.get("team")
+    team: dict[str, Any] = team_raw if isinstance(team_raw, dict) else {}
+    call_raw = legacy_project.get("call")
+    call: dict[str, Any] = call_raw if isinstance(call_raw, dict) else {}
+    checks_raw = legacy_project.get("checks")
+    checks: dict[str, Any] = checks_raw if isinstance(checks_raw, dict) else {}
     docs_raw = legacy_project.get("documents")
-    docs = docs_raw if isinstance(docs_raw, dict) else {}
+    docs: dict[str, Any] = docs_raw if isinstance(docs_raw, dict) else {}
 
     raw_title = str(proj.get("title") or "").strip()
     if len(raw_title) < 3:
@@ -1243,17 +1251,107 @@ def _convert_ai_use_log(
     return events, raw_content, scrubbed_count, rejected_count
 
 
-def _parse_search_log(source_root: Path) -> tuple[str | None, list[dict[str, Any]]]:
+def _parse_nonneg_int(raw: str) -> int | None:
+    match = re.search(r"\d+", raw)
+    return int(match.group(0)) if match else None
+
+
+def _parse_search_log(source_root: Path) -> tuple[str | None, list[SearchLogEntry]]:
+    """Parse legacy ``sources/search-log.md`` into schema-valid ``SearchLogEntry`` records."""
     search_log_path = source_root / "sources" / "search-log.md"
     if not search_log_path.is_file():
         return None, []
     raw = read_text_utf8(search_log_path)
-    entries: list[dict[str, Any]] = []
+    entries: list[SearchLogEntry] = []
+    row_idx = 0
     for table in parse_pipe_tables(raw):
         for row in table:
             cleaned = {k.strip(): str(v).strip() for k, v in row.items()}
-            if any(cleaned.values()):
-                entries.append(cleaned)
+            if not any(cleaned.values()):
+                continue
+            row_idx += 1
+
+            def _col(*needles: str, row_vals: dict[str, str] = cleaned) -> str:
+                for header, val in row_vals.items():
+                    fh = fold_tr(header, ascii_fold=True)
+                    if any(fold_tr(n, ascii_fold=True) in fh for n in needles):
+                        return val
+                return ""
+
+            raw_date = _col("tarih", "date")
+            raw_db = _col("veri tabani", "veritabani", "database", "provider", "source", "kaynak")
+            raw_query = _col("query", "sorgu", "arama", "anahtar")
+            raw_filter = _col("filtre", "filter", "kriter")
+            raw_results = _col("sonuc", "result", "hits", "toplam", "bulunan", "identified")
+            raw_screened = _col("taranan", "screened", "dedup", "tekil")
+            raw_included = _col("dahil", "included", "secilen", "saved")
+            raw_note = _col("not", "note", "aciklama", "comment")
+
+            executed_at = _parse_iso_date(raw_date)
+            clean_db, _ = _scrub_legacy_text(raw_db)
+            clean_query, _ = _scrub_legacy_text(raw_query)
+            clean_filter, _ = _scrub_legacy_text(raw_filter)
+            clean_note, _ = _scrub_legacy_text(raw_note)
+
+            providers: list[str] = []
+            if clean_db:
+                for piece in re.split(r"[,;/+]+", clean_db):
+                    slug = _slug_id(piece, min_len=2, max_len=40, fallback="legacy").replace(
+                        "-", "_"
+                    )
+                    if slug and slug not in providers:
+                        providers.append(slug)
+
+            db_folded = fold_tr(clean_db, ascii_fold=True)
+            other_cues = ("manuel", "manual", "snowball", "kartopu", "el ile", "website", "other")
+            branch: SearchBranch = (
+                "other_methods" if any(c in db_folded for c in other_cues) else "database_register"
+            )
+
+            n_raw = _parse_nonneg_int(raw_results)
+            n_scr = _parse_nonneg_int(raw_screened)
+            n_inc = _parse_nonneg_int(raw_included)
+            inc_val = n_inc if n_inc is not None else 0
+            dedup_val = n_scr if n_scr is not None else (n_raw if n_raw is not None else inc_val)
+            raw_val = n_raw if n_raw is not None else max(dedup_val, inc_val)
+            raw_val = max(raw_val, dedup_val, inc_val)
+            dedup_val = min(max(dedup_val, inc_val), raw_val)
+            inc_val = min(inc_val, dedup_val)
+
+            note_parts = [
+                p
+                for p in (
+                    f"Filtre: {clean_filter}" if clean_filter else "",
+                    clean_note,
+                )
+                if p
+            ]
+            notes = " | ".join(note_parts)[:500] if note_parts else None
+            digest = hashlib.sha256(
+                f"{row_idx}|{executed_at}|{','.join(providers)}|{clean_query}|{raw_val}".encode()
+            ).hexdigest()[:12]
+
+            per_provider_counts = (
+                {providers[0]: raw_val} if len(providers) == 1 and raw_val > 0 else {}
+            )
+            entries.append(
+                SearchLogEntry(
+                    search_id=f"srch-leg-{digest}",
+                    executed_at=executed_at,
+                    tool_name="ri migrate-legacy",
+                    branch=branch,
+                    source_kind="local_import",
+                    query=clean_query[:2000] if clean_query else None,
+                    providers=providers,
+                    raw_count=raw_val,
+                    dedup_count=dedup_val,
+                    saved_count=inc_val,
+                    saved=bool(raw_val > 0 or inc_val > 0),
+                    per_provider_counts=per_provider_counts,
+                    source_ids=[],
+                    notes=notes,
+                )
+            )
     return raw, entries
 
 
@@ -1601,7 +1699,10 @@ def migrate_legacy(
     write_jsonl(target_root / "knowledge" / "evidence.jsonl", evidence_units)
     if not (target_root / "knowledge" / "claims.jsonl").exists():
         write_text_utf8(target_root / "knowledge" / "claims.jsonl", "")
-    write_jsonl(target_root / "logs" / "provenance.jsonl", prov_events)
+    prov_path = target_root / "logs" / "provenance.jsonl"
+    write_text_utf8(prov_path, "")
+    if prov_events:
+        record_events_batch(Workspace(target_root), prov_events)
 
     if raw_ai_log is not None:
         # AUD-027: scrub raw secrets, emails, TCKNs, and prompts BEFORE writing trace archive
@@ -1618,7 +1719,7 @@ def migrate_legacy(
             scrubbed_search_log,
         )
     if search_entries:
-        write_jsonl(target_root / "logs" / "search-history.jsonl", search_entries)
+        write_jsonl(target_root / "sources" / "search_log.jsonl", search_entries)
 
     if not (target_root / "logs" / "decisions.md").exists():
         write_text_utf8(target_root / "logs" / "decisions.md", "# Decisions Log\n\n")
@@ -1626,6 +1727,7 @@ def migrate_legacy(
         write_text_utf8(target_root / "logs" / "open-questions.md", "# Open Questions\n\n")
 
     write_text_utf8(target_root / ".gitignore", _WORKSPACE_GITIGNORE)
+    write_text_utf8(target_root / ".gitattributes", _WORKSPACE_GITATTRIBUTES)
     write_text_utf8(target_root / "AGENTS.md", _render_agents_md(config))
     write_text_utf8(target_root / "CLAUDE.md", "@AGENTS.md\n")
 
